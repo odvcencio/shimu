@@ -1,4 +1,6 @@
-# Kuda on Rails
+# Shimu
+
+Pure-Kuda web framework named after **ζ Andromedae** (*Tiānshǐmù* 天豕目, "eye of the heavenly pig").
 
 Open [Facet](http://127.0.0.1:8080/) in two tabs after starting the example below.
 Enter **Studio** in both tabs. Use **+** in one tab and watch the level, size and
@@ -8,7 +10,7 @@ form submission, field errors and redirect work through ordinary HTTP.
 
 ## Build and run
 
-Use Kuda with the `feat/kor-gosx-round2` changes and a C23 toolchain.
+Use Kuda with the `feat/shimu-gosx-round2` changes and a C23 toolchain.
 Run from the project root so the server can read both files in `dist/`.
 Kuda emits the browser module directly. The app needs no Node, npm or Go
 runtime. Use the exact loopback origin above for the demo's origin check.
@@ -16,15 +18,15 @@ runtime. Use the exact loopback origin above for the demo's origin check.
 ```sh
 K=kuda
 mkdir -p dist
-"$K" check --no-cache examples/kor-app/client.kd
-"$K" run --no-cache examples/kor-app/client.kd
+"$K" check --no-cache examples/shimu-app/client.kd
+"$K" run --no-cache examples/shimu-app/client.kd
 "$K" build --target=c23 -o dist/selftest main.kd
 ./dist/selftest
 "$K" build --target=js --browser-runtime -o dist/boot.js
 "$K" build --target=js --gpu-runtime -o dist/gpu.js
-"$K" build --target=wasm32 -o dist/client.wasm examples/kor-app/client.kd
-"$K" build --target=c23 -o dist/kor-server cmd/kor-server
-./dist/kor-server
+"$K" build --target=wasm32 -o dist/client.wasm examples/shimu-app/client.kd
+"$K" build --target=c23 -o dist/shimu-server cmd/shimu-server
+./dist/shimu-server
 ```
 
 The settings form lives in `web/html/settings.kdm`. Regenerate its checked-in
@@ -36,13 +38,13 @@ Kuda source after editing the component, then rebuild the server.
 
 ## 3-tier pay-for-what-you-use JS budget
 
-`Layout` emits `<script type='module' data-kor-boot data-kor-gpu='/gpu.js' src='/boot.js'></script>` only when `<main>` contains `data-kor-island` or `data-kor-scene`.
+`Layout` emits `<script type='module' data-shimu-boot data-shimu-gpu='/gpu.js' src='/boot.js'></script>` only when `<main>` contains `data-shimu-island` or `data-shimu-scene`.
 
 | Tier | Routes | JS shipped |
 | --- | --- | --- |
 | Static HTML | `/`, `/settings` | `0 B` (zero `<script>` tag; native links & form submit work without JS) |
-| Island-only | `/controls` | `dist/boot.js` only (`data-kor-island`, `$level`; `dist/gpu.js` is never fetched) |
-| 3D Studio | `/studio` | `dist/boot.js`, which lazy-imports `dist/gpu.js` when `<canvas data-kor-scene>` is present |
+| Island-only | `/controls` | `dist/boot.js` only (`data-shimu-island`, `$level`; `dist/gpu.js` is never fetched) |
+| 3D Studio | `/studio` | `dist/boot.js`, which lazy-imports `dist/gpu.js` when `<canvas data-shimu-scene>` is present |
 
 ## How the five primitives fit together
 
@@ -50,22 +52,22 @@ Kuda source after editing the component, then rebuild the server.
 | --- | --- | --- |
 | Server | `web/html`, `web/style`, `net/http` | Renders `/`, `/controls`, `/studio` and `/settings` with a shared typed layout, escaped HTML/SVG and scoped CSS. Public pages and CSS support weak ETags and 304. Personal responses use `private, no-store`. |
 | Action | `web/action`, `web/auth` | Validates the settings mutation, signs sessions and flash cookies with HMAC-SHA256, checks CSRF and limits redirects to root-relative paths. |
-| Island | `web/dom`, `examples/kor-app/client.kd` | Updates the level and percentage islands through `$level`. A dirty mask batches just the changed fields, including presence, into one GSXM message with a 24-byte header. |
+| Island | `web/dom`, `examples/shimu-app/client.kd` | Updates the level and percentage islands through `$level`. A dirty mask batches just the changed fields, including presence, into one GSXM message with a 24-byte header. |
 | Engine | `scene3d/{math,scene,sync,kgpu}` | Sends a server-authored `@wire` KSCN snapshot to `scene_frame`. The same zero-import WASM module handles events and encodes KGPU v2 frames for WebGPU. SVG stays visible until the first successful replay. |
 | Hub and navigation | `net/server`, `net/ws`, `net/sse`, `web/nav` | Shares one room across connections, streams snapshots and swaps page metadata and the main region. Keyed elements preserve focus and input state across matching pages. |
 
-Links marked `data-kor-link` request partials with `X-Kor-Nav: 1`. Add
-`data-kor-prefetch` to allow hover prefetch. Forms marked `data-kor-action`
-submit with a JSON response. Use `data-kor-native` to opt a link, form or
+Links marked `data-shimu-link` request partials with `X-Shimu-Nav: 1`. Add
+`data-shimu-prefetch` to allow hover prefetch. Forms marked `data-shimu-action`
+submit with a JSON response. Use `data-shimu-native` to opt a link, form or
 region out. Back and forward navigation reuses the same page loader.
 
 ## Actions and live data
 
 - `POST /__actions/settings` accepts URL-encoded forms or flat JSON records.
   Send a whole-number `level` from 1 to 10, the session cookie and either
-  `_kd_csrf` or `X-CSRF-Token`. The optional `__kor_return_to` preserves a
+  `_kd_csrf` or `X-CSRF-Token`. The optional `__shimu_return_to` preserves a
   local path, query and fragment. Native success returns 303. With
-  `Accept: application/json` success returns `X-Kor-Redirect` and a JSON
+  `Accept: application/json` success returns `X-Shimu-Redirect` and a JSON
   target. Invalid levels return 422 with a field error.
 - `GET /settings` and `GET /session` issue a one-hour signed session.
   `POST /tap` checks the session and CSRF header. A signed flash cookie
@@ -76,7 +78,7 @@ region out. Back and forward navigation reuses the same page loader.
   `Last-Event-ID` the stream resumes numbering with the latest complete
   state. Intermediate changes coalesce. The client ignores stale revisions.
 
-The demo generates a fresh signing key at startup and uses `kor_session`
+The demo generates a fresh signing key at startup and uses `shimu_session`
 over local HTTP. A TLS deployment should set its own origin, supply persistent
 32-byte keys to `server.ListenWith` and set `auth.Keys.secure` for Secure
 cookies and `__Host-session`. Rotate by moving the old key to `previous` and
