@@ -21,6 +21,7 @@ mkdir -p dist
 "$K" build --target=c23 -o dist/selftest main.kd
 ./dist/selftest
 "$K" build --target=js --browser-runtime -o dist/boot.js
+"$K" build --target=js --gpu-runtime -o dist/gpu.js
 "$K" build --target=wasm32 -o dist/client.wasm examples/kor-app/client.kd
 "$K" build --target=c23 -o dist/kor-server cmd/kor-server
 ./dist/kor-server
@@ -33,11 +34,21 @@ Kuda source after editing the component, then rebuild the server.
 "$K" build --emit-kd -o web/html/settings.kd web/html/settings.kdm
 ```
 
+## 3-tier pay-for-what-you-use JS budget
+
+`Layout` emits `<script type='module' data-kor-boot data-kor-gpu='/gpu.js' src='/boot.js'></script>` only when `<main>` contains `data-kor-island` or `data-kor-scene`.
+
+| Tier | Routes | JS shipped |
+| --- | --- | --- |
+| Static HTML | `/`, `/settings` | `0 B` (zero `<script>` tag; native links & form submit work without JS) |
+| Island-only | `/controls` | `dist/boot.js` only (`data-kor-island`, `$level`; `dist/gpu.js` is never fetched) |
+| 3D Studio | `/studio` | `dist/boot.js`, which lazy-imports `dist/gpu.js` when `<canvas data-kor-scene>` is present |
+
 ## How the five primitives fit together
 
 | Primitive | Where to start | What Facet does |
 | --- | --- | --- |
-| Server | `web/html`, `web/style`, `net/http` | Renders `/`, `/studio` and `/settings` with a shared typed layout, escaped HTML/SVG and scoped CSS. Public pages and CSS support weak ETags and 304. Personal responses use `private, no-store`. |
+| Server | `web/html`, `web/style`, `net/http` | Renders `/`, `/controls`, `/studio` and `/settings` with a shared typed layout, escaped HTML/SVG and scoped CSS. Public pages and CSS support weak ETags and 304. Personal responses use `private, no-store`. |
 | Action | `web/action`, `web/auth` | Validates the settings mutation, signs sessions and flash cookies with HMAC-SHA256, checks CSRF and limits redirects to root-relative paths. |
 | Island | `web/dom`, `examples/kor-app/client.kd` | Updates the level and percentage islands through `$level`. A dirty mask batches just the changed fields, including presence, into one GSXM message with a 24-byte header. |
 | Engine | `scene3d/{math,scene,sync,kgpu}` | Sends a server-authored `@wire` KSCN snapshot to `scene_frame`. The same zero-import WASM module handles events and encodes KGPU v2 frames for WebGPU. SVG stays visible until the first successful replay. |
