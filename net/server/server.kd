@@ -4,172 +4,338 @@ import std.text
 import x.web
 import kor.net.http
 import kor.net.router
+import kor.net.ws
+import kor.net.sse
+import kor.web.action
+import kor.web.auth
 import kor.web.html
+import kor.web.nav
+import kor.scene3d.sync as wire
 
-func send(fd: i32, data: []u8) -> bool uses /net:rw {
-    let r = net.write_timeout(fd,data,5000)
-    return r.err == 0 && r.val == data.len
+struct Response { headers: usize, length: usize, status: usize }
+
+func Finish(mut head: []mut u8, at: usize, status: usize, mime: []u8, size: usize) -> Response {
+    let end = web.Body(head,at,mime,size,false,false)
+    return Response.{headers: end, length: size, status: status}
 }
 
-func reply(fd: i32, code: usize, mime: []u8, body: []u8) uses /net:rw {
-    var head: [896]u8
-    let at = http.Head(head[..],code)
-    let n = web.Body(head[..],at,mime,body.len,false,false)
-    if n <= 896 && send(fd,head[0..n]) { send(fd,body) }
+func transmit(fd: i32, head: []u8, body: []u8, result: Response) uses /net:rw {
+    if result.headers == 0 || result.headers > head.len || result.length > body.len { return }
+    if ws.Send(fd,head[0..result.headers]) && result.length != 0 { ws.Send(fd,body[0..result.length]) }
 }
 
-func wasm(fd: i32) uses /net:rw, /fs:ro {
-    let f = fs.open_ro("dist/client.wasm")
-    if f.err != 0 { reply(fd,404,b"text/plain",b"Missing island"); return }
+func reply(fd: i32, status: usize, message: []u8) uses /net:rw {
+    var head: [1024]u8
+    let n = http.Head(head[..],status)
+    let r = Finish(head[..],n,status,b"text/plain",message.len)
+    transmit(fd,head[..],message,r)
+}
+
+func Asset(fd: i32, path: str, mime: []u8) uses /net:rw, /fs:ro {
+    let f = fs.open_ro(path)
+    if f.err != 0 { reply(fd,404,b"Missing asset"); return }
     defer fs.close(f.val)
     let size = fs.fsize(f.val)
     if size.err != 0 || size.val > 16777216 { return }
     var chunk: [2048]u8
-    let at = http.Head(chunk[..],200)
-    let n = web.Body(chunk[..],at,web.Mime(b"client.wasm"),size.val as usize,false,false)
-    if n > 2048 || !send(fd,chunk[0..n]) { return }
+    let start = http.Head(chunk[..],200)
+    let at = text.Put(chunk[..],start,b"Cache-Control: no-cache\r\n")
+    let n = web.Body(chunk[..],at,mime,size.val as usize,false,false)
+    if n > 2048 || !ws.Send(fd,chunk[0..n]) { return }
     var offset: u64 = 0
     while offset < size.val {
         var count = size.val-offset
         if count > 2048 { count = 2048 }
         let r = fs.pread(f.val,offset,chunk[0..count as usize])
-        if r.err != 0 || r.val == 0 || !send(fd,chunk[0..r.val]) { return }
+        if r.err != 0 || r.val == 0 || !ws.Send(fd,chunk[0..r.val]) { return }
         offset = offset+(r.val as u64)
     }
 }
 
-func events(fd: i32, last: []u8) uses /net:rw {
-    var packet: [896]u8
-    let at = http.Head(packet[..],200)
-    let start = web.Body(packet[..],at,web.Mime(b"/events"),0,true,false)
-    if start > 896 || !send(fd,packet[0..start]) { return }
+// Render into caller-owned storage. A flash is consumed only by a page
+// response. Only non-personal representations have validators.
+func Page(mut head: []mut u8, mut body: []mut u8, req: []u8, at: usize, route: usize, level: u8, keys: &auth.Keys, now: i64, status: usize, problem: []u8) -> Response uses /rand:ro {
+    let cookies = web.Header(req,at,b"Cookie")
+    let partial = nav.Partial(req,at)
+    var msg: [128]u8
+    var token: [76]u8
     var id: [16]u8
-    var event: [128]u8
-    var seq = web.Number(last,10)
-    if seq == text.Bad() { seq = 0 }
-    var fds: [1]i32
-    var input: [1]u16
-    var ready: [1]u16
-    fds[0] = fd
-    input[0] = 1
-    while seq < 2147483646 {
-        seq = seq+1
-        let digits = web.Format(id[..],0,seq,10)
-        let n = web.SseEncode(event[..],id[0..digits],b"beat",1000,id[0..digits])
-        if n > 128 { return }
-        let sent = web.Chunk(packet[..],0,event[0..n])
-        if sent > 896 || !send(fd,packet[0..sent]) { return }
-        let wait = net.poll(fds[..],input[..],ready[..],1000)
-        if wait.err != 0 || wait.val != 0 { break }
-    }
-    let end = web.Chunk(packet[..],0,b"")
-    send(fd,packet[0..end])
-}
-
-func socket(fd: i32, req: []u8, headers: usize, extra: []u8) uses /net:rw {
-    var packet: [2112]u8
-    var data: [2048]u8
-    var frame: [2112]u8
-    let n = http.Upgrade(req,headers,packet[..])
-    if n > 2112 { reply(fd,400,b"text/plain",b"Invalid upgrade"); return }
-    if !send(fd,packet[0..n]) { return }
-    var have = text.Put(frame[..],0,extra)
-    while have <= 2112 {
-        let msg = web.WsDecode(frame[0..have],true,data[..])
-        if msg.state == 0 {
-            let r = net.read_timeout(fd,frame[have..2112],30000)
-            if r.err != 0 || r.val == 0 { return }
-            have = have+r.val
-        } else if msg.state < 0 {
-            let close = web.WsEncode(packet[..],8,b"\x03\xea",b"")
-            send(fd,packet[0..close])
-            return
-        } else {
-            var op = msg.op
-            if op == 9 { op = 10 }
-            if msg.op != 10 {
-                let len = web.WsEncode(packet[..],op,data[0..msg.length],b"")
-                if len > 2112 || !send(fd,packet[0..len]) || op == 8 { return }
+    var tag: [26]u8
+    var page: html.Page
+    page.route = route
+    page.partial = partial
+    page.level = level
+    page.problem = problem
+    var h = http.Head(head,status)
+    var size: usize = 0
+    var personal = route == 11
+    var mime = web.Mime(b"index.html")
+    if route == 2 {
+        size = html.Style(body)
+        mime = web.Mime(b"app.css")
+    } else {
+        let flash = auth.ReadFlash(keys,cookies,now,msg[..])
+        page.flash = msg[0..flash]
+        if auth.Cookie(cookies,b"kor_flash").len != 0 {
+            personal = true
+            h = auth.Flash(head,h,keys,b"",now)
+        }
+        if route == 11 {
+            if !auth.Session(keys,cookies,now,id[..]) {
+                let random = rand.fill(id[..])
+                if random.err != 0 || random.val != 16 { return Response.{headers: 0}; }
             }
-            have = have-msg.used
-            for i in 0..have { frame[i] = frame[i+msg.used] }
+            h = auth.SetSession(head,h,keys,id[..],now)
+            if web.SignCsrf(keys.current,id[..],now+3600,token[..]) != 76 { return Response.{headers: 0}; }
+            page.csrf = token[..]
+        }
+        size = html.Layout(body,&page)
+    }
+    if size > body.len { return Response.{headers: 0}; }
+    if !personal {
+        if web.WeakETag(body[0..size],tag[..]) != 26 { return Response.{headers: 0}; }
+        if nav.Fresh(req,at,tag[..]) {
+            h = http.Head(head,304)
+            h = nav.Headers(head,h,partial,false,tag[..])
+            h = text.Put(head,h,b"Connection: close\r\n\r\n")
+            return Response.{headers: h, status: 304}
         }
     }
+    h = nav.Headers(head,h,partial,personal,tag[..])
+    return Finish(head,h,status,mime,size)
 }
 
-func session(fd: i32, key: []u8, now: i64) uses /net:rw, /rand:ro {
-    var id: [16]u8
-    let random = rand.fill(id[..])
-    if random.err != 0 || random.val != 16 { return }
-    var signed: [76]u8
-    var csrf: [76]u8
-    var head: [1024]u8
-    if web.SignSession(key,id[..],now+3600,signed[..]) != 76 || web.SignCsrf(key,id[..],now+3600,csrf[..]) != 76 { return }
-    var n = http.Head(head[..],200)
-    n = web.Cookie(head[..],n,signed[..])
-    n = text.Put(head[..],n,b"Cache-Control: no-store\r\n")
-    n = web.Body(head[..],n,b"text/plain",76,false,false)
-    if n <= 1024 && send(fd,head[0..n]) { send(fd,csrf[..]) }
+func Mutate(mut head: []mut u8, mut body: []mut u8, room: &mut ws.Room, keys: &auth.Keys, req: []u8, at: usize, path: []u8, fields: []u8, now: i64) -> Response uses /rand:ro {
+    let managed = web.WantsJSON(req,at)
+    let encoding = action.Encoding(web.Header(req,at,b"Content-Type"))
+    let result = action.Submit(action.Registry(path),keys,web.Header(req,at,b"Cookie"),web.Header(req,at,b"X-CSRF-Token"),now,fields,encoding)
+    var scratch: [512]u8
+    let target = action.Back(fields,encoding,scratch[..])
+    var status = result.status
+    if status == 200 {
+        room.level = result.level
+        room.revision = room.revision+1
+        if !managed { status = 303 }
+    } else if !managed {
+        return Page(head,body,req,at,11,room.level,keys,now,status,result.problem.message)
+    }
+    var n = http.Head(head,status)
+    n = text.Put(head,n,b"Cache-Control: private, no-store\r\n")
+    if result.status == 200 {
+        n = auth.Flash(head,n,keys,b"Crystal size saved.",now)
+        n = nav.Redirect(head,n,managed,target)
+    } else { n = web.NavHeaders(head,n,managed,b"") }
+    if !managed { return Finish(head,n,status,b"text/plain",0) }
+    let size = action.JSON(body,&result,target)
+    return Finish(head,n,status,b"application/json",size)
 }
 
-func serve(fd: i32, key: []u8, limit: &mut router.Window) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+func httpRequest(fd: i32, room: &mut ws.Room, keys: &auth.Keys, req: []u8, m: &web.Message, cursor: &mut usize, now: i64) -> u8 uses /net:rw, /fs:ro, /rand:ro {
+    let path = req[m.path..m.end]
+    let route = http.Routes(m.method,path)
+    let at = m.headers
+    if !router.Cors(web.Header(req,at,b"Origin"),http.Origin()) { reply(fd,403,b"Origin denied"); return 0 }
+    if route == 3 { Asset(fd,html.BootPath(),web.Mime(b"boot.js")); return 0 }
+    if route == 4 { Asset(fd,"dist/client.wasm",web.Mime(b"client.wasm")); return 0 }
+    var head: [1536]u8
+    if route == 5 {
+        let h = http.Head(head[..],200)
+        let start = text.Put(head[..],h,b"Cache-Control: no-store\r\n")
+        let end = web.Body(head[..],start,web.Mime(b"/events"),0,true,true)
+        if end <= 1536 && ws.Send(fd,head[0..end]) {
+            *cursor = sse.Resume(web.LastEventID(req,at))
+            return 3
+        }
+        return 0
+    }
+    if route == 6 {
+        let n = http.Upgrade(req,at,head[..])
+        if n > 1536 { reply(fd,400,b"Invalid upgrade"); return 0 }
+        if !ws.Send(fd,head[0..n]) { return 0 }
+        if m.used < req.len && !ws.Receive(room,fd,req[m.used..req.len]) { return 0 }
+        return 2
+    }
+    if route == 9 { reply(fd,200,b""); return 0 }
+    if route == 7 {
+        var id: [16]u8
+        var csrf: [76]u8
+        if rand.fill(id[..]).val != 16 { return 0 }
+        var h = http.Head(head[..],200)
+        h = auth.SetSession(head[..],h,keys,id[..],now)
+        h = text.Put(head[..],h,b"Cache-Control: private, no-store\r\n")
+        let size = web.SignCsrf(keys.current,id[..],now+3600,csrf[..])
+        let r = Finish(head[..],h,200,b"text/plain",size)
+        transmit(fd,head[..],csrf[..],r)
+        return 0
+    }
+    if route == 8 {
+        if auth.Guard(keys,web.Header(req,at,b"Cookie"),web.Header(req,at,b"X-CSRF-Token"),now) { reply(fd,200,b"ok") }
+        else { reply(fd,403,b"CSRF denied") }
+        return 0
+    }
+    var body: [4096]u8
+    var result: Response
+    if route == 1 || route == 10 || route == 11 || route == 2 {
+        result = Page(head[..],body[..],req,at,route,room.level,keys,now,200,b"")
+    } else if m.method == 2 && action.Registry(path) != 0 {
+        if m.chunked {
+            var fields: [2048]u8
+            let n = web.Unchunk(req[m.body..m.used],fields[..])
+            if n > 2048 { reply(fd,413,b"Action body too large"); return 0 }
+            result = Mutate(head[..],body[..],room,keys,req,at,path,fields[0..n],now)
+        } else {
+            result = Mutate(head[..],body[..],room,keys,req,at,path,req[m.body..m.used],now)
+        }
+    } else { reply(fd,404,b"Not found"); return 0 }
+    if result.headers == 0 { reply(fd,500,b"Unable to render"); return 0 }
+    transmit(fd,head[..],body[..],result)
+    return 0
+}
+
+func serve(fd: i32, room: &mut ws.Room, keys: &auth.Keys, cursor: &mut usize, now: i64) -> u8 uses /net:rw, /fs:ro, /rand:ro {
     var req: [4096]u8
     var have: usize = 0
     while have < 4096 {
-        let read = net.read_timeout(fd,req[have..4096],5000)
-        if read.err != 0 || read.val == 0 { return }
+        let read = net.read_timeout(fd,req[have..4096],500)
+        if read.err != 0 || read.val == 0 { return 0 }
         have = have+read.val
-        let src = req[0..have]
-        let m = web.Parse(src,false)
-        if m.state < 0 || m.status != 0 { reply(fd,400,b"text/plain",b"Bad request"); return }
-        if m.state == 1 {
-            let now = clock.wall_ns()/1000000000i64
-            if !router.Allow(limit,now,120) { reply(fd,429,b"text/plain",b"Rate limited"); return }
-            if !router.Cors(web.Header(src,m.headers,b"Origin"),http.Origin()) { reply(fd,403,b"text/plain",b"Origin denied"); return }
-            let route = http.Routes(m.method,src[m.path..m.end])
-            if route == 1 {
-                var page: [1536]u8
-                let n = html.Shell(page[..],b"Beat counter")
-                if n <= 1536 { reply(fd,200,web.Mime(b"index.html"),page[0..n]) }
-            } else if route == 2 { reply(fd,200,web.Mime(b"app.css"),html.Style()) } else if route == 3 { reply(fd,200,web.Mime(b"boot.js"),html.Boot()) } else if route == 4 { wasm(fd) } else if route == 5 { events(fd,web.LastEventID(src,m.headers)) } else if route == 6 { socket(fd,src,m.headers,src[m.used..have]) } else if route == 7 { session(fd,key,now) } else if route == 8 {
-                if !router.Csrf(key,web.Header(src,m.headers,b"Cookie"),web.Header(src,m.headers,b"X-CSRF-Token"),now) {
-                    reply(fd,403,b"text/plain",b"CSRF denied")
-                    return
-                }
-                reply(fd,200,b"text/plain",b"ok")
-            } else if route == 9 { reply(fd,200,b"text/plain",b"") } else { reply(fd,404,b"text/plain",b"Not found") }
+        let message = web.Parse(req[0..have],false)
+        if message.state < 0 || message.status != 0 { reply(fd,400,b"Bad request"); return 0 }
+        if message.state == 1 { return httpRequest(fd,room,keys,req[0..have],&message,cursor,now) }
+    }
+    reply(fd,413,b"Request too large")
+    return 0
+}
+
+// Slot zero is the listener. One fiber owns the descriptors and the room,
+// so a presence change and its corresponding snapshot use one revision.
+struct Hub {
+    room: ws.Room, fds: [17]i32, kind: [17]u8, cursor: [17]usize, deadline: [17]i64,
+}
+
+func drop(hub: &mut Hub, i: usize) uses /net:rw {
+    if hub.kind[i] == 2 { ws.Leave(&mut hub.room,i) }
+    net.close(hub.fds[i])
+    hub.fds[i] = -1
+    hub.kind[i] = 0
+}
+
+func sendScenes(room: &ws.Room, fds: []i32, info: []u8, packet: []u8) -> u32 uses /net:rw {
+    let lost = ws.Broadcast(room,fds,1,info)
+    return lost | ws.Broadcast(room,fds,2,packet)
+}
+
+func sendEvents(fds: []i32, roles: []u8, cursors: []usize, info: []u8, packet: []u8) -> u32 uses /net:rw {
+    var failed: u32 = 0
+    var chunk: [1792]u8
+    for i in 1..fds.len {
+        if roles[i] == 3 {
+            let size = sse.Encode(chunk[..],cursors[i],info,packet)
+            if size > 1792 || !ws.Send(fds[i],chunk[0..size]) { failed = failed | (1u32 << (i as u32)) }
+        }
+    }
+    return failed
+}
+
+func publish(hub: &mut Hub) uses /net:rw {
+    var active = hub.room.online != 0
+    for i in 1..17 { if hub.kind[i] == 3 { active = true } }
+    if !active { return }
+    var data: [1024]u8
+    var info: [24]u8
+    let n = wire.Snapshot(data[..],hub.room.revision,hub.room.level)
+    let p = ws.Presence(&hub.room,info[..])
+    if n == 0 || p > 24 { return }
+    let packet: []u8 = data[0..n]
+    let presence: []u8 = info[0..p]
+    let fds: []i32 = hub.fds[..]
+    let roles: []u8 = hub.kind[..]
+    let cursors: []usize = hub.cursor[..]
+    let room = hub.room
+    var sockets: u32 = 0
+    var streams: u32 = 0
+    // The two transports own disjoint descriptors. Join before reusing a
+    // descriptor, changing the membership mask or advancing an SSE cursor.
+    par {
+        { sockets = sendScenes(&room,fds,presence,packet) }
+        { streams = sendEvents(fds,roles,cursors,presence,packet) }
+    }
+    let failed = sockets | streams
+    for i in 1..17 {
+        if (failed & (1u32 << (i as u32))) != 0 { drop(hub,i) }
+        if hub.kind[i] == 3 { hub.cursor[i] = hub.cursor[i]+2 }
+    }
+}
+
+func acceptClient(hub: &mut Hub, now: i64) uses /net:rw {
+    let c = net.accept_timeout(hub.fds[0],0)
+    if c.err != 0 { return }
+    for i in 1..17 {
+        if hub.kind[i] == 0 {
+            hub.fds[i] = c.val
+            hub.kind[i] = 1
+            hub.deadline[i] = now+5
             return
         }
     }
-    reply(fd,413,b"text/plain",b"Request too large")
+    reply(c.val,503,b"Studio is full")
+    net.close(c.val)
 }
 
-func worker(listener: i32, key: []u8) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
-    var limit: router.Window
+func run(listener: i32, keys: &auth.Keys) -> i32 uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    var hub: Hub
+    var events: [17]u16
+    var ready: [17]u16
+    var limits: [17]router.Window
+    hub.room.level = 6
+    hub.room.revision = (clock.wall_ns()/1000000i64) as u64
+    for i in 0..17 { hub.fds[i] = -1; events[i] = 1 }
+    hub.fds[0] = listener
+    var last: i64 = 0
+    var published: u64 = 0
     while true {
-        let c = net.accept_timeout(listener,30000)
-        if c.err == 0 {
-            serve(c.val,key,&mut limit)
-            net.shutdown(c.val,2)
-            net.close(c.val)
-        } else if c.err != 110 { return }
+        let wait = net.poll(hub.fds[..],events[..],ready[..],250)
+        if wait.err != 0 { return wait.err }
+        let now = clock.wall_ns()/1000000000i64
+        if ready[0] != 0 { acceptClient(&mut hub,now) }
+        for i in 1..17 {
+            if hub.kind[i] == 1 && now >= hub.deadline[i] { drop(&mut hub,i) }
+            if ready[i] != 0 && hub.kind[i] != 0 {
+                let fd = hub.fds[i]
+                if !router.Allow(&mut limits[i],now,120) {
+                    if hub.kind[i] == 1 { reply(fd,429,b"Rate limited") }
+                    drop(&mut hub,i)
+                } else if hub.kind[i] == 1 {
+                    let role = serve(fd,&mut hub.room,keys,&mut hub.cursor[i],now)
+                    if role == 0 { drop(&mut hub,i) }
+                    else {
+                        hub.kind[i] = role
+                        if role == 2 { ws.Join(&mut hub.room,i) }
+                        if role == 3 { hub.room.revision = hub.room.revision+1 }
+                    }
+                } else if hub.kind[i] == 2 {
+                    if !ws.Receive(&mut hub.room,fd,b"") { drop(&mut hub,i) }
+                } else { drop(&mut hub,i) }
+            }
+        }
+        if last != now {
+            hub.room.revision = hub.room.revision+1
+            last = now
+        }
+        if published != hub.room.revision {
+            published = hub.room.revision
+            publish(&mut hub)
+        }
     }
+    return 0
 }
 
-func Listen(address: str) -> i32 uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
-    var key: [32]u8
-    let r = rand.fill(key[..])
-    if r.err != 0 { return r.err }
-    let l = net.listen(address)
-    if l.err != 0 { return l.err }
-    let fd = l.val
-    let shared: []u8 = key[..]
-    par {
-        { worker(fd,shared) }
-        { worker(fd,shared) }
-        { worker(fd,shared) }
-        { worker(fd,shared) }
-    }
+func ListenWith(address: str, keys: &auth.Keys) -> i32 uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    if keys.current.len < 32 { return 22 }
+    let listener = net.listen(address)
+    if listener.err != 0 { return listener.err }
+    let fd = listener.val
+    let status = run(fd,keys)
     net.close(fd)
-    return 0
+    return status
 }

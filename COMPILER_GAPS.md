@@ -1,7 +1,7 @@
 # Kuda compiler and library gaps
 
-Reproduced with Kuda 0.10.2 (fac6f45) and ftlc 0.4.23 on x86-64 Linux.
-The commands below use `K=/tmp/kuda-kor-bin`. Diagnostics quote the relevant lines.
+The first reports used Kuda 0.10.2 (fac6f45) and ftlc 0.4.23 on x86-64 Linux.
+The commands below use `K=kuda`. Diagnostics quote the relevant lines.
 
 ## KOR-GAP-001 · FIXED in feat/kor-web-net-primitives
 
@@ -52,26 +52,50 @@ done
   WASM32 previously synthesized host imports for native sockets and
   `rand.fill`. Freestanding C23 and WASM32 now return errno 95.
 
-## KOR-GAP-002 · open · single-file check
+## KOR-GAP-002 · FIXED in feat/kor-gosx-round2
 
-The file checker still indexes only the selected file. The client imports
-`kor.web.dom as island`. The directory check resolves both functions.
+The old file checker reported `KD2002` on `island.Dispatch` and `island.Label`
+when the client imported `kor.web.dom as island`. It now finds the enclosing
+manifest and checks the same package graph as a directory build. The current
+client links both `island.Update` and `kgpu.Frame`.
 
 ```sh
 "$K" check --no-cache examples/kor-app/client.kd
-# KD2002 at island.Dispatch and island.Label
-"$K" check --no-cache examples/kor-app
-# diags=0
+# pkgs=11 funcs=250 diags=0
 ```
 
-## KOR-GAP-003 · open · single-file run
+## KOR-GAP-003 · FIXED in feat/kor-gosx-round2
 
-The script runner still emits calls without the local package definitions.
-The directory run and the compiled executable both exit 0.
+The file runner used to emit undeclared `island__Dispatch` and
+`island__Label` calls. It now resolves local imports and runs the client's
+native event checks.
 
 ```sh
 "$K" run --no-cache examples/kor-app/client.kd
-# FTLC error at island__Dispatch and island__Label, undeclared identifiers
-"$K" run --no-cache examples/kor-app
 # exit 0
 ```
+
+## Two more fixes in feat/kor-gosx-round2
+
+- An inferred imported struct literal such as
+  `var signal = web.SharedSignal.{subscribers: 3}` lost its package in
+  the checker. The checker now resolves `signal.subscribers`.
+- Given `var buf: [32]u8`, lowering `buf.as_bytes()` now passes the
+  complete fixed array as a slice. The web tests exercise both targets.
+
+## KOR-GAP-004 · open · project verification
+
+`verify` reads one source file. Its ledger for the client covers the entry
+file and omits definitions from imported packages. Passing the directory
+fails. A successful file verification therefore gives no project-wide
+assurance about the island and scene code.
+
+```sh
+"$K" verify --json examples/kor-app/client.kd
+# package "client", no kor_web_dom__Update definition
+"$K" verify --json examples/kor-app
+# kuda verify: read examples/kor-app: read examples/kor-app: is a directory
+```
+
+For now, check the linked functions and their effects in
+`dist/client.wasm.kdreceipt.json` after the build.

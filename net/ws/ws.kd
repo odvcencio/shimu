@@ -1,0 +1,97 @@
+pkg kor.net.ws
+import std.text
+import x.web
+
+// One owner updates each room. Bits name connection slots and allow a
+// broadcast to walk a stable snapshot while failed peers leave the hub.
+struct Room { online: usize, revision: u64, members: u32, level: u8 }
+
+func Joined(room: &Room, slot: usize) -> bool {
+    return slot < 32 && (room.members & (1u32 << (slot as u32))) != 0
+}
+
+func Join(room: &mut Room, slot: usize) -> bool {
+    if slot >= 32 || Joined(room,slot) { return false }
+    room.members = room.members | (1u32 << (slot as u32))
+    room.online = room.online+1
+    room.revision = room.revision+1
+    return true
+}
+
+func Leave(room: &mut Room, slot: usize) {
+    if Joined(room,slot) {
+        room.members = room.members ^ (1u32 << (slot as u32))
+        room.online = room.online-1
+        room.revision = room.revision+1
+    }
+}
+
+func Edit(room: &mut Room, command: []u8) -> bool {
+    if text.Equal(command,b"up") {
+        if room.level < 10 { room.level = room.level+1 }
+    } else if text.Equal(command,b"down") {
+        if room.level > 1 { room.level = room.level-1 }
+    } else { return false }
+    room.revision = room.revision+1
+    return true
+}
+
+func Presence(room: &Room, mut out: []mut u8) -> usize {
+    let n = web.Format(out,0,room.level as usize,10)
+    let at = text.Byte(out,n,44)
+    let count = web.Format(out,at,room.online,10)
+    let start = text.Byte(out,count,44)
+    if start >= out.len { return text.Bad() }
+    let nbytes = text.FmtU64(room.revision,out[start..out.len])
+    if nbytes == 0 { return text.Bad() }
+    return start+nbytes
+}
+
+func Send(fd: i32, packet: []u8) -> bool uses /net:rw {
+    let sent = net.write_timeout(fd,packet,250)
+    return sent.err == 0 && sent.val == packet.len
+}
+
+func Broadcast(room: &Room, fds: []i32, op: u8, data: []u8) -> u32 uses /net:rw {
+    var frame: [1028]u8
+    let n = web.WsEncode(frame[..],op,data,b"")
+    if n > 1028 { return room.members }
+    var failed: u32 = 0
+    for i in 0..fds.len {
+        if Joined(room,i) && !Send(fds[i],frame[0..n]) { failed = failed | (1u32 << (i as u32)) }
+    }
+    return failed
+}
+
+// Handle split and coalesced frames. Only complete text commands update
+// shared state. Ping, close and opaque echo payloads stay on this connection.
+func Receive(room: &mut Room, fd: i32, pending: []u8) -> bool uses /net:rw {
+    var input: [2112]u8
+    var payload: [2048]u8
+    var reply: [2112]u8
+    var have = text.Put(input[..],0,pending)
+    while have <= 2112 {
+        let message = web.WsDecode(input[0..have],true,payload[..])
+        if message.state == 0 {
+            let read = net.read_timeout(fd,input[have..2112],250)
+            if read.err != 0 || read.val == 0 { return false }
+            have = have+read.val
+        } else if message.state < 0 {
+            let end = web.WsEncode(reply[..],8,b"\x03\xea",b"")
+            Send(fd,reply[0..end])
+            return false
+        } else {
+            let data = payload[0..message.length]
+            var op = message.op
+            if op == 9 { op = 10 }
+            if message.op != 10 && !(op == 1 && Edit(room,data)) {
+                let n = web.WsEncode(reply[..],op,data,b"")
+                if n > 2112 || !Send(fd,reply[0..n]) || op == 8 { return false }
+            }
+            have = have-message.used
+            if have == 0 { return true }
+            for i in 0..have { input[i] = input[i+message.used] }
+        }
+    }
+    return false
+}

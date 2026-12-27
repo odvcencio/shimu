@@ -1,41 +1,90 @@
 # Kuda on Rails
 
-Build the example from this directory with Kuda on `feat/kor-web-net-primitives`.
-The server reads the compiled island from `dist/client.wasm` at runtime.
+Open [Facet](http://127.0.0.1:8080/) in two tabs after starting the example below.
+Enter **Studio** in both tabs. Use **+** in one tab and watch the level, size and
+crystal change in the other. Save a new level under **Settings** to return to
+the studio with a confirmation. With JavaScript disabled, the same pages,
+form submission, field errors and redirect work through ordinary HTTP.
+
+## Build and run
+
+Use Kuda with the `feat/kor-gosx-round2` changes and a C23 toolchain.
+Run from the project root so the server can read both files in `dist/`.
+Kuda emits the browser module directly. The app needs no Node, npm or Go
+runtime. Use the exact loopback origin above for the demo's origin check.
 
 ```sh
+K=kuda
 mkdir -p dist
-kuda build --target=c23 -o dist/selftest main.kd
+"$K" check --no-cache examples/kor-app/client.kd
+"$K" run --no-cache examples/kor-app/client.kd
+"$K" build --target=c23 -o dist/selftest main.kd
 ./dist/selftest
-kuda build --target=wasm32 -o dist/client.wasm examples/kor-app/client.kd
-kuda build --target=c23 -o dist/kor-server cmd/kor-server
+"$K" build --target=js --browser-runtime -o dist/boot.js
+"$K" build --target=wasm32 -o dist/client.wasm examples/kor-app/client.kd
+"$K" build --target=c23 -o dist/kor-server cmd/kor-server
 ./dist/kor-server
 ```
 
-Open <http://127.0.0.1:8080/> and tap the button. The browser loads the island
-with a small module served by `html.Boot`. Kuda computes the count, writes
-one GSXM mailbox and reads the text view for the browser. No Node build is
-required.
-
-The example serves one request per connection and runs four worker fibers.
-Each worker accepts 120 requests per minute. Requests fit in 4 KiB. Long-lived
-streams occupy a worker. Use the exact loopback origin for browser requests.
-
-| Route | Behavior |
-| --- | --- |
-| `GET /events` | Stream numbered beats and resume from `Last-Event-ID`. |
-| `GET /ws` | Upgrade to WebSocket, echo unfragmented text or binary frames up to 2 KiB and answer pings and close frames. |
-| `GET /session` | Issue a secure session cookie and return a CSRF token. Use HTTPS for the cookie flow. Restarting the example rotates the key. |
-| `POST /tap` | Check the cookie and `X-CSRF-Token`. |
-| `OPTIONS /tap` | Return the CORS policy. |
-
-Run the network probe on a host that permits IPv4 and IPv6 loopback sockets.
+The settings form lives in `web/html/settings.kdm`. Regenerate its checked-in
+Kuda source after editing the component, then rebuild the server.
 
 ```sh
-kuda build --target=c23 -o dist/loopback examples/loopback
+"$K" build --emit-kd -o web/html/settings.kd web/html/settings.kdm
+```
+
+## How the five primitives fit together
+
+| Primitive | Where to start | What Facet does |
+| --- | --- | --- |
+| Server | `web/html`, `web/style`, `net/http` | Renders `/`, `/studio` and `/settings` with a shared typed layout, escaped HTML/SVG and scoped CSS. Public pages and CSS support weak ETags and 304. Personal responses use `private, no-store`. |
+| Action | `web/action`, `web/auth` | Validates the settings mutation, signs sessions and flash cookies with HMAC-SHA256, checks CSRF and limits redirects to root-relative paths. |
+| Island | `web/dom`, `examples/kor-app/client.kd` | Updates the level and percentage islands through `$level`. A dirty mask batches just the changed fields, including presence, into one GSXM message with a 24-byte header. |
+| Engine | `scene3d/{math,scene,sync,kgpu}` | Sends a server-authored `@wire` KSCN snapshot to `scene_frame`. The same zero-import WASM module handles events and encodes KGPU v2 frames for WebGPU. SVG stays visible until the first successful replay. |
+| Hub and navigation | `net/server`, `net/ws`, `net/sse`, `web/nav` | Shares one room across connections, streams snapshots and swaps page metadata and the main region. Keyed elements preserve focus and input state across matching pages. |
+
+Links marked `data-kor-link` request partials with `X-Kor-Nav: 1`. Add
+`data-kor-prefetch` to allow hover prefetch. Forms marked `data-kor-action`
+submit with a JSON response. Use `data-kor-native` to opt a link, form or
+region out. Back and forward navigation reuses the same page loader.
+
+## Actions and live data
+
+- `POST /__actions/settings` accepts URL-encoded forms or flat JSON records.
+  Send a whole-number `level` from 1 to 10, the session cookie and either
+  `_kd_csrf` or `X-CSRF-Token`. The optional `__kor_return_to` preserves a
+  local path, query and fragment. Native success returns 303. With
+  `Accept: application/json` success returns `X-Kor-Redirect` and a JSON
+  target. Invalid levels return 422 with a field error.
+- `GET /settings` and `GET /session` issue a one-hour signed session.
+  `POST /tap` checks the session and CSRF header. A signed flash cookie
+  expires in 60 seconds and the next page response clears it.
+- `/ws` accepts `up` and `down` in a shared demo room. Each update sends
+  `level,online,revision` as text and the KSCN snapshot as binary.
+  `/events` carries `presence` and Base64 `scene` events. After
+  `Last-Event-ID` the stream resumes numbering with the latest complete
+  state. Intermediate changes coalesce. The client ignores stale revisions.
+
+The demo generates a fresh signing key at startup and uses `kor_session`
+over local HTTP. A TLS deployment should set its own origin, supply persistent
+32-byte keys to `server.ListenWith` and set `auth.Keys.secure` for Secure
+cookies and `__Host-session`. Rotate by moving the old key to `previous` and
+signing with `current`. Retire the old key after the overlap period.
+
+The room lives in memory. The example polls up to 16 connections, including
+open streams, and limits each slot to 120 read events per minute. It serves
+one HTTP request per connection. Requests fit in 4 KiB, decoded chunked
+action bodies in 2 KiB and unfragmented WebSocket payloads in 2 KiB.
+
+## Network probe
+
+On a host with IPv4 and IPv6 loopback access, run the TCP, UDP and poll
+checks. Both this probe and `selftest` exit 0 on success.
+
+```sh
+"$K" build --target=c23 -o dist/loopback examples/loopback
 ./dist/loopback
 ```
 
-The probe checks TCP half-close, peer addresses, UDP replies and multi-descriptor
-readiness. Both probes exit 0 on success. See [compiler gaps](COMPILER_GAPS.md)
-for single-file check and run limitations.
+See [compiler gaps](COMPILER_GAPS.md) for the project-aware CLI checks and
+the remaining limits of `verify`.
