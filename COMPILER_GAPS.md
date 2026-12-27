@@ -83,19 +83,38 @@ native event checks.
 - Given `var buf: [32]u8`, lowering `buf.as_bytes()` now passes the
   complete fixed array as a slice. The web tests exercise both targets.
 
-## KOR-GAP-004 · open · project verification
+## KOR-GAP-004 · FIXED in odvcencio/kuda PR #114 (cacd351)
 
-`verify` reads one source file. Its ledger for the client covers the entry
-file and omits definitions from imported packages. Passing the directory
-fails. A successful file verification therefore gives no project-wide
-assurance about the island and scene code.
+`verify` previously read one source file, omitting definitions from imported
+packages and failing with `is a directory` on a package directory. It now
+resolves the enclosing package via `enclosingPackage` / `isKudaProject` and
+compiles the package graph with `Target: 0` (skipping DCE so `verify`/`test`
+blocks and private contract functions are preserved), while keeping standalone
+single-file `kuda verify` and `.kdm` routing unchanged.
 
-```sh
-"$K" verify --json examples/kor-app/client.kd
-# package "client", no kor_web_dom__Update definition
-"$K" verify --json examples/kor-app
-# kuda verify: read examples/kor-app: read examples/kor-app: is a directory
+On `examples/kor-app/client.kd` and `examples/kor-app`, both commands now
+resolve the exact same project graph and report identical `KD4202` capability
+enforcement findings (because `Target: 0` includes imported `x.web` and
+`x.scene3d` host-tree helpers beyond `kuda.toml [capabilities]`):
+
+```text
+$ kuda verify --json examples/kor-app/client.kd
+kuda verify: KD4202: function x_web__DomTree_open_island requires /dom/island:rw, which exceeds kuda.toml [capabilities]
+kuda verify: KD4202: function x_web__DomTree_open_nav requires /dom/nav:rw, which exceeds kuda.toml [capabilities]
+kuda verify: KD4202: function x_scene3d__GpuTree_open_ctl requires /gpu/ctl:ctl, which exceeds kuda.toml [capabilities]
+kuda verify: KD4202: function x_scene3d__GpuTree_open_buf requires /gpu/buf:rw, which exceeds kuda.toml [capabilities]
+kuda verify: KD4202: function x_scene3d__GpuTree_open_submit requires /gpu/submit:wo, which exceeds kuda.toml [capabilities]
+# exit 1
+
+$ kuda verify --json examples/kor-app
+# identical 5 KD4202 lines, exit 1
 ```
 
-For now, check the linked functions and their effects in
-`dist/client.wasm.kdreceipt.json` after the build.
+Note: when verifying `examples/scene3d_wasm/main.kd` in `odvcencio/kuda`,
+project-wide `verify` also surfaces 9 pre-existing `slice_bounds` contract
+counterexamples inside imported `x.scene3d` (`x_scene3d__word`,
+`x_scene3d__put`, and `x_scene3d__crc32c`). `kudac/cli_parity_test.go`
+compares standalone single-file copies for `kudac` parity (matching `kuda check`).
+
+Check the linked functions and their effects in
+`dist/client.wasm.kdreceipt.json` after each build.
