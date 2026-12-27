@@ -1,0 +1,175 @@
+pkg kor.net.server
+
+import std.text
+import x.web
+import kor.net.http
+import kor.net.router
+import kor.web.html
+
+func send(fd: i32, data: []u8) -> bool uses /net:rw {
+    let r = net.write_timeout(fd,data,5000)
+    return r.err == 0 && r.val == data.len
+}
+
+func reply(fd: i32, code: usize, mime: []u8, body: []u8) uses /net:rw {
+    var head: [896]u8
+    let at = http.Head(head[..],code)
+    let n = web.Body(head[..],at,mime,body.len,false,false)
+    if n <= 896 && send(fd,head[0..n]) { send(fd,body) }
+}
+
+func wasm(fd: i32) uses /net:rw, /fs:ro {
+    let f = fs.open_ro("dist/client.wasm")
+    if f.err != 0 { reply(fd,404,b"text/plain",b"Missing island"); return }
+    defer fs.close(f.val)
+    let size = fs.fsize(f.val)
+    if size.err != 0 || size.val > 16777216 { return }
+    var chunk: [2048]u8
+    let at = http.Head(chunk[..],200)
+    let n = web.Body(chunk[..],at,web.Mime(b"client.wasm"),size.val as usize,false,false)
+    if n > 2048 || !send(fd,chunk[0..n]) { return }
+    var offset: u64 = 0
+    while offset < size.val {
+        var count = size.val-offset
+        if count > 2048 { count = 2048 }
+        let r = fs.pread(f.val,offset,chunk[0..count as usize])
+        if r.err != 0 || r.val == 0 || !send(fd,chunk[0..r.val]) { return }
+        offset = offset+(r.val as u64)
+    }
+}
+
+func events(fd: i32, last: []u8) uses /net:rw {
+    var packet: [896]u8
+    let at = http.Head(packet[..],200)
+    let start = web.Body(packet[..],at,web.Mime(b"/events"),0,true,false)
+    if start > 896 || !send(fd,packet[0..start]) { return }
+    var id: [16]u8
+    var event: [128]u8
+    var seq = web.Number(last,10)
+    if seq == text.Bad() { seq = 0 }
+    var fds: [1]i32
+    var input: [1]u16
+    var ready: [1]u16
+    fds[0] = fd
+    input[0] = 1
+    while seq < 2147483646 {
+        seq = seq+1
+        let digits = web.Format(id[..],0,seq,10)
+        let n = web.SseEncode(event[..],id[0..digits],b"beat",1000,id[0..digits])
+        if n > 128 { return }
+        let sent = web.Chunk(packet[..],0,event[0..n])
+        if sent > 896 || !send(fd,packet[0..sent]) { return }
+        let wait = net.poll(fds[..],input[..],ready[..],1000)
+        if wait.err != 0 || wait.val != 0 { break }
+    }
+    let end = web.Chunk(packet[..],0,b"")
+    send(fd,packet[0..end])
+}
+
+func socket(fd: i32, req: []u8, headers: usize, extra: []u8) uses /net:rw {
+    var packet: [2112]u8
+    var data: [2048]u8
+    var frame: [2112]u8
+    let n = http.Upgrade(req,headers,packet[..])
+    if n > 2112 { reply(fd,400,b"text/plain",b"Invalid upgrade"); return }
+    if !send(fd,packet[0..n]) { return }
+    var have = text.Put(frame[..],0,extra)
+    while have <= 2112 {
+        let msg = web.WsDecode(frame[0..have],true,data[..])
+        if msg.state == 0 {
+            let r = net.read_timeout(fd,frame[have..2112],30000)
+            if r.err != 0 || r.val == 0 { return }
+            have = have+r.val
+        } else if msg.state < 0 {
+            let close = web.WsEncode(packet[..],8,b"\x03\xea",b"")
+            send(fd,packet[0..close])
+            return
+        } else {
+            var op = msg.op
+            if op == 9 { op = 10 }
+            if msg.op != 10 {
+                let len = web.WsEncode(packet[..],op,data[0..msg.length],b"")
+                if len > 2112 || !send(fd,packet[0..len]) || op == 8 { return }
+            }
+            have = have-msg.used
+            for i in 0..have { frame[i] = frame[i+msg.used] }
+        }
+    }
+}
+
+func session(fd: i32, key: []u8, now: i64) uses /net:rw, /rand:ro {
+    var id: [16]u8
+    let random = rand.fill(id[..])
+    if random.err != 0 || random.val != 16 { return }
+    var signed: [76]u8
+    var csrf: [76]u8
+    var head: [1024]u8
+    if web.SignSession(key,id[..],now+3600,signed[..]) != 76 || web.SignCsrf(key,id[..],now+3600,csrf[..]) != 76 { return }
+    var n = http.Head(head[..],200)
+    n = web.Cookie(head[..],n,signed[..])
+    n = text.Put(head[..],n,b"Cache-Control: no-store\r\n")
+    n = web.Body(head[..],n,b"text/plain",76,false,false)
+    if n <= 1024 && send(fd,head[0..n]) { send(fd,csrf[..]) }
+}
+
+func serve(fd: i32, key: []u8, limit: &mut router.Window) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    var req: [4096]u8
+    var have: usize = 0
+    while have < 4096 {
+        let read = net.read_timeout(fd,req[have..4096],5000)
+        if read.err != 0 || read.val == 0 { return }
+        have = have+read.val
+        let src = req[0..have]
+        let m = web.Parse(src,false)
+        if m.state < 0 || m.status != 0 { reply(fd,400,b"text/plain",b"Bad request"); return }
+        if m.state == 1 {
+            let now = clock.wall_ns()/1000000000i64
+            if !router.Allow(limit,now,120) { reply(fd,429,b"text/plain",b"Rate limited"); return }
+            if !router.Cors(web.Header(src,m.headers,b"Origin"),http.Origin()) { reply(fd,403,b"text/plain",b"Origin denied"); return }
+            let route = http.Routes(m.method,src[m.path..m.end])
+            if route == 1 {
+                var page: [1536]u8
+                let n = html.Shell(page[..],b"Beat counter")
+                if n <= 1536 { reply(fd,200,web.Mime(b"index.html"),page[0..n]) }
+            } else if route == 2 { reply(fd,200,web.Mime(b"app.css"),html.Style()) } else if route == 3 { reply(fd,200,web.Mime(b"boot.js"),html.Boot()) } else if route == 4 { wasm(fd) } else if route == 5 { events(fd,web.LastEventID(src,m.headers)) } else if route == 6 { socket(fd,src,m.headers,src[m.used..have]) } else if route == 7 { session(fd,key,now) } else if route == 8 {
+                if !router.Csrf(key,web.Header(src,m.headers,b"Cookie"),web.Header(src,m.headers,b"X-CSRF-Token"),now) {
+                    reply(fd,403,b"text/plain",b"CSRF denied")
+                    return
+                }
+                reply(fd,200,b"text/plain",b"ok")
+            } else if route == 9 { reply(fd,200,b"text/plain",b"") } else { reply(fd,404,b"text/plain",b"Not found") }
+            return
+        }
+    }
+    reply(fd,413,b"text/plain",b"Request too large")
+}
+
+func worker(listener: i32, key: []u8) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    var limit: router.Window
+    while true {
+        let c = net.accept_timeout(listener,30000)
+        if c.err == 0 {
+            serve(c.val,key,&mut limit)
+            net.shutdown(c.val,2)
+            net.close(c.val)
+        } else if c.err != 110 { return }
+    }
+}
+
+func Listen(address: str) -> i32 uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    var key: [32]u8
+    let r = rand.fill(key[..])
+    if r.err != 0 { return r.err }
+    let l = net.listen(address)
+    if l.err != 0 { return l.err }
+    let fd = l.val
+    let shared: []u8 = key[..]
+    par {
+        { worker(fd,shared) }
+        { worker(fd,shared) }
+        { worker(fd,shared) }
+        { worker(fd,shared) }
+    }
+    net.close(fd)
+    return 0
+}
