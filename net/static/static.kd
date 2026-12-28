@@ -1,0 +1,157 @@
+pkg shimu.net.static
+
+import std.text
+import x.web
+import shimu.net.http
+
+func endsWithExt(path: []u8, ext: []u8) -> bool {
+    if path.len < ext.len { return false }
+    return text.EqIgnoreCaseASCII(path[path.len-ext.len..path.len],ext)
+}
+
+func MimeType(path: []u8) -> []u8 {
+    if endsWithExt(path,b".html") || endsWithExt(path,b".htm") { return b"text/html; charset=utf-8" }
+    if endsWithExt(path,b".css") { return b"text/css; charset=utf-8" }
+    if endsWithExt(path,b".js") || endsWithExt(path,b".mjs") { return b"text/javascript; charset=utf-8" }
+    if endsWithExt(path,b".json") { return b"application/json; charset=utf-8" }
+    if endsWithExt(path,b".svg") { return b"image/svg+xml" }
+    if endsWithExt(path,b".png") { return b"image/png" }
+    if endsWithExt(path,b".jpg") || endsWithExt(path,b".jpeg") { return b"image/jpeg" }
+    if endsWithExt(path,b".webp") { return b"image/webp" }
+    if endsWithExt(path,b".gif") { return b"image/gif" }
+    if endsWithExt(path,b".ico") { return b"image/x-icon" }
+    if endsWithExt(path,b".woff2") { return b"font/woff2" }
+    if endsWithExt(path,b".ttf") { return b"font/ttf" }
+    if endsWithExt(path,b".wasm") { return b"application/wasm" }
+    if endsWithExt(path,b".glb") { return b"model/gltf-binary" }
+    if endsWithExt(path,b".xml") { return b"application/xml; charset=utf-8" }
+    if endsWithExt(path,b".txt") { return b"text/plain; charset=utf-8" }
+    if endsWithExt(path,b".webmanifest") { return b"application/manifest+json" }
+    if endsWithExt(path,b".bin") { return b"application/octet-stream" }
+    return b"application/octet-stream"
+}
+
+// SafeJoin joins baseDir and reqPath safely, rejecting traversal (".."),
+// backslashes, NUL/control bytes, double slashes, and hidden dotfiles ("/.").
+// Returns the written byte count, or 0 if invalid or out of space.
+func SafeJoin(baseDir: []u8, reqPath: []u8, mut out: []mut u8) -> usize {
+    if baseDir.len == 0 || reqPath.len == 0 { return 0 }
+    if reqPath[0] != 47 || reqPath.len == 1 { return 0 }
+    var i: usize = 0
+    var segStart: usize = 1
+    while i < reqPath.len {
+        let b = reqPath[i]
+        if b < 32 || b == 127 || b == 92 { return 0 }
+        if b == 47 && i > 0 && reqPath[i-1] == 47 { return 0 }
+        if b == 47 && i > segStart {
+            if reqPath[segStart] == 46 { return 0 }
+            segStart = i+1
+        } else if b == 47 {
+            segStart = i+1
+        }
+        i = i+1
+    }
+    if segStart >= reqPath.len || reqPath[segStart] == 46 { return 0 }
+    if text.IndexOfSub(reqPath,b"..") >= 0 { return 0 }
+    var n = text.Put(out,0,baseDir)
+    if baseDir[baseDir.len-1] == 47 {
+        n = text.Put(out,n,reqPath[1..reqPath.len])
+    } else {
+        n = text.Put(out,n,reqPath)
+    }
+    if n > out.len { return 0 }
+    return n
+}
+
+func fileSizeIfExists(path: str) -> u64 uses /fs:ro {
+    let f = fs.open_ro(path)
+    if f.err != 0 { return 0u64 }
+    defer fs.close(f.val)
+    let sz = fs.fsize(f.val)
+    if sz.err != 0 { return 0u64 }
+    return sz.val
+}
+
+// ServeDir serves a file under baseDir with optional .br/.gz negotiation, weak ETag 304,
+// and HEAD support. Returns false when the file does not exist or path is unsafe.
+func ServeDir(
+    fd: i32,
+    req: []u8,
+    headers: usize,
+    method: usize,
+    baseDir: []u8,
+    reqPath: []u8,
+    cacheControl: []u8,
+    tryPrecompressed: bool,
+) -> bool uses /net:rw, /fs:ro {
+    if !web.SafeValue(cacheControl) { return false }
+    var pathBuf: [512]u8
+    let baseLen = SafeJoin(baseDir,reqPath,pathBuf[..])
+    if baseLen == 0 || baseLen > 504 { return false }
+
+    let mime = MimeType(reqPath)
+    var useLen = baseLen
+    var encoding: []u8 = b""
+    var fileSize: u64 = 0u64
+
+    if tryPrecompressed {
+        if http.AcceptsEncoding(req,headers,b"br") {
+            pathBuf[baseLen] = 46; pathBuf[baseLen+1] = 98; pathBuf[baseLen+2] = 114
+            let sz = fileSizeIfExists(str.from_bytes(pathBuf[0..baseLen+3]))
+            if sz > 0 {
+                useLen = baseLen+3
+                encoding = b"br"
+                fileSize = sz
+            }
+        }
+        if fileSize == 0 && http.AcceptsEncoding(req,headers,b"gzip") {
+            pathBuf[baseLen] = 46; pathBuf[baseLen+1] = 103; pathBuf[baseLen+2] = 122
+            let sz = fileSizeIfExists(str.from_bytes(pathBuf[0..baseLen+3]))
+            if sz > 0 {
+                useLen = baseLen+3
+                encoding = b"gzip"
+                fileSize = sz
+            }
+        }
+    }
+    if fileSize == 0 {
+        fileSize = fileSizeIfExists(str.from_bytes(pathBuf[0..baseLen]))
+        if fileSize == 0 { return false }
+    }
+
+    var etagBuf: [48]u8
+    var en = text.Put(etagBuf[..],0,b"W/\"")
+    var numBuf: [24]u8
+    let nn = text.FmtU64(fileSize,numBuf[..])
+    if nn > 24 { return false }
+    en = text.Put(etagBuf[..],en,numBuf[0..nn])
+    if encoding.len > 0 {
+        en = text.Put(etagBuf[..],en,b"-")
+        en = text.Put(etagBuf[..],en,encoding)
+    }
+    en = text.Put(etagBuf[..],en,b"\"")
+    let etag = etagBuf[0..en]
+
+    let inm = web.Header(req,headers,b"If-None-Match")
+    if inm.len > 0 && text.Equal(inm,etag) {
+        return http.SendNotModified(fd,etag,cacheControl)
+    }
+
+    var extra: [512]u8
+    var xn: usize = 0
+    xn = text.Put(extra[..],xn,b"ETag: ")
+    xn = text.Put(extra[..],xn,etag)
+    xn = text.Put(extra[..],xn,b"\r\n")
+    if cacheControl.len > 0 {
+        xn = text.Put(extra[..],xn,b"Cache-Control: ")
+        xn = text.Put(extra[..],xn,cacheControl)
+        xn = text.Put(extra[..],xn,b"\r\n")
+    }
+    if encoding.len > 0 {
+        xn = text.Put(extra[..],xn,b"Content-Encoding: ")
+        xn = text.Put(extra[..],xn,encoding)
+        xn = text.Put(extra[..],xn,b"\r\nVary: Accept-Encoding\r\n")
+    }
+    if xn > 512 { return false }
+    return http.StreamFile(fd,str.from_bytes(pathBuf[0..useLen]),mime,extra[0..xn],http.IsHead(method))
+}
