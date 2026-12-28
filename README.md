@@ -20,12 +20,12 @@ K=kuda
 mkdir -p dist
 "$K" check --no-cache examples/shimu-app/client.kd
 "$K" run --no-cache examples/shimu-app/client.kd
-"$K" build --target=c23 -o dist/selftest main.kd
+"$K" build --target=bin -o dist/selftest main.kd
 ./dist/selftest
 "$K" build --target=js --browser-runtime -o dist/boot.js
 "$K" build --target=js --gpu-runtime -o dist/gpu.js
 "$K" build --target=wasm32 -o dist/client.wasm examples/shimu-app/client.kd
-"$K" build --target=c23 -o dist/shimu-server cmd/shimu-server
+"$K" build --target=bin -o dist/shimu-server cmd/shimu-server
 ./dist/shimu-server
 ```
 
@@ -95,7 +95,7 @@ On a host with IPv4 and IPv6 loopback access, run the TCP, UDP and poll
 checks. Both this probe and `selftest` exit 0 on success.
 
 ```sh
-"$K" build --target=c23 -o dist/loopback examples/loopback
+"$K" build --target=bin -o dist/loopback examples/loopback
 ./dist/loopback
 ```
 
