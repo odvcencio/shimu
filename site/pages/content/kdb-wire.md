@@ -29,17 +29,38 @@ struct OpHeader {
 }
 ```
 
-Target IDs are hashed with FNV-1a-32:
+Target IDs are hashed with FNV-1a-32 using `for b in s`:
 
 ```kuda
+const (
+    FNV_OFFSET: u32 = 2166136261u32
+    FNV_PRIME: u32 = 16777619u32
+)
+
 func HashID(s: []u8) -> u32 {
-    var h: u32 = 2166136261u32
-    for i in 0..s.len {
-        h = h ^ (s[i] as u32)
-        h = h * 16777619u32
+    var h: u32 = FNV_OFFSET
+    for b in s {
+        h = h ^ (b as u32)
+        h = h * FNV_PRIME
     }
     return h
 }
+```
+
+## Receiver methods (`Writer`, `Reader`, `Op`)
+
+In Kuda 0.13.0, `kdb.Writer` and `kdb.Reader` expose idiomatic receiver methods alongside the backward-compatible free functions (`kdb.Text`, `kdb.NextOp`, etc.):
+
+```kuda
+kw.SetRevision(2u32)
+kw.Text(b"status", b"Synced")
+kw.Signal(b"counter", b"rev", b"200")
+let frameLen = kw.Finish()
+
+// Decoding with ?Op optional
+if !kr.NextOp(&mut op) { return }
+let key = op.Key(frame)
+let val = op.Val(frame)
 ```
 
 ## Opcodes (1..10)

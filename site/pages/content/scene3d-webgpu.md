@@ -18,7 +18,9 @@ Shimu compiles procedural 3D scenes into freestanding WebAssembly modules with *
 `shimu.scene3d.instance` writes column-major transforms directly into a reusable `[]mut f32` row and returns `false` without modifying a short buffer:
 
 ```kuda
-import shimu.scene3d.instance
+import (
+    shimu.scene3d.instance
+)
 
 func pack(row: []mut f32) -> bool {
     let tint: [4]f64 = [0.96, 0.65, 0.14, 1.0]

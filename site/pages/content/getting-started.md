@@ -4,7 +4,7 @@ Shimu is a pure-Kuda web, 3D, and data framework named after **zeta Andromedae**
 
 ## Prerequisites
 
-- **Kuda v0.12.0+** (`kuda` on `PATH` or via `KUDA_BIN`)
+- **Kuda v0.13.0+** (`kuda` on `PATH` or via `KUDA_BIN`)
 - **`ftlc`** native backend (or `clang` / `gcc` / `zig cc`)
 - Optional **`deltadbd`** when enabling `--with-cms` or RESP counters
 
@@ -52,6 +52,34 @@ For a minimal JSON service, pass `--template api`:
 ```sh
 ./dist/shimu new service --template api --name service
 ```
+
+## Modern Kuda 0.13.0 idioms
+
+Shimu embraces Kuda 0.13.0 ergonomics across both applications and core libraries:
+
+```kuda
+import (
+    std.text
+    shimu.net.http
+)
+
+const (
+    BYTE_SLASH: u8 = 47u8
+)
+
+func envOr(name: str, fallback: str) -> str uses /env:ro {
+    let val = os.env(name) ?? fallback
+    guard val.len > 0 else { return fallback }
+    return val
+}
+
+func firstByte(s: []u8) -> ?u8 {
+    guard s.len > 0 else { return none }
+    return some(s[0])
+}
+```
+
+Use grouped `import (...)` and `const (...)` blocks, `guard ... else { ... }` for preconditions, `??` with `?T` optionals, receiver methods `func (r: &mut ...)`, `for i, b in slice` loops, and Swift-style dedented `"""..."""` multiline strings (converted via `str.as_bytes(...)` when passing byte slices).
 
 ## 3-tier JS budget
 
