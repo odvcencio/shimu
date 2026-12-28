@@ -1,6 +1,6 @@
 # DeltaDB and CMS
 
-`shimu.db.deltadb` talks to DeltaDB over bounded, caller-owned TCP connections using **RESP** for counters/KV and **PGWire** for SQL. `shimu.web.cms` builds a structured post store on top of DeltaDB PGWire.
+`github.com/odvcencio/deltadb/client` talks to DeltaDB over bounded, caller-owned TCP connections using **RESP** for counters/KV and **PGWire** for SQL. `shimu.web.cms` builds a structured post store on top of DeltaDB PGWire.
 
 ## Configuration
 
@@ -8,7 +8,7 @@ Use separate `host:port` addresses for each protocol. Set `DELTADB_PASSWORD` whe
 
 ```kuda
 import (
-    shimu.db.deltadb
+    github.com/odvcencio/deltadb/client
 )
 
 let kv = deltadb.Config.{
