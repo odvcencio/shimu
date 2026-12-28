@@ -61,6 +61,34 @@ Links marked `data-shimu-link` request partials with `X-Shimu-Nav: 1`. Add
 submit with a JSON response. Use `data-shimu-native` to opt a link, form or
 region out. Back and forward navigation reuses the same page loader.
 
+## Pack a 3D instance
+
+Write a model matrix and a tint into a reusable row of 20 floats.
+
+```kuda
+import shimu.scene3d.instance
+
+func Pack(row: []mut f32) -> bool {
+    let tint: [4]f64 = [0.25, 0.5, 1.0, 0.75]
+    return instance.WriteInstance(row, 2.0, 0.0, 3.0, 1.0, 1.0, 1.0,
+                                  0.0, 1.0, 0.0, 1.0, tint)
+}
+```
+
+All three writers take a destination, XYZ position and XYZ scale. Each
+returns `false` without changing a short buffer.
+
+- `WriteTransform` takes sine/cosine pairs for Y, X and Z. It applies roll
+  (Z), tilt (X) and turn (Y) and writes `TransformStrideFloats` (16)
+  column-major `f32` values.
+- `WriteInstance` takes the Y and X pairs and appends RGBA in [0, 1] for
+  a total of `InstanceStrideFloats` (20) values.
+- `WriteUpright` takes a shared Y-axis basis and opaque RGB in [0, 255].
+  For a unit quaternion `(0, qy, 0, qw)`, pass `1 - 2*(qy*qy)`,
+  `2*(qw*qy)` and `qy*0` before the three color channels.
+
+Run `kuda run examples/instance/main.kd` to check the [packed rows](examples/instance/main.kd).
+
 ## Actions and live data
 
 - `POST /__actions/settings` accepts URL-encoded forms or flat JSON records.
