@@ -1,0 +1,193 @@
+pkg shimu.web.cms
+
+import std.text
+import shimu.db.deltadb
+
+struct Config {
+    addr: []u8, user: []u8, database: []u8, password: []u8, tablePrefix: []u8,
+}
+
+// DeltaDB v0.3 stores eight 64-byte cells per row. Six consecutive cells
+// hold the body. Copy all six before interpreting UTF-8 at a cell boundary.
+struct Post {
+    slug: [64]u8, slugLen: usize,
+    title: [64]u8, titleLen: usize,
+    body: [384]u8, bodyLen: usize,
+}
+
+func db(cfg: &Config) -> deltadb.Config {
+    return deltadb.Config.{addr: cfg.addr,user: cfg.user,database: cfg.database,password: cfg.password}
+}
+
+func ValidPrefix(prefix: []u8) -> bool {
+    if prefix.len > 27 { return false }
+    for i in 0..prefix.len {
+        let c = text.LowerASCII(prefix[i])
+        if c == 95 || (c >= 97 && c <= 122) || (i > 0 && c >= 48 && c <= 57) { continue }
+        return false
+    }
+    return true
+}
+
+func table(mut sql: []mut u8, verb: []u8, prefix: []u8) -> usize {
+    if !ValidPrefix(prefix) { return text.Bad() }
+    var n = text.Put(sql,0,verb)
+    n = text.Put(sql,n,prefix)
+    return text.Put(sql,n,b"posts")
+}
+
+func literal(mut sql: []mut u8, at: usize, value: []u8) -> usize {
+    var n = text.Byte(sql,at,39)
+    n = deltadb.WriteSQLEsc(sql,n,value)
+    return text.Byte(sql,n,39)
+}
+
+func validSlug(s: []u8) -> bool {
+    return s.len > 0 && s.len <= 64 && text.IndexOfByte(s,0) < 0
+}
+
+func selectPosts(mut sql: []mut u8, prefix: []u8) -> usize {
+    return table(sql,b"SELECT slug,title,b0,b1,b2,b3,b4,b5 FROM ",prefix)
+}
+
+// Probe the expected columns because the server has no IF NOT EXISTS.
+// A duplicate CREATE is accepted only after a successful second probe.
+func EnsureSchema(cfg: &Config) -> !void uses /net:rw, /clock:ro {
+    if cfg.addr.len == 0 { fail 107 }
+    let conn = db(cfg)
+    var probe: [128]u8
+    let size = text.Put(probe[..],selectPosts(probe[..],cfg.tablePrefix),b" LIMIT 0")
+    if size > probe.len { fail 22 }
+    let found = deltadb.PgExec(&conn,probe[0..size])
+    if found.err == 0 { return }
+    if found.err != 42601 { fail found.err }
+    var sql: [256]u8
+    var n = table(sql[..],b"CREATE TABLE ",cfg.tablePrefix)
+    n = text.Put(sql[..],n,b" (slug TEXT PRIMARY KEY,title TEXT,b0 TEXT,b1 TEXT,b2 TEXT,b3 TEXT,b4 TEXT,b5 TEXT)")
+    if n > sql.len { fail 22 }
+    let created = deltadb.PgExec(&conn,sql[0..n])
+    if created.err == 42601 {
+        let _check = deltadb.PgExec(&conn,probe[0..size])?
+    } else if created.err != 0 { fail created.err }
+}
+
+func WritePostSQL(mut sql: []mut u8, prefix: []u8, slug: []u8, title: []u8, body: []u8, insert: bool) -> usize {
+    if !validSlug(slug) || title.len > 64 || body.len > 384 { return text.Bad() }
+    var n: usize = 0
+    if insert {
+        n = table(sql,b"INSERT INTO ",prefix)
+        n = text.Put(sql,n,b" VALUES (")
+        n = literal(sql,n,slug)
+        n = text.Byte(sql,n,44)
+    } else {
+        n = table(sql,b"UPDATE ",prefix)
+        n = text.Put(sql,n,b" SET title=")
+    }
+    n = literal(sql,n,title)
+    var start: usize = 0
+    for i in 0..6 {
+        var end = start+64
+        if end > body.len { end = body.len }
+        n = text.Byte(sql,n,44)
+        if !insert {
+            n = text.Byte(sql,n,98)
+            n = text.Byte(sql,n,(48+i) as u8)
+            n = text.Byte(sql,n,61)
+        }
+        n = literal(sql,n,body[start..end])
+        start = end
+    }
+    if insert { return text.Byte(sql,n,41) }
+    n = text.Put(sql,n,b" WHERE slug=")
+    return literal(sql,n,slug)
+}
+
+// No delete/reinsert gap. A concurrent insert can win between UPDATE and
+// INSERT, so retry the update once on duplicate primary key.
+func UpsertPost(cfg: &Config, slug: []u8, title: []u8, body: []u8) -> !void uses /net:rw, /clock:ro {
+    if cfg.addr.len == 0 { fail 107 }
+    let conn = db(cfg)
+    var sql: [1280]u8
+    for i in 0..3 {
+        let n = WritePostSQL(sql[..],cfg.tablePrefix,slug,title,body,i == 1)
+        if n > sql.len { fail 22 }
+        let changed = deltadb.PgExec(&conn,sql[0..n])
+        // v0.3 can report a duplicate insert as a generic statement error.
+        if (changed.err == 23505 || changed.err == 42601) && i == 1 { continue }
+        if changed.err != 0 { fail changed.err }
+        if changed.val == 1 { return }
+        if changed.val != 0 { fail 71 }
+    }
+    fail 11
+}
+
+func DeletePost(cfg: &Config, slug: []u8) -> !usize uses /net:rw, /clock:ro {
+    if cfg.addr.len == 0 { fail 107 }
+    if !validSlug(slug) { fail 22 }
+    let conn = db(cfg)
+    var sql: [256]u8
+    var n = table(sql[..],b"DELETE FROM ",cfg.tablePrefix)
+    n = text.Put(sql[..],n,b" WHERE slug=")
+    n = literal(sql[..],n,slug)
+    if n > sql.len { fail 22 }
+    return deltadb.PgExec(&conn,sql[0..n])?
+}
+
+func readPost(rows: []u8, pos: usize, post: &mut Post) -> !usize {
+    var r: deltadb.PgRow
+    if !deltadb.PgIterRows(rows,pos,&mut r) || r.count != 8 { fail 71 }
+    post.bodyLen = 0
+    for i in 0..8 {
+        if r.isNull[i] || r.end[i]-r.start[i] > 64 { fail 71 }
+        let cell = rows[r.start[i]..r.end[i]]
+        if i == 0 { post.slugLen = text.Put(post.slug[..],0,cell) }
+        else if i == 1 { post.titleLen = text.Put(post.title[..],0,cell) }
+        else { post.bodyLen = text.Put(post.body[..],post.bodyLen,cell) }
+    }
+    return r.next
+}
+
+// Returns at most 32 posts per call, in slug order.
+func ListPosts(cfg: &Config, mut out: []mut Post) -> !usize uses /net:rw, /clock:ro {
+    if cfg.addr.len == 0 { fail 107 }
+    if out.len == 0 { return 0 }
+    let conn = db(cfg)
+    var limit = out.len
+    if limit > 32 { limit = 32 }
+    var sql: [128]u8
+    var digits: [20]u8
+    let size = text.FmtU64(limit as u64,digits[..])
+    var n = selectPosts(sql[..],cfg.tablePrefix)
+    n = text.Put(sql[..],n,b" ORDER BY slug LIMIT ")
+    n = text.Put(sql[..],n,digits[0..size])
+    if n > sql.len { fail 22 }
+    var rows: [17632]u8
+    let used = deltadb.PgQuery(&conn,sql[0..n],rows[..])?
+    var p: usize = 0
+    var count: usize = 0
+    while p < used {
+        if count == limit { fail 71 }
+        p = readPost(rows[0..used],p,&mut out[count])?
+        count = count+1
+    }
+    return count
+}
+
+// A missing slug is a successful false result. On error, discard out.
+func GetPostBySlug(cfg: &Config, slug: []u8, out: &mut Post) -> !bool uses /net:rw, /clock:ro {
+    if cfg.addr.len == 0 { fail 107 }
+    if !validSlug(slug) { fail 22 }
+    let conn = db(cfg)
+    var sql: [256]u8
+    var n = selectPosts(sql[..],cfg.tablePrefix)
+    n = text.Put(sql[..],n,b" WHERE slug=")
+    n = literal(sql[..],n,slug)
+    n = text.Put(sql[..],n,b" LIMIT 1")
+    if n > sql.len { fail 22 }
+    var rows: [551]u8
+    let used = deltadb.PgQuery(&conn,sql[0..n],rows[..])?
+    if used == 0 { return false }
+    let end = readPost(rows[0..used],0,out)?
+    if end != used { fail 71 }
+    return true
+}

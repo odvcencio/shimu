@@ -1,0 +1,395 @@
+pkg shimu.db.deltadb
+
+import std.text
+
+// One endpoint per config. Use the RESP listener for counters and KV, PG for SQL.
+// Each public operation owns its socket. Errors include 107 (disabled), 71 (wire
+// error), 28 (short output), 2 (nil bulk), 401 (NOAUTH) and 13 (bad password).
+struct Config { addr: []u8, user: []u8, database: []u8, password: []u8 }
+struct Conn { fd: i32, deadline: i64 }
+
+func Port(addr: []u8) -> usize {
+    let sep = text.LastIndexOfByte(addr,58)
+    if sep <= 0 || addr.len > 260 { return 0 }
+    let i = sep as usize
+    if i+1 >= addr.len || addr.len-i > 6 { return 0 }
+    for j in 0..i {
+        if addr[j] <= 32 || addr[j] == 127 { return 0 }
+        if addr[j] == 58 && (addr[0] != 91 || addr[i-1] != 93) { return 0 }
+    }
+    var n: usize = 0
+    for j in i+1..addr.len {
+        if addr[j] < 48 || addr[j] > 57 { return 0 }
+        n = n*10+((addr[j]-48) as usize)
+    }
+    if n > 65535 { return 0 }
+    return n
+}
+
+func connect(addr: []u8) -> !Conn uses /net:rw, /clock:ro {
+    if addr.len == 0 { fail 107 }
+    if Port(addr) == 0 { fail 22 }
+    let fd = net.dial_timeout(addr.as_str(),1000)?
+    return Conn.{fd: fd, deadline: (clock.mono_ns() as i64)+3000000000i64}
+}
+
+func remaining(c: &Conn) -> !i32 uses /clock:ro {
+    let ns = c.deadline-(clock.mono_ns() as i64)
+    if ns <= 0 { fail 110 }
+    return (ns/1000000i64+1) as i32
+}
+
+func send(c: &Conn, data: []u8) -> !void uses /net:rw, /clock:ro {
+    var pos: usize = 0
+    while pos < data.len {
+        let ms = remaining(c)?
+        let n = net.write_timeout(c.fd,data[pos..data.len],ms)?
+        if n == 0 { fail 5 }
+        pos = pos+n
+    }
+}
+
+func receive(c: &Conn, mut out: []mut u8) -> !void uses /net:rw, /clock:ro {
+    var pos: usize = 0
+    while pos < out.len {
+        let ms = remaining(c)?
+        let n = net.read_timeout(c.fd,out[pos..out.len],ms)?
+        if n == 0 { fail 5 }
+        pos = pos+n
+    }
+}
+
+func bulk(mut out: []mut u8, at: usize, value: []u8) -> usize {
+    var digits: [20]u8
+    let size = text.FmtU64(value.len as u64,digits[..])
+    var p = text.Byte(out,at,36)
+    p = text.Put(out,p,digits[0..size])
+    p = text.Put(out,p,b"\r\n")
+    p = text.Put(out,p,value)
+    return text.Put(out,p,b"\r\n")
+}
+
+// Binary-safe array, including empty values and embedded CRLF.
+func RespFrame(mut out: []mut u8, cmd: []u8, key: []u8, value: []u8, ttl: u64) -> usize {
+    let set = text.Equal(cmd,b"SET")
+    let expire = text.Equal(cmd,b"EXPIRE")
+    var argc: u8 = 2
+    if text.Equal(cmd,b"PING") { argc = 1 }
+    if set || expire { argc = 3 }
+    if set && ttl > 0 { argc = 5 }
+    if expire && ttl == 0 { return text.Bad() }
+    var p = text.Byte(out,0,42)
+    p = text.Byte(out,p,48+argc)
+    p = text.Put(out,p,b"\r\n")
+    p = bulk(out,p,cmd)
+    if argc > 1 { p = bulk(out,p,key) }
+    if set { p = bulk(out,p,value) }
+    if argc == 5 { p = bulk(out,p,b"EX") }
+    if expire || argc == 5 {
+        var digits: [20]u8
+        let size = text.FmtU64(ttl,digits[..])
+        p = bulk(out,p,digits[0..size])
+    }
+    return p
+}
+
+struct Reply { kind: u8, number: i64, size: usize }
+
+// Parse one exact frame. A short frame returns 11 so the transport can retry.
+func RespParse(frame: []u8, mut out: []mut u8) -> !Reply {
+    let end = text.IndexOfSub(frame,b"\r\n")
+    if end < 0 { fail 11 }
+    if end < 1 { fail 71 }
+    let line = frame[1..end as usize]
+    let kind = frame[0]
+    let start = (end as usize)+2
+    var r: Reply
+    r.kind = kind
+    if kind == 36 && !text.Equal(line,b"-1") {
+        let size = text.ParseU64(line)
+        if !size.ok || size.consumed != line.len || line.len == 0 { fail 71 }
+        if size.val > (out.len as u64) { fail 28 }
+        r.size = size.val as usize
+        if frame.len-start < r.size+2 { fail 11 }
+        if frame.len-start != r.size+2 || frame[start+r.size] != 13 || frame[start+r.size+1] != 10 { fail 71 }
+        text.Put(out,0,frame[start..start+r.size])
+        return r
+    }
+    if frame.len != start { fail 71 }
+    if kind == 36 || (kind == 95 && line.len == 0) { fail 2 }
+    if kind == 45 {
+        if line.len >= 6 && text.Equal(line[0..6],b"NOAUTH") { fail 401 }
+        if line.len >= 9 && text.Equal(line[0..9],b"WRONGPASS") { fail 13 }
+        fail 5
+    }
+    if kind == 58 {
+        let v = text.ParseI64(line)
+        if !v.ok || v.consumed != line.len || line.len == 0 { fail 71 }
+        r.number = v.val
+    } else if kind == 43 {
+        r.size = text.Put(out,0,line)
+        if r.size > out.len { fail 28 }
+    } else { fail 71 }
+    return r
+}
+
+func exchange(c: &Conn, cmd: []u8, key: []u8, value: []u8, ttl: u64, mut out: []mut u8) -> !Reply uses /net:rw, /clock:ro {
+    var buf: [1024]u8
+    let size = RespFrame(buf[..],cmd,key,value,ttl)
+    if size > buf.len { fail 28 }
+    send(c,buf[0..size])?
+    var n: usize = 0
+    while n < buf.len {
+        let ms = remaining(c)?
+        let got = net.read_timeout(c.fd,buf[n..buf.len],ms)?
+        if got == 0 { fail 5 }
+        n = n+got
+        let r = RespParse(buf[0..n],out)
+        if r.err == 0 { return r.val }
+        if r.err != 11 { fail r.err }
+    }
+    fail 28
+}
+
+func login(c: &Conn, password: []u8) -> !void uses /net:rw, /clock:ro {
+    var buf: [8]u8
+    let r = exchange(c,b"AUTH",password,b"",0,buf[..])?
+    if r.kind != 43 || !text.Equal(buf[0..r.size],b"OK") { fail 71 }
+}
+
+func RespAuth(cfg: &Config) -> !void uses /net:rw, /clock:ro {
+    let c = connect(cfg.addr)?
+    defer net.close(c.fd)
+    login(&c,cfg.password)?
+}
+
+func command(cfg: &Config, cmd: []u8, key: []u8, value: []u8, ttl: u64, mut out: []mut u8) -> !Reply uses /net:rw, /clock:ro {
+    if key.len > 64 || value.len > 256 { fail 22 }
+    let c = connect(cfg.addr)?
+    defer net.close(c.fd)
+    if cfg.password.len > 0 { login(&c,cfg.password)? }
+    return exchange(&c,cmd,key,value,ttl,out)?
+}
+
+func RespPing(cfg: &Config) -> !void uses /net:rw, /clock:ro {
+    var buf: [8]u8
+    let r = command(cfg,b"PING",b"",b"",0,buf[..])?
+    if r.kind != 43 || !text.Equal(buf[0..r.size],b"PONG") { fail 71 }
+}
+
+func RespGet(cfg: &Config, key: []u8, mut out: []mut u8) -> !usize uses /net:rw, /clock:ro {
+    let r = command(cfg,b"GET",key,b"",0,out)?
+    if r.kind != 36 { fail 71 }
+    return r.size
+}
+
+func setValue(cfg: &Config, key: []u8, value: []u8, ttl: u64) -> !void uses /net:rw, /clock:ro {
+    var buf: [8]u8
+    let r = command(cfg,b"SET",key,value,ttl,buf[..])?
+    if r.kind != 43 || !text.Equal(buf[0..r.size],b"OK") { fail 71 }
+}
+
+func RespSet(cfg: &Config, key: []u8, value: []u8) -> !void uses /net:rw, /clock:ro {
+    setValue(cfg,key,value,0)?
+}
+
+func RespSetEx(cfg: &Config, key: []u8, value: []u8, ttl: u64) -> !void uses /net:rw, /clock:ro {
+    if ttl == 0 { fail 22 }
+    setValue(cfg,key,value,ttl)?
+}
+
+func integer(cfg: &Config, cmd: []u8, key: []u8, ttl: u64) -> !i64 uses /net:rw, /clock:ro {
+    var buf: [8]u8
+    let r = command(cfg,cmd,key,b"",ttl,buf[..])?
+    if r.kind != 58 { fail 71 }
+    return r.number
+}
+
+func RespDel(cfg: &Config, key: []u8) -> !i64 uses /net:rw, /clock:ro {
+    return integer(cfg,b"DEL",key,0)?
+}
+func RespIncr(cfg: &Config, key: []u8) -> !i64 uses /net:rw, /clock:ro {
+    return integer(cfg,b"INCR",key,0)?
+}
+func RespExpire(cfg: &Config, key: []u8, ttl: u64) -> !i64 uses /net:rw, /clock:ro {
+    if ttl == 0 { fail 22 }
+    return integer(cfg,b"EXPIRE",key,ttl)?
+}
+func RespTTL(cfg: &Config, key: []u8) -> !i64 uses /net:rw, /clock:ro {
+    return integer(cfg,b"TTL",key,0)?
+}
+
+func WriteSQLEsc(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    var p = pos
+    for i in 0..s.len {
+        if s[i] == 0 { continue }
+        if s[i] == 39 { p = text.Byte(out,p,39) }
+        p = text.Byte(out,p,s[i])
+    }
+    return p
+}
+
+func be(mut out: []mut u8, i: usize, n: usize) {
+    out[i] = (n >> 24) as u8
+    out[i+1] = (n >> 16) as u8
+    out[i+2] = (n >> 8) as u8
+    out[i+3] = n as u8
+}
+
+func readBE(data: []u8, i: usize) -> usize {
+    return (data[i] as usize)*16777216+(data[i+1] as usize)*65536+(data[i+2] as usize)*256+(data[i+3] as usize)
+}
+
+func PgStartup(mut out: []mut u8, user: []u8, database: []u8) -> usize {
+    if text.IndexOfByte(user,0) >= 0 || text.IndexOfByte(database,0) >= 0 { return text.Bad() }
+    var p = text.Put(out,8,b"user\x00")
+    p = text.Put(out,p,user)
+    p = text.Put(out,p,b"\x00database\x00")
+    p = text.Put(out,p,database)
+    p = text.Put(out,p,b"\x00\x00")
+    if p > out.len { return text.Bad() }
+    be(out,0,p)
+    be(out,4,196608)
+    return p
+}
+
+func PgMessage(mut out: []mut u8, kind: u8, s: []u8) -> usize {
+    if out.len < 6 || s.len > out.len-6 || text.IndexOfByte(s,0) >= 0 { return text.Bad() }
+    out[0] = kind
+    be(out,1,s.len+5)
+    let n = text.Put(out,5,s)
+    return text.Byte(out,n,0)
+}
+
+// Offsets refer to the complete caller-owned row buffer, including all D headers.
+// NULL and a zero-length value have the same bounds but distinct isNull flags.
+struct PgRow {
+    count: usize, next: usize,
+    start: [16]usize, end: [16]usize, isNull: [16]bool,
+}
+
+func PgIterRows(rows: []u8, pos: usize, row: &mut PgRow) -> bool {
+    row.count = 0
+    if pos > rows.len || rows.len-pos < 7 || rows[pos] != 68 { return false }
+    let size = readBE(rows,pos+1)
+    if size < 6 || size > rows.len-pos-1 { return false }
+    let stop = pos+1+size
+    let count = (rows[pos+5] as usize)*256+(rows[pos+6] as usize)
+    if count > 16 { return false }
+    var p = pos+7
+    for i in 0..count {
+        if stop-p < 4 { return false }
+        let n = readBE(rows,p)
+        p = p+4
+        row.start[i] = p
+        row.isNull[i] = n == 0xffffffff
+        if !row.isNull[i] {
+            if n > stop-p { return false }
+            p = p+n
+        }
+        row.end[i] = p
+    }
+    if p != stop { return false }
+    row.next = p
+    row.count = count
+    return true
+}
+
+func pgRead(c: &Conn, mut frame: []mut u8) -> !usize uses /net:rw, /clock:ro {
+    receive(c,frame[0..5])?
+    let size = readBE(frame,1)
+    if size < 4 || size >= frame.len { fail 71 }
+    receive(c,frame[5..size+1])?
+    if frame[0] == 69 {
+        let data = frame[5..size+1]
+        if text.IndexOfSub(data,b"C28P01\x00") >= 0 { fail 13 }
+        if text.IndexOfSub(data,b"C23505\x00") >= 0 { fail 23505 }
+        if text.IndexOfSub(data,b"C42601\x00") >= 0 { fail 42601 }
+        fail 5
+    }
+    if frame[0] == 90 && (size != 5 || frame[5] != 73) { fail 71 }
+    return size+1
+}
+
+func pgLogin(c: &Conn, cfg: &Config, mut buf: []mut u8) -> !void uses /net:rw, /clock:ro {
+    let n = PgStartup(buf,cfg.user,cfg.database)
+    if n > buf.len { fail 22 }
+    send(c,buf[0..n])?
+    var sent = false
+    var ok = false
+    while true {
+        let size = pgRead(c,buf)?
+        if buf[0] == 90 && ok { return }
+        if buf[0] == 83 || buf[0] == 75 || buf[0] == 78 { continue }
+        if buf[0] != 82 || size != 9 || ok { fail 71 }
+        let code = readBE(buf,5)
+        if code == 0 { ok = true; continue }
+        if code != 3 || sent || cfg.password.len == 0 { fail 13 }
+        let end = PgMessage(buf,112,cfg.password)
+        if end > buf.len { fail 22 }
+        send(c,buf[0..end])?
+        sent = true
+    }
+}
+
+func terminate(c: &Conn) uses /net:rw, /clock:ro {
+    let _sent = send(c,b"X\x00\x00\x00\x04")
+}
+
+// CommandComplete ends with a decimal row count for INSERT/UPDATE/DELETE.
+func PgAffected(tag: []u8) -> !usize {
+    if tag.len < 2 || tag[tag.len-1] != 0 { fail 71 }
+    let i = text.LastIndexOfByte(tag,32)
+    if i < 0 { return 0 }
+    let tail = tag[(i as usize)+1..tag.len-1]
+    if tail.len == 0 || tail[0] < 48 || tail[0] > 57 { return 0 }
+    let n = text.ParseU64(tail)
+    if !n.ok || n.consumed != tail.len { fail 71 }
+    return n.val as usize
+}
+
+func pgRun(cfg: &Config, sql: []u8, mut rows: []mut u8, exec: bool) -> !usize uses /net:rw, /clock:ro {
+    let c = connect(cfg.addr)?
+    defer net.close(c.fd)
+    var buf: [16384]u8
+    pgLogin(&c,cfg,buf[..])?
+    defer terminate(&c)
+    let n = PgMessage(buf[..],81,sql)
+    if n > buf.len { fail 22 }
+    send(&c,buf[0..n])?
+    var used: usize = 0
+    var affected: usize = 0
+    var complete = false
+    while true {
+        let size = pgRead(&c,buf[..])?
+        let kind = buf[0]
+        if kind == 78 || kind == 83 { continue }
+        if kind == 90 && complete {
+            if exec { return affected }
+            return used
+        }
+        if complete { fail 71 }
+        if kind == 84 { continue }
+        if kind == 68 {
+            var row: PgRow
+            if !PgIterRows(buf[0..size],0,&mut row) { fail 71 }
+            if !exec {
+                used = text.Put(rows,used,buf[0..size])
+                if used > rows.len { fail 28 }
+            }
+        } else if kind == 67 {
+            affected = PgAffected(buf[5..size])?
+            complete = true
+        } else { fail 71 }
+    }
+}
+
+// Returns bytes written. Pass rows[0..n] to PgIterRows, advancing by row.next.
+func PgQuery(cfg: &Config, sql: []u8, mut rows: []mut u8) -> !usize uses /net:rw, /clock:ro {
+    return pgRun(cfg,sql,rows,false)?
+}
+
+func PgExec(cfg: &Config, sql: []u8) -> !usize uses /net:rw, /clock:ro {
+    var unused: [1]u8
+    return pgRun(cfg,sql,unused[..],true)?
+}
