@@ -360,6 +360,17 @@ that it is ready. If loading fails, ordinary playback remains available and
 the listener can retry. If the processor fails after connection, the host
 pauses playback and disables the monitor controls. Reload to reconnect.
 
+To follow playback on a timeline, set `data-shimu-timeline` to the
+player's ID on the timeline container. Set `data-frames` to its total
+frame count and `data-start` and `data-stop` to the player's range in
+those frames. The stop is exclusive. For full playback use zero and the
+total frame count. The host sets `--shimu-position` to a percentage of the
+whole timeline. Add `data-shimu-seek` to each full-width lane to seek on
+click. Clicks outside the selection go to its nearest edge.
+
+This works with the built-in player even when Web Audio is unavailable.
+Keep native playback controls available for keyboard users.
+
 The `shimu-playback` worklet sends mono input to both output channels and
 produces silence without input. It reports the current block's four
 levels about 30 times per second.
