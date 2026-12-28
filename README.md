@@ -19,7 +19,11 @@
   <img src="assets/shimu-mascot.jpg" alt="Shimu cosmic flying piggy mascot" width="240" />
 </p>
 
-Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.12.0+). Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
+Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.14.0+). **Go is to Kuda what GoSX is to Shimu**: Kuda's `"std/http"` owns HTTP/1.1 protocol, `Request`, `Response`, `ChunkWriter`, `Listener`, and `ByteRange`, while Shimu layers static serving, routing/CORS, WebSockets, SSE, auth/CSRF, KDB v1, DeltaDB, and WebGPU Scene3D cleanly on top.
+
+> **Docs, KDB v1 studio & WebGPU Scene3D:** **[shimu.m31labs.dev](https://shimu.m31labs.dev)** (built in pure Kuda + Shimu — source in [`site/`](site/)).
+
+Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
 
 ## Quickstart
 
@@ -29,12 +33,12 @@ Add a versioned dependency to your app's `kuda.toml` (resolved from `$KUDA_MOD_C
 
 ```toml
 [package]
-name = "my_app"
+module = "github.com/example/my_app"
 version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.1.0"
+shimu = "github.com/odvcencio/shimu@v0.4.0"
 
 [replace]
 # Optional local override for framework development
@@ -48,7 +52,7 @@ allow = ["/net:rw", "/fs:ro", "/env:ro", "/io/stdout:wo", "/clock:ro", "/rand:ro
 Fetch dependencies with Kuda's module helper:
 
 ```sh
-kuda run scripts/kuda_get.kd -- github.com/odvcencio/shimu@v0.1.0
+kuda run scripts/kuda_get.kd -- github.com/odvcencio/shimu@v0.4.0
 ```
 
 ### 2. Scaffold an app with the `shimu` CLI
@@ -70,7 +74,7 @@ CLI subcommands and flags (`cmd/shimu/main.kd`):
 
 | Command / Flag | Description |
 | --- | --- |
-| `shimu version` | Prints `shimu 0.1.0 (pure-Kuda web + 3D + DeltaDB framework)` |
+| `shimu version` | Prints `shimu 0.4.0 (pure-Kuda web + 3D + DeltaDB framework)` |
 | `shimu doctor` | Checks `KUDA_BIN` (or `PATH`), `ftlc`, `SHIMU_PATH`, and optional `deltadbd` |
 | `shimu help` | Prints CLI usage |
 | `shimu new <dir>` | Scaffolds a new project (refuses to overwrite existing files) |
@@ -83,15 +87,53 @@ CLI subcommands and flags (`cmd/shimu/main.kd`):
 
 For a minimal JSON API, run `./dist/shimu new service --template api --name service`. Both templates expose `GET /api/v1/items` and `POST /api/v1/items`; set `SHIMU_TOKEN` to require a bearer token for writes and `DELTADB_RESP_ADDR` to persist beyond the default 256-byte in-memory buffer.
 
+## Idiomatic Kuda 0.14.0 API style
+
+**Go : Kuda :: GoSX : Shimu** — import HTTP/1.1 primitives from Kuda's `"std/http"` and framework features from `"github.com/odvcencio/shimu/..."`:
+
+```kuda
+import (
+    "std/http"
+    "std/text"
+    "github.com/odvcencio/shimu/net/static"
+    "github.com/odvcencio/shimu/web/auth"
+    "github.com/odvcencio/shimu/web/kdb"
+    "github.com/odvcencio/deltadb/client"
+)
+
+func handle(res: &http.Response, req: &http.Request, keys: &auth.Keys) -> bool uses /net:rw, /fs:ro {
+    if req.Is(.Get, b"/healthz") {
+        return res.OK(b"ok\n")
+    }
+    if static.Serve(res, req, b"public", b"public, max-age=300", true) {
+        return true
+    }
+    guard res.StartHTML(200, b"") else { return true }
+    var w = res.Writer()
+    w.WriteStr("""
+        <h1>Shimu</h1>
+        <p>Pure-Kuda SSR with zero allocations.</p>
+        """)
+    return w.Finish()
+}
+```
+
+Key idioms used across the framework and CLI:
+- Grouped `import (...)` and `const (...)` blocks with named byte constants (`BYTE_SLASH: u8 = 47u8`).
+- `guard ... else { ... }` for flat early-exit preconditions and `os.env("...") ?? "..."` for optional defaults.
+- `?T` optionals (`router.MatchOpt`, `router.Param1`, `deltadb.PortOpt`, `kr.NextOp() -> ?Op`) paired with `some(v)` / `none`.
+- Receiver methods (`func (r: &mut ...)`) on core types (`ChunkWriter`, `kdb.Writer`, `kdb.Reader`, `auth.Keys`, `deltadb.Config`, `cms.Config`, `cms.Post`), with free-function delegators kept for compatibility.
+- `for i, b in slice` / `for b in slice` iteration and Swift-style dedented `"""..."""` multiline strings.
+
 ## Package map
 
 | Layer | Packages | Purpose |
 | --- | --- | --- |
-| **Network** | `net/http`, `net/router`, `net/static`, `net/server`, `net/ws`, `net/sse` | Bounded HTTP/1.1 parser & chunked writer, segment routing, ETag/304 static serving, `poll`-based server loop, WebSocket framing, and Server-Sent Events with `Last-Event-ID` resume |
+| **Network** | `net/router`, `net/static`, `net/server`, `net/ws`, `net/sse`, `net/room` | Builds on Kuda's `"std/http"`: segment routing & CORS, ETag/304 static dir/prefix serving, `poll`-based server loop, WebSocket `Handshake`/`Accept`/framing, Server-Sent Events with `Last-Event-ID` resume, and multiplayer room AOI grids |
 | **Web Core** | `web/html`, `web/style`, `web/nav`, `web/action`, `web/seo`, `web/feed` | Escaped HTML/SVG layouts & `.kdm` components, scoped CSS, partial navigation (`X-Shimu-Nav: 1`), CSRF-checked form/JSON actions, sitemap/robots/meta tags, and Atom/RSS feeds |
 | **Auth & Security** | `web/auth`, `web/oauth`, `web/traps` | HMAC-SHA256 signed sessions & flash cookies (with key rotation & `__Host-session` TLS mode), GitHub OAuth flow & constant-time allowlists, and scanner-probe 404 traps |
 | **KDB v1** | `web/kdb` | Zero-alloc **Kuda DOM Binary v1** encoder/decoder (`web/kdb/kdb.kd`) and `<1.5 KiB` browser ES module applier (`web/kdb/kdb.js`) |
-| **Database & CMS** | `db/deltadb`, `web/cms` | Bounded pure-Kuda RESP + PGWire client for [DeltaDB](https://github.com/odvcencio/deltadb) and cell-backed Markdown/text CMS (`posts` table with 64 B slugs/titles and 384 B bodies) |
+| **Database & CMS** | `github.com/odvcencio/deltadb/client`, `web/cms` | Bounded pure-Kuda RESP + PGWire client for [DeltaDB](https://github.com/odvcencio/deltadb) and cell-backed Markdown/text CMS (`posts` table with 64 B slugs/titles and 384 B bodies) |
 | **Scene3D & WebGPU** | `scene3d/math`, `scene3d/scene`, `scene3d/sync`, `scene3d/kgpu`, `scene3d/instance`, `scene3d/galaxy` | Column-major matrix math, `@wire` KSCN scene snapshots, KGPU v2 frame encoding, reusable 16/20-float instance packers, and procedural galaxy generation |
 | **Extras** | `web/dom`, `web/mdpp`, `web/highlight`, `bytes` | Legacy GSXM island helper, Markdown++ & syntax highlighting helpers, and shared byte utilities |
 
@@ -128,7 +170,7 @@ Target IDs are FNV-1a-32 hashes (`offset = 2166136261`, `prime = 16777619`) via 
 
 ### Zero-alloc codec and footprint
 
-- `web/kdb/kdb.kd`: `Writer` (`Init`, `SetRevision`, `PutOp`, `Text`, `Attr`, `Prop`, `Class`, `Style`, `Html`, `Remove`, `AppendText`, `Signal`, `MorphList`, `Finish`) and `Reader` (`ParseHeader`, `NextOp`, `OpKey`, `OpVal`). Compiles with `allocates:null` on `--target=bin` and **`3,452 B` raw (`1,486 B` gzip, `0` imports)** on freestanding `--target=wasm32`.
+- `web/kdb/kdb.kd`: `Writer` (`Init`, `SetRevision`, `PutOp`, `Text`, `Attr`, `Prop`, `Class`, `Style`, `Html`, `Remove`, `AppendText`, `Signal`, `MorphList`, `Finish` — available as both `kw.<Method>(...)` and `kdb.<Method>(&mut kw, ...)`) and `Reader` (`ParseHeader`, `NextOp`, `OpKey`, `OpVal` — with `kr.NextOp() -> ?Op`, `op.Key(frame)`, `op.Val(frame)`). Compiles with `allocates:null` on `--target=bin` and **`3,452 B` raw (`1,486 B` gzip, `0` imports)** on freestanding `--target=wasm32`.
 - `web/kdb/kdb.js`: **`1,521 B`** (`< 1.5 KiB`) browser ES module `DataView` applier (`hashId`, `applyKdb`). Zero `eval`; zero `innerHTML` for opcodes `1..5` and `7..10`.
 
 ### 3-tier pay-for-what-you-use JS budget
@@ -147,7 +189,7 @@ Use separate `host:port` endpoints for RESP (`DELTADB_RESP_ADDR`) and PGWire (`D
 
 | Module | Key APIs & Behavior |
 | --- | --- |
-| `shimu.db.deltadb` | `Config.{addr, user, database, password}`. One bounded TCP connection (3 s deadline) per call. RESP: `RespAuth`, `RespPing`, `RespGet` (byte count or error `2` nil bulk), `RespSet`, `RespSetEx`, `RespDel`, `RespIncr`, `RespExpire`, `RespTTL`, `RespFrame`, `RespParse` (keys ≤ 64 B, values ≤ 256 B). PGWire: `PgExec`, `PgQuery` (writes DataRow frames into caller buffer), `PgIterRows` (advance by `row.next`), `PgAffected`, `WriteSQLEsc`. Errors: `107` disabled, `71` wire, `28` short output, `2` nil, `401` `NOAUTH`, `13` bad password, `23505` duplicate key, `42601` statement error. |
+| `github.com/odvcencio/deltadb/client` | `Config.{addr, user, database, password}`. One bounded TCP connection (3 s deadline) per call. RESP: `RespAuth`, `RespPing`, `RespGet` (byte count or error `2` nil bulk), `RespSet`, `RespSetEx`, `RespDel`, `RespIncr`, `RespExpire`, `RespTTL`, `RespFrame`, `RespParse` (keys ≤ 64 B, values ≤ 256 B). PGWire: `PgExec`, `PgQuery` (writes DataRow frames into caller buffer), `PgIterRows` (advance by `row.next`), `PgAffected`, `WriteSQLEsc`. Errors: `107` disabled, `71` wire, `28` short output, `2` nil, `401` `NOAUTH`, `13` bad password, `23505` duplicate key, `42601` statement error. |
 | `shimu.web.cms` | `Config.{addr, user, database, password, tablePrefix}` (`tablePrefix` ≤ 27 chars). `Post` stores `slug[64]`, `title[64]`, and `body[384]` across six 64-byte DeltaDB cells (`b0..b5`). APIs: `EnsureSchema`, `UpsertPost`, `DeletePost`, `ListPosts` (up to 32 posts, slug order), `GetPostBySlug`, `WritePostSQL`, `ValidPrefix`. Empty `addr` returns error `107`. |
 | `shimu.web.traps` | `IsTrapPath(path)` matches scanner probes (`/.env`, `/.git`, `/wp-admin`, `/wp-login.php`, `/phpmyadmin`, `/actuator`, `/etc/passwd`, etc.) on segment boundaries. `RecordHit(cfg, clientIP, path, ttlSec)` increments `shimu:trap:<ip>` with TTL `1..86400` s (returns `-1` on storage errors). `HandleTrap(fd, cfg, clientIP, path, headOnly)` replies `404` with `Cache-Control: no-store` and `X-Robots-Tag: noindex`, recording hits with a 3600 s TTL without ever letting scanner traffic through. |
 | `shimu.web.oauth` | `SignState` / `VerifyState` (stateless HMAC-SHA256 OAuth state, 16-byte nonce), `BearerMatch` (constant-time header check), `GitHubAuthorizeURL`, `ParseCallback` (rejects error/mixed params), `GitHubTokenReq` (form body for `https://github.com/login/oauth/access_token`), `ParseAccessToken`, `LoginAllowed` (branchless constant-time case-insensitive CSV check), and `IssueSessionCookie` (16-byte session ID via `auth.SetSession`). |
@@ -236,14 +278,34 @@ integer rail across the recorded channels.
 
 ## Serve byte ranges
 
-For browser playback, `shimu.net.http.ByteRange(value, size)` returns a
+For browser playback, `http.ByteRange(value, size)` (from Kuda's `"std/http"`) returns a
 single byte range with an exclusive `end`. If `end` is zero, the range is
 unsatisfiable or malformed. Check for a Range header before parsing it
 so that a normal GET still sends the complete file.
 
+## GoSX Parity Wave 1 (`v0.3.0`)
+
+Zero-alloc, pure-Kuda modules ported from GoSX (all pass `--target=bin` with `allocates:null` and compile cleanly to `--target=wasm32`):
+
+| Package | Key APIs | Example |
+| --- | --- | --- |
+| `shimu.det.rng` | SplitMix64 `Mix64`, `Hash1`/`Hash2`/`Hash3`, `Stream` (`NextU64`, `NextRange`, `NextF64`, `Chance`, `Skip`, `Fork`), `Noise2D` | `examples/netplay/main.kd` |
+| `shimu.netplay` | v1 LE wire codec (`PT_HELLO`..`PT_SPEC_ACK`), N-player rollback `Session`, `SnapshotRing`, `EventLedger`, `GNRP` v1 replay archive | `examples/netplay/main.kd` |
+| `shimu.web.crdt` | `LamportClock`, `LWWReg`, `PNCounter`, `ORSet` (dot-tagged), `RGAText`, LE wire codecs, `EmitKDB` | `examples/crdt/main.kd` |
+| `shimu.net.room` | Transport-agnostic 16-seat `Room` + fenced ownership + presence codec (`RMP1`), `AOIGrid` | `examples/crdt/main.kd` |
+| `shimu.web.motion` | Closed-form `DampedSpring`, 9-curve `Ease` (incl. Newton+bisection `CubicBezier`), `Timeline`, `FlipRect` | `examples/motion_signal/main.kd` |
+| `shimu.web.signal` | 64-node diamond-glitch-free reactive `Graph`, batching, `DirtyMask`, `BindKDB` | `examples/motion_signal/main.kd` |
+| `shimu.web.query` | 32-entry SWR + revision-checked optimistic `Cache` with prefix invalidation | `examples/motion_signal/main.kd` |
+| `shimu.web.content` | `SplitFrontmatter`, `Collection`, `ExtractTOC`, `ReadingMinutes` | `examples/content_assets/main.kd` |
+| `shimu.web.imagepipe` | Header-only `PNG`/`GIF`/`WebP`/`JPEG`/`SVG` prober with dimension/pixel limits, non-upscaling `Ladder`, `WriteSrcSet` | `examples/content_assets/main.kd` |
+| `shimu.web.assetpipe` | `FingerprintHex`, `HashedPath`, 64-entry `Manifest` JSON roundtrip | `examples/content_assets/main.kd` |
+| `shimu.web.ratelimit` | Attacker-resistant 256-slot `Keyed` limiter (never evicts active keys when full) + integer `TokenBucket` | `examples/ops_webmcp/main.kd` |
+| `shimu.web.telemetry` | Bounded metric `Registry` (counters, gauges, histograms; Prometheus + JSON), W3C `TraceContext`, `StructuredLog` | `examples/ops_webmcp/main.kd` |
+| `shimu.web.webmcp` | Fail-closed `OriginAllowed`, `webmcp-v1` manifest & JSON-RPC 2.0 server (`std.json`), `WriteFormToolAttrs` | `examples/ops_webmcp/main.kd` |
+
 ## Verification
 
-Run these checks from the Shimu repository root using Kuda v0.12.0+:
+Run these checks from the Shimu repository root using Kuda v0.13.0+:
 
 ```sh
 # 1. Core framework selftest (routing, SSR, actions, auth, chunked writer)
@@ -264,7 +326,14 @@ kuda run --no-cache examples/instance/main.kd
 kuda build --no-cache --target=bin -o dist/loopback examples/loopback
 ./dist/loopback
 
-# 5. Optional DeltaDB + CMS + Traps + OAuth integration check (disposable data dir)
+# 5. Audio readers, writers, level meter and HTTP byte ranges
+kuda run --no-cache audio/wav/tests
+kuda run --no-cache examples/wav
+kuda run --no-cache audio/levels/tests
+kuda run --no-cache audio/flac/tests
+kuda run --no-cache net/tests/ranges
+
+# 6. Optional DeltaDB + CMS + Traps + OAuth integration check (disposable data dir)
 deltadbd --pg 127.0.0.1:15432 --resp 127.0.0.1:16379 --data /tmp/shimu-deltadb &
 kuda run --no-cache ./examples/deltadb
 ```

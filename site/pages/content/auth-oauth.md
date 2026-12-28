@@ -4,11 +4,11 @@ Shimu handles sessions, CSRF protection, bearer tokens, and GitHub OAuth callbac
 
 ## Sessions and CSRF (`shimu.web.auth`)
 
-Configure `auth.Keys` with a 32-byte `current` signing key, an optional `previous` key for zero-downtime rotation, and `secure: true` in TLS deployments (which issues `__Host-session`):
+Configure `auth.Keys` with a 32-byte `current` signing key, an optional `previous` key for zero-downtime rotation, and `secure: true` in TLS deployments (which issues `__Host-session`). Call either receiver methods (`keys.SetSession`, `keys.Session`, `keys.Guard`, `keys.ReadFlash`) or the free-function forms (`auth.SetSession`, `auth.Session`, `auth.Guard`):
 
-- `auth.SetSession` writes a signed one-hour session cookie.
-- `auth.Session` verifies the signature and expiration and copies out the 16-byte session ID.
-- `auth.Guard` validates both the session cookie and the CSRF token (`_kd_csrf` form field or `X-CSRF-Token` header).
+- `keys.SetSession` / `auth.SetSession` writes a signed one-hour session cookie.
+- `keys.Session` / `auth.Session` verifies the signature and expiration and copies out the 16-byte session ID.
+- `keys.Guard` / `auth.Guard` validates both the session cookie and the CSRF token (`_kd_csrf` form field or `X-CSRF-Token` header).
 
 Rotate keys by moving `current` into `previous`, loading a new 32-byte key into `current`, and retiring `previous` after the session TTL expires.
 

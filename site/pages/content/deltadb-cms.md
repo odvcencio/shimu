@@ -1,13 +1,15 @@
 # DeltaDB and CMS
 
-`shimu.db.deltadb` talks to DeltaDB over bounded, caller-owned TCP connections using **RESP** for counters/KV and **PGWire** for SQL. `shimu.web.cms` builds a structured post store on top of DeltaDB PGWire.
+`github.com/odvcencio/deltadb/client` talks to DeltaDB over bounded, caller-owned TCP connections using **RESP** for counters/KV and **PGWire** for SQL. `shimu.web.cms` builds a structured post store on top of DeltaDB PGWire.
 
 ## Configuration
 
 Use separate `host:port` addresses for each protocol. Set `DELTADB_PASSWORD` when authentication is enabled. Both protocols send credentials in plaintext, so connect over loopback or a trusted private network.
 
 ```kuda
-import shimu.db.deltadb
+import (
+    github.com/odvcencio/deltadb/client
+)
 
 let kv = deltadb.Config.{
     addr: b"127.0.0.1:16379",
@@ -15,7 +17,10 @@ let kv = deltadb.Config.{
     database: b"",
     password: b"",
 }
+let port = deltadb.PortOpt(kv.addr) ?? 6379
 ```
+
+`deltadb.Config` exposes both receiver methods (`kv.Auth()`, `kv.Ping()`, `kv.Get(key, out)`, `kv.Set(key, val)`, `kv.SetEx(key, val, ttl)`, `kv.Del(key)`, `kv.Incr(key)`, `kv.Expire(key, ttl)`, `kv.TTL(key)`, `kv.Query(sql, out)`, `kv.Exec(sql)`) and backward-compatible free functions (`RespPing`, `RespGet`, `PgQuery`, etc.).
 
 ## RESP operations
 
@@ -47,10 +52,10 @@ let kv = deltadb.Config.{
 
 ## CMS (`shimu.web.cms`)
 
-DeltaDB v0.3 stores eight 64-byte cells per row. `shimu.web.cms` maps `slug` (64 B), `title` (64 B), and six body cells `b0..b5` (384 B total):
+DeltaDB v0.3 stores eight 64-byte cells per row. `shimu.web.cms` maps `slug` (64 B), `title` (64 B), and six body cells `b0..b5` (384 B total), exposing receiver methods on both `cms.Config` and `cms.Post` (`p.Slug()`, `p.Title()`, `p.Body()`):
 
-- `EnsureSchema(cfg)` probes columns and creates `<prefix>posts` when absent.
-- `UpsertPost(cfg, slug, title, body)` updates or inserts with duplicate-key retry.
-- `GetPostBySlug(cfg, slug, &mut out)` returns `false` cleanly when missing.
-- `ListPosts(cfg, out)` returns up to 32 posts ordered by `slug`.
-- `DeletePost(cfg, slug)` deletes by primary key.
+- `cfg.EnsureSchema()` / `EnsureSchema(cfg)` probes columns and creates `<prefix>posts` when absent.
+- `cfg.UpsertPost(slug, title, body)` / `UpsertPost(cfg, slug, title, body)` updates or inserts with duplicate-key retry.
+- `cfg.GetPostBySlug(slug, &mut out)` / `GetPostBySlug(cfg, slug, &mut out)` returns `false` cleanly when missing.
+- `cfg.ListPosts(out)` / `ListPosts(cfg, out)` returns up to 32 posts ordered by `slug`.
+- `cfg.DeletePost(slug)` / `DeletePost(cfg, slug)` deletes by primary key.

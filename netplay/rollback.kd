@@ -1,0 +1,520 @@
+// shimu.netplay — Transport-agnostic N-player rollback engine, snapshot ring,
+// FNV-1a checksums, and presentation EventLedger deduplication (zero-alloc).
+// Adapted from m31labs.dev/gosx/netplay/{game,ledger,nplayer}.go.
+pkg shimu.netplay
+
+const MAX_PLAYERS: usize = 4
+
+const RING_FRAMES: usize = 64
+
+const MAX_INPUT_BYTES: usize = 16
+
+const MAX_STATE_BYTES: usize = 256
+
+const MAX_EVENTS: usize = 64
+
+const EVENT_DATA_BYTES: usize = 16
+
+const FNV64_OFFSET: u64 = 14695981039346656037u64
+
+const FNV64_PRIME: u64 = 1099511628211u64
+
+// Checksum computes the 64-bit FNV-1a checksum of a state byte slice.
+func Checksum(data: []u8) -> u64 {
+    var h: u64 = FNV64_OFFSET
+    for b in data {
+        h = (h ^ (b as u64)) * FNV64_PRIME
+    }
+    return h
+}
+
+struct SnapshotSlot {
+    checksum: u64,
+    size: usize,
+    frame: u32,
+    valid: bool,
+    data: [256]u8,
+}
+
+// SnapshotRing stores fixed-size simulation snapshots indexed by frame % RING_FRAMES.
+struct SnapshotRing {
+    slots: [64]SnapshotSlot,
+}
+
+func (mut self: &mut SnapshotRing) Init() {
+    for i in 0..RING_FRAMES {
+        self.slots[i].valid = false
+        self.slots[i].frame = 0u32
+        self.slots[i].size = 0
+        self.slots[i].checksum = 0u64
+    }
+}
+
+func (mut self: &mut SnapshotRing) Save(frame: u32, state: []u8) -> ?u64 {
+    guard state.len <= MAX_STATE_BYTES else {
+        return none
+    }
+    let idx = (frame as usize) % RING_FRAMES
+    let sum = Checksum(state)
+    self.slots[idx].valid = true
+    self.slots[idx].frame = frame
+    self.slots[idx].size = state.len
+    self.slots[idx].checksum = sum
+    for i, b in state {
+        self.slots[idx].data[i] = b
+    }
+    return some(sum)
+}
+
+func (self: &SnapshotRing) Load(frame: u32, mut dst: []mut u8) -> ?usize {
+    let idx = (frame as usize) % RING_FRAMES
+    guard self.slots[idx].valid && self.slots[idx].frame == frame else {
+        return none
+    }
+    let sz = self.slots[idx].size
+    guard dst.len >= sz else {
+        return none
+    }
+    for i in 0..sz {
+        dst[i] = self.slots[idx].data[i]
+    }
+    return some(sz)
+}
+
+func (self: &SnapshotRing) ChecksumAt(frame: u32) -> ?u64 {
+    let idx = (frame as usize) % RING_FRAMES
+    guard self.slots[idx].valid && self.slots[idx].frame == frame else {
+        return none
+    }
+    return some(self.slots[idx].checksum)
+}
+
+func (mut self: &mut SnapshotRing) ClearFrom(frame: u32) {
+    for i in 0..RING_FRAMES {
+        if self.slots[i].valid && self.slots[i].frame >= frame {
+            self.slots[i].valid = false
+        }
+    }
+}
+
+struct InputSlot {
+    valid: bool,
+    predicted: bool,
+    frame: u32,
+    bytes: [16]u8,
+}
+
+func bytesEqual(a: []u8, b: []u8, n: usize) -> bool {
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Session tracks confirmed/predicted inputs, rollback triggers, ack frames,
+// and state checksums for up to MAX_PLAYERS peers without heap allocation.
+struct Session {
+    num_players: usize,
+    local_player: usize,
+    input_size: usize,
+    input_delay: u32,
+    current_frame: u32,
+    rollback_pending: bool,
+    rollback_frame: u32,
+    has_confirmed: [4]bool,
+    last_confirmed: [4]u32,
+    inputs: [4][64]InputSlot,
+    sum_valid: [64]bool,
+    sum_frame: [64]u32,
+    sum_val: [64]u64,
+}
+
+func (mut self: &mut Session) Init(num_players: usize, local_player: usize, input_size: usize, input_delay: u32) -> bool {
+    guard num_players >= 1 && num_players <= MAX_PLAYERS else {
+        return false
+    }
+    guard local_player < num_players else {
+        return false
+    }
+    guard input_size >= 1 && input_size <= MAX_INPUT_BYTES else {
+        return false
+    }
+    self.num_players = num_players
+    self.local_player = local_player
+    self.input_size = input_size
+    self.input_delay = input_delay
+    self.current_frame = 0u32
+    self.rollback_pending = false
+    self.rollback_frame = 0u32
+    for p in 0..MAX_PLAYERS {
+        self.has_confirmed[p] = false
+        self.last_confirmed[p] = 0u32
+        for f in 0..RING_FRAMES {
+            self.inputs[p][f].valid = false
+            self.inputs[p][f].predicted = false
+            self.inputs[p][f].frame = 0u32
+            for j in 0..MAX_INPUT_BYTES {
+                self.inputs[p][f].bytes[j] = 0u8
+            }
+        }
+    }
+    for f in 0..RING_FRAMES {
+        self.sum_valid[f] = false
+        self.sum_frame[f] = 0u32
+        self.sum_val[f] = 0u64
+    }
+    return true
+}
+
+func (mut self: &mut Session) advanceConfirmed(player: usize) {
+    var next: u32 = 0u32
+    if self.has_confirmed[player] {
+        next = self.last_confirmed[player] + 1u32
+    }
+    var steps: usize = 0
+    while steps < RING_FRAMES {
+        let idx = (next as usize) % RING_FRAMES
+        if self.inputs[player][idx].valid && !self.inputs[player][idx].predicted && self.inputs[player][idx].frame == next {
+            self.has_confirmed[player] = true
+            self.last_confirmed[player] = next
+            next = next + 1u32
+            steps = steps + 1
+        } else {
+            return
+        }
+    }
+}
+
+// SetLocalInput records the local player's input for (frame + input_delay).
+// During the initial delay window (0..input_delay), callers may pre-fill
+// frames 0..input_delay with neutral inputs using SetConfirmedInput.
+func (mut self: &mut Session) SetLocalInput(frame: u32, data: []u8) -> bool {
+    guard data.len >= self.input_size else {
+        return false
+    }
+    let target = frame + self.input_delay
+    return self.SetConfirmedInput(self.local_player, target, data)
+}
+
+// SetConfirmedInput stores an authoritative input for player at frame without
+// triggering rollback. Useful for seeding neutral delay-window inputs.
+func (mut self: &mut Session) SetConfirmedInput(player: usize, frame: u32, data: []u8) -> bool {
+    guard player < self.num_players && data.len >= self.input_size else {
+        return false
+    }
+    let idx = (frame as usize) % RING_FRAMES
+    self.inputs[player][idx].valid = true
+    self.inputs[player][idx].predicted = false
+    self.inputs[player][idx].frame = frame
+    for i in 0..self.input_size {
+        self.inputs[player][idx].bytes[i] = data[i]
+    }
+    self.advanceConfirmed(player)
+    return true
+}
+
+// PushRemoteInput stores a confirmed input for a remote player and marks a
+// rollback if an earlier prediction for that frame differed (or was missing
+// for an already-simulated frame).
+func (mut self: &mut Session) PushRemoteInput(player: usize, frame: u32, data: []u8) -> bool {
+    guard player < self.num_players && player != self.local_player else {
+        return false
+    }
+    guard data.len >= self.input_size else {
+        return false
+    }
+    let idx = (frame as usize) % RING_FRAMES
+    let was_valid = self.inputs[player][idx].valid && self.inputs[player][idx].frame == frame
+    if was_valid && !self.inputs[player][idx].predicted {
+        // Duplicate confirmed input.
+        return bytesEqual(data, self.inputs[player][idx].bytes[..], self.input_size)
+    }
+    var mismatch = false
+    if was_valid && self.inputs[player][idx].predicted {
+        if !bytesEqual(data, self.inputs[player][idx].bytes[..], self.input_size) {
+            mismatch = true
+        }
+    } else if frame < self.current_frame {
+        mismatch = true
+    }
+    self.inputs[player][idx].valid = true
+    self.inputs[player][idx].predicted = false
+    self.inputs[player][idx].frame = frame
+    for i in 0..self.input_size {
+        self.inputs[player][idx].bytes[i] = data[i]
+    }
+    if mismatch {
+        if !self.rollback_pending || frame < self.rollback_frame {
+            self.rollback_pending = true
+            self.rollback_frame = frame
+        }
+    }
+    self.advanceConfirmed(player)
+    return true
+}
+
+// PredictInput writes the confirmed input for (player, frame) if available,
+// otherwise predicts by repeating the player's last confirmed input (or zeros)
+// and records the prediction so a later PushRemoteInput can detect misprediction.
+func (mut self: &mut Session) PredictInput(player: usize, frame: u32, mut out: []mut u8) -> bool {
+    guard player < self.num_players && out.len >= self.input_size else {
+        return false
+    }
+    let idx = (frame as usize) % RING_FRAMES
+    if self.inputs[player][idx].valid && self.inputs[player][idx].frame == frame {
+        for i in 0..self.input_size {
+            out[i] = self.inputs[player][idx].bytes[i]
+        }
+        return true
+    }
+    var found = false
+    var best_frame: u32 = 0u32
+    var best_idx: usize = 0
+    for f in 0..RING_FRAMES {
+        if self.inputs[player][f].valid && !self.inputs[player][f].predicted && self.inputs[player][f].frame <= frame {
+            if !found || self.inputs[player][f].frame > best_frame {
+                found = true
+                best_frame = self.inputs[player][f].frame
+                best_idx = f
+            }
+        }
+    }
+    self.inputs[player][idx].valid = true
+    self.inputs[player][idx].predicted = true
+    self.inputs[player][idx].frame = frame
+    for i in 0..self.input_size {
+        var b: u8 = 0u8
+        if found {
+            b = self.inputs[player][best_idx].bytes[i]
+        }
+        self.inputs[player][idx].bytes[i] = b
+        out[i] = b
+    }
+    return true
+}
+
+// NeedRollback returns the earliest frame requiring re-simulation, if any.
+func (self: &Session) NeedRollback() -> ?u32 {
+    if self.rollback_pending {
+        return some(self.rollback_frame)
+    }
+    return none
+}
+
+func (mut self: &mut Session) ClearRollback() {
+    self.rollback_pending = false
+    self.rollback_frame = 0u32
+}
+
+// AckFrame returns the next contiguous frame needed from player (0 if none confirmed yet).
+func (self: &Session) AckFrame(player: usize) -> u32 {
+    if player >= self.num_players || !self.has_confirmed[player] {
+        return 0u32
+    }
+    return self.last_confirmed[player] + 1u32
+}
+
+// ConfirmedFrame returns the highest frame confirmed for all players, or none.
+func (self: &Session) ConfirmedFrame() -> ?u32 {
+    var min_f: u32 = 0u32
+    for p in 0..self.num_players {
+        if !self.has_confirmed[p] {
+            return none
+        }
+        if p == 0 || self.last_confirmed[p] < min_f {
+            min_f = self.last_confirmed[p]
+        }
+    }
+    return some(min_f)
+}
+
+func (mut self: &mut Session) AdvanceFrame() {
+    self.current_frame = self.current_frame + 1u32
+}
+
+func (mut self: &mut Session) SetCurrentFrame(frame: u32) {
+    self.current_frame = frame
+}
+
+func (mut self: &mut Session) CommitChecksum(frame: u32, sum: u64) {
+    let idx = (frame as usize) % RING_FRAMES
+    self.sum_valid[idx] = true
+    self.sum_frame[idx] = frame
+    self.sum_val[idx] = sum
+}
+
+// VerifyChecksum returns false if a locally committed checksum exists for frame
+// and does not match remote_sum. Returns true if matching or not yet recorded.
+func (self: &Session) VerifyChecksum(frame: u32, remote_sum: u64) -> bool {
+    let idx = (frame as usize) % RING_FRAMES
+    if self.sum_valid[idx] && self.sum_frame[idx] == frame {
+        return self.sum_val[idx] == remote_sum
+    }
+    return true
+}
+
+func (self: &Session) HasChecksum(frame: u32) -> bool {
+    let idx = (frame as usize) % RING_FRAMES
+    return self.sum_valid[idx] && self.sum_frame[idx] == frame
+}
+
+// LedgerEvent is one presentation-relevant happening emitted by a simulation step.
+struct LedgerEvent {
+    frame: i64,
+    source: u32,
+    kind: u16,
+    data: [16]u8,
+}
+
+func eventDataEqual(a: []u8, b: []u8) -> bool {
+    for i in 0..EVENT_DATA_BYTES {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// EventLedger reconciles presentation effects across rollbacks.
+// Events are keyed by (frame, kind, source); duplicate keys in a frame are
+// disambiguated by emission order. After Reconcile, callers play
+// cancelled[0..cancelled_count] followed by started[0..started_count]
+// (with corresponding frame lateness in started_late).
+struct EventLedger {
+    retain: i64,
+    live_count: usize,
+    live: [64]LedgerEvent,
+    matched: [64]bool,
+    keep: [64]bool,
+    idx: [64]i32,
+    pairs: [64]i32,
+    started_count: usize,
+    started: [64]LedgerEvent,
+    started_late: [64]i64,
+    cancelled_count: usize,
+    cancelled: [64]LedgerEvent,
+}
+
+func (mut self: &mut EventLedger) Init(retain: i64) {
+    if retain <= 0i64 {
+        self.retain = 64i64
+    } else {
+        self.retain = retain
+    }
+    self.live_count = 0
+    self.started_count = 0
+    self.cancelled_count = 0
+}
+
+func (self: &EventLedger) TrackedCount() -> usize {
+    return self.live_count
+}
+
+// Reconcile compares events (complete list for frames [from, to)) against the
+// tracked set. Returns false if internal fixed capacity would be exceeded.
+func (mut self: &mut EventLedger) Reconcile(from: i64, to: i64, events: []LedgerEvent) -> bool {
+    guard events.len <= MAX_EVENTS else {
+        return false
+    }
+    self.started_count = 0
+    self.cancelled_count = 0
+    for i in 0..self.live_count {
+        self.matched[i] = false
+    }
+    // 1. Pair each emitted event in [from, to) with the first unpaired tracked
+    // event sharing the same (frame, kind, source) key.
+    for k, e in events {
+        self.pairs[k] = -1i32
+        if e.frame < from || e.frame >= to {
+            continue
+        }
+        for i in 0..self.live_count {
+            if !self.matched[i] && self.live[i].frame == e.frame && self.live[i].kind == e.kind && self.live[i].source == e.source {
+                self.matched[i] = true
+                self.pairs[k] = i as i32
+                break
+            }
+        }
+    }
+    // 2. Cancel unmatched tracked events in range, and old versions of events
+    // whose payload changed.
+    for i in 0..self.live_count {
+        let f = self.live[i].frame
+        if f >= from && f < to && !self.matched[i] {
+            if self.cancelled_count < MAX_EVENTS {
+                self.cancelled[self.cancelled_count] = self.live[i]
+                self.cancelled_count = self.cancelled_count + 1
+            }
+        }
+    }
+    for k, e in events {
+        let pi = self.pairs[k]
+        if pi >= 0i32 {
+            let ui = pi as usize
+            if !eventDataEqual(self.live[ui].data[..], e.data[..]) {
+                if self.cancelled_count < MAX_EVENTS {
+                    self.cancelled[self.cancelled_count] = self.live[ui]
+                    self.cancelled_count = self.cancelled_count + 1
+                }
+            }
+        }
+    }
+    // 3. Compact surviving tracked events preserving order, then emit starts
+    // for changed and newly added events.
+    var n: usize = 0
+    for i in 0..self.live_count {
+        let f = self.live[i].frame
+        self.keep[i] = (f < from || f >= to) || self.matched[i]
+    }
+    for i in 0..self.live_count {
+        if self.keep[i] {
+            self.idx[i] = n as i32
+            self.live[n] = self.live[i]
+            n = n + 1
+        } else {
+            self.idx[i] = -1i32
+        }
+    }
+    self.live_count = n
+    for k, e in events {
+        if e.frame < from || e.frame >= to {
+            continue
+        }
+        let pi = self.pairs[k]
+        if pi >= 0i32 {
+            let j = self.idx[pi as usize] as usize
+            if !eventDataEqual(self.live[j].data[..], e.data[..]) {
+                self.live[j].data = e.data
+                if self.started_count < MAX_EVENTS {
+                    self.started[self.started_count] = e
+                    self.started_late[self.started_count] = (to - 1i64) - e.frame
+                    self.started_count = self.started_count + 1
+                }
+            }
+            continue
+        }
+        guard self.live_count < MAX_EVENTS else {
+            return false
+        }
+        self.live[self.live_count] = e
+        self.live_count = self.live_count + 1
+        if self.started_count < MAX_EVENTS {
+            self.started[self.started_count] = e
+            self.started_late[self.started_count] = (to - 1i64) - e.frame
+            self.started_count = self.started_count + 1
+        }
+    }
+    // 4. Forget events older than the rollback retention window.
+    var kept: usize = 0
+    let cutoff = to - self.retain
+    for i in 0..self.live_count {
+        if self.live[i].frame >= cutoff {
+            self.live[kept] = self.live[i]
+            kept = kept + 1
+        }
+    }
+    self.live_count = kept
+    return true
+}

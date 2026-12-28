@@ -24,7 +24,7 @@ shimu new <dir> [--template api|fullstack] [--name <pkg>] [--shimu-path <path>] 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
 | `KUDA_BIN` | `shimu doctor`, `--with-3d` | Explicit path to the `kuda` compiler binary |
-| `SHIMU_PATH` | `shimu doctor`, `shimu new` | Path to the Shimu checkout (templates) |
+| `SHIMU_PATH` | `shimu doctor`, `shimu new` | Path to the Shimu checkout (templates), read via `os.env("SHIMU_PATH") ?? ""` |
 | `SHIMU_TOKEN` | generated apps | Optional bearer token guarding `POST /api/v1/items` |
 | `DELTADB_RESP_ADDR` | `deltadb`, `traps` | RESP listener `host:port` (counters and KV) |
 | `DELTADB_PG_ADDR` | `deltadb`, `cms` | PGWire listener `host:port` (SQL posts) |

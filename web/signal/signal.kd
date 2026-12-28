@@ -1,0 +1,434 @@
+// shimu.web.signal — zero-alloc 64-node reactive graph with batched,
+// diamond-glitch-free topological propagation and KDB signal binding.
+pkg shimu.web.signal
+
+import (
+    std.text
+    shimu.web.kdb
+)
+
+const MAX_NODES: usize = 64
+
+const MAX_DEPS: usize = 8
+
+enum NodeKind {
+    Empty,
+    Signal,
+    Derived,
+}
+
+// DeriveOp selects the pure combinator evaluated for a Derived node.
+enum DeriveOp {
+    Add,
+    Sub,
+    Mul,
+    Scale,
+    Clamp,
+    Min,
+    Max,
+}
+
+struct Node {
+    param_a: i64,
+    param_b: i64,
+    value: i64,
+    version: u64,
+    eval_count: u64,
+    deps: [8]u8,
+    kind: NodeKind,
+    op: DeriveOp,
+    dep_count: u8,
+    depth: u8,
+}
+
+// Graph holds up to 64 reactive Signal/Derived nodes with zero heap allocation.
+struct Graph {
+    nodes: [64]Node,
+    count: usize,
+    batch_depth: u32,
+    pending_mask: u64,
+    dirty_mask: u64,
+}
+
+func NewGraph() -> Graph {
+    var g: Graph
+    g.count = 0
+    g.batch_depth = 0u32
+    g.pending_mask = 0u64
+    g.dirty_mask = 0u64
+    return g
+}
+
+func nodeBit(id: usize) -> u64 {
+    return 1u64 << (id as u64)
+}
+
+func (self: &Graph) active(id: usize) -> bool {
+    guard id < MAX_NODES else {
+        return false
+    }
+    match self.nodes[id].kind {
+        .Empty => {
+            return false
+        },
+        .Signal => {
+            return true
+        },
+        .Derived => {
+            return true
+        },
+    }
+}
+
+func (mut self: &mut Graph) NewSignal(initial: i64) -> ?usize {
+    guard self.count < MAX_NODES else {
+        return none
+    }
+    let id = self.count
+    self.count = self.count + 1
+    var n: Node
+    n.kind = .Signal
+    n.op = .Add
+    n.param_a = 0
+    n.param_b = 0
+    n.value = initial
+    n.version = 1u64
+    n.eval_count = 0u64
+    n.dep_count = 0u8
+    n.depth = 0u8
+    self.nodes[id] = n
+    return some(id)
+}
+
+func (mut self: &mut Graph) NewDerived(op: DeriveOp, param_a: i64, param_b: i64) -> ?usize {
+    guard self.count < MAX_NODES else {
+        return none
+    }
+    let id = self.count
+    self.count = self.count + 1
+    var n: Node
+    n.kind = .Derived
+    n.op = op
+    n.param_a = param_a
+    n.param_b = param_b
+    n.value = 0
+    n.version = 1u64
+    n.eval_count = 0u64
+    n.dep_count = 0u8
+    n.depth = 0u8
+    self.nodes[id] = n
+    return some(id)
+}
+
+func (mut self: &mut Graph) NewDerivedAdd() -> ?usize {
+    return self.NewDerived(.Add, 0, 0)
+}
+
+func (mut self: &mut Graph) NewDerivedScale(scale: i64, bias: i64) -> ?usize {
+    return self.NewDerived(.Scale, scale, bias)
+}
+
+func (mut self: &mut Graph) NewDerivedMul() -> ?usize {
+    return self.NewDerived(.Mul, 1, 0)
+}
+
+// reaches reports whether `target` is reachable from `start` via dep edges.
+func (self: &Graph) reaches(start: usize, target: usize) -> bool {
+    var stack: [64]usize
+    var sp: usize = 0
+    var visited: u64 = 0u64
+    stack[0] = start
+    sp = 1
+    while sp > 0 {
+        sp = sp - 1
+        let cur = stack[sp]
+        if cur == target {
+            return true
+        }
+        let bit = nodeBit(cur)
+        if (visited & bit) != 0u64 {
+            continue
+        }
+        visited = visited | bit
+        let dc = self.nodes[cur].dep_count as usize
+        for i in 0..dc {
+            let parent = self.nodes[cur].deps[i] as usize
+            if (visited & nodeBit(parent)) == 0u64 && sp < MAX_NODES {
+                stack[sp] = parent
+                sp = sp + 1
+            }
+        }
+    }
+    return false
+}
+
+func (mut self: &mut Graph) recomputeDepths() {
+    for _ in 0..self.count {
+        var changed = false
+        for i in 0..self.count {
+            let dc = self.nodes[i].dep_count as usize
+            var d: u8 = 0u8
+            for j in 0..dc {
+                let p = self.nodes[i].deps[j] as usize
+                let pd = self.nodes[p].depth + 1u8
+                if pd > d {
+                    d = pd
+                }
+            }
+            if d != self.nodes[i].depth {
+                self.nodes[i].depth = d
+                changed = true
+            }
+        }
+        if !changed {
+            return
+        }
+    }
+}
+
+func (self: &Graph) evalNode(id: usize) -> i64 {
+    let n = self.nodes[id]
+    let dc = n.dep_count as usize
+    if dc == 0 {
+        return n.param_b
+    }
+    match n.op {
+        .Add => {
+            var acc = n.param_a
+            for i in 0..dc {
+                acc = acc + self.nodes[n.deps[i] as usize].value
+            }
+            return acc
+        },
+        .Sub => {
+            var acc = self.nodes[n.deps[0] as usize].value
+            for i in 1..dc {
+                acc = acc - self.nodes[n.deps[i] as usize].value
+            }
+            return acc + n.param_a
+        },
+        .Mul => {
+            var acc = n.param_a
+            for i in 0..dc {
+                acc = acc * self.nodes[n.deps[i] as usize].value
+            }
+            return acc
+        },
+        .Scale => {
+            return self.nodes[n.deps[0] as usize].value * n.param_a + n.param_b
+        },
+        .Clamp => {
+            let v = self.nodes[n.deps[0] as usize].value
+            if v < n.param_a {
+                return n.param_a
+            }
+            if v > n.param_b {
+                return n.param_b
+            }
+            return v
+        },
+        .Min => {
+            var acc = self.nodes[n.deps[0] as usize].value
+            for i in 1..dc {
+                let v = self.nodes[n.deps[i] as usize].value
+                if v < acc {
+                    acc = v
+                }
+            }
+            return acc
+        },
+        .Max => {
+            var acc = self.nodes[n.deps[0] as usize].value
+            for i in 1..dc {
+                let v = self.nodes[n.deps[i] as usize].value
+                if v > acc {
+                    acc = v
+                }
+            }
+            return acc
+        },
+    }
+}
+
+func (mut self: &mut Graph) markChildrenPending(parent: usize) {
+    for i in 0..self.count {
+        let dc = self.nodes[i].dep_count as usize
+        for j in 0..dc {
+            if (self.nodes[i].deps[j] as usize) == parent {
+                self.pending_mask = self.pending_mask | nodeBit(i)
+                break
+            }
+        }
+    }
+}
+
+// propagate evaluates all pending nodes in strict topological depth order,
+// ensuring each derived node evaluates at most once per batch with no glitches.
+func (mut self: &mut Graph) propagate() {
+    while self.pending_mask != 0u64 {
+        var best_id: usize = MAX_NODES
+        var best_depth: u8 = 255u8
+        for i in 0..self.count {
+            if (self.pending_mask & nodeBit(i)) != 0u64 {
+                let d = self.nodes[i].depth
+                if d < best_depth {
+                    best_depth = d
+                    best_id = i
+                }
+            }
+        }
+        guard best_id < MAX_NODES else {
+            self.pending_mask = 0u64
+            return
+        }
+        self.pending_mask = self.pending_mask & (~nodeBit(best_id))
+        match self.nodes[best_id].kind {
+            .Empty => {},
+            .Signal => {
+                self.markChildrenPending(best_id)
+            },
+            .Derived => {
+                let next_val = self.evalNode(best_id)
+                self.nodes[best_id].eval_count = self.nodes[best_id].eval_count + 1u64
+                if next_val != self.nodes[best_id].value {
+                    self.nodes[best_id].value = next_val
+                    self.nodes[best_id].version = self.nodes[best_id].version + 1u64
+                    self.dirty_mask = self.dirty_mask | nodeBit(best_id)
+                    self.markChildrenPending(best_id)
+                }
+            },
+        }
+    }
+}
+
+// Depend adds a dependency edge: `child` derives from `parent`.
+// Rejects cycles, non-derived children, duplicate edges, and dep overflow.
+func (mut self: &mut Graph) Depend(child: usize, parent: usize) -> bool {
+    guard self.active(child) && self.active(parent) else {
+        return false
+    }
+    guard child != parent else {
+        return false
+    }
+    match self.nodes[child].kind {
+        .Derived => {},
+        .Empty => {
+            return false
+        },
+        .Signal => {
+            return false
+        },
+    }
+    guard !self.reaches(parent, child) else {
+        return false
+    }
+    let dc = self.nodes[child].dep_count as usize
+    for i in 0..dc {
+        if (self.nodes[child].deps[i] as usize) == parent {
+            return true
+        }
+    }
+    guard dc < MAX_DEPS else {
+        return false
+    }
+    self.nodes[child].deps[dc] = parent as u8
+    self.nodes[child].dep_count = (dc + 1) as u8
+    self.recomputeDepths()
+    // Bring the child's cached value up to date without inflating eval_count.
+    let next_val = self.evalNode(child)
+    if next_val != self.nodes[child].value {
+        self.nodes[child].value = next_val
+        self.nodes[child].version = self.nodes[child].version + 1u64
+        if self.batch_depth == 0u32 {
+            self.markChildrenPending(child)
+            self.propagate()
+        } else {
+            self.dirty_mask = self.dirty_mask | nodeBit(child)
+            self.pending_mask = self.pending_mask | nodeBit(child)
+        }
+    }
+    return true
+}
+
+func (self: &Graph) Get(id: usize) -> i64 {
+    guard self.active(id) else {
+        return 0
+    }
+    return self.nodes[id].value
+}
+
+func (self: &Graph) Version(id: usize) -> u64 {
+    guard self.active(id) else {
+        return 0u64
+    }
+    return self.nodes[id].version
+}
+
+func (self: &Graph) EvalCount(id: usize) -> u64 {
+    guard self.active(id) else {
+        return 0u64
+    }
+    return self.nodes[id].eval_count
+}
+
+func (self: &Graph) DirtyMask() -> u64 {
+    return self.pending_mask | self.dirty_mask
+}
+
+func (mut self: &mut Graph) ClearDirty() {
+    self.dirty_mask = 0u64
+}
+
+func (mut self: &mut Graph) Set(id: usize, val: i64) -> bool {
+    guard self.active(id) else {
+        return false
+    }
+    match self.nodes[id].kind {
+        .Signal => {},
+        .Empty => {
+            return false
+        },
+        .Derived => {
+            return false
+        },
+    }
+    if self.nodes[id].value == val {
+        return true
+    }
+    self.nodes[id].value = val
+    self.nodes[id].version = self.nodes[id].version + 1u64
+    let bit = nodeBit(id)
+    self.dirty_mask = self.dirty_mask | bit
+    self.pending_mask = self.pending_mask | bit
+    if self.batch_depth == 0u32 {
+        self.propagate()
+    }
+    return true
+}
+
+func (mut self: &mut Graph) BatchBegin() {
+    self.batch_depth = self.batch_depth + 1u32
+}
+
+func (mut self: &mut Graph) BatchEnd() {
+    guard self.batch_depth > 0u32 else {
+        return
+    }
+    self.batch_depth = self.batch_depth - 1u32
+    if self.batch_depth == 0u32 {
+        self.propagate()
+    }
+}
+
+// BindKDB encodes node `id`'s current version (key) and value (payload) into
+// a KDB_SIGNAL operation on `w`.
+func BindKDB(g: &Graph, id: usize, w: &mut kdb.Writer, targetId: u32) -> bool {
+    guard g.active(id) else {
+        return false
+    }
+    var key_buf: [24]u8
+    var val_buf: [24]u8
+    let k_len = text.FmtU64(g.nodes[id].version, key_buf[..])
+    let v_len = text.FmtI64(g.nodes[id].value, val_buf[..])
+    return w.Signal(targetId, key_buf[0..k_len], val_buf[0..v_len])
+}
