@@ -210,6 +210,32 @@ means no loss or rise. Convert a positive ratio to dB with 10 log₁₀(ratio).
 The burst comparison uses the louder of the two neighboring 500 ms windows
 and leaves a 50 ms gap on each side.
 
+## Decode FLAC in blocks
+
+Import `shimu.audio.flac` for mono or stereo FLAC. Keep the input slice
+unchanged and use one stream at a time. The total frame count can be
+unknown until the final block.
+
+```kd
+let info = flac.Start(data)
+if info.Rate == 0 { return false }
+var left: [4096]f32
+var right: [4096]f32
+while true {
+    let block = flac.Read(data, left[..], right[..])
+    if block.Failed { return false }
+    // Process the first block.Frames samples, even on the last read.
+    if block.Done { break }
+}
+```
+
+`Read` checks frame order, format, frame checksums and the declared
+sample count when present. It does not check the optional STREAMINFO MD5.
+The right plane is zero for mono. `block.Clipped` counts samples at either
+integer rail across the recorded channels.
+
+## Serve byte ranges
+
 For browser playback, `shimu.net.http.ByteRange(value, size)` returns a
 single byte range with an exclusive `end`. If `end` is zero, the range is
 unsatisfiable or malformed. Check for a Range header before parsing it
