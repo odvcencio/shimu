@@ -1,0 +1,169 @@
+pkg server
+
+import std.text
+import std.json
+import x.web
+import shimu.net.http
+import shimu.net.router
+import shimu.web.auth
+import shimu.web.oauth
+import shimu.web.traps
+import shimu.web.cms
+import shimu.db.deltadb
+
+struct Config {
+    keys: auth.Keys, kv: deltadb.Config, posts: cms.Config, tokenVal: []u8,
+}
+
+// One writer owns this small JSON collection. The same byte limit applies
+// locally and on DeltaDB, which stores up to 256 bytes per RESP value.
+struct Items { data: [256]u8, size: usize }
+
+func loadItems(kv: &deltadb.Config, items: &mut Items) -> bool uses /net:rw, /clock:ro {
+    if kv.addr.len > 0 {
+        let r = deltadb.RespGet(kv,b"starter:items",items.data[..])
+        if r.err == 2 { items.size = 0 }
+        else if r.err != 0 { return false }
+        else { items.size = r.val }
+    }
+    if items.size == 0 { items.size = text.Put(items.data[..],0,b"[]") }
+    return items.size >= 2 && items.data[0] == 91 && items.data[items.size-1] == 93 &&
+           json.SkipValue(items.data[0..items.size],0) == items.size
+}
+
+func appendItem(kv: &deltadb.Config, items: &mut Items, body: []u8) -> usize uses /net:rw, /clock:ro {
+    let value = text.TrimAscii(body)
+    if value.len == 0 || value[0] != 123 || !text.ValidUTF8(value) ||
+       json.SkipValue(value,0) != value.len { return 400 }
+    var next: [256]u8
+    var n = text.Put(next[..],0,items.data[0..items.size-1])
+    if n > 1 { n = text.Byte(next[..],n,44) }
+    n = text.Put(next[..],n,value)
+    n = text.Byte(next[..],n,93)
+    if n > next.len { return 413 }
+    if kv.addr.len > 0 {
+        let saved = deltadb.RespSet(kv,b"starter:items",next[0..n])
+        if saved.err != 0 { return 503 }
+    }
+    items.size = text.Put(items.data[..],0,next[0..n])
+    return 200
+}
+
+func reply(fd: i32, status: usize, data: []u8, head: bool) uses /net:rw {
+    let headers = b"Cache-Control: no-store\r\n"
+    if head { http.SendJSON(fd,status,headers,b""); return }
+    http.SendJSON(fd,status,headers,data)
+}
+
+func apiRoute(method: usize, path: []u8) -> usize {
+    var routes: [6]router.Route
+    routes[0] = router.Route.{method: 1,path: b"/healthz",endpoint: 1}
+    routes[1] = router.Route.{method: 1,path: b"/readyz",endpoint: 2}
+    routes[2] = router.Route.{method: 1,path: b"/api/v1/status",endpoint: 3}
+    routes[3] = router.Route.{method: 1,path: b"/api/v1/items",endpoint: 4}
+    routes[4] = router.Route.{method: 2,path: b"/api/v1/items",endpoint: 5}
+    routes[5] = router.Route.{method: 1,path: b"/api/v1/posts",endpoint: 6}
+    return router.Match(routes[..],method,path)
+}
+
+func postList(fd: i32, cfg: &cms.Config, head: bool) uses /net:rw, /clock:ro {
+    if cfg.addr.len == 0 { reply(fd,200,b"[]",head); return }
+    var posts: [8]cms.Post
+    let r = cms.ListPosts(cfg,posts[..])
+    if r.err != 0 { reply(fd,503,b"{\"error\":\"storage unavailable\"}",head); return }
+    var out: [8192]u8
+    var w = json.JsonInit(out.len)
+    json.ArrBegin(&mut w,out[..])
+    for i in 0..r.val {
+        json.ObjBegin(&mut w,out[..])
+        json.Key(&mut w,out[..],b"slug")
+        json.StrVal(&mut w,out[..],posts[i].slug[0..posts[i].slugLen])
+        json.Key(&mut w,out[..],b"title")
+        json.StrVal(&mut w,out[..],posts[i].title[0..posts[i].titleLen])
+        json.ObjEnd(&mut w,out[..])
+    }
+    json.ArrEnd(&mut w,out[..])
+    if w.overflow { reply(fd,500,b"{}",head); return }
+    reply(fd,200,out[0..w.pos],head)
+}
+
+func peerIP(addr: []u8) -> []u8 {
+    let colon = text.LastIndexOfByte(addr,58)
+    if colon < 1 { return b"" }
+    let end = colon as usize
+    if addr[0] == 91 && end > 2 && addr[end-1] == 93 { return addr[1..end-1] }
+    return addr[0..end]
+}
+
+func serve(fd: i32, cfg: &Config, items: &mut Items) uses /net:rw, /clock:ro, /fs:ro {
+    defer net.close(fd)
+    var buf: [16384]u8
+    let m = http.ReadReq(fd,buf[..],2500)
+    if m.state != 1 { reply(fd,400,b"{}",false); return }
+    let req = buf[0..m.used]
+    let path = router.StripQuery(req[m.path..m.end])
+    let head = http.IsHead(m.method)
+    var method = m.method
+    if head { method = 1 }
+    if traps.IsTrapPath(path) {
+        var peer: [80]u8
+        let r = net.peer_addr(fd,peer[..])
+        var ip: []u8 = b""
+        if r.err == 0 && r.val <= peer.len { ip = peerIP(peer[0..r.val]) }
+        traps.HandleTrap(fd,&cfg.kv,ip,path,head)
+        return
+    }
+    let route = apiRoute(method,path)
+    let unavailable = b"{\"error\":\"storage unavailable\"}"
+    if route == 1 || route == 2 {
+        if route == 2 && cfg.kv.addr.len > 0 {
+            let ping = deltadb.RespPing(&cfg.kv)
+            if ping.err != 0 { reply(fd,503,unavailable,head); return }
+        }
+        reply(fd,200,b"{\"ok\":true}",head)
+        return
+    }
+    if route == 3 {
+        var id: [16]u8
+        let now = clock.wall_ns()/1000000000i64
+        if auth.Session(&cfg.keys,web.Header(req,m.headers,b"Cookie"),now,id[..]) {
+            reply(fd,200,b"{\"ok\":true,\"session\":true}",head)
+        } else { reply(fd,200,b"{\"ok\":true,\"session\":false}",head) }
+        return
+    }
+    if route == 4 || route == 5 {
+        if route == 5 && cfg.tokenVal.len > 0 && !oauth.BearerMatch(req,m.headers,cfg.tokenVal) {
+            reply(fd,401,b"{\"error\":\"unauthorized\"}",head)
+            return
+        }
+        if !loadItems(&cfg.kv,items) { reply(fd,503,unavailable,head); return }
+        if route == 5 {
+            if m.chunked { reply(fd,411,b"{\"error\":\"send Content-Length\"}",false); return }
+            let status = appendItem(&cfg.kv,items,req[m.body..m.used])
+            if status == 503 { reply(fd,status,unavailable,false); return }
+            if status != 200 { reply(fd,status,b"{\"error\":\"expected a JSON object within the collection limit\"}",false); return }
+        }
+        reply(fd,200,items.data[0..items.size],head)
+        return
+    }
+    if route == 6 && WithCMS() { postList(fd,&cfg.posts,head); return }
+    if method == 1 && page(fd,cfg,req,&m,path,head) { return }
+    reply(fd,404,b"{\"error\":\"not found\"}",head)
+}
+
+func Listen(addr: str, cfg: &Config) -> i32 uses /net:rw, /clock:ro, /fs:ro, /io/stdout:wo {
+    let listener = net.listen(addr)
+    if listener.err != 0 { return listener.err }
+    defer net.close(listener.val)
+    let port = net.local_port(listener.val)
+    if port.err != 0 { return port.err }
+    let number = port.val
+    println("Listening on port {number}")
+    var items: Items
+    while true {
+        let client = net.accept_timeout(listener.val,1000)
+        if client.err == 110 { continue }
+        if client.err != 0 { return client.err }
+        serve(client.val,cfg,&mut items)
+    }
+}

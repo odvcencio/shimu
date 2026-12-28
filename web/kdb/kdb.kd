@@ -1,0 +1,346 @@
+// shimu.web.kdb — Kuda DOM Binary (KDB v1) zero-alloc wire codec.
+//
+// Frame header (8 bytes):
+//   0..4  magic:     u32le = 0x3142444b ("KDB1")
+//   4..6  flags_ver: u16le (low byte = version 1, high byte = flags)
+//   6..8  op_count:  u16le
+// Optional revision (4 bytes, when (flags & KDB_FLAG_REVISION) != 0):
+//   8..12 revision:  u32le
+// Operations (contiguous, no padding):
+//   12-byte @wire(size = 12, align = 4) OpHeader followed immediately by
+//   key[0..key_len] then val[0..val_len].
+pkg shimu.web.kdb
+
+const KDB_MAGIC: u32 = 0x3142444bu32
+const KDB_VERSION: u8 = 1u8
+const KDB_FLAG_REVISION: u8 = 0x10u8
+const KDB_HEADER_SIZE: usize = 8
+const KDB_REVISION_SIZE: usize = 4
+const KDB_OP_HEADER_SIZE: usize = 12
+
+const KDB_TEXT: u8 = 1u8
+const KDB_ATTR: u8 = 2u8
+const KDB_PROP: u8 = 3u8
+const KDB_CLASS: u8 = 4u8
+const KDB_STYLE: u8 = 5u8
+const KDB_HTML: u8 = 6u8
+const KDB_REMOVE: u8 = 7u8
+const KDB_APPEND_TEXT: u8 = 8u8
+const KDB_SIGNAL: u8 = 9u8
+const KDB_MORPH_LIST: u8 = 10u8
+
+const FNV_OFFSET_32: u32 = 2166136261u32
+const FNV_PRIME_32: u32 = 16777619u32
+
+@wire(size = 8, align = 4)
+struct FrameHeader {
+    magic: u32le,
+    flags_ver: u16le,
+    op_count: u16le,
+}
+
+@wire(size = 12, align = 4)
+struct OpHeader {
+    target_id: u32le,
+    val_len: u32le,
+    key_len: u16le,
+    op: u8,
+    flags: u8,
+}
+
+// HashID computes the FNV-1a-32 identifier for a target name.
+func HashID(s: []u8) -> u32 {
+    var h: u32 = FNV_OFFSET_32
+    for i in 0..s.len {
+        h = (h ^ (s[i] as u32)) * FNV_PRIME_32
+    }
+    return h
+}
+
+func putU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    buf[off] = (v & 0xffu16) as u8
+    buf[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func getU16LE(buf: []u8, off: usize) -> u16 {
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) |
+        ((buf[off + 1] as u32) << 8u32) |
+        ((buf[off + 2] as u32) << 16u32) |
+        ((buf[off + 3] as u32) << 24u32)
+}
+
+func copyBytes(mut dst: []mut u8, off: usize, src: []u8) {
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
+}
+
+func validOpcode(op: u8) -> bool {
+    return op >= KDB_TEXT && op <= KDB_MORPH_LIST
+}
+
+// Writer encodes a KDB v1 frame into a caller-owned byte buffer with zero heap allocation.
+struct Writer {
+    buf: []mut u8,
+    pos: usize,
+    revision: u32,
+    op_count: u16,
+    flags: u8,
+    failed: bool,
+}
+
+func Init(w: &mut Writer, mut buf: []mut u8) -> bool {
+    w.buf = buf
+    w.pos = 0
+    w.op_count = 0u16
+    w.flags = 0u8
+    w.revision = 0u32
+    if buf.len < KDB_HEADER_SIZE {
+        w.failed = true
+        return false
+    }
+    w.pos = KDB_HEADER_SIZE
+    w.failed = false
+    return true
+}
+
+func SetRevision(w: &mut Writer, rev: u32) -> bool {
+    if w.failed {
+        return false
+    }
+    if (w.flags & KDB_FLAG_REVISION) == 0u8 {
+        if w.op_count != 0u16 || w.buf.len < KDB_HEADER_SIZE + KDB_REVISION_SIZE {
+            w.failed = true
+            return false
+        }
+        w.flags = w.flags | KDB_FLAG_REVISION
+        w.pos = KDB_HEADER_SIZE + KDB_REVISION_SIZE
+    }
+    w.revision = rev
+    putU32LE(w.buf, KDB_HEADER_SIZE, rev)
+    return true
+}
+
+func PutOp(w: &mut Writer, op: u8, op_flags: u8, target_id: u32, key: []u8, val: []u8) -> bool {
+    if w.failed || !validOpcode(op) {
+        w.failed = true
+        return false
+    }
+    if w.op_count == 0xffffu16 || key.len > 65535 || (val.len as u64) > 0xffffffffu64 {
+        w.failed = true
+        return false
+    }
+    if w.pos > w.buf.len {
+        w.failed = true
+        return false
+    }
+    let rem = w.buf.len - w.pos
+    if rem < KDB_OP_HEADER_SIZE || key.len > rem - KDB_OP_HEADER_SIZE {
+        w.failed = true
+        return false
+    }
+    if val.len > rem - KDB_OP_HEADER_SIZE - key.len {
+        w.failed = true
+        return false
+    }
+    let p = w.pos
+    putU32LE(w.buf, p, target_id)
+    putU32LE(w.buf, p + 4, val.len as u32)
+    putU16LE(w.buf, p + 8, key.len as u16)
+    w.buf[p + 10] = op
+    w.buf[p + 11] = op_flags
+    let k_off = p + KDB_OP_HEADER_SIZE
+    copyBytes(w.buf, k_off, key)
+    let v_off = k_off + key.len
+    copyBytes(w.buf, v_off, val)
+    w.pos = v_off + val.len
+    w.op_count = w.op_count + 1u16
+    return true
+}
+
+func emptyBytes() -> []u8 {
+    return b""
+}
+
+func Text(w: &mut Writer, target_id: u32, val: []u8) -> bool {
+    return PutOp(w, KDB_TEXT, 0u8, target_id, emptyBytes(), val)
+}
+
+func Attr(w: &mut Writer, target_id: u32, key: []u8, val: []u8) -> bool {
+    return PutOp(w, KDB_ATTR, 0u8, target_id, key, val)
+}
+
+func Prop(w: &mut Writer, target_id: u32, key: []u8, val: []u8) -> bool {
+    return PutOp(w, KDB_PROP, 0u8, target_id, key, val)
+}
+
+func Class(w: &mut Writer, target_id: u32, key: []u8, val: []u8) -> bool {
+    return PutOp(w, KDB_CLASS, 0u8, target_id, key, val)
+}
+
+func Style(w: &mut Writer, target_id: u32, key: []u8, val: []u8) -> bool {
+    return PutOp(w, KDB_STYLE, 0u8, target_id, key, val)
+}
+
+// Html writes a KDB_HTML op. Callers must pass sanitized or safe-template HTML only.
+func Html(w: &mut Writer, target_id: u32, val: []u8) -> bool {
+    return PutOp(w, KDB_HTML, 0u8, target_id, emptyBytes(), val)
+}
+
+func Remove(w: &mut Writer, target_id: u32) -> bool {
+    return PutOp(w, KDB_REMOVE, 0u8, target_id, emptyBytes(), emptyBytes())
+}
+
+func AppendText(w: &mut Writer, target_id: u32, val: []u8) -> bool {
+    return PutOp(w, KDB_APPEND_TEXT, 0u8, target_id, emptyBytes(), val)
+}
+
+func Signal(w: &mut Writer, target_id: u32, key: []u8, val: []u8) -> bool {
+    return PutOp(w, KDB_SIGNAL, 0u8, target_id, key, val)
+}
+
+func MorphList(w: &mut Writer, target_id: u32, key: []u8, val: []u8) -> bool {
+    return PutOp(w, KDB_MORPH_LIST, 0u8, target_id, key, val)
+}
+
+// Finish writes the frame header and returns total encoded byte length, or 0 on failure.
+func Finish(w: &mut Writer) -> usize {
+    if w.failed || w.buf.len < KDB_HEADER_SIZE || w.pos < KDB_HEADER_SIZE {
+        return 0
+    }
+    if (w.flags & KDB_FLAG_REVISION) != 0u8 {
+        if w.pos < KDB_HEADER_SIZE + KDB_REVISION_SIZE || w.buf.len < KDB_HEADER_SIZE + KDB_REVISION_SIZE {
+            return 0
+        }
+        putU32LE(w.buf, KDB_HEADER_SIZE, w.revision)
+    }
+    let flags_ver: u16 = ((w.flags as u16) << 8u16) | (KDB_VERSION as u16)
+    putU32LE(w.buf, 0, KDB_MAGIC)
+    putU16LE(w.buf, 4, flags_ver)
+    putU16LE(w.buf, 6, w.op_count)
+    return w.pos
+}
+
+// Op records the decoded header and byte offsets into the source frame buffer.
+struct Op {
+    key_start: usize,
+    key_len: usize,
+    val_start: usize,
+    val_len: usize,
+    target_id: u32,
+    op: u8,
+    flags: u8,
+}
+
+func OpKey(frame: []u8, item: &Op) -> []u8 {
+    return frame[item.key_start..item.key_start + item.key_len]
+}
+
+func OpVal(frame: []u8, item: &Op) -> []u8 {
+    return frame[item.val_start..item.val_start + item.val_len]
+}
+
+// Reader decodes a KDB v1 frame in place with zero heap allocation.
+struct Reader {
+    buf: []u8,
+    pos: usize,
+    revision: u32,
+    remaining: u16,
+    op_count: u16,
+    flags: u8,
+    version: u8,
+    has_revision: bool,
+    failed: bool,
+}
+
+func ParseHeader(r: &mut Reader, frame: []u8) -> bool {
+    r.buf = frame
+    r.pos = 0
+    r.remaining = 0u16
+    r.op_count = 0u16
+    r.flags = 0u8
+    r.version = 0u8
+    r.revision = 0u32
+    r.has_revision = false
+    if frame.len < KDB_HEADER_SIZE {
+        r.failed = true
+        return false
+    }
+    if getU32LE(frame, 0) != KDB_MAGIC {
+        r.failed = true
+        return false
+    }
+    let flags_ver = getU16LE(frame, 4)
+    let ver = (flags_ver & 0xffu16) as u8
+    let flg = ((flags_ver >> 8u16) & 0xffu16) as u8
+    if ver != KDB_VERSION {
+        r.failed = true
+        return false
+    }
+    let count = getU16LE(frame, 6)
+    var off: usize = KDB_HEADER_SIZE
+    if (flg & KDB_FLAG_REVISION) != 0u8 {
+        if frame.len < KDB_HEADER_SIZE + KDB_REVISION_SIZE {
+            r.failed = true
+            return false
+        }
+        r.revision = getU32LE(frame, KDB_HEADER_SIZE)
+        r.has_revision = true
+        off = KDB_HEADER_SIZE + KDB_REVISION_SIZE
+    }
+    r.pos = off
+    r.op_count = count
+    r.remaining = count
+    r.flags = flg
+    r.version = ver
+    r.failed = false
+    return true
+}
+
+func NextOp(r: &mut Reader, out: &mut Op) -> bool {
+    if r.failed || r.remaining == 0u16 || r.pos > r.buf.len {
+        return false
+    }
+    let rem = r.buf.len - r.pos
+    if rem < KDB_OP_HEADER_SIZE {
+        r.failed = true
+        return false
+    }
+    let p = r.pos
+    let target_id = getU32LE(r.buf, p)
+    let val_len = getU32LE(r.buf, p + 4) as usize
+    let key_len = getU16LE(r.buf, p + 8) as usize
+    let op = r.buf[p + 10]
+    let op_flags = r.buf[p + 11]
+    if !validOpcode(op) || key_len > rem - KDB_OP_HEADER_SIZE {
+        r.failed = true
+        return false
+    }
+    if val_len > rem - KDB_OP_HEADER_SIZE - key_len {
+        r.failed = true
+        return false
+    }
+    let k_start = p + KDB_OP_HEADER_SIZE
+    let v_start = k_start + key_len
+    out.op = op
+    out.flags = op_flags
+    out.target_id = target_id
+    out.key_start = k_start
+    out.key_len = key_len
+    out.val_start = v_start
+    out.val_len = val_len
+    r.pos = v_start + val_len
+    r.remaining = r.remaining - 1u16
+    return true
+}
