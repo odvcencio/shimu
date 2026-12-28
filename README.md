@@ -98,7 +98,7 @@ import (
     "github.com/odvcencio/shimu/net/static"
     "github.com/odvcencio/shimu/web/auth"
     "github.com/odvcencio/shimu/web/kdb"
-    "github.com/odvcencio/shimu/db/deltadb"
+    "github.com/odvcencio/deltadb/client"
 )
 
 func handle(res: &http.Response, req: &http.Request, keys: &auth.Keys) -> bool uses /net:rw, /fs:ro {
@@ -133,7 +133,7 @@ Key idioms used across the framework and CLI:
 | **Web Core** | `web/html`, `web/style`, `web/nav`, `web/action`, `web/seo`, `web/feed` | Escaped HTML/SVG layouts & `.kdm` components, scoped CSS, partial navigation (`X-Shimu-Nav: 1`), CSRF-checked form/JSON actions, sitemap/robots/meta tags, and Atom/RSS feeds |
 | **Auth & Security** | `web/auth`, `web/oauth`, `web/traps` | HMAC-SHA256 signed sessions & flash cookies (with key rotation & `__Host-session` TLS mode), GitHub OAuth flow & constant-time allowlists, and scanner-probe 404 traps |
 | **KDB v1** | `web/kdb` | Zero-alloc **Kuda DOM Binary v1** encoder/decoder (`web/kdb/kdb.kd`) and `<1.5 KiB` browser ES module applier (`web/kdb/kdb.js`) |
-| **Database & CMS** | `db/deltadb`, `web/cms` | Bounded pure-Kuda RESP + PGWire client for [DeltaDB](https://github.com/odvcencio/deltadb) and cell-backed Markdown/text CMS (`posts` table with 64 B slugs/titles and 384 B bodies) |
+| **Database & CMS** | `github.com/odvcencio/deltadb/client`, `web/cms` | Bounded pure-Kuda RESP + PGWire client for [DeltaDB](https://github.com/odvcencio/deltadb) and cell-backed Markdown/text CMS (`posts` table with 64 B slugs/titles and 384 B bodies) |
 | **Scene3D & WebGPU** | `scene3d/math`, `scene3d/scene`, `scene3d/sync`, `scene3d/kgpu`, `scene3d/instance`, `scene3d/galaxy` | Column-major matrix math, `@wire` KSCN scene snapshots, KGPU v2 frame encoding, reusable 16/20-float instance packers, and procedural galaxy generation |
 | **Extras** | `web/dom`, `web/mdpp`, `web/highlight`, `bytes` | Legacy GSXM island helper, Markdown++ & syntax highlighting helpers, and shared byte utilities |
 
@@ -189,7 +189,7 @@ Use separate `host:port` endpoints for RESP (`DELTADB_RESP_ADDR`) and PGWire (`D
 
 | Module | Key APIs & Behavior |
 | --- | --- |
-| `shimu.db.deltadb` | `Config.{addr, user, database, password}`. One bounded TCP connection (3 s deadline) per call. RESP: `RespAuth`, `RespPing`, `RespGet` (byte count or error `2` nil bulk), `RespSet`, `RespSetEx`, `RespDel`, `RespIncr`, `RespExpire`, `RespTTL`, `RespFrame`, `RespParse` (keys ≤ 64 B, values ≤ 256 B). PGWire: `PgExec`, `PgQuery` (writes DataRow frames into caller buffer), `PgIterRows` (advance by `row.next`), `PgAffected`, `WriteSQLEsc`. Errors: `107` disabled, `71` wire, `28` short output, `2` nil, `401` `NOAUTH`, `13` bad password, `23505` duplicate key, `42601` statement error. |
+| `github.com/odvcencio/deltadb/client` | `Config.{addr, user, database, password}`. One bounded TCP connection (3 s deadline) per call. RESP: `RespAuth`, `RespPing`, `RespGet` (byte count or error `2` nil bulk), `RespSet`, `RespSetEx`, `RespDel`, `RespIncr`, `RespExpire`, `RespTTL`, `RespFrame`, `RespParse` (keys ≤ 64 B, values ≤ 256 B). PGWire: `PgExec`, `PgQuery` (writes DataRow frames into caller buffer), `PgIterRows` (advance by `row.next`), `PgAffected`, `WriteSQLEsc`. Errors: `107` disabled, `71` wire, `28` short output, `2` nil, `401` `NOAUTH`, `13` bad password, `23505` duplicate key, `42601` statement error. |
 | `shimu.web.cms` | `Config.{addr, user, database, password, tablePrefix}` (`tablePrefix` ≤ 27 chars). `Post` stores `slug[64]`, `title[64]`, and `body[384]` across six 64-byte DeltaDB cells (`b0..b5`). APIs: `EnsureSchema`, `UpsertPost`, `DeletePost`, `ListPosts` (up to 32 posts, slug order), `GetPostBySlug`, `WritePostSQL`, `ValidPrefix`. Empty `addr` returns error `107`. |
 | `shimu.web.traps` | `IsTrapPath(path)` matches scanner probes (`/.env`, `/.git`, `/wp-admin`, `/wp-login.php`, `/phpmyadmin`, `/actuator`, `/etc/passwd`, etc.) on segment boundaries. `RecordHit(cfg, clientIP, path, ttlSec)` increments `shimu:trap:<ip>` with TTL `1..86400` s (returns `-1` on storage errors). `HandleTrap(fd, cfg, clientIP, path, headOnly)` replies `404` with `Cache-Control: no-store` and `X-Robots-Tag: noindex`, recording hits with a 3600 s TTL without ever letting scanner traffic through. |
 | `shimu.web.oauth` | `SignState` / `VerifyState` (stateless HMAC-SHA256 OAuth state, 16-byte nonce), `BearerMatch` (constant-time header check), `GitHubAuthorizeURL`, `ParseCallback` (rejects error/mixed params), `GitHubTokenReq` (form body for `https://github.com/login/oauth/access_token`), `ParseAccessToken`, `LoginAllowed` (branchless constant-time case-insensitive CSV check), and `IssueSessionCookie` (16-byte session ID via `auth.SetSession`). |
