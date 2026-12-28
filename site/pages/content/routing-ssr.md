@@ -1,10 +1,10 @@
 # Routing and SSR
 
-Shimu serves HTTP/1.1 directly on Kuda sockets using fixed caller-owned buffers and zero garbage collection.
+Shimu serves HTTP/1.1 directly on Kuda's standard library **`"std/http"`** using fixed caller-owned buffers and zero garbage collection.
 
-## Exact and prefix routing
+## Go-style request dispatch (`std/http`)
 
-`shimu.net.router` matches static routes and longest prefixes with query strings stripped automatically:
+Use `http.Request` and `http.Response` receiver methods directly (`req.Is(.Get, ...)`, `req.Prefix(.Get, b"/docs/")`, `req.Param(b"/blog/")`, `res.OK(...)`, `res.JSON(...)`), or `shimu/net/router` for table-driven exact/prefix matching:
 
 ```kuda
 import (
@@ -29,19 +29,17 @@ Method IDs follow `x.web`: `1` is `GET`, `2` is `POST`, `5` is `HEAD`, and `6` i
 
 ## Chunked SSR with ChunkWriter
 
-`shimu.net.http.ChunkWriter` coalesces small writes into a 2 KiB stack buffer, latches the first socket error, and finishes cleanly on `Finish`. Call either receiver methods (`w.Write`, `w.WriteStr`, `w.Flush`, `w.Finish`) or the free-function forms (`http.Write`, `http.Finish`):
+`std/http`'s `ChunkWriter` coalesces small writes into a 2 KiB stack buffer, latches the first socket error, and finishes cleanly on `Finish`:
 
 ```kuda
 import (
-    std.text
-    shimu.net.http
+    "std/http"
+    "std/text"
 )
 
-func sendPage(fd: i32) -> bool uses /net:rw {
-    guard http.StartChunkedHead(fd, 200, b"text/html; charset=utf-8", b"") else {
-        return false
-    }
-    var w = http.NewWriter(fd)
+func sendPage(res: &http.Response) -> bool uses /net:rw {
+    guard res.StartHTML(200, b"") else { return true }
+    var w = res.Writer()
     let html = str.as_bytes("""
         <!doctype html>
         <title>Shimu</title>
@@ -52,7 +50,7 @@ func sendPage(fd: i32) -> bool uses /net:rw {
 }
 ```
 
-Use `http.WriteEsc` for untrusted text. `SendJSON`, `SendXML`, `SendPlain`, `SendRedirect`, and `SendNotModified` cover non-chunked replies.
+Use `w.WriteEsc` for untrusted text. `res.JSON`, `res.XML`, `res.Text`, `res.Redirect`, and `res.NotModified` cover non-chunked replies and automatically suppress bodies on `HEAD`.
 
 ## Static assets, ETags, and HEAD
 
