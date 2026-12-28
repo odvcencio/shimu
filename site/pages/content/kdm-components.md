@@ -30,9 +30,8 @@ var g_tpl: [16384]u8
 
 func writeHero(w: &mut http.ChunkWriter) uses /net:rw {
     let n = RenderHeroCopy(g_tpl[..], b"", b"")
-    if n <= g_tpl.len {
-        http.Write(w, g_tpl[0..n])
-    }
+    guard n <= g_tpl.len else { return }
+    w.Write(g_tpl[0..n]) // or http.Write(w, g_tpl[0..n])
 }
 ```
 

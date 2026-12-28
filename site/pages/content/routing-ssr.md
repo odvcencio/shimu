@@ -7,15 +7,17 @@ Shimu serves HTTP/1.1 directly on Kuda sockets using fixed caller-owned buffers 
 `shimu.net.router` matches static routes and longest prefixes with query strings stripped automatically:
 
 ```kuda
-import shimu.net.router
+import (
+    shimu.net.router
+)
 
 func route(method: usize, target: []u8) -> usize {
     var exact: [3]router.Route
     exact[0] = router.Route.{method: 1, path: b"/", endpoint: 1}
     exact[1] = router.Route.{method: 1, path: b"/docs", endpoint: 2}
     exact[2] = router.Route.{method: 1, path: b"/healthz", endpoint: 3}
-    let m = router.Match(exact[..], method, target)
-    if m != 0 { return m }
+    let hit = router.MatchOpt(exact[..], method, target) ?? 0
+    if hit != 0 { return hit }
 
     var prefixes: [1]router.Route
     prefixes[0] = router.Route.{method: 1, path: b"/docs/", endpoint: 4}
@@ -23,22 +25,30 @@ func route(method: usize, target: []u8) -> usize {
 }
 ```
 
-Method IDs follow `x.web`: `1` is `GET`, `2` is `POST`, `5` is `HEAD`, and `6` is `OPTIONS`. Helpers include `Suffix`, `StripQuery`, `MatchParam1`, `Param2First`, `Param2Second`, and `IsWwwHost`.
+Method IDs follow `x.web`: `1` is `GET`, `2` is `POST`, `5` is `HEAD`, and `6` is `OPTIONS`. Helpers include `Match`, `MatchOpt` (`-> ?usize`), `Param1` (`-> ?[]u8`), `Suffix`, `StripQuery`, `MatchParam1`, `Param2First`, `Param2Second`, and `IsWwwHost`.
 
 ## Chunked SSR with ChunkWriter
 
-`shimu.net.http.ChunkWriter` coalesces small writes into a 2 KiB stack buffer, latches the first socket error, and finishes cleanly on `Finish`:
+`shimu.net.http.ChunkWriter` coalesces small writes into a 2 KiB stack buffer, latches the first socket error, and finishes cleanly on `Finish`. Call either receiver methods (`w.Write`, `w.WriteStr`, `w.Flush`, `w.Finish`) or the free-function forms (`http.Write`, `http.Finish`):
 
 ```kuda
-import shimu.net.http
+import (
+    std.text
+    shimu.net.http
+)
 
 func sendPage(fd: i32) -> bool uses /net:rw {
-    if !http.StartChunkedHead(fd, 200, b"text/html; charset=utf-8", b"") {
+    guard http.StartChunkedHead(fd, 200, b"text/html; charset=utf-8", b"") else {
         return false
     }
     var w = http.NewWriter(fd)
-    http.Write(&mut w, b"<!doctype html><title>Shimu</title><h1>Hello</h1>")
-    return http.Finish(&mut w)
+    let html = str.as_bytes("""
+        <!doctype html>
+        <title>Shimu</title>
+        <h1>Hello</h1>
+        """)
+    w.Write(html)
+    return w.Finish()
 }
 ```
 

@@ -19,7 +19,7 @@
   <img src="assets/shimu-mascot.jpg" alt="Shimu cosmic flying piggy mascot" width="240" />
 </p>
 
-Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.12.0+). Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
+Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.13.0+). Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
 
 ## Quickstart
 
@@ -83,6 +83,48 @@ CLI subcommands and flags (`cmd/shimu/main.kd`):
 
 For a minimal JSON API, run `./dist/shimu new service --template api --name service`. Both templates expose `GET /api/v1/items` and `POST /api/v1/items`; set `SHIMU_TOKEN` to require a bearer token for writes and `DELTADB_RESP_ADDR` to persist beyond the default 256-byte in-memory buffer.
 
+## Idiomatic Kuda 0.13.0 API style
+
+Shimu supports both clean receiver methods and backward-compatible free functions so `v0.1.0` callers continue to compile unchanged:
+
+```kuda
+import (
+    std.text
+    shimu.net.http
+    shimu.net.router
+    shimu.web.auth
+    shimu.web.kdb
+    shimu.db.deltadb
+    shimu.web.cms
+)
+
+const (
+    BYTE_SLASH: u8 = 47u8
+    BYTE_COLON: u8 = 58u8
+)
+
+func handle(fd: i32, keys: &auth.Keys, kv: &deltadb.Config, cfg: &cms.Config) -> bool uses /net:rw, /env:ro, /clock:ro {
+    let addr = os.env("SHIMU_ADDR") ?? "127.0.0.1:8080"
+    let port = deltadb.PortOpt(str.as_bytes(addr)) ?? 8080
+    guard http.StartChunkedHead(fd, 200, b"text/html; charset=utf-8", b"") else { return false }
+
+    var w = http.NewWriter(fd)
+    let banner = str.as_bytes("""
+        <h1>Shimu</h1>
+        <p>Pure-Kuda SSR with zero allocations.</p>
+        """)
+    w.Write(banner)
+    return w.Finish()
+}
+```
+
+Key idioms used across the framework and CLI:
+- Grouped `import (...)` and `const (...)` blocks with named byte constants (`BYTE_SLASH: u8 = 47u8`).
+- `guard ... else { ... }` for flat early-exit preconditions and `os.env("...") ?? "..."` for optional defaults.
+- `?T` optionals (`router.MatchOpt`, `router.Param1`, `deltadb.PortOpt`, `kr.NextOp() -> ?Op`) paired with `some(v)` / `none`.
+- Receiver methods (`func (r: &mut ...)`) on core types (`ChunkWriter`, `kdb.Writer`, `kdb.Reader`, `auth.Keys`, `deltadb.Config`, `cms.Config`, `cms.Post`), with free-function delegators kept for compatibility.
+- `for i, b in slice` / `for b in slice` iteration and Swift-style dedented `"""..."""` multiline strings.
+
 ## Package map
 
 | Layer | Packages | Purpose |
@@ -128,7 +170,7 @@ Target IDs are FNV-1a-32 hashes (`offset = 2166136261`, `prime = 16777619`) via 
 
 ### Zero-alloc codec and footprint
 
-- `web/kdb/kdb.kd`: `Writer` (`Init`, `SetRevision`, `PutOp`, `Text`, `Attr`, `Prop`, `Class`, `Style`, `Html`, `Remove`, `AppendText`, `Signal`, `MorphList`, `Finish`) and `Reader` (`ParseHeader`, `NextOp`, `OpKey`, `OpVal`). Compiles with `allocates:null` on `--target=bin` and **`3,452 B` raw (`1,486 B` gzip, `0` imports)** on freestanding `--target=wasm32`.
+- `web/kdb/kdb.kd`: `Writer` (`Init`, `SetRevision`, `PutOp`, `Text`, `Attr`, `Prop`, `Class`, `Style`, `Html`, `Remove`, `AppendText`, `Signal`, `MorphList`, `Finish` — available as both `kw.<Method>(...)` and `kdb.<Method>(&mut kw, ...)`) and `Reader` (`ParseHeader`, `NextOp`, `OpKey`, `OpVal` — with `kr.NextOp() -> ?Op`, `op.Key(frame)`, `op.Val(frame)`). Compiles with `allocates:null` on `--target=bin` and **`3,452 B` raw (`1,486 B` gzip, `0` imports)** on freestanding `--target=wasm32`.
 - `web/kdb/kdb.js`: **`1,521 B`** (`< 1.5 KiB`) browser ES module `DataView` applier (`hashId`, `applyKdb`). Zero `eval`; zero `innerHTML` for opcodes `1..5` and `7..10`.
 
 ### 3-tier pay-for-what-you-use JS budget
@@ -193,7 +235,7 @@ so that a normal GET still sends the complete file.
 
 ## Verification
 
-Run these checks from the Shimu repository root using Kuda v0.12.0+:
+Run these checks from the Shimu repository root using Kuda v0.13.0+:
 
 ```sh
 # 1. Core framework selftest (routing, SSR, actions, auth, chunked writer)
