@@ -1,0 +1,222 @@
+// A bounded FLAC reader for one active, immutable byte stream. Start
+// resets the reader. Pass the same bytes to Read until Done or Failed.
+pkg shimu.audio.flac
+
+struct Info {
+    Rate: usize,
+    Channels: usize,
+    Bits: usize,
+    Frames: usize,
+}
+
+struct Block {
+    Frames: usize,
+    Clipped: usize,
+    Done: bool,
+    Failed: bool,
+}
+
+struct stream {
+    info: Info,
+    size: usize,
+    minBlock: usize,
+    maxBlock: usize,
+    minFrame: usize,
+    maxFrame: usize,
+    blocks: usize,
+    decoded: usize,
+    count: usize,
+    used: usize,
+    rail: i64,
+    mode: usize,
+    failed: bool,
+}
+
+var active: stream
+
+var first: [65535]i64
+
+var second: [65535]i64
+
+// Read only fixed-width metadata fields after the enclosing size check.
+func big(src: []u8, at: usize, n: usize) -> usize {
+    var v = 0usize
+    for i in 0..n {
+        v = (v << 8) | (src[at + i] as usize)
+    }
+    return v
+}
+
+func little32(src: []u8, at: usize) -> usize {
+    var v = 0usize
+    for i in 0..4 {
+        v = (v << 8) | (src[at + 3 - i] as usize)
+    }
+    return v
+}
+
+func comments(data: []u8) -> bool {
+    if data.len < 8 {
+        return false
+    }
+    let vendor = little32(data, 0)
+    if vendor > data.len - 8 {
+        return false
+    }
+    let count = little32(data, vendor + 4)
+    var at = vendor + 8
+    if count > (data.len - at) / 4 {
+        return false
+    }
+    for i in 0..count {
+        if data.len - at < 4 {
+            return false
+        }
+        let size = little32(data, at)
+        at += 4
+        if size > data.len - at {
+            return false
+        }
+        at += size
+    }
+    return at == data.len
+}
+
+func audio_start(src: []u8) -> usize {
+    var at = 42usize
+    var last = src[4] >= 128
+    var seen = 0usize
+    while !last {
+        if src.len - at < 4 {
+            return 0
+        }
+        let kind = (src[at] as usize) & 127
+        last = src[at] >= 128
+        let n = big(src, at + 1, 3)
+        at += 4
+        if n > src.len - at || kind == 0 || kind == 127 {
+            return 0
+        }
+        if kind >= 3 && kind <= 5 {
+            let mask = 1usize << kind
+            if (seen & mask) != 0 {
+                return 0
+            }
+            seen |= mask
+        }
+        if kind == 1 {
+            for i in 0..n {
+                if src[at + i] != 0 {
+                    return 0
+                }
+            }
+        }
+        if kind == 2 && n < 4 {
+            return 0
+        }
+        if kind == 3 && n % 18 != 0 {
+            return 0
+        }
+        if kind == 4 && !comments(src[at..at + n]) {
+            return 0
+        }
+        if kind == 5 && n < 396 {
+            return 0
+        }
+        if kind == 6 && n < 32 {
+            return 0
+        }
+        at += n
+    }
+    return at
+}
+
+// A zero Rate means an invalid or unsupported header. A zero Frames
+// count is legal for a streaming encoder that could not seek back.
+func Start(src: []u8) -> Info {
+    active = stream.{  }
+    bits = cursor.{  }
+    if src.len < 42 || src[..4].as_str() != "fLaC" || (src[4] & 127) != 0 || big(src, 5, 3) != 34 {
+        return Info.{  }
+    }
+    let minBlock = big(src, 8, 2)
+    let maxBlock = big(src, 10, 2)
+    let minFrame = big(src, 12, 3)
+    let maxFrame = big(src, 15, 3)
+    if minBlock < 16 || maxBlock < minBlock || (maxFrame != 0 && maxFrame < minFrame) {
+        return Info.{  }
+    }
+    let rate = big(src, 18, 3) >> 4
+    let channels = ((src[20] as usize) >> 1 & 7) + 1
+    let depth = ((big(src, 20, 2) >> 4) & 31) + 1
+    let total = (((src[21] as u64) & 15) << 32) | (big(src, 22, 4) as u64)
+    if rate == 0 || channels > 2 || depth < 4 || (total as usize) as u64 != total {
+        return Info.{  }
+    }
+    let at = audio_start(src)
+    if at == 0 || src.len - at < 8 || src[at] != 255 || (src[at + 1] & 254) != 248 {
+        return Info.{  }
+    }
+    let info = Info.{ Rate: rate, Channels: channels, Bits: depth, Frames: total as usize }
+    active = stream.{
+        info: info,
+        size: src.len,
+        minBlock: minBlock,
+        maxBlock: maxBlock,
+        minFrame: minFrame,
+        maxFrame: maxFrame,
+        rail: 1i64 << (depth - 1),
+    }
+    bits.pos = at
+    return info
+}
+
+func on_rail(v: i64) -> bool {
+    return v == -active.rail || v == active.rail - 1
+}
+
+// Return samples only from a fully checked frame. A compressed frame
+// can span multiple reads. Consume Frames even when Done is true.
+func Read(src: []u8, left: []mut f32, right: []mut f32) -> Block {
+    if active.failed || active.info.Rate == 0 || src.len != active.size {
+        active.failed = true
+        return Block.{ Failed: true }
+    }
+    if active.used == active.count && bits.pos == src.len {
+        return Block.{ Done: true }
+    }
+    if left.len == 0 || right.len == 0 || (active.used == active.count && !frame(src)) {
+        active.failed = true
+        return Block.{ Failed: true }
+    }
+    var n = active.count - active.used
+    if n > 4096 {
+        n = 4096
+    }
+    if n > left.len {
+        n = left.len
+    }
+    if n > right.len {
+        n = right.len
+    }
+    let scale = 1.0f32 / (active.rail as f32)
+    var clipped = 0usize
+    for i in 0..n {
+        let a = first[active.used + i]
+        if on_rail(a) {
+            clipped += 1
+        }
+        left[i] = (a as f32) * scale
+        if active.info.Channels == 2 {
+            let b = second[active.used + i]
+            if on_rail(b) {
+                clipped += 1
+            }
+            right[i] = (b as f32) * scale
+        } else {
+            right[i] = 0.0f32
+        }
+    }
+    active.used += n
+    return Block.{ Frames: n, Clipped: clipped, Done: active.used == active.count && bits.pos == src.len }
+}

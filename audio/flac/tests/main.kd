@@ -1,0 +1,338 @@
+pkg flactest
+
+import shimu.audio.flac
+
+var data: [256]u8
+
+var left: [4096]f32
+
+var right: [4096]f32
+
+// Build STREAMINFO around independent frame vectors. The rate is 48 kHz.
+// Each frame below includes its own header and data CRCs.
+func packet(depth: usize, channels: usize, block: usize, total: usize, frames: []u8) -> usize {
+    for i in 0..42 {
+        data[i] = 0
+    }
+    for i in 0..4 {
+        data[i] = b"fLaC"[i]
+    }
+    data[4] = 128
+    data[7] = 34
+    data[8] = (block >> 8) as u8
+    data[9] = block as u8
+    data[10] = data[8]
+    data[11] = data[9]
+    data[18] = 11
+    data[19] = 184
+    data[20] = ((channels - 1) * 2 + ((depth - 1) >> 4)) as u8
+    data[21] = ((depth - 1) << 4) as u8
+    data[24] = (total >> 8) as u8
+    data[25] = total as u8
+    for i in 0..frames.len {
+        data[42 + i] = frames[i]
+    }
+    return 42 + frames.len
+}
+
+func read(n: usize) -> flac.Block {
+    return flac.Read(data[..n], left[..], right[..])
+}
+
+func rejected(n: usize) -> bool {
+    let info = flac.Start(data[..n])
+    if info.Rate == 0 {
+        return read(n).Failed
+    }
+    for i in 0..3 {
+        let block = read(n)
+        if block.Failed {
+            return block.Frames == 0 && read(n).Failed
+        }
+        if block.Done {
+            return false
+        }
+    }
+    return false
+}
+
+func split() -> bool {
+    // A 4608-sample constant frame spans two 4096-sample caller buffers.
+    let n = packet(16, 2, 4608, 4608, b"\xff\xf8\x5a\x18\x00\xd6\x00\x80\x00\x00\x7f\xff\xba\x61")
+    let info = flac.Start(data[..n])
+    if info.Rate != 48000 || info.Channels != 2 || info.Frames != 4608 || info.Bits != 16 {
+        return false
+    }
+    let a = read(n)
+    if a.Frames != 4096 || a.Clipped != 8192 || a.Done || a.Failed {
+        return false
+    }
+    let b = read(n)
+    if b.Frames != 512 || b.Clipped != 1024 || !b.Done || b.Failed {
+        return false
+    }
+    for i in 0..4096 {
+        if left[i] != -1.0f32 || right[i] != 32767.0f32 / 32768.0f32 {
+            return false
+        }
+    }
+    let done = read(n)
+    if !done.Done || done.Failed || done.Frames != 0 {
+        return false
+    }
+    for i in 0..n {
+        if !rejected(i) {
+            return false
+        }
+    }
+    data[n] = 0
+    if !rejected(n + 1) {
+        return false
+    }
+    for i in 42..n {
+        data[i] = data[i] ^ 1
+        if !rejected(n) {
+            return false
+        }
+        data[i] = data[i] ^ 1
+    }
+    return true
+}
+
+func stereo(input: []u8) -> bool {
+    // Left/side, side/right and mid/side all describe the same rails.
+    // The side channel has 25 bits and a negative odd difference.
+    let n = packet(24, 2, 16, 16, input)
+    if flac.Start(data[..n]).Rate != 48000 {
+        return false
+    }
+    for j in 0..4 {
+        let b = flac.Read(data[..n], left[..5], right[..4])
+        if b.Failed || b.Done != (j == 3) || b.Frames != 4 || b.Clipped != 8 {
+            return false
+        }
+        for i in 0..4 {
+            if left[i] != -1.0f32 || right[i] != 8388607.0f32 / 8388608.0f32 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func ramp(depth: usize, start: i32, step: i32, scale: f32, payload: []u8) -> bool {
+    let n = packet(depth, 1, 16, 16, payload)
+    if flac.Start(data[..n]).Bits != depth {
+        return false
+    }
+    let b = read(n)
+    if !b.Done || b.Failed || b.Frames != 16 || b.Clipped != 0 {
+        return false
+    }
+    for i in 0..16 {
+        let expected = start + (i as i32) * step
+        if left[i] != (expected as f32) / scale || right[i] != 0.0f32 {
+            return false
+        }
+    }
+    return true
+}
+
+func predictions() -> bool {
+    // First order, three wasted bits, Rice2 and a raw signed partition.
+    if !ramp(
+        16,
+        -128,
+        24,
+        32768.0f32,
+        b"\xff\xf8\x60\x08\x00\x0f\x96\x13\x3f\xf0\x44\x4c\xcc\xcc\xcd\xf1\xb6\xdb\x6d\x80\xc5\x13",
+    ) {
+        return false
+    }
+    // LPC coefficients [2, -1] with a zero-width escaped partition.
+    if !ramp(
+        12,
+        -32,
+        7,
+        2048.0f32,
+        b"\xff\xf8\x60\x04\x00\x0f\x6c\x42\xfe\x0f\xe7\x20\x2e\x07\x80\x8d\x66",
+    ) {
+        return false
+    }
+    // Nearby 32-bit values round to +/-1 as f32 but only the integer
+    // endpoints should be counted as clipped.
+    let n = packet(
+        32,
+        1,
+        16,
+        16,
+        b"\xff\xf8\x60\x0e\x00\x0f\xeb\x02\x80\x00\x00\x00\x7f\xff\xff\xff\x80\x00\x00\x01\x7f\xff\xff\xfe\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x01\x20\x00\x00\x00\x80\x00\x00\x00\x7f\xff\xff\xff\x80\x00\x00\x01\x7f\xff\xff\xfe\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x01\x20\x00\x00\x00\x16\x4b",
+    )
+    if flac.Start(data[..n]).Bits != 32 {
+        return false
+    }
+    let b = read(n)
+    return b.Done && !b.Failed && b.Clipped == 4 && left[2] == -1.0f32 && left[3] == 1.0f32 && left[7] == 0.25f32
+}
+
+func numbering() -> bool {
+    // Unknown total and a two-byte sample number in the variable stream.
+    let n = packet(
+        16,
+        1,
+        192,
+        0,
+        b"\xff\xf9\x10\x08\x00\x96\x00\x00\x0c\x59\x00\xff\xf9\x60\x08\xc3\x80\x04\x9b\x00\xff\xe9\xe6\x77",
+    )
+    let info = flac.Start(data[..n])
+    if info.Rate == 0 || info.Frames != 0 {
+        return false
+    }
+    let a = read(n)
+    if a.Frames != 192 || a.Done || a.Failed || left[191] != 12.0f32 / 32768.0f32 {
+        return false
+    }
+    let b = read(n)
+    if b.Frames != 5 || !b.Done || b.Failed || left[0] != -23.0f32 / 32768.0f32 {
+        return false
+    }
+    // Fixed stream with a three-sample final block.
+    let m = packet(
+        16,
+        1,
+        16,
+        19,
+        b"\xff\xf8\x60\x08\x00\x0f\x96\x00\x00\x05\xae\x9b\xff\xf8\x60\x08\x01\x02\xa0\x00\x00\x00\x6c\xd7",
+    )
+    if flac.Start(data[..m]).Frames != 19 || read(m).Frames != 16 {
+        return false
+    }
+    let tail = read(m)
+    if tail.Frames != 3 || !tail.Done || tail.Failed {
+        return false
+    }
+    data[25] = 20
+    if !rejected(m) {
+        return false
+    }
+    return rejected(
+        packet(
+            16,
+            1,
+            16,
+            19,
+            b"\xff\xf8\x60\x08\x00\x0f\x96\x00\x00\x05\xae\x9b\xff\xf8\x60\x08\x02\x02\x9f\x00\x00\x00\xe8\xdd",
+        ),
+    )
+}
+
+func malformed() -> bool {
+    // Valid checksums isolate malformed fields from CRC failures.
+    if !rejected(packet(16, 1, 16, 16, b"\xff\xf8\x69\x08\x00\x0f\x30\x00\x00\x01\xc6\x85")) {
+        return false
+    }
+    if !rejected(packet(16, 1, 16, 16, b"\xff\xf8\x60\x08\xc0\x80\x0f\x3e\x00\x00\x01\x42\x57")) {
+        return false
+    }
+    if !rejected(packet(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x04\x97\x1e")) {
+        return false
+    }
+    if !rejected(
+        packet(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x40\x00\x00\x1f\xa0\x78\x00\x39\x0c"),
+    ) {
+        return false
+    }
+    if !rejected(
+        packet(
+            16,
+            1,
+            16,
+            16,
+            b"\xff\xf8\x60\x00\x00\x0f\xc7\x12\x7f\xff\x03\xc4\xaa\xaa\xaa\xa8\xca\x25",
+        ),
+    ) {
+        return false
+    }
+    if !rejected(packet(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x01\x00\x00\x80\x08\x2c")) {
+        return false
+    }
+    if !rejected(packet(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x10\x80\x66\x72")) {
+        return false
+    }
+    if !rejected(packet(16, 1, 16, 15, b"\xff\xf8\x60\x08\x00\x0e\x91\x10\x13\xc0\xab\x3d")) {
+        return false
+    }
+    if !rejected(packet(16, 1, 16, 16, b"\xff\xf8\x60\x08\x00\x0f\x96\x10\x03\xc1\xa7\x43")) {
+        return false
+    }
+    if !rejected(
+        packet(16, 2, 16, 16, b"\xff\xf8\x60\x88\x00\x0f\x9d\x00\x7f\xff\x00\xff\xff\x80\xcf\x21"),
+    ) {
+        return false
+    }
+    return true
+}
+
+func metadata() -> bool {
+    let n = packet(
+        16,
+        1,
+        16,
+        16,
+        b"\x84\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\xff\xf8\x60\x08\x00\x0f\x96\x00\x00\x05\xae\x9b",
+    )
+    data[4] = 0
+    if flac.Start(data[..n]).Rate == 0 || !read(n).Done {
+        return false
+    }
+    data[46] = 1
+    if !rejected(n) {
+        return false
+    }
+    data[46] = 0
+    data[42] = 128
+    if !rejected(n) {
+        return false
+    }
+    data[42] = 129
+    data[43] = 255
+    if !rejected(n) {
+        return false
+    }
+    data[43] = 0
+    data[9] = 15
+    if !rejected(n) {
+        return false
+    }
+    data[9] = 16
+    data[7] = 33
+    return rejected(n)
+}
+
+func main() -> i32 {
+    if !split() {
+        return 1
+    }
+    if !stereo(b"\xff\xf8\x60\x8c\x00\x0f\x36\x00\x80\x00\x00\x00\x80\x00\x00\x80\x5b\xbd") {
+        return 2
+    }
+    if !stereo(b"\xff\xf8\x60\x9c\x00\x0f\x94\x00\x80\x00\x00\x80\x3f\xff\xff\x80\x55\xb9") {
+        return 3
+    }
+    if !stereo(b"\xff\xf8\x60\xac\x00\x0f\x75\x00\xff\xff\xff\x00\x80\x00\x00\x80\xa7\xe0") {
+        return 4
+    }
+    if !predictions() {
+        return 5
+    }
+    if !numbering() {
+        return 6
+    }
+    if !malformed() {
+        return 7
+    }
+    if !metadata() {
+        return 8
+    }
+    return 0
+}
