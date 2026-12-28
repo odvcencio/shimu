@@ -233,6 +233,26 @@ single byte range with an exclusive `end`. If `end` is zero, the range is
 unsatisfiable or malformed. Check for a Range header before parsing it
 so that a normal GET still sends the complete file.
 
+## GoSX Parity Wave 1 (`v0.3.0`)
+
+Zero-alloc, pure-Kuda modules ported from GoSX (all pass `--target=bin` with `allocates:null` and compile cleanly to `--target=wasm32`):
+
+| Package | Key APIs | Example |
+| --- | --- | --- |
+| `shimu.det.rng` | SplitMix64 `Mix64`, `Hash1`/`Hash2`/`Hash3`, `Stream` (`NextU64`, `NextRange`, `NextF64`, `Chance`, `Skip`, `Fork`), `Noise2D` | `examples/netplay/main.kd` |
+| `shimu.netplay` | v1 LE wire codec (`PT_HELLO`..`PT_SPEC_ACK`), N-player rollback `Session`, `SnapshotRing`, `EventLedger`, `GNRP` v1 replay archive | `examples/netplay/main.kd` |
+| `shimu.web.crdt` | `LamportClock`, `LWWReg`, `PNCounter`, `ORSet` (dot-tagged), `RGAText`, LE wire codecs, `EmitKDB` | `examples/crdt/main.kd` |
+| `shimu.net.room` | Transport-agnostic 16-seat `Room` + fenced ownership + presence codec (`RMP1`), `AOIGrid` | `examples/crdt/main.kd` |
+| `shimu.web.motion` | Closed-form `DampedSpring`, 9-curve `Ease` (incl. Newton+bisection `CubicBezier`), `Timeline`, `FlipRect` | `examples/motion_signal/main.kd` |
+| `shimu.web.signal` | 64-node diamond-glitch-free reactive `Graph`, batching, `DirtyMask`, `BindKDB` | `examples/motion_signal/main.kd` |
+| `shimu.web.query` | 32-entry SWR + revision-checked optimistic `Cache` with prefix invalidation | `examples/motion_signal/main.kd` |
+| `shimu.web.content` | `SplitFrontmatter`, `Collection`, `ExtractTOC`, `ReadingMinutes` | `examples/content_assets/main.kd` |
+| `shimu.web.imagepipe` | Header-only `PNG`/`GIF`/`WebP`/`JPEG`/`SVG` prober with dimension/pixel limits, non-upscaling `Ladder`, `WriteSrcSet` | `examples/content_assets/main.kd` |
+| `shimu.web.assetpipe` | `FingerprintHex`, `HashedPath`, 64-entry `Manifest` JSON roundtrip | `examples/content_assets/main.kd` |
+| `shimu.web.ratelimit` | Attacker-resistant 256-slot `Keyed` limiter (never evicts active keys when full) + integer `TokenBucket` | `examples/ops_webmcp/main.kd` |
+| `shimu.web.telemetry` | Bounded metric `Registry` (counters, gauges, histograms; Prometheus + JSON), W3C `TraceContext`, `StructuredLog` | `examples/ops_webmcp/main.kd` |
+| `shimu.web.webmcp` | Fail-closed `OriginAllowed`, `webmcp-v1` manifest & JSON-RPC 2.0 server (`std.json`), `WriteFormToolAttrs` | `examples/ops_webmcp/main.kd` |
+
 ## Verification
 
 Run these checks from the Shimu repository root using Kuda v0.13.0+:

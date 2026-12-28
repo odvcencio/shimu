@@ -1,0 +1,286 @@
+// shimu.netplay — Bounded GNRP v1 binary replay archive writer and reader (zero-alloc).
+//
+// Format (little-endian):
+//   0..4    magic "GNRP"
+//   4..6    version: u16le = 1
+//   6..8    flags: u16le = 0
+//   8..40   identity: [32]u8
+//   40..42  num_players: u16le (1..4)
+//   42..44  input_size: u16le
+//   44..46  interval: u16le (checksum interval K)
+//   46..48  reserved: u16le = 0
+//   48..52  frames: u32le
+//   52..56  nchecks: u32le
+//   inputs: frames * num_players * input_size bytes
+//   checks: nchecks * 12 bytes (frame: u32le, checksum: u64le)
+//   tail:   8 bytes FNV-1a 64 checksum of all preceding bytes
+pkg shimu.netplay
+
+const REPLAY_MAGIC_0: u8 = 71u8 // G
+
+const REPLAY_MAGIC_1: u8 = 78u8 // N
+
+const REPLAY_MAGIC_2: u8 = 82u8 // R
+
+const REPLAY_MAGIC_3: u8 = 80u8 // P
+
+const REPLAY_VERSION: u16 = 1u16
+
+const REPLAY_HDR_LEN: usize = 56
+
+const REPLAY_CHECK_LEN: usize = 12
+
+const REPLAY_TAIL_LEN: usize = 8
+
+const MAX_REPLAY_CHECKS: usize = 64
+
+struct ReplayCheck {
+    checksum: u64,
+    frame: u32,
+}
+
+// ReplayWriter encodes a GNRP v1 replay into a caller-owned byte buffer.
+// No mutable slice is retained inside the struct across calls.
+struct ReplayWriter {
+    identity: [32]u8,
+    num_players: usize,
+    input_size: usize,
+    interval: u16,
+    frames: u32,
+    nchecks: usize,
+    checks: [64]ReplayCheck,
+    cursor: usize,
+    failed: bool,
+}
+
+func (mut self: &mut ReplayWriter) Begin(identity: []u8, num_players: usize, input_size: usize, interval: u16, mut dst: []mut u8) -> bool {
+    guard identity.len == 32 else {
+        return false
+    }
+    guard num_players >= 1 && num_players <= MAX_PLAYERS else {
+        return false
+    }
+    guard input_size >= 1 && input_size <= 65535 else {
+        return false
+    }
+    guard interval > 0u16 else {
+        return false
+    }
+    guard dst.len >= REPLAY_HDR_LEN + REPLAY_TAIL_LEN else {
+        return false
+    }
+    for i in 0..32 {
+        self.identity[i] = identity[i]
+    }
+    self.num_players = num_players
+    self.input_size = input_size
+    self.interval = interval
+    self.frames = 0u32
+    self.nchecks = 0
+    self.cursor = REPLAY_HDR_LEN
+    self.failed = false
+    dst[0] = REPLAY_MAGIC_0
+    dst[1] = REPLAY_MAGIC_1
+    dst[2] = REPLAY_MAGIC_2
+    dst[3] = REPLAY_MAGIC_3
+    putU16LE(dst, 4, REPLAY_VERSION)
+    putU16LE(dst, 6, 0u16)
+    for i in 0..32 {
+        dst[8 + i] = identity[i]
+    }
+    putU16LE(dst, 40, num_players as u16)
+    putU16LE(dst, 42, input_size as u16)
+    putU16LE(dst, 44, interval)
+    putU16LE(dst, 46, 0u16)
+    putU32LE(dst, 48, 0u32)
+    putU32LE(dst, 52, 0u32)
+    return true
+}
+
+// WriteFrame appends one frame of packed player inputs (num_players * input_size bytes).
+func (mut self: &mut ReplayWriter) WriteFrame(frame_inputs: []u8, mut dst: []mut u8) -> bool {
+    guard !self.failed else {
+        return false
+    }
+    let stride = self.num_players * self.input_size
+    guard frame_inputs.len >= stride else {
+        self.failed = true
+        return false
+    }
+    let reserve = self.nchecks * REPLAY_CHECK_LEN + REPLAY_TAIL_LEN
+    guard self.cursor <= dst.len && dst.len - self.cursor >= stride + reserve else {
+        self.failed = true
+        return false
+    }
+    copyBytes(dst, self.cursor, frame_inputs, 0, stride)
+    self.cursor = self.cursor + stride
+    self.frames = self.frames + 1u32
+    return true
+}
+
+// AddCheck records a periodic state checksum at frame (must be strictly increasing).
+func (mut self: &mut ReplayWriter) AddCheck(frame: u32, checksum: u64) -> bool {
+    guard !self.failed && self.nchecks < MAX_REPLAY_CHECKS else {
+        return false
+    }
+    if self.nchecks > 0 && frame <= self.checks[self.nchecks - 1].frame {
+        return false
+    }
+    self.checks[self.nchecks] = ReplayCheck.{ frame: frame, checksum: checksum }
+    self.nchecks = self.nchecks + 1
+    return true
+}
+
+// Finish writes the check table, patches header counts, and appends the FNV-1a 64 trailer.
+// Returns the total archive byte length, or none on overflow/error.
+func (mut self: &mut ReplayWriter) Finish(mut dst: []mut u8) -> ?usize {
+    guard !self.failed else {
+        return none
+    }
+    let checks_len = self.nchecks * REPLAY_CHECK_LEN
+    let total = self.cursor + checks_len + REPLAY_TAIL_LEN
+    guard total <= dst.len else {
+        self.failed = true
+        return none
+    }
+    var o = self.cursor
+    for i in 0..self.nchecks {
+        putU32LE(dst, o, self.checks[i].frame)
+        putU64LE(dst, o + 4, self.checks[i].checksum)
+        o = o + REPLAY_CHECK_LEN
+    }
+    putU32LE(dst, 48, self.frames)
+    putU32LE(dst, 52, self.nchecks as u32)
+    let sum = Checksum(dst[0..o])
+    putU64LE(dst, o, sum)
+    self.cursor = total
+    return some(total)
+}
+
+// ReplayReader validates and reads a GNRP v1 replay archive in place.
+struct ReplayReader {
+    identity: [32]u8,
+    num_players: usize,
+    input_size: usize,
+    interval: u16,
+    frames: u32,
+    nchecks: usize,
+    inputs_off: usize,
+    checks_off: usize,
+}
+
+func (mut self: &mut ReplayReader) Open(src: []u8) -> bool {
+    guard src.len >= REPLAY_HDR_LEN + REPLAY_TAIL_LEN else {
+        return false
+    }
+    guard src[0] == REPLAY_MAGIC_0 && src[1] == REPLAY_MAGIC_1 && src[2] == REPLAY_MAGIC_2 && src[3] == REPLAY_MAGIC_3 else {
+        return false
+    }
+    guard getU16LE(src, 4) == REPLAY_VERSION else {
+        return false
+    }
+    let tail_off = src.len - REPLAY_TAIL_LEN
+    guard getU64LE(src, tail_off) == Checksum(src[0..tail_off]) else {
+        return false
+    }
+    let num_players = getU16LE(src, 40) as usize
+    let input_size = getU16LE(src, 42) as usize
+    let interval = getU16LE(src, 44)
+    let frames = getU32LE(src, 48)
+    let nchecks = getU32LE(src, 52) as usize
+    guard num_players >= 1 && num_players <= MAX_PLAYERS else {
+        return false
+    }
+    guard input_size > 0 && interval > 0u16 else {
+        return false
+    }
+    let body_len = tail_off - REPLAY_HDR_LEN
+    let check_len = nchecks * REPLAY_CHECK_LEN
+    guard nchecks <= body_len / REPLAY_CHECK_LEN else {
+        return false
+    }
+    let stride = num_players * input_size
+    let avail_in = body_len - check_len
+    guard (frames as usize) <= avail_in / stride else {
+        return false
+    }
+    let in_len = (frames as usize) * stride
+    guard in_len + check_len == body_len else {
+        return false
+    }
+    for i in 0..32 {
+        self.identity[i] = src[8 + i]
+    }
+    self.num_players = num_players
+    self.input_size = input_size
+    self.interval = interval
+    self.frames = frames
+    self.nchecks = nchecks
+    self.inputs_off = REPLAY_HDR_LEN
+    self.checks_off = REPLAY_HDR_LEN + in_len
+    var last_frame: u32 = 0u32
+    for i in 0..nchecks {
+        let cf = getU32LE(src, self.checks_off + i * REPLAY_CHECK_LEN)
+        guard cf > last_frame && cf <= frames else {
+            return false
+        }
+        last_frame = cf
+    }
+    return true
+}
+
+func (self: &ReplayReader) MatchesIdentity(expected: []u8) -> bool {
+    guard expected.len == 32 else {
+        return false
+    }
+    for i in 0..32 {
+        if self.identity[i] != expected[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func (self: &ReplayReader) ReadInput(src: []u8, frame: u32, player: usize, mut out: []mut u8) -> bool {
+    guard frame < self.frames && player < self.num_players && out.len >= self.input_size else {
+        return false
+    }
+    let off = self.inputs_off + (frame as usize) * self.num_players * self.input_size + player * self.input_size
+    guard off + self.input_size <= self.checks_off else {
+        return false
+    }
+    copyBytes(out, 0, src, off, self.input_size)
+    return true
+}
+
+func (self: &ReplayReader) ReadCheck(src: []u8, idx: usize) -> ?ReplayCheck {
+    guard idx < self.nchecks else {
+        return none
+    }
+    let off = self.checks_off + idx * REPLAY_CHECK_LEN
+    guard off + REPLAY_CHECK_LEN <= src.len - REPLAY_TAIL_LEN else {
+        return none
+    }
+    return some(ReplayCheck.{ frame: getU32LE(src, off), checksum: getU64LE(src, off + 4) })
+}
+
+func (self: &ReplayReader) FindCheck(src: []u8, frame: u32) -> ?u64 {
+    for i in 0..self.nchecks {
+        let off = self.checks_off + i * REPLAY_CHECK_LEN
+        if off + REPLAY_CHECK_LEN <= src.len - REPLAY_TAIL_LEN {
+            if getU32LE(src, off) == frame {
+                return some(getU64LE(src, off + 4))
+            }
+        }
+    }
+    return none
+}
+
+// VerifyCheck returns false if a check exists at frame and mismatches sim_checksum.
+func (self: &ReplayReader) VerifyCheck(src: []u8, frame: u32, sim_checksum: u64) -> bool {
+    let want = self.FindCheck(src, frame)
+    if want.is_some() {
+        return want.unwrap_or(0u64) == sim_checksum
+    }
+    return true
+}

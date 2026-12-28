@@ -1,0 +1,366 @@
+// shimu.net.room — Transport-agnostic fixed-capacity room presence, fenced
+// entity ownership, and spatial Area-of-Interest (AOI) grid filtering.
+pkg shimu.net.room
+
+const ROOM_MAX_SEATS: usize = 16
+
+const SEAT_NAME_MAX: usize = 32
+
+const ROOM_MAX_OWNED: usize = 32
+
+const AOI_MAX_ENTITIES: usize = 64
+
+const AOI_DEFAULT_CELL: i32 = 32
+
+const PRESENCE_MAGIC: u32 = 0x31504d52u32 // "RMP1"
+
+const PRESENCE_HEADER_SIZE: usize = 14
+
+const PRESENCE_SEAT_HEADER: usize = 18
+
+func putU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    buf[off] = (v & 0xffu16) as u8
+    buf[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func putU64LE(mut buf: []mut u8, off: usize, v: u64) {
+    buf[off] = (v & 0xffu64) as u8
+    buf[off + 1] = ((v >> 8u64) & 0xffu64) as u8
+    buf[off + 2] = ((v >> 16u64) & 0xffu64) as u8
+    buf[off + 3] = ((v >> 24u64) & 0xffu64) as u8
+    buf[off + 4] = ((v >> 32u64) & 0xffu64) as u8
+    buf[off + 5] = ((v >> 40u64) & 0xffu64) as u8
+    buf[off + 6] = ((v >> 48u64) & 0xffu64) as u8
+    buf[off + 7] = ((v >> 56u64) & 0xffu64) as u8
+}
+
+func floorDiv(v: i32, cell: i32) -> i32 {
+    let q = v / cell
+    let r = v % cell
+    if r < 0 {
+        return q - 1
+    }
+    return q
+}
+
+func absDiffI64(a: i32, b: i32) -> i64 {
+    let d = (a as i64) - (b as i64)
+    if d < 0 {
+        return -d
+    }
+    return d
+}
+
+// Seat holds the presence state for one participant slot.
+struct Seat {
+    peer_id: u64,
+    last_seen_ms: u64,
+    epoch: u64,
+    active: bool,
+    name_len: u8,
+    name: [32]u8,
+}
+
+func (self: &Seat) Name() -> []u8 {
+    return self.name[0..self.name_len as usize]
+}
+
+// OwnerEntry binds an entity ID to a seat slot with a monotonic fencing epoch.
+struct OwnerEntry {
+    epoch: u64,
+    seat: usize,
+    entity_id: u32,
+    used: bool,
+}
+
+// Room manages 16 seats and fenced entity ownership without heap allocation
+// or transport coupling.
+struct Room {
+    seats: [16]Seat,
+    owners: [32]OwnerEntry,
+    revision: u64,
+    next_epoch: u64,
+    active_count: usize,
+}
+
+func (self: &mut Room) allocEpoch() -> u64 {
+    self.next_epoch = self.next_epoch + 1u64
+    if self.next_epoch == 0u64 {
+        self.next_epoch = 1u64
+    }
+    return self.next_epoch
+}
+
+// Join assigns a seat to peer_id, refreshing and returning the existing slot
+// when peer_id is already present. Returns none when all 16 seats are occupied.
+func (self: &mut Room) Join(peer_id: u64, name: []u8, now_ms: u64) -> ?usize {
+    var nlen = name.len
+    if nlen > SEAT_NAME_MAX {
+        nlen = SEAT_NAME_MAX
+    }
+    for i in 0..ROOM_MAX_SEATS {
+        if self.seats[i].active && self.seats[i].peer_id == peer_id {
+            if now_ms > self.seats[i].last_seen_ms {
+                self.seats[i].last_seen_ms = now_ms
+            }
+            self.seats[i].name_len = nlen as u8
+            for k in 0..nlen {
+                self.seats[i].name[k] = name[k]
+            }
+            self.revision = self.revision + 1u64
+            return some(i)
+        }
+    }
+    for i in 0..ROOM_MAX_SEATS {
+        if !self.seats[i].active {
+            let ep = self.allocEpoch()
+            self.seats[i].active = true
+            self.seats[i].peer_id = peer_id
+            self.seats[i].last_seen_ms = now_ms
+            self.seats[i].epoch = ep
+            self.seats[i].name_len = nlen as u8
+            for k in 0..nlen {
+                self.seats[i].name[k] = name[k]
+            }
+            self.active_count = self.active_count + 1
+            self.revision = self.revision + 1u64
+            return some(i)
+        }
+    }
+    return none
+}
+
+// Leave vacates slot and drops any entity ownership held by that seat.
+func (self: &mut Room) Leave(slot: usize) -> bool {
+    guard slot < ROOM_MAX_SEATS && self.seats[slot].active else {
+        return false
+    }
+    for i in 0..ROOM_MAX_OWNED {
+        if self.owners[i].used && self.owners[i].seat == slot {
+            self.owners[i].used = false
+            self.owners[i].entity_id = 0u32
+            self.owners[i].seat = 0
+            self.owners[i].epoch = 0u64
+        }
+    }
+    self.seats[slot].active = false
+    self.seats[slot].peer_id = 0u64
+    self.seats[slot].last_seen_ms = 0u64
+    self.seats[slot].epoch = 0u64
+    self.seats[slot].name_len = 0u8
+    self.active_count = self.active_count - 1
+    self.revision = self.revision + 1u64
+    return true
+}
+
+// Touch updates the seat's monotonic last-seen timestamp.
+func (self: &mut Room) Touch(slot: usize, now_ms: u64) -> bool {
+    guard slot < ROOM_MAX_SEATS && self.seats[slot].active else {
+        return false
+    }
+    if now_ms > self.seats[slot].last_seen_ms {
+        self.seats[slot].last_seen_ms = now_ms
+    }
+    return true
+}
+
+// EvictStale removes active seats idle strictly longer than max_idle_ms and
+// returns the number evicted.
+func (self: &mut Room) EvictStale(now_ms: u64, max_idle_ms: u64) -> usize {
+    var evicted: usize = 0
+    for i in 0..ROOM_MAX_SEATS {
+        if self.seats[i].active && now_ms >= self.seats[i].last_seen_ms {
+            if (now_ms - self.seats[i].last_seen_ms) > max_idle_ms {
+                if self.Leave(i) {
+                    evicted = evicted + 1
+                }
+            }
+        }
+    }
+    return evicted
+}
+
+// SetOwner assigns entity_id to an active seat slot with a fresh fencing epoch.
+func (self: &mut Room) SetOwner(entity_id: u32, slot: usize) -> bool {
+    guard slot < ROOM_MAX_SEATS && self.seats[slot].active else {
+        return false
+    }
+    for i in 0..ROOM_MAX_OWNED {
+        if self.owners[i].used && self.owners[i].entity_id == entity_id {
+            self.owners[i].seat = slot
+            self.owners[i].epoch = self.allocEpoch()
+            self.revision = self.revision + 1u64
+            return true
+        }
+    }
+    for i in 0..ROOM_MAX_OWNED {
+        if !self.owners[i].used {
+            self.owners[i].used = true
+            self.owners[i].entity_id = entity_id
+            self.owners[i].seat = slot
+            self.owners[i].epoch = self.allocEpoch()
+            self.revision = self.revision + 1u64
+            return true
+        }
+    }
+    return false
+}
+
+// OwnerOf returns the active seat slot currently owning entity_id, if any.
+func (self: &Room) OwnerOf(entity_id: u32) -> ?usize {
+    for i in 0..ROOM_MAX_OWNED {
+        if self.owners[i].used && self.owners[i].entity_id == entity_id {
+            let slot = self.owners[i].seat
+            if slot < ROOM_MAX_SEATS && self.seats[slot].active {
+                return some(slot)
+            }
+            return none
+        }
+    }
+    return none
+}
+
+func (self: &Room) ActiveCount() -> usize {
+    return self.active_count
+}
+
+// EncodePresence writes a deterministic binary presence snapshot:
+//   0..4   magic "RMP1" (u32le)
+//   4..12  revision (u64le)
+//   12..14 active_count (u16le)
+//   per active seat in ascending slot order:
+//     slot (u8), peer_id (u64le), last_seen_ms (u64le), name_len (u8), name bytes
+// Returns bytes written, or 0 if out is too small.
+func (self: &Room) EncodePresence(mut out: []mut u8) -> usize {
+    guard out.len >= PRESENCE_HEADER_SIZE else {
+        return 0
+    }
+    putU32LE(out, 0, PRESENCE_MAGIC)
+    putU64LE(out, 4, self.revision)
+    putU16LE(out, 12, self.active_count as u16)
+    var off = PRESENCE_HEADER_SIZE
+    for i in 0..ROOM_MAX_SEATS {
+        if !self.seats[i].active {
+            continue
+        }
+        let nlen = self.seats[i].name_len as usize
+        guard off <= out.len && (out.len - off) >= PRESENCE_SEAT_HEADER + nlen else {
+            return 0
+        }
+        out[off] = i as u8
+        putU64LE(out, off + 1, self.seats[i].peer_id)
+        putU64LE(out, off + 9, self.seats[i].last_seen_ms)
+        out[off + 17] = nlen as u8
+        for k in 0..nlen {
+            out[off + PRESENCE_SEAT_HEADER + k] = self.seats[i].name[k]
+        }
+        off = off + PRESENCE_SEAT_HEADER + nlen
+    }
+    return off
+}
+
+// AOIEntity stores one registered spatial entity inside an AOIGrid.
+struct AOIEntity {
+    id: u32,
+    x: i32,
+    y: i32,
+    cell_x: i32,
+    cell_y: i32,
+    active: bool,
+}
+
+// AOIGrid indexes up to 64 spatial entities by uniform 2D grid cells for
+// zero-allocation nearby relevancy queries.
+struct AOIGrid {
+    entities: [64]AOIEntity,
+    count: usize,
+    cell_size: i32,
+}
+
+func (self: &AOIGrid) effCellSize() -> i32 {
+    if self.cell_size <= 0 {
+        return AOI_DEFAULT_CELL
+    }
+    return self.cell_size
+}
+
+func (self: &mut AOIGrid) Init(cell_size: i32) {
+    if cell_size <= 0 {
+        self.cell_size = AOI_DEFAULT_CELL
+    } else {
+        self.cell_size = cell_size
+    }
+    self.count = 0
+    for i in 0..AOI_MAX_ENTITIES {
+        self.entities[i].active = false
+    }
+}
+
+// Register inserts or updates entity id at (x, y). Returns false if full.
+func (self: &mut AOIGrid) Register(id: u32, x: i32, y: i32) -> bool {
+    let cs = self.effCellSize()
+    let cx = floorDiv(x, cs)
+    let cy = floorDiv(y, cs)
+    for i in 0..AOI_MAX_ENTITIES {
+        if self.entities[i].active && self.entities[i].id == id {
+            self.entities[i].x = x
+            self.entities[i].y = y
+            self.entities[i].cell_x = cx
+            self.entities[i].cell_y = cy
+            return true
+        }
+    }
+    for i in 0..AOI_MAX_ENTITIES {
+        if !self.entities[i].active {
+            self.entities[i] = AOIEntity.{ id: id, x: x, y: y, cell_x: cx, cell_y: cy, active: true }
+            self.count = self.count + 1
+            return true
+        }
+    }
+    return false
+}
+
+// QueryNearby writes up to out.len entity IDs within Chebyshev radius_cells
+// of (x, y), sorted by ascending entity ID. Returns the count written.
+func (self: &AOIGrid) QueryNearby(x: i32, y: i32, radius_cells: i32, mut out: []mut u32) -> usize {
+    guard radius_cells >= 0 else {
+        return 0
+    }
+    let cs = self.effCellSize()
+    let cx = floorDiv(x, cs)
+    let cy = floorDiv(y, cs)
+    let rad = radius_cells as i64
+    var written: usize = 0
+    for i in 0..AOI_MAX_ENTITIES {
+        if !self.entities[i].active {
+            continue
+        }
+        let dx = absDiffI64(self.entities[i].cell_x, cx)
+        let dy = absDiffI64(self.entities[i].cell_y, cy)
+        if dx <= rad && dy <= rad {
+            guard written < out.len else {
+                break
+            }
+            out[written] = self.entities[i].id
+            written = written + 1
+        }
+    }
+    // Sort deterministically by ascending entity ID.
+    for i in 1..written {
+        let key = out[i]
+        var j = i
+        while j > 0 && out[j - 1] > key {
+            out[j] = out[j - 1]
+            j = j - 1
+        }
+        out[j] = key
+    }
+    return written
+}

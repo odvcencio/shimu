@@ -1,0 +1,883 @@
+// shimu.web.crdt — Zero-allocation convergent CRDT primitives and wire codecs.
+//
+// Provides:
+//   - Stamp & LamportClock: causal total order (ts, actor)
+//   - LWWReg: last-writer-wins register (256 B max payload)
+//   - PNCounter: positive-negative counter (up to 16 actors)
+//   - ORSet: add-wins observed-remove set (32 live entries, dot tags + tombstones)
+//   - RGAText: replicated growable array text CRDT (256 nodes, canonical DFS order)
+//   - Deterministic little-endian binary codecs for LWWReg, PNCounter, and RGAText
+//   - EmitKDB: renders RGAText directly into a shimu.web.kdb.Writer frame
+pkg shimu.web.crdt
+
+import shimu.web.kdb
+
+const LWW_MAX_VALUE: usize = 256
+
+const PN_MAX_ACTORS: usize = 16
+
+const ORSET_MAX_ENTRIES: usize = 32
+
+const ORSET_MAX_VAL: usize = 32
+
+const ORSET_MAX_TOMBS: usize = 64
+
+const RGA_MAX_NODES: usize = 256
+
+const LWW_HEADER_SIZE: usize = 18
+
+const PN_HEADER_SIZE: usize = 6
+
+const PN_ENTRY_SIZE: usize = 20
+
+const RGA_HEADER_SIZE: usize = 6
+
+const RGA_ENTRY_SIZE: usize = 26
+
+const LWW_MAGIC: u32 = 0x31574c43u32 // "CLW1"
+
+const PN_MAGIC: u32 = 0x314e5043u32 // "CPN1"
+
+const RGA_MAGIC: u32 = 0x31475243u32 // "CRG1"
+
+func putU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    buf[off] = (v & 0xffu16) as u8
+    buf[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func putU64LE(mut buf: []mut u8, off: usize, v: u64) {
+    buf[off] = (v & 0xffu64) as u8
+    buf[off + 1] = ((v >> 8u64) & 0xffu64) as u8
+    buf[off + 2] = ((v >> 16u64) & 0xffu64) as u8
+    buf[off + 3] = ((v >> 24u64) & 0xffu64) as u8
+    buf[off + 4] = ((v >> 32u64) & 0xffu64) as u8
+    buf[off + 5] = ((v >> 40u64) & 0xffu64) as u8
+    buf[off + 6] = ((v >> 48u64) & 0xffu64) as u8
+    buf[off + 7] = ((v >> 56u64) & 0xffu64) as u8
+}
+
+func getU16LE(buf: []u8, off: usize) -> u16 {
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+func getU64LE(buf: []u8, off: usize) -> u64 {
+    return (buf[off] as u64) | ((buf[off + 1] as u64) << 8u64) | ((buf[off + 2] as u64) << 16u64) | ((buf[off + 3] as u64) << 24u64) | ((buf[off + 4] as u64) << 32u64) | ((buf[off + 5] as u64) << 40u64) | ((buf[off + 6] as u64) << 48u64) | ((buf[off + 7] as u64) << 56u64)
+}
+
+func bytesEqual(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i, x in a {
+        guard x == b[i] else {
+            return false
+        }
+    }
+    return true
+}
+
+func bytesCompare(a: []u8, b: []u8) -> i32 {
+    var n = a.len
+    if b.len < n {
+        n = b.len
+    }
+    for i in 0..n {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    return 0
+}
+
+// Stamp uniquely identifies an event with a Lamport timestamp and actor ID.
+struct Stamp {
+    ts: u64,
+    actor: u32,
+}
+
+func (self: &Stamp) After(other: &Stamp) -> bool {
+    if self.ts != other.ts {
+        return self.ts > other.ts
+    }
+    return self.actor > other.actor
+}
+
+func (self: &Stamp) Equal(other: &Stamp) -> bool {
+    return self.ts == other.ts && self.actor == other.actor
+}
+
+func (self: &Stamp) IsRoot() -> bool {
+    return self.ts == 0u64 && self.actor == 0u32
+}
+
+func RootStamp() -> Stamp {
+    return Stamp.{ ts: 0u64, actor: 0u32 }
+}
+
+// LamportClock issues strictly increasing causal stamps for one actor.
+struct LamportClock {
+    ts: u64,
+    actor: u32,
+}
+
+func (self: &mut LamportClock) Tick() -> Stamp {
+    self.ts = self.ts + 1u64
+    return Stamp.{ ts: self.ts, actor: self.actor }
+}
+
+func (self: &mut LamportClock) Observe(remote: &Stamp) {
+    if remote.ts > self.ts {
+        self.ts = remote.ts
+    }
+}
+
+// LWWReg is a last-writer-wins register with a fixed 256-byte payload.
+struct LWWReg {
+    stamp: Stamp,
+    len: u16,
+    data: [256]u8,
+}
+
+func (self: &mut LWWReg) Set(stamp: Stamp, val: []u8) -> bool {
+    guard val.len <= LWW_MAX_VALUE else {
+        return false
+    }
+    guard stamp.After(&self.stamp) else {
+        return false
+    }
+    self.stamp = stamp
+    self.len = val.len as u16
+    for i, b in val {
+        self.data[i] = b
+    }
+    return true
+}
+
+func (self: &LWWReg) Value() -> []u8 {
+    return self.data[0..self.len as usize]
+}
+
+// Merge applies other if it carries a strictly newer stamp, breaking exact
+// stamp ties lexicographically so merge stays commutative and idempotent.
+func (self: &mut LWWReg) Merge(other: &LWWReg) {
+    if other.stamp.After(&self.stamp) {
+        self.stamp = other.stamp
+        self.len = other.len
+        for i in 0..other.len as usize {
+            self.data[i] = other.data[i]
+        }
+        return
+    }
+    if other.stamp.Equal(&self.stamp) && bytesCompare(other.Value(), self.Value()) > 0 {
+        self.len = other.len
+        for i in 0..other.len as usize {
+            self.data[i] = other.data[i]
+        }
+    }
+}
+
+// PNSlot stores monotonic increment and decrement totals for one actor.
+struct PNSlot {
+    pos: u64,
+    neg: u64,
+    actor: u32,
+}
+
+// PNCounter tracks up to 16 actors sorted by ascending actor ID.
+struct PNCounter {
+    slots: [16]PNSlot,
+    count: usize,
+}
+
+func (self: &mut PNCounter) findOrInsertActor(actor: u32) -> ?usize {
+    var pos: usize = 0
+    while pos < self.count && self.slots[pos].actor < actor {
+        pos = pos + 1
+    }
+    if pos < self.count && self.slots[pos].actor == actor {
+        return some(pos)
+    }
+    guard self.count < PN_MAX_ACTORS else {
+        return none
+    }
+    var idx = self.count
+    while idx > pos {
+        self.slots[idx] = self.slots[idx - 1]
+        idx = idx - 1
+    }
+    self.slots[pos] = PNSlot.{ pos: 0u64, neg: 0u64, actor: actor }
+    self.count = self.count + 1
+    return some(pos)
+}
+
+func (self: &mut PNCounter) Inc(actor: u32, delta: u64) -> bool {
+    let maybe = self.findOrInsertActor(actor)
+    guard maybe.is_some() else {
+        return false
+    }
+    let idx = maybe.val
+    self.slots[idx].pos = self.slots[idx].pos + delta
+    return true
+}
+
+func (self: &mut PNCounter) Dec(actor: u32, delta: u64) -> bool {
+    let maybe = self.findOrInsertActor(actor)
+    guard maybe.is_some() else {
+        return false
+    }
+    let idx = maybe.val
+    self.slots[idx].neg = self.slots[idx].neg + delta
+    return true
+}
+
+func (self: &PNCounter) Value() -> i64 {
+    var total: i64 = 0
+    for i in 0..self.count {
+        total = total + (self.slots[i].pos as i64) - (self.slots[i].neg as i64)
+    }
+    return total
+}
+
+func (self: &mut PNCounter) Merge(other: &PNCounter) -> bool {
+    // Check capacity first so failed merges leave self unchanged.
+    var needed: usize = 0
+    var i: usize = 0
+    var j: usize = 0
+    while i < self.count && j < other.count {
+        if self.slots[i].actor < other.slots[j].actor {
+            i = i + 1
+        } else if other.slots[j].actor < self.slots[i].actor {
+            needed = needed + 1
+            j = j + 1
+        } else {
+            i = i + 1
+            j = j + 1
+        }
+    }
+    needed = needed + (other.count - j)
+    guard self.count + needed <= PN_MAX_ACTORS else {
+        return false
+    }
+    for k in 0..other.count {
+        let s = other.slots[k]
+        let maybe = self.findOrInsertActor(s.actor)
+        guard maybe.is_some() else {
+            return false
+        }
+        let idx = maybe.val
+        if s.pos > self.slots[idx].pos {
+            self.slots[idx].pos = s.pos
+        }
+        if s.neg > self.slots[idx].neg {
+            self.slots[idx].neg = s.neg
+        }
+    }
+    return true
+}
+
+// Dot uniquely tags an ORSet addition with (actor, seq).
+struct Dot {
+    seq: u64,
+    actor: u32,
+}
+
+func (self: &Dot) Equal(other: &Dot) -> bool {
+    return self.actor == other.actor && self.seq == other.seq
+}
+
+func (self: &Dot) Less(other: &Dot) -> bool {
+    if self.actor != other.actor {
+        return self.actor < other.actor
+    }
+    return self.seq < other.seq
+}
+
+// OREntry holds one live tagged value in an ORSet.
+struct OREntry {
+    dot: Dot,
+    len: u8,
+    data: [32]u8,
+}
+
+func (self: &OREntry) Value() -> []u8 {
+    return self.data[0..self.len as usize]
+}
+
+// ORSet is an add-wins observed-remove set with 32 live entry slots and a
+// sorted 64-entry dot tombstone vector.
+struct ORSet {
+    entries: [32]OREntry,
+    entry_count: usize,
+    tombs: [64]Dot,
+    tomb_count: usize,
+}
+
+func (self: &ORSet) hasTomb(dot: &Dot) -> bool {
+    for i in 0..self.tomb_count {
+        if self.tombs[i].Equal(dot) {
+            return true
+        }
+    }
+    return false
+}
+
+func (self: &ORSet) hasEntryDot(dot: &Dot) -> bool {
+    for i in 0..self.entry_count {
+        if self.entries[i].dot.Equal(dot) {
+            return true
+        }
+    }
+    return false
+}
+
+func (self: &mut ORSet) insertTomb(dot: Dot) -> bool {
+    var pos: usize = 0
+    while pos < self.tomb_count && self.tombs[pos].Less(&dot) {
+        pos = pos + 1
+    }
+    if pos < self.tomb_count && self.tombs[pos].Equal(&dot) {
+        return true
+    }
+    guard self.tomb_count < ORSET_MAX_TOMBS else {
+        return false
+    }
+    var idx = self.tomb_count
+    while idx > pos {
+        self.tombs[idx] = self.tombs[idx - 1]
+        idx = idx - 1
+    }
+    self.tombs[pos] = dot
+    self.tomb_count = self.tomb_count + 1
+    return true
+}
+
+func (self: &mut ORSet) insertEntry(dot: Dot, val: []u8) -> bool {
+    var pos: usize = 0
+    while pos < self.entry_count && self.entries[pos].dot.Less(&dot) {
+        pos = pos + 1
+    }
+    if pos < self.entry_count && self.entries[pos].dot.Equal(&dot) {
+        return true
+    }
+    guard self.entry_count < ORSET_MAX_ENTRIES else {
+        return false
+    }
+    var idx = self.entry_count
+    while idx > pos {
+        self.entries[idx] = self.entries[idx - 1]
+        idx = idx - 1
+    }
+    var item = OREntry.{ dot: dot, len: val.len as u8, data: self.entries[pos].data }
+    for i, b in val {
+        item.data[i] = b
+    }
+    self.entries[pos] = item
+    self.entry_count = self.entry_count + 1
+    return true
+}
+
+func (self: &mut ORSet) pruneTombstoned() {
+    var write: usize = 0
+    for i in 0..self.entry_count {
+        let d = self.entries[i].dot
+        if !self.hasTomb(&d) {
+            if write != i {
+                self.entries[write] = self.entries[i]
+            }
+            write = write + 1
+        }
+    }
+    self.entry_count = write
+}
+
+func (self: &mut ORSet) Add(actor: u32, seq: u64, val: []u8) -> bool {
+    guard val.len <= ORSET_MAX_VAL else {
+        return false
+    }
+    let dot = Dot.{ seq: seq, actor: actor }
+    if self.hasTomb(&dot) || self.hasEntryDot(&dot) {
+        return true
+    }
+    return self.insertEntry(dot, val)
+}
+
+func (self: &mut ORSet) Remove(val: []u8) -> bool {
+    var to_tomb: usize = 0
+    for i in 0..self.entry_count {
+        let d = self.entries[i].dot
+        if bytesEqual(self.entries[i].Value(), val) && !self.hasTomb(&d) {
+            to_tomb = to_tomb + 1
+        }
+    }
+    if to_tomb == 0 {
+        return true
+    }
+    guard self.tomb_count + to_tomb <= ORSET_MAX_TOMBS else {
+        return false
+    }
+    for i in 0..self.entry_count {
+        if bytesEqual(self.entries[i].Value(), val) {
+            guard self.insertTomb(self.entries[i].dot) else {
+                return false
+            }
+        }
+    }
+    self.pruneTombstoned()
+    return true
+}
+
+func (self: &ORSet) Contains(val: []u8) -> bool {
+    for i in 0..self.entry_count {
+        if bytesEqual(self.entries[i].Value(), val) {
+            return true
+        }
+    }
+    return false
+}
+
+// Count returns the number of distinct live values in the set.
+func (self: &ORSet) Count() -> usize {
+    var distinct: usize = 0
+    for i in 0..self.entry_count {
+        var seen = false
+        let vi = self.entries[i].Value()
+        for j in 0..i {
+            if bytesEqual(self.entries[j].Value(), vi) {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            distinct = distinct + 1
+        }
+    }
+    return distinct
+}
+
+func (self: &ORSet) EntryCount() -> usize {
+    return self.entry_count
+}
+
+func (self: &mut ORSet) Merge(other: &ORSet) -> bool {
+    // Validate tomb capacity before mutating self.
+    var new_tombs: usize = 0
+    for i in 0..other.tomb_count {
+        if !self.hasTomb(&other.tombs[i]) {
+            new_tombs = new_tombs + 1
+        }
+    }
+    guard self.tomb_count + new_tombs <= ORSET_MAX_TOMBS else {
+        return false
+    }
+    // Compute live count after applying both tombstone sets.
+    var surviving: usize = 0
+    for i in 0..self.entry_count {
+        let d = self.entries[i].dot
+        if !self.hasTomb(&d) && !other.hasTomb(&d) {
+            surviving = surviving + 1
+        }
+    }
+    var new_entries: usize = 0
+    for i in 0..other.entry_count {
+        let d = other.entries[i].dot
+        if !self.hasTomb(&d) && !other.hasTomb(&d) && !self.hasEntryDot(&d) {
+            new_entries = new_entries + 1
+        }
+    }
+    guard surviving + new_entries <= ORSET_MAX_ENTRIES else {
+        return false
+    }
+    for i in 0..other.tomb_count {
+        guard self.insertTomb(other.tombs[i]) else {
+            return false
+        }
+    }
+    self.pruneTombstoned()
+    for i in 0..other.entry_count {
+        let e = other.entries[i]
+        if !self.hasTomb(&e.dot) && !self.hasEntryDot(&e.dot) {
+            guard self.insertEntry(e.dot, e.data[0..e.len as usize]) else {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// RGANode represents one character/byte operation in an RGAText sequence.
+struct RGANode {
+    id: Stamp,
+    origin: Stamp,
+    ch: u8,
+    deleted: bool,
+}
+
+// RGAText is a fixed-capacity (256-node) Replicated Growable Array text CRDT.
+// Nodes are maintained in canonical pre-order DFS order with siblings under
+// each origin sorted by descending Stamp.
+struct RGAText {
+    nodes: [256]RGANode,
+    len: usize,
+}
+
+func (self: &RGAText) findIndex(id: &Stamp) -> ?usize {
+    for i in 0..self.len {
+        if self.nodes[i].id.Equal(id) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+// sortIndicesAsc sorts idxs[0..n] by ascending node Stamp.
+func (self: &RGAText) sortIndicesAsc(mut idxs: []mut usize, n: usize) {
+    for i in 1..n {
+        let key = idxs[i]
+        var j = i
+        while j > 0 && self.nodes[idxs[j - 1]].id.After(&self.nodes[key].id) {
+            idxs[j] = idxs[j - 1]
+            j = j - 1
+        }
+        idxs[j] = key
+    }
+}
+
+// canonicalize orders self.nodes into unique deterministic RGA document order
+// without heap allocation or recursion.
+func (self: &mut RGAText) canonicalize() {
+    guard self.len > 1 else {
+        return
+    }
+    var placed: [256]bool
+    var stack: [256]usize
+    var children: [256]usize
+    var order: [256]usize
+    var sp: usize = 0
+    var out_n: usize = 0
+    // Seed with root children sorted ascending so highest Stamp pops first.
+    var child_n: usize = 0
+    for i in 0..self.len {
+        if self.nodes[i].origin.IsRoot() {
+            children[child_n] = i
+            child_n = child_n + 1
+        }
+    }
+    self.sortIndicesAsc(children[..], child_n)
+    for k in 0..child_n {
+        stack[sp] = children[k]
+        sp = sp + 1
+    }
+    while out_n < self.len {
+        if sp == 0 {
+            // Handle any orphaned nodes whose origin is not present yet.
+            child_n = 0
+            for i in 0..self.len {
+                if !placed[i] {
+                    children[child_n] = i
+                    child_n = child_n + 1
+                }
+            }
+            guard child_n > 0 else {
+                break
+            }
+            self.sortIndicesAsc(children[..], child_n)
+            stack[sp] = children[child_n - 1]
+            sp = sp + 1
+        }
+        sp = sp - 1
+        let cur = stack[sp]
+        if placed[cur] {
+            continue
+        }
+        placed[cur] = true
+        order[out_n] = cur
+        out_n = out_n + 1
+        let cur_id = self.nodes[cur].id
+        child_n = 0
+        for i in 0..self.len {
+            if !placed[i] && self.nodes[i].origin.Equal(&cur_id) {
+                children[child_n] = i
+                child_n = child_n + 1
+            }
+        }
+        self.sortIndicesAsc(children[..], child_n)
+        for k in 0..child_n {
+            stack[sp] = children[k]
+            sp = sp + 1
+        }
+    }
+    var sorted_nodes: [256]RGANode
+    for i in 0..out_n {
+        sorted_nodes[i] = self.nodes[order[i]]
+    }
+    for i in 0..out_n {
+        self.nodes[i] = sorted_nodes[i]
+    }
+}
+
+func (self: &mut RGAText) InsertAfter(origin: Stamp, id: Stamp, ch: u8) -> bool {
+    guard !id.IsRoot() else {
+        return false
+    }
+    let existing = self.findIndex(&id)
+    if existing.is_some() {
+        return true
+    }
+    if !origin.IsRoot() && self.findIndex(&origin).is_none() {
+        return false
+    }
+    guard self.len < RGA_MAX_NODES else {
+        return false
+    }
+    self.nodes[self.len] = RGANode.{ id: id, origin: origin, ch: ch, deleted: false }
+    self.len = self.len + 1
+    self.canonicalize()
+    return true
+}
+
+func (self: &mut RGAText) Delete(id: Stamp) -> bool {
+    let maybe = self.findIndex(&id)
+    guard maybe.is_some() else {
+        return false
+    }
+    self.nodes[maybe.val].deleted = true
+    return true
+}
+
+func (self: &mut RGAText) Merge(other: &RGAText) -> bool {
+    var added: usize = 0
+    for i in 0..other.len {
+        let oid = other.nodes[i].id
+        if self.findIndex(&oid).is_none() {
+            added = added + 1
+        }
+    }
+    guard self.len + added <= RGA_MAX_NODES else {
+        return false
+    }
+    for i in 0..other.len {
+        let n = other.nodes[i]
+        let maybe = self.findIndex(&n.id)
+        if maybe.is_some() {
+            if n.deleted {
+                self.nodes[maybe.val].deleted = true
+            }
+        } else {
+            self.nodes[self.len] = n
+            self.len = self.len + 1
+        }
+    }
+    self.canonicalize()
+    return true
+}
+
+func (self: &RGAText) LiveLen() -> usize {
+    var count: usize = 0
+    for i in 0..self.len {
+        if !self.nodes[i].deleted {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+func (self: &RGAText) Render(mut out: []mut u8) -> usize {
+    var n: usize = 0
+    for i in 0..self.len {
+        if !self.nodes[i].deleted {
+            guard n < out.len else {
+                break
+            }
+            out[n] = self.nodes[i].ch
+            n = n + 1
+        }
+    }
+    return n
+}
+
+// EncodeLWW writes a deterministic little-endian wire record for reg.
+// Returns total byte length written, or 0 if out is too small.
+func EncodeLWW(reg: &LWWReg, mut out: []mut u8) -> usize {
+    let need = LWW_HEADER_SIZE + (reg.len as usize)
+    guard reg.len as usize <= LWW_MAX_VALUE && out.len >= need else {
+        return 0
+    }
+    putU32LE(out, 0, LWW_MAGIC)
+    putU64LE(out, 4, reg.stamp.ts)
+    putU32LE(out, 12, reg.stamp.actor)
+    putU16LE(out, 16, reg.len)
+    for i in 0..reg.len as usize {
+        out[LWW_HEADER_SIZE + i] = reg.data[i]
+    }
+    return need
+}
+
+// DecodeLWW parses a wire record produced by EncodeLWW.
+func DecodeLWW(buf: []u8, out: &mut LWWReg) -> bool {
+    guard buf.len >= LWW_HEADER_SIZE else {
+        return false
+    }
+    guard getU32LE(buf, 0) == LWW_MAGIC else {
+        return false
+    }
+    let ts = getU64LE(buf, 4)
+    let actor = getU32LE(buf, 12)
+    let vlen = getU16LE(buf, 16) as usize
+    guard vlen <= LWW_MAX_VALUE && buf.len == LWW_HEADER_SIZE + vlen else {
+        return false
+    }
+    out.stamp = Stamp.{ ts: ts, actor: actor }
+    out.len = vlen as u16
+    for i in 0..vlen {
+        out.data[i] = buf[LWW_HEADER_SIZE + i]
+    }
+    return true
+}
+
+// EncodeCounter writes a deterministic little-endian wire record for c.
+// Slots are always emitted in ascending actor order.
+func EncodeCounter(c: &PNCounter, mut out: []mut u8) -> usize {
+    let need = PN_HEADER_SIZE + c.count * PN_ENTRY_SIZE
+    guard c.count <= PN_MAX_ACTORS && out.len >= need else {
+        return 0
+    }
+    putU32LE(out, 0, PN_MAGIC)
+    putU16LE(out, 4, c.count as u16)
+    var off = PN_HEADER_SIZE
+    for i in 0..c.count {
+        putU32LE(out, off, c.slots[i].actor)
+        putU64LE(out, off + 4, c.slots[i].pos)
+        putU64LE(out, off + 12, c.slots[i].neg)
+        off = off + PN_ENTRY_SIZE
+    }
+    return need
+}
+
+// DecodeCounter parses a wire record produced by EncodeCounter.
+func DecodeCounter(buf: []u8, out: &mut PNCounter) -> bool {
+    guard buf.len >= PN_HEADER_SIZE else {
+        return false
+    }
+    guard getU32LE(buf, 0) == PN_MAGIC else {
+        return false
+    }
+    let cnt = getU16LE(buf, 4) as usize
+    guard cnt <= PN_MAX_ACTORS && buf.len == PN_HEADER_SIZE + cnt * PN_ENTRY_SIZE else {
+        return false
+    }
+    var next: PNCounter
+    var off = PN_HEADER_SIZE
+    for idx in 0..cnt {
+        let actor = getU32LE(buf, off)
+        let pos = getU64LE(buf, off + 4)
+        let neg = getU64LE(buf, off + 12)
+        // Reject duplicate actors in wire payload.
+        for j in 0..next.count {
+            guard next.slots[j].actor != actor else {
+                return false
+            }
+        }
+        let maybe = next.findOrInsertActor(actor)
+        guard maybe.is_some() else {
+            return false
+        }
+        next.slots[maybe.val].pos = pos
+        next.slots[maybe.val].neg = neg
+        off = off + PN_ENTRY_SIZE
+    }
+    out.count = next.count
+    for i in 0..next.count {
+        out.slots[i] = next.slots[i]
+    }
+    return true
+}
+
+// EncodeRGA writes a deterministic little-endian wire record for text.
+func EncodeRGA(text: &RGAText, mut out: []mut u8) -> usize {
+    let need = RGA_HEADER_SIZE + text.len * RGA_ENTRY_SIZE
+    guard text.len <= RGA_MAX_NODES && out.len >= need else {
+        return 0
+    }
+    putU32LE(out, 0, RGA_MAGIC)
+    putU16LE(out, 4, text.len as u16)
+    var off = RGA_HEADER_SIZE
+    for i in 0..text.len {
+        let n = text.nodes[i]
+        putU64LE(out, off, n.id.ts)
+        putU32LE(out, off + 8, n.id.actor)
+        putU64LE(out, off + 12, n.origin.ts)
+        putU32LE(out, off + 20, n.origin.actor)
+        out[off + 24] = n.ch
+        var del: u8 = 0u8
+        if n.deleted {
+            del = 1u8
+        }
+        out[off + 25] = del
+        off = off + RGA_ENTRY_SIZE
+    }
+    return need
+}
+
+// DecodeRGA parses a wire record produced by EncodeRGA and canonicalizes order.
+func DecodeRGA(buf: []u8, out: &mut RGAText) -> bool {
+    guard buf.len >= RGA_HEADER_SIZE else {
+        return false
+    }
+    guard getU32LE(buf, 0) == RGA_MAGIC else {
+        return false
+    }
+    let cnt = getU16LE(buf, 4) as usize
+    guard cnt <= RGA_MAX_NODES && buf.len == RGA_HEADER_SIZE + cnt * RGA_ENTRY_SIZE else {
+        return false
+    }
+    var next: RGAText
+    var off = RGA_HEADER_SIZE
+    for idx in 0..cnt {
+        let id = Stamp.{ ts: getU64LE(buf, off), actor: getU32LE(buf, off + 8) }
+        let origin = Stamp.{ ts: getU64LE(buf, off + 12), actor: getU32LE(buf, off + 20) }
+        let ch = buf[off + 24]
+        let del = buf[off + 25]
+        guard !id.IsRoot() && del <= 1u8 else {
+            return false
+        }
+        guard next.findIndex(&id).is_none() else {
+            return false
+        }
+        next.nodes[next.len] = RGANode.{ id: id, origin: origin, ch: ch, deleted: del == 1u8 }
+        next.len = next.len + 1
+        off = off + RGA_ENTRY_SIZE
+    }
+    next.canonicalize()
+    out.len = next.len
+    for i in 0..next.len {
+        out.nodes[i] = next.nodes[i]
+    }
+    return true
+}
+
+// EmitKDB renders text and appends a KDB_TEXT operation targeting targetId.
+func EmitKDB(text: &RGAText, w: &mut kdb.Writer, targetId: u32) -> bool {
+    var rendered: [256]u8
+    let n = text.Render(rendered[..])
+    return w.Text(targetId, rendered[0..n])
+}

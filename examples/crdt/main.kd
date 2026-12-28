@@ -1,0 +1,493 @@
+pkg main
+
+import shimu.net.room
+import shimu.web.crdt
+import shimu.web.kdb
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i, x in a {
+        guard x == b[i] else {
+            return false
+        }
+    }
+    return true
+}
+
+func getU16LE(buf: []u8, off: usize) -> u16 {
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+func getU64LE(buf: []u8, off: usize) -> u64 {
+    return (buf[off] as u64) | ((buf[off + 1] as u64) << 8u64) | ((buf[off + 2] as u64) << 16u64) | ((buf[off + 3] as u64) << 24u64) | ((buf[off + 4] as u64) << 32u64) | ((buf[off + 5] as u64) << 40u64) | ((buf[off + 6] as u64) << 48u64) | ((buf[off + 7] as u64) << 56u64)
+}
+
+func testLWWAndWire() -> bool {
+    var c1 = crdt.LamportClock.{ ts: 0u64, actor: 1u32 }
+    var c2 = crdt.LamportClock.{ ts: 0u64, actor: 2u32 }
+    var c3 = crdt.LamportClock.{ ts: 0u64, actor: 3u32 }
+    var r1: crdt.LWWReg
+    var r2: crdt.LWWReg
+    var r3: crdt.LWWReg
+    let s1 = c1.Tick()
+    guard r1.Set(s1, b"alpha") else {
+        return false
+    }
+    // Same timestamp, higher actor wins total order.
+    let s2 = c2.Tick()
+    guard s2.After(&s1) else {
+        return false
+    }
+    guard r2.Set(s2, b"beta") else {
+        return false
+    }
+    // Replica 3 observes s2 then writes strictly newer timestamp.
+    c3.Observe(&s2)
+    let s3 = c3.Tick()
+    guard r3.Set(s3, b"gamma") else {
+        return false
+    }
+    // Reject stale overwrite.
+    guard !r3.Set(s1, b"stale") else {
+        return false
+    }
+    guard bytesEq(r3.Value(), b"gamma") else {
+        return false
+    }
+    // Commutativity, associativity, idempotency across all merge orders.
+    var m_abc = r1
+    m_abc.Merge(&r2)
+    m_abc.Merge(&r3)
+    var m_bca = r2
+    m_bca.Merge(&r3)
+    m_bca.Merge(&r1)
+    var m_cab = r3
+    m_cab.Merge(&r1)
+    m_cab.Merge(&r2)
+    var m_assoc = r2
+    m_assoc.Merge(&r3)
+    var m_a_bc = r1
+    m_a_bc.Merge(&m_assoc)
+    guard bytesEq(m_abc.Value(), b"gamma") else {
+        return false
+    }
+    guard bytesEq(m_bca.Value(), b"gamma") else {
+        return false
+    }
+    guard bytesEq(m_cab.Value(), b"gamma") else {
+        return false
+    }
+    guard bytesEq(m_a_bc.Value(), b"gamma") else {
+        return false
+    }
+    // Idempotency.
+    var wire_before: [300]u8
+    var wire_after: [300]u8
+    let n1 = crdt.EncodeLWW(&m_abc, wire_before[..])
+    let lww_snap = m_abc
+    m_abc.Merge(&lww_snap)
+    m_abc.Merge(&r1)
+    let n2 = crdt.EncodeLWW(&m_abc, wire_after[..])
+    guard n1 > 0 && n1 == n2 && bytesEq(wire_before[0..n1], wire_after[0..n2]) else {
+        return false
+    }
+    // Wire decode roundtrip + rejection.
+    var decoded: crdt.LWWReg
+    guard crdt.DecodeLWW(wire_before[0..n1], &mut decoded) else {
+        return false
+    }
+    guard bytesEq(decoded.Value(), b"gamma") && decoded.stamp.Equal(&s3) else {
+        return false
+    }
+    guard !crdt.DecodeLWW(wire_before[0..n1 - 1], &mut decoded) else {
+        return false
+    }
+    guard !crdt.DecodeLWW(b"BAD!\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", &mut decoded) else {
+        return false
+    }
+    // Tie-break determinism when equal stamps carry differing payloads.
+    var t1 = crdt.LWWReg.{ stamp: s1, len: 1u16, data: r1.data }
+    var t2 = crdt.LWWReg.{ stamp: s1, len: 1u16, data: r2.data }
+    var ta = t1
+    ta.Merge(&t2)
+    var tb = t2
+    tb.Merge(&t1)
+    return bytesEq(ta.Value(), tb.Value()) && bytesEq(ta.Value(), b"b")
+}
+
+func testPNCounterAndWire() -> bool {
+    var a: crdt.PNCounter
+    var b: crdt.PNCounter
+    var c: crdt.PNCounter
+    guard a.Inc(1u32, 10u64) && a.Dec(1u32, 2u64) else {
+        return false
+    }
+    guard b.Inc(2u32, 7u64) && b.Dec(1u32, 3u64) else {
+        return false
+    }
+    guard c.Inc(3u32, 4u64) && c.Dec(2u32, 1u64) else {
+        return false
+    }
+    // Expected converged: actor1 (10 - 3 = 7), actor2 (7 - 1 = 6), actor3 (4 - 0 = 4) => 17.
+    var p1 = a
+    guard p1.Merge(&b) && p1.Merge(&c) else {
+        return false
+    }
+    var p2 = c
+    guard p2.Merge(&a) && p2.Merge(&b) else {
+        return false
+    }
+    var bc = b
+    guard bc.Merge(&c) else {
+        return false
+    }
+    var p3 = a
+    guard p3.Merge(&bc) else {
+        return false
+    }
+    guard p1.Value() == 17 && p2.Value() == 17 && p3.Value() == 17 else {
+        return false
+    }
+    var w1: [400]u8
+    var w2: [400]u8
+    let l1 = crdt.EncodeCounter(&p1, w1[..])
+    let l2 = crdt.EncodeCounter(&p2, w2[..])
+    guard l1 > 0 && l1 == l2 && bytesEq(w1[0..l1], w2[0..l2]) else {
+        return false
+    }
+    // Idempotency.
+    let pn_snap = p1
+    guard p1.Merge(&pn_snap) && p1.Value() == 17 else {
+        return false
+    }
+    var dec: crdt.PNCounter
+    guard crdt.DecodeCounter(w1[0..l1], &mut dec) else {
+        return false
+    }
+    guard dec.Value() == 17 else {
+        return false
+    }
+    guard !crdt.DecodeCounter(w1[0..l1 - 1], &mut dec) else {
+        return false
+    }
+    return true
+}
+
+func testORSet() -> bool {
+    var a: crdt.ORSet
+    var b: crdt.ORSet
+    var c: crdt.ORSet
+    // Actor 1 adds "apple" and "banana", removes "apple" (dot 1,1).
+    guard a.Add(1u32, 1u64, b"apple") else {
+        return false
+    }
+    guard a.Add(1u32, 2u64, b"banana") else {
+        return false
+    }
+    guard a.Remove(b"apple") else {
+        return false
+    }
+    guard !a.Contains(b"apple") && a.Contains(b"banana") && a.Count() == 1 else {
+        return false
+    }
+    // Actor 2 concurrently adds "apple" with a distinct dot (2,1) -> add-wins!
+    guard b.Add(2u32, 1u64, b"apple") else {
+        return false
+    }
+    guard b.Add(2u32, 2u64, b"cherry") else {
+        return false
+    }
+    // Actor 3 observes actor 1's banana (1,2) and removes it.
+    guard c.Add(1u32, 2u64, b"banana") else {
+        return false
+    }
+    guard c.Remove(b"banana") else {
+        return false
+    }
+    guard c.Add(3u32, 1u64, b"date") else {
+        return false
+    }
+    // Expected: {"apple", "cherry", "date"} => count 3.
+    var m1 = a
+    guard m1.Merge(&b) && m1.Merge(&c) else {
+        return false
+    }
+    var m2 = c
+    guard m2.Merge(&b) && m2.Merge(&a) else {
+        return false
+    }
+    var m3 = b
+    var ac = a
+    guard ac.Merge(&c) && m3.Merge(&ac) else {
+        return false
+    }
+    guard m1.Count() == 3 && m2.Count() == 3 && m3.Count() == 3 else {
+        return false
+    }
+    guard m1.Contains(b"apple") && !m1.Contains(b"banana") && m1.Contains(b"cherry") && m1.Contains(b"date") else {
+        return false
+    }
+    guard m2.Contains(b"apple") && !m2.Contains(b"banana") && m2.Contains(b"cherry") && m2.Contains(b"date") else {
+        return false
+    }
+    guard m3.Contains(b"apple") && !m3.Contains(b"banana") && m3.Contains(b"cherry") && m3.Contains(b"date") else {
+        return false
+    }
+    // Idempotency and replay of tombstoned dot (1,1) does not resurrect.
+    let or_snap = m1
+    guard m1.Merge(&or_snap) && m1.Add(1u32, 1u64, b"apple") && m1.Count() == 3 else {
+        return false
+    }
+    return true
+}
+
+func testRGAWireAndKDB() -> bool {
+    let root = crdt.RootStamp()
+    var r1: crdt.RGAText
+    var r2: crdt.RGAText
+    var r3: crdt.RGAText
+    // Shared base: 'H' (1,1) -> 'i' (2,1)
+    let idH = crdt.Stamp.{ ts: 1u64, actor: 1u32 }
+    let idI = crdt.Stamp.{ ts: 2u64, actor: 1u32 }
+    guard r1.InsertAfter(root, idH, 72u8) && r1.InsertAfter(idH, idI, 105u8) else {
+        return false
+    }
+    r2 = r1
+    r3 = r1
+    // Concurrent inserts after 'i': r1 adds '!' (3,1), r2 adds '?' (3,2), r3 deletes 'i' and adds 'o' (3,3).
+    let idBang = crdt.Stamp.{ ts: 3u64, actor: 1u32 }
+    let idQ = crdt.Stamp.{ ts: 3u64, actor: 2u32 }
+    let idO = crdt.Stamp.{ ts: 3u64, actor: 3u32 }
+    guard r1.InsertAfter(idI, idBang, 33u8) else {
+        return false
+    }
+    guard r2.InsertAfter(idI, idQ, 63u8) else {
+        return false
+    }
+    guard r3.Delete(idI) && r3.InsertAfter(idH, idO, 111u8) else {
+        return false
+    }
+    // Merge in 3 different permutations including associative grouping.
+    var m1 = r1
+    guard m1.Merge(&r2) && m1.Merge(&r3) else {
+        return false
+    }
+    var m2 = r3
+    guard m2.Merge(&r1) && m2.Merge(&r2) else {
+        return false
+    }
+    var r23 = r2
+    guard r23.Merge(&r3) else {
+        return false
+    }
+    var m3 = r1
+    guard m3.Merge(&r23) else {
+        return false
+    }
+    var out1: [64]u8
+    var out2: [64]u8
+    var out3: [64]u8
+    let l1 = m1.Render(out1[..])
+    let l2 = m2.Render(out2[..])
+    let l3 = m3.Render(out3[..])
+    // Children of 'H': idO(3,3) > idI(2,1). 'i' is deleted; its children are idQ(3,2) > idBang(3,1).
+    // Expected rendered text: "Ho?!"
+    guard bytesEq(out1[0..l1], b"Ho?!") else {
+        return false
+    }
+    guard bytesEq(out2[0..l2], b"Ho?!") else {
+        return false
+    }
+    guard bytesEq(out3[0..l3], b"Ho?!") else {
+        return false
+    }
+    // Wire encoding must be byte-identical across merge permutations.
+    var w1: [512]u8
+    var w2: [512]u8
+    let wn1 = crdt.EncodeRGA(&m1, w1[..])
+    let wn2 = crdt.EncodeRGA(&m2, w2[..])
+    guard wn1 > 0 && wn1 == wn2 && bytesEq(w1[0..wn1], w2[0..wn2]) else {
+        return false
+    }
+    // Idempotency.
+    let rga_snap = m1
+    guard m1.Merge(&rga_snap) && m1.LiveLen() == 4 else {
+        return false
+    }
+    // Wire decode roundtrip + truncation rejection.
+    var dec: crdt.RGAText
+    guard crdt.DecodeRGA(w1[0..wn1], &mut dec) else {
+        return false
+    }
+    var outD: [64]u8
+    let ld = dec.Render(outD[..])
+    guard bytesEq(outD[0..ld], b"Ho?!") else {
+        return false
+    }
+    guard !crdt.DecodeRGA(w1[0..wn1 - 1], &mut dec) else {
+        return false
+    }
+    // KDB emission + decode verification.
+    var frameBuf: [256]u8
+    var kw: kdb.Writer
+    let targetId = kdb.HashID(b"editor")
+    guard kw.Init(frameBuf[..]) else {
+        return false
+    }
+    guard kw.SetRevision(7u32) else {
+        return false
+    }
+    guard crdt.EmitKDB(&m1, &mut kw, targetId) else {
+        return false
+    }
+    let frameLen = kw.Finish()
+    guard frameLen > 0 else {
+        return false
+    }
+    var kr: kdb.Reader
+    let frame = frameBuf[0..frameLen]
+    guard kr.ParseHeader(frame) else {
+        return false
+    }
+    guard kr.has_revision && kr.revision == 7u32 && kr.op_count == 1u16 else {
+        return false
+    }
+    let maybeOp = kr.NextOp()
+    guard maybeOp.is_some() else {
+        return false
+    }
+    let item = maybeOp.val
+    guard item.op == kdb.KDB_TEXT && item.target_id == targetId else {
+        return false
+    }
+    guard bytesEq(item.Val(frame), b"Ho?!") else {
+        return false
+    }
+    return kr.NextOp().is_none()
+}
+
+func testRoomAndAOI() -> bool {
+    var rm: room.Room
+    let s0 = rm.Join(101u64, b"alice", 1000u64)
+    let s1 = rm.Join(102u64, b"bob", 1100u64)
+    let s2 = rm.Join(103u64, b"carol", 1200u64)
+    guard s0.is_some() && s1.is_some() && s2.is_some() else {
+        return false
+    }
+    guard rm.ActiveCount() == 3 else {
+        return false
+    }
+    // Re-joining same peer refreshes and returns the same slot.
+    let s0_again = rm.Join(101u64, b"alice2", 1500u64)
+    guard s0_again.is_some() && s0_again.val == s0.val && rm.ActiveCount() == 3 else {
+        return false
+    }
+    // Ownership assignment & lookup.
+    guard rm.SetOwner(42u32, s1.val) else {
+        return false
+    }
+    let own = rm.OwnerOf(42u32)
+    guard own.is_some() && own.val == s1.val else {
+        return false
+    }
+    // Touch keeps carol fresh; bob becomes stale and is evicted (dropping ownership of 42).
+    guard rm.Touch(s2.val, 2600u64) else {
+        return false
+    }
+    let evicted = rm.EvictStale(2800u64, 1500u64)
+    guard evicted == 1 && rm.ActiveCount() == 2 else {
+        return false
+    }
+    guard rm.OwnerOf(42u32).is_none() else {
+        return false
+    }
+    // EncodePresence check: magic "RMP1", active_count == 2, alice2 then carol.
+    var pbuf: [256]u8
+    let pn = rm.EncodePresence(pbuf[..])
+    guard pn > room.PRESENCE_HEADER_SIZE else {
+        return false
+    }
+    guard getU32LE(pbuf[..], 0) == room.PRESENCE_MAGIC else {
+        return false
+    }
+    guard getU16LE(pbuf[..], 12) == 2u16 else {
+        return false
+    }
+    let firstOff = room.PRESENCE_HEADER_SIZE
+    guard pbuf[firstOff] == s0.val as u8 && getU64LE(pbuf[..], firstOff + 1) == 101u64 else {
+        return false
+    }
+    let firstNameLen = pbuf[firstOff + 17] as usize
+    guard bytesEq(pbuf[firstOff + 18..firstOff + 18 + firstNameLen], b"alice2") else {
+        return false
+    }
+    // Leave remaining seats and test full 16-seat capacity.
+    guard rm.Leave(s0.val) && rm.Leave(s2.val) && rm.ActiveCount() == 0 else {
+        return false
+    }
+    for i in 0..16 {
+        let slot = rm.Join((200 + i) as u64, b"p", 3000u64)
+        guard slot.is_some() else {
+            return false
+        }
+    }
+    guard rm.ActiveCount() == 16 else {
+        return false
+    }
+    guard rm.Join(999u64, b"overflow", 3000u64).is_none() else {
+        return false
+    }
+    // AOIGrid tests including negative coordinates.
+    var grid: room.AOIGrid
+    grid.Init(32)
+    guard grid.Register(10u32, 10, 10) else {
+        return false // cell (0,0)
+    }
+    guard grid.Register(20u32, -5, -5) else {
+        return false // cell (-1,-1)
+    }
+    guard grid.Register(30u32, 150, 10) else {
+        return false // cell (4,0) -> outside radius 1
+    }
+    guard grid.Register(40u32, 40, -1) else {
+        return false // cell (1,-1)
+    }
+    var nearby: [8]u32
+    let cnt = grid.QueryNearby(0, 0, 1, nearby[..])
+    guard cnt == 3 && nearby[0] == 10u32 && nearby[1] == 20u32 && nearby[2] == 40u32 else {
+        return false
+    }
+    // Updating entity 30 moves it into range.
+    guard grid.Register(30u32, 16, 16) else {
+        return false
+    }
+    let cnt2 = grid.QueryNearby(0, 0, 1, nearby[..])
+    return cnt2 == 4 && nearby[2] == 30u32 && nearby[3] == 40u32
+}
+
+@assert_fact(allocates == none)
+func main() -> i32 uses /io/stdout:wo {
+    guard testLWWAndWire() else {
+        return 1
+    }
+    guard testPNCounterAndWire() else {
+        return 2
+    }
+    guard testORSet() else {
+        return 3
+    }
+    guard testRGAWireAndKDB() else {
+        return 4
+    }
+    guard testRoomAndAOI() else {
+        return 5
+    }
+    println("CRDT_ROOM_OK")
+    return 0
+}

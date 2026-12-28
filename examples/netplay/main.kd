@@ -1,0 +1,539 @@
+// examples/netplay — Self-verifying 2-peer rollback simulation, packet codec,
+// EventLedger deduplication, GNRP v1 replay archive, and SplitMix64 golden check.
+pkg main
+
+import shimu.det.rng
+import shimu.netplay
+
+const SIM_FRAMES: u32 = 30u32
+
+const INPUT_SIZE: usize = 2
+
+const INPUT_DELAY: u32 = 3u32
+
+const STATE_SIZE: usize = 16
+
+const CHECK_INTERVAL: u16 = 5u16
+
+struct SimState {
+    p0_x: i32,
+    p0_y: i32,
+    p1_x: i32,
+    p1_y: i32,
+}
+
+func putI32LE(mut dst: []mut u8, off: usize, v: i32) {
+    let u = v as u32
+    dst[off] = (u & 0xffu32) as u8
+    dst[off + 1] = ((u >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((u >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((u >> 24u32) & 0xffu32) as u8
+}
+
+func getI32LE(src: []u8, off: usize) -> i32 {
+    let u: u32 = (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+    return u as i32
+}
+
+func (self: &SimState) Save(mut dst: []mut u8) {
+    putI32LE(dst, 0, self.p0_x)
+    putI32LE(dst, 4, self.p0_y)
+    putI32LE(dst, 8, self.p1_x)
+    putI32LE(dst, 12, self.p1_y)
+}
+
+func (mut self: &mut SimState) Load(src: []u8) {
+    self.p0_x = getI32LE(src, 0)
+    self.p0_y = getI32LE(src, 4)
+    self.p1_x = getI32LE(src, 8)
+    self.p1_y = getI32LE(src, 12)
+}
+
+func (mut self: &mut SimState) Step(in0: []u8, in1: []u8) {
+    self.p0_x = self.p0_x + (in0[0] as i32) - 4i32
+    self.p0_y = self.p0_y + (in0[1] as i32)
+    self.p1_x = self.p1_x + (in1[0] as i32) - 4i32
+    self.p1_y = self.p1_y + (in1[1] as i32)
+}
+
+func genInput(player: usize, frame: u32, mut out: []mut u8) {
+    var seed: u64 = 0x1000u64 + (player as u64) * 97u64
+    let h = rng.Hash2(seed, frame as u64, player as u64)
+    // Make frame 8..11 for player 1 distinctly change to force misprediction.
+    if player == 1 && frame >= 8u32 && frame <= 11u32 {
+        out[0] = 7u8
+        out[1] = 3u8
+        return
+    }
+    out[0] = (h & 7u64) as u8
+    out[1] = ((h >> 8u64) & 3u64) as u8
+}
+
+func testRng() -> bool {
+    guard rng.Mix64(0u64) == 0u64 else {
+        return false
+    }
+    guard rng.Mix64(1u64) == 0x5692161d100b05e5u64 else {
+        return false
+    }
+    guard rng.Hash2(7u64, 3u64, 5u64) == 0x0903b5e948e332dau64 else {
+        return false
+    }
+    guard rng.Hash2(7u64, 5u64, 3u64) == 0x63ba25b042c55095u64 else {
+        return false
+    }
+    guard netplay.Checksum(b"") == 0xcbf29ce484222325u64 else {
+        return false
+    }
+    guard netplay.Checksum(b"foobar") == 0x85944171f73967e8u64 else {
+        return false
+    }
+    var s: rng.Stream
+    s.Init(42u64)
+    guard s.NextU64() == 0xbdd732262feb6e95u64 else {
+        return false
+    }
+    var forked = s.Fork(99u64)
+    var forked2 = s.Fork(99u64)
+    guard s.NextU64() == 0x28efe333b266f103u64 else {
+        return false
+    }
+    guard forked.NextU64() == forked2.NextU64() else {
+        return false
+    }
+    var s32: rng.Stream
+    s32.Init(42u64)
+    s32.Skip(1u64)
+    guard s32.NextU32() == 0x28efe333u32 else {
+        return false
+    }
+    var skipped: rng.Stream
+    skipped.Init(42u64)
+    skipped.Skip(1u64)
+    guard skipped.NextU64() == 0x28efe333b266f103u64 else {
+        return false
+    }
+    for i in 0..16 {
+        let r = s.NextRange(10u64, 15u64)
+        guard r >= 10u64 && r <= 15u64 else {
+            return false
+        }
+        let f = s.NextF64()
+        guard f >= 0.0 && f < 1.0 else {
+            return false
+        }
+        let n = rng.Noise2D((i as f64) * 0.37, (i as f64) * 0.71, 1337u64)
+        guard n >= 0.0 && n < 1.0 else {
+            return false
+        }
+    }
+    guard s.Chance(1u64, 1u64) else {
+        return false
+    }
+    guard !s.Chance(0u64, 10u64) else {
+        return false
+    }
+    guard !s.Chance(5u64, 0u64) else {
+        return false
+    }
+    guard rng.Noise2D(1.25, -2.5, 77u64) == rng.Noise2D(1.25, -2.5, 77u64) else {
+        return false
+    }
+    return true
+}
+
+func testPackets() -> bool {
+    var buf: [256]u8
+    var id: [32]u8
+    for i in 0..32 {
+        id[i] = (i as u8) + 1u8
+    }
+    let tag = netplay.IdTag(id[..])
+    var hello = netplay.HelloPacket.{ header: netplay.PacketHeader.{ typ: netplay.PT_HELLO, delay: 3u8, has_echo: true, tag: tag, seq: 7u32, send_us: 1200u32, echo_us: 900u32, hold_us: 50u32 }, player: 1u8, id: id }
+    let hn = hello.Encode(buf[..])
+    guard hn == netplay.HELLO_LEN else {
+        return false
+    }
+    var hdec: netplay.HelloPacket
+    guard hdec.Decode(buf[0..hn]) else {
+        return false
+    }
+    guard hdec.player == 1u8 && hdec.header.tag == tag && hdec.header.has_echo else {
+        return false
+    }
+    guard hdec.header.seq == 7u32 && hdec.header.delay == 3u8 else {
+        return false
+    }
+    guard hdec.id[31] == 32u8 else {
+        return false
+    }
+    // InputPacket with 3 redundant inputs (2 bytes each) and 2 checksum entries.
+    var entries: [6]u8 = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    var sums: [4]netplay.SumEntry
+    sums[0] = netplay.SumEntry.{ frame: 10u32, sum: 0xdeadbeefcafebabeu64, epoch: 1u8 }
+    sums[1] = netplay.SumEntry.{ frame: 20u32, sum: 0x0123456789abcdefu64, epoch: 2u8 }
+    var inp = netplay.InputPacket.{ header: netplay.PacketHeader.{ typ: netplay.PT_INPUT, delay: netplay.DELAY_AUTO, has_echo: false, tag: tag, seq: 42u32, send_us: 5000u32, echo_us: 0u32, hold_us: 10u32 }, frame: 12u32, ack: 9u32, start: 10u32, count: 3, input_size: 2, entries_off: 0, nsums: 2, sums: sums }
+    let in_len = inp.Encode(entries[..], buf[..])
+    guard in_len == netplay.INPUT_HDR_LEN + 6 + 2 * netplay.SUM_LEN else {
+        return false
+    }
+    var idec: netplay.InputPacket
+    guard idec.Decode(buf[0..in_len], 2) else {
+        return false
+    }
+    guard idec.frame == 12u32 && idec.ack == 9u32 && idec.start == 10u32 else {
+        return false
+    }
+    guard idec.count == 3 && idec.nsums == 2 else {
+        return false
+    }
+    guard idec.sums[0].sum == 0xdeadbeefcafebabeu64 && idec.sums[1].epoch == 2u8 else {
+        return false
+    }
+    var got_ent: [2]u8
+    guard idec.CopyEntry(buf[0..in_len], 2, got_ent[..]) else {
+        return false
+    }
+    guard got_ent[0] == 5u8 && got_ent[1] == 6u8 else {
+        return false
+    }
+    // Truncated input packet rejected.
+    guard !idec.Decode(buf[0..(in_len - 1)], 2) else {
+        return false
+    }
+    // Wrong version rejected.
+    buf[0] = 99u8
+    guard !idec.Decode(buf[0..in_len], 2) else {
+        return false
+    }
+    // ResyncPacket roundtrip.
+    var payload: [4]u8 = [9u8, 8u8, 7u8, 6u8]
+    var rpk = netplay.ResyncPacket.{ tag: tag, epoch: 3u8, frame: 25u32, total: 100u32, offset: 16u32, sum: 0x1122334455667788u64, data_len: 4 }
+    let rn = rpk.Encode(payload[..], buf[..])
+    guard rn == netplay.RESYNC_HDR_LEN + 4 else {
+        return false
+    }
+    var rdec: netplay.ResyncPacket
+    guard rdec.Decode(buf[0..rn]) else {
+        return false
+    }
+    guard rdec.epoch == 3u8 && rdec.frame == 25u32 && rdec.data_len == 4 else {
+        return false
+    }
+    // SmallPacket roundtrip for PT_END and PT_SPEC_ACK.
+    var sp = netplay.SmallPacket.{ typ: netplay.PT_END, tag: tag, v1: netplay.END_DESYNC, v2: 19u32 }
+    let sn = sp.Encode(buf[..])
+    guard sn == netplay.SMALL_PKT_LEN else {
+        return false
+    }
+    var sdec: netplay.SmallPacket
+    guard sdec.Decode(buf[0..sn], netplay.PT_END) else {
+        return false
+    }
+    guard sdec.v1 == netplay.END_DESYNC && sdec.v2 == 19u32 else {
+        return false
+    }
+    guard !sdec.Decode(buf[0..sn], netplay.PT_SPEC_ACK) else {
+        return false
+    }
+    guard netplay.MaxEntries(2) > 500 else {
+        return false
+    }
+    return true
+}
+
+func makeEvent(frame: i64, kind: u16, source: u32, tag: u8) -> netplay.LedgerEvent {
+    var ev: netplay.LedgerEvent
+    ev.frame = frame
+    ev.kind = kind
+    ev.source = source
+    ev.data[0] = tag
+    return ev
+}
+
+func testLedger() -> bool {
+    var ledger: netplay.EventLedger
+    ledger.Init(64i64)
+    var e_keep = makeEvent(7i64, 1u16, 10u32, 1u8)
+    var e_drop = makeEvent(9i64, 2u16, 11u32, 2u8)
+    var e_chg = makeEvent(10i64, 3u16, 12u32, 3u8)
+    var initial: [3]netplay.LedgerEvent = [e_keep, e_drop, e_chg]
+    guard ledger.Reconcile(7i64, 11i64, initial[..]) else {
+        return false
+    }
+    guard ledger.started_count == 3 && ledger.cancelled_count == 0 else {
+        return false
+    }
+    guard ledger.TrackedCount() == 3 else {
+        return false
+    }
+    // Reconcile the same frame range with identical events: zero callbacks.
+    guard ledger.Reconcile(7i64, 11i64, initial[..]) else {
+        return false
+    }
+    guard ledger.started_count == 0 && ledger.cancelled_count == 0 else {
+        return false
+    }
+    // Rollback [8, 12): drop frame 9, mutate frame 10 payload, add frame 11.
+    var e_chg2 = e_chg
+    e_chg2.data[0] = 99u8
+    var e_new = makeEvent(11i64, 4u16, 13u32, 5u8)
+    var resimed: [2]netplay.LedgerEvent = [e_chg2, e_new]
+    guard ledger.Reconcile(8i64, 12i64, resimed[..]) else {
+        return false
+    }
+    // Expect 2 cancels (dropped f9 + old f10) and 2 starts (new f10 late=1, new f11 late=0).
+    guard ledger.cancelled_count == 2 && ledger.started_count == 2 else {
+        return false
+    }
+    guard ledger.started_late[0] == 1i64 && ledger.started_late[1] == 0i64 else {
+        return false
+    }
+    guard ledger.TrackedCount() == 3 else {
+        return false
+    }
+    return true
+}
+
+func testRollbackAndReplay() -> bool {
+    var all_p0: [30][2]u8
+    var all_p1: [30][2]u8
+    for f in 0u32..SIM_FRAMES {
+        let fi = f as usize
+        if f < INPUT_DELAY {
+            all_p0[fi][0] = 4u8
+            all_p0[fi][1] = 0u8
+            all_p1[fi][0] = 4u8
+            all_p1[fi][1] = 0u8
+        } else {
+            genInput(0, f - INPUT_DELAY, all_p0[fi][..])
+            genInput(1, f - INPUT_DELAY, all_p1[fi][..])
+        }
+    }
+    // 1. Ground-truth lockstep oracle.
+    var oracle = SimState.{ p0_x: 0i32, p0_y: 0i32, p1_x: 0i32, p1_y: 0i32 }
+    var oracle_buf: [16]u8
+    for f in 0u32..SIM_FRAMES {
+        let fi = f as usize
+        oracle.Step(all_p0[fi][..], all_p1[fi][..])
+    }
+    oracle.Save(oracle_buf[..])
+    let oracle_sum = netplay.Checksum(oracle_buf[..])
+    // 2. Peer 0 rollback session with 3-frame input delay.
+    var sess: netplay.Session
+    var snaps: netplay.SnapshotRing
+    guard sess.Init(2, 0, INPUT_SIZE, INPUT_DELAY) else {
+        return false
+    }
+    snaps.Init()
+    // Seed neutral inputs for the initial delay window.
+    var neutral: [2]u8 = [4u8, 0u8]
+    for f in 0u32..INPUT_DELAY {
+        guard sess.SetConfirmedInput(0, f, neutral[..]) else {
+            return false
+        }
+        guard sess.SetConfirmedInput(1, f, neutral[..]) else {
+            return false
+        }
+    }
+    var state = SimState.{ p0_x: 0i32, p0_y: 0i32, p1_x: 0i32, p1_y: 0i32 }
+    var sbuf: [16]u8
+    var in0: [2]u8
+    var in1: [2]u8
+    var saw_rollback = false
+    for f in 0u32..SIM_FRAMES {
+        // Queue local input (lands at f + INPUT_DELAY).
+        if f + INPUT_DELAY < SIM_FRAMES {
+            var local_raw: [2]u8
+            genInput(0, f, local_raw[..])
+            guard sess.SetLocalInput(f, local_raw[..]) else {
+                return false
+            }
+        }
+        // Delay remote inputs for frames 8..11 until frame 12 arrives.
+        let rframe = f
+        if rframe >= INPUT_DELAY && (rframe < 8u32 || rframe > 11u32) {
+            guard sess.PushRemoteInput(1, rframe, all_p1[rframe as usize][..]) else {
+                return false
+            }
+        }
+        if f == 12u32 {
+            // Deliver delayed packets 8..11 now: triggers misprediction rollback to frame 8.
+            for df in 8u32..12u32 {
+                guard sess.PushRemoteInput(1, df, all_p1[df as usize][..]) else {
+                    return false
+                }
+            }
+            let rb = sess.NeedRollback()
+            guard rb.is_some() else {
+                return false
+            }
+            let rb_frame = rb.unwrap_or(999u32)
+            guard rb_frame == 8u32 else {
+                return false
+            }
+            saw_rollback = true
+            let restored = snaps.Load(rb_frame, sbuf[..])
+            guard restored.is_some() && restored.unwrap_or(0) == STATE_SIZE else {
+                return false
+            }
+            state.Load(sbuf[..])
+            snaps.ClearFrom(rb_frame)
+            sess.SetCurrentFrame(rb_frame)
+            sess.ClearRollback()
+            for rf in rb_frame..f {
+                state.Save(sbuf[..])
+                let rs = snaps.Save(rf, sbuf[..])
+                guard rs.is_some() else {
+                    return false
+                }
+                sess.CommitChecksum(rf, rs.unwrap_or(0u64))
+                guard sess.PredictInput(0, rf, in0[..]) else {
+                    return false
+                }
+                guard sess.PredictInput(1, rf, in1[..]) else {
+                    return false
+                }
+                state.Step(in0[..], in1[..])
+                sess.AdvanceFrame()
+            }
+        }
+        // Save snapshot at start of frame f before stepping.
+        state.Save(sbuf[..])
+        let saved = snaps.Save(f, sbuf[..])
+        guard saved.is_some() else {
+            return false
+        }
+        sess.CommitChecksum(f, saved.unwrap_or(0u64))
+        guard sess.PredictInput(0, f, in0[..]) else {
+            return false
+        }
+        guard sess.PredictInput(1, f, in1[..]) else {
+            return false
+        }
+        state.Step(in0[..], in1[..])
+        sess.AdvanceFrame()
+    }
+    guard saw_rollback else {
+        return false
+    }
+    state.Save(sbuf[..])
+    let final_sum = netplay.Checksum(sbuf[..])
+    guard final_sum == oracle_sum else {
+        return false
+    }
+    guard sess.AckFrame(0) == SIM_FRAMES && sess.AckFrame(1) == SIM_FRAMES else {
+        return false
+    }
+    let conf = sess.ConfirmedFrame()
+    guard conf.is_some() && conf.unwrap_or(0u32) == SIM_FRAMES - 1u32 else {
+        return false
+    }
+    // VerifyChecksum detects tampering.
+    let f10_sum = snaps.ChecksumAt(10u32)
+    guard f10_sum.is_some() else {
+        return false
+    }
+    guard sess.VerifyChecksum(10u32, f10_sum.unwrap_or(0u64)) else {
+        return false
+    }
+    guard !sess.VerifyChecksum(10u32, f10_sum.unwrap_or(0u64) ^ 1u64) else {
+        return false
+    }
+    // 3. GNRP v1 replay archive roundtrip + periodic ReplayCheck verification.
+    var identity: [32]u8
+    var bad_id: [32]u8
+    for i in 0..32 {
+        identity[i] = (i as u8) + 0x41u8
+        bad_id[i] = identity[i]
+    }
+    bad_id[0] = 0xffu8
+    var archive: [512]u8
+    var writer: netplay.ReplayWriter
+    guard writer.Begin(identity[..], 2, INPUT_SIZE, CHECK_INTERVAL, archive[..]) else {
+        return false
+    }
+    var rsim = SimState.{ p0_x: 0i32, p0_y: 0i32, p1_x: 0i32, p1_y: 0i32 }
+    var packed: [4]u8
+    for f in 0u32..SIM_FRAMES {
+        let fi = f as usize
+        packed[0] = all_p0[fi][0]
+        packed[1] = all_p0[fi][1]
+        packed[2] = all_p1[fi][0]
+        packed[3] = all_p1[fi][1]
+        guard writer.WriteFrame(packed[..], archive[..]) else {
+            return false
+        }
+        rsim.Step(all_p0[fi][..], all_p1[fi][..])
+        if (f + 1u32) % (CHECK_INTERVAL as u32) == 0u32 {
+            rsim.Save(sbuf[..])
+            guard writer.AddCheck(f + 1u32, netplay.Checksum(sbuf[..])) else {
+                return false
+            }
+        }
+    }
+    let finished = writer.Finish(archive[..])
+    guard finished.is_some() else {
+        return false
+    }
+    let arch_len = finished.unwrap_or(0)
+    var reader: netplay.ReplayReader
+    guard reader.Open(archive[0..arch_len]) else {
+        return false
+    }
+    guard reader.MatchesIdentity(identity[..]) && !reader.MatchesIdentity(bad_id[..]) else {
+        return false
+    }
+    guard reader.frames == SIM_FRAMES && reader.nchecks == 6 else {
+        return false
+    }
+    var vsim = SimState.{ p0_x: 0i32, p0_y: 0i32, p1_x: 0i32, p1_y: 0i32 }
+    for f in 0u32..reader.frames {
+        guard reader.ReadInput(archive[0..arch_len], f, 0, in0[..]) else {
+            return false
+        }
+        guard reader.ReadInput(archive[0..arch_len], f, 1, in1[..]) else {
+            return false
+        }
+        vsim.Step(in0[..], in1[..])
+        vsim.Save(sbuf[..])
+        let vsum = netplay.Checksum(sbuf[..])
+        guard reader.VerifyCheck(archive[0..arch_len], f + 1u32, vsum) else {
+            return false
+        }
+        if reader.FindCheck(archive[0..arch_len], f + 1u32).is_some() {
+            guard !reader.VerifyCheck(archive[0..arch_len], f + 1u32, vsum ^ 1u64) else {
+                return false
+            }
+        }
+    }
+    vsim.Save(sbuf[..])
+    guard netplay.Checksum(sbuf[..]) == oracle_sum else {
+        return false
+    }
+    // Flipped byte must fail FNV-1a trailer check.
+    archive[arch_len - 10] = archive[arch_len - 10] ^ 0x01u8
+    var bad_reader: netplay.ReplayReader
+    guard !bad_reader.Open(archive[0..arch_len]) else {
+        return false
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func main() -> i32 uses /io/stdout:wo {
+    guard testRng() else {
+        return 1
+    }
+    guard testPackets() else {
+        return 2
+    }
+    guard testLedger() else {
+        return 3
+    }
+    guard testRollbackAndReplay() else {
+        return 4
+    }
+    println("NETPLAY_OK")
+    return 0
+}
