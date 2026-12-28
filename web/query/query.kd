@@ -1,0 +1,378 @@
+// shimu.web.query — zero-alloc 32-entry SWR + optimistic mutation cache.
+//
+// Inspired by GoSX query/cache.go with fixed-capacity storage, monotonic
+// revisions, stale-while-revalidate windows, and revision-checked rollbacks.
+pkg shimu.web.query
+
+const MAX_ENTRIES: usize = 32
+
+const MAX_KEY_LEN: usize = 64
+
+const MAX_VAL_LEN: usize = 256
+
+const MAX_PENDING: usize = 16
+
+struct Entry {
+    rev: u64,
+    created_ms: u64,
+    stale_ms: u64,
+    expire_ms: u64,
+    key_len: u16,
+    val_len: u16,
+    key: [64]u8,
+    val: [256]u8,
+    used: bool,
+}
+
+// EntryView is a borrowed zero-copy view of one cached entry.
+struct EntryView {
+    key: []u8,
+    val: []u8,
+    rev: u64,
+    created_ms: u64,
+    stale_ms: u64,
+    expire_ms: u64,
+    stale: bool,
+}
+
+struct PendingOp {
+    expected_rev: u64,
+    prev_created_ms: u64,
+    prev_stale_ms: u64,
+    prev_expire_ms: u64,
+    tx_id: u32,
+    key_len: u16,
+    prev_val_len: u16,
+    key: [64]u8,
+    prev_val: [256]u8,
+    prev_existed: bool,
+    used: bool,
+}
+
+// Cache holds up to 32 entries and 16 in-flight optimistic snapshots with zero allocation.
+struct Cache {
+    entries: [32]Entry,
+    pending: [16]PendingOp,
+    revision: u64,
+    next_tx: u32,
+}
+
+func NewCache() -> Cache {
+    var c: Cache
+    c.revision = 0u64
+    c.next_tx = 1u32
+    return c
+}
+
+func satAdd(a: u64, b: u64) -> u64 {
+    if b > (0xffffffffffffffffu64 - a) {
+        return 0xffffffffffffffffu64
+    }
+    return a + b
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i, x in a {
+        guard x == b[i] else {
+            return false
+        }
+    }
+    return true
+}
+
+func hasPrefix(s: []u8, prefix: []u8) -> bool {
+    guard s.len >= prefix.len else {
+        return false
+    }
+    for i, b in prefix {
+        guard s[i] == b else {
+            return false
+        }
+    }
+    return true
+}
+
+func copyKey(mut dst: []mut u8, src: []u8) {
+    for i, b in src {
+        dst[i] = b
+    }
+}
+
+func copyVal(mut dst: []mut u8, src: []u8) {
+    for i, b in src {
+        dst[i] = b
+    }
+}
+
+func isExpired(e: &Entry, now_ms: u64) -> bool {
+    if e.expire_ms == 0u64 {
+        return false
+    }
+    return now_ms >= satAdd(e.created_ms, e.expire_ms)
+}
+
+func isStale(e: &Entry, now_ms: u64) -> bool {
+    if e.stale_ms == 0u64 {
+        return false
+    }
+    return now_ms >= satAdd(e.created_ms, e.stale_ms)
+}
+
+func (mut self: &mut Cache) bumpRev() -> u64 {
+    self.revision = self.revision + 1u64
+    if self.revision == 0u64 {
+        self.revision = 1u64
+    }
+    return self.revision
+}
+
+func findSlot(entries: []Entry, key: []u8) -> ?usize {
+    for i in 0..entries.len {
+        if entries[i].used && bytesEq(entries[i].key[0..entries[i].key_len as usize], key) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func hasPendingForKey(pending: []PendingOp, key: []u8) -> bool {
+    for i in 0..pending.len {
+        if pending[i].used && bytesEq(pending[i].key[0..pending[i].key_len as usize], key) {
+            return true
+        }
+    }
+    return false
+}
+
+func (mut self: &mut Cache) allocSlot(now_ms: u64) -> ?usize {
+    // 1. Prefer an unused slot.
+    for i in 0..MAX_ENTRIES {
+        if !self.entries[i].used {
+            return some(i)
+        }
+    }
+    // 2. Evict an expired slot not pinned by an optimistic tx.
+    for i in 0..MAX_ENTRIES {
+        let klen = self.entries[i].key_len as usize
+        if isExpired(&self.entries[i], now_ms) && !hasPendingForKey(self.pending[..], self.entries[i].key[0..klen]) {
+            return some(i)
+        }
+    }
+    // 3. Evict the lowest-revision unpinned slot.
+    var best: usize = MAX_ENTRIES
+    var best_rev: u64 = 0xffffffffffffffffu64
+    for i in 0..MAX_ENTRIES {
+        let klen = self.entries[i].key_len as usize
+        if !hasPendingForKey(self.pending[..], self.entries[i].key[0..klen]) && self.entries[i].rev < best_rev {
+            best_rev = self.entries[i].rev
+            best = i
+        }
+    }
+    if best < MAX_ENTRIES {
+        return some(best)
+    }
+    return none
+}
+
+func (mut self: &mut Cache) writeEntry(idx: usize, key: []u8, val: []u8, now_ms: u64, stale_ms: u64, expire_ms: u64) -> u64 {
+    let rev = self.bumpRev()
+    copyKey(self.entries[idx].key[..], key)
+    copyVal(self.entries[idx].val[..], val)
+    self.entries[idx].key_len = key.len as u16
+    self.entries[idx].val_len = val.len as u16
+    self.entries[idx].rev = rev
+    self.entries[idx].created_ms = now_ms
+    self.entries[idx].stale_ms = stale_ms
+    self.entries[idx].expire_ms = expire_ms
+    self.entries[idx].used = true
+    return rev
+}
+
+// Set stores key -> val with SWR windows and returns the new monotonic revision (0 on error).
+func (mut self: &mut Cache) Set(key: []u8, val: []u8, now_ms: u64, stale_ms: u64, expire_ms: u64) -> u64 {
+    guard key.len > 0 && key.len <= MAX_KEY_LEN && val.len <= MAX_VAL_LEN else {
+        return 0u64
+    }
+    let existing = findSlot(self.entries[..], key)
+    if existing.is_some() {
+        return self.writeEntry(existing.val, key, val, now_ms, stale_ms, expire_ms)
+    }
+    let slot = self.allocSlot(now_ms)
+    guard slot.is_some() else {
+        return 0u64
+    }
+    return self.writeEntry(slot.val, key, val, now_ms, stale_ms, expire_ms)
+}
+
+// Get returns a borrowed view of key if present and unexpired.
+func (self: &Cache) Get(key: []u8, now_ms: u64) -> ?EntryView {
+    let found = findSlot(self.entries[..], key)
+    guard found.is_some() else {
+        return none
+    }
+    let i = found.val
+    guard !isExpired(&self.entries[i], now_ms) else {
+        return none
+    }
+    let klen = self.entries[i].key_len as usize
+    let vlen = self.entries[i].val_len as usize
+    return some(EntryView.{ key: self.entries[i].key[0..klen], val: self.entries[i].val[0..vlen], rev: self.entries[i].rev, created_ms: self.entries[i].created_ms, stale_ms: self.entries[i].stale_ms, expire_ms: self.entries[i].expire_ms, stale: isStale(&self.entries[i], now_ms) })
+}
+
+// NeedsRevalidate reports whether key is missing, expired, or past its stale window.
+func (self: &Cache) NeedsRevalidate(key: []u8, now_ms: u64) -> bool {
+    let found = findSlot(self.entries[..], key)
+    guard found.is_some() else {
+        return true
+    }
+    let i = found.val
+    if isExpired(&self.entries[i], now_ms) {
+        return true
+    }
+    return isStale(&self.entries[i], now_ms)
+}
+
+// BeginOptimistic snapshots the previous state of key, applies the optimistic
+// value immediately, and returns a nonzero transaction ID for commit/rollback.
+func (mut self: &mut Cache) BeginOptimistic(key: []u8, val: []u8, now_ms: u64, stale_ms: u64, expire_ms: u64) -> ?u32 {
+    guard key.len > 0 && key.len <= MAX_KEY_LEN && val.len <= MAX_VAL_LEN else {
+        return none
+    }
+    var pslot: usize = MAX_PENDING
+    for i in 0..MAX_PENDING {
+        if !self.pending[i].used {
+            pslot = i
+            break
+        }
+    }
+    guard pslot < MAX_PENDING else {
+        return none
+    }
+    let existing = findSlot(self.entries[..], key)
+    var slot_idx: usize = 0
+    if existing.is_some() {
+        slot_idx = existing.val
+        let prev = self.entries[slot_idx]
+        let pvlen = prev.val_len as usize
+        copyVal(self.pending[pslot].prev_val[..], prev.val[0..pvlen])
+        self.pending[pslot].prev_val_len = prev.val_len
+        self.pending[pslot].prev_created_ms = prev.created_ms
+        self.pending[pslot].prev_stale_ms = prev.stale_ms
+        self.pending[pslot].prev_expire_ms = prev.expire_ms
+        self.pending[pslot].prev_existed = true
+    } else {
+        let free = self.allocSlot(now_ms)
+        guard free.is_some() else {
+            return none
+        }
+        slot_idx = free.val
+        self.pending[pslot].prev_val_len = 0u16
+        self.pending[pslot].prev_created_ms = 0u64
+        self.pending[pslot].prev_stale_ms = 0u64
+        self.pending[pslot].prev_expire_ms = 0u64
+        self.pending[pslot].prev_existed = false
+    }
+    let tx_id = self.next_tx
+    self.next_tx = self.next_tx + 1u32
+    if self.next_tx == 0u32 {
+        self.next_tx = 1u32
+    }
+    let rev = self.writeEntry(slot_idx, key, val, now_ms, stale_ms, expire_ms)
+    copyKey(self.pending[pslot].key[..], key)
+    self.pending[pslot].key_len = key.len as u16
+    self.pending[pslot].tx_id = tx_id
+    self.pending[pslot].expected_rev = rev
+    self.pending[pslot].used = true
+    return some(tx_id)
+}
+
+// CommitOptimistic finalizes an optimistic mutation and frees its snapshot slot.
+func (mut self: &mut Cache) CommitOptimistic(tx_id: u32) -> bool {
+    guard tx_id != 0u32 else {
+        return false
+    }
+    for i in 0..MAX_PENDING {
+        if self.pending[i].used && self.pending[i].tx_id == tx_id {
+            self.pending[i].used = false
+            return true
+        }
+    }
+    return false
+}
+
+// RollbackOptimistic restores the pre-mutation state only if the entry still
+// carries the optimistic revision. Revisions stay strictly monotonic.
+func (mut self: &mut Cache) RollbackOptimistic(tx_id: u32) -> bool {
+    guard tx_id != 0u32 else {
+        return false
+    }
+    var pslot: usize = MAX_PENDING
+    for i in 0..MAX_PENDING {
+        if self.pending[i].used && self.pending[i].tx_id == tx_id {
+            pslot = i
+            break
+        }
+    }
+    guard pslot < MAX_PENDING else {
+        return false
+    }
+    self.pending[pslot].used = false
+    let klen = self.pending[pslot].key_len as usize
+    let found = findSlot(self.entries[..], self.pending[pslot].key[0..klen])
+    guard found.is_some() else {
+        return false
+    }
+    let idx = found.val
+    guard self.entries[idx].rev == self.pending[pslot].expected_rev else {
+        return false
+    }
+    if !self.pending[pslot].prev_existed {
+        self.entries[idx].used = false
+        _ = self.bumpRev()
+        return true
+    }
+    let rev = self.bumpRev()
+    let pvlen = self.pending[pslot].prev_val_len as usize
+    copyVal(self.entries[idx].val[..], self.pending[pslot].prev_val[0..pvlen])
+    self.entries[idx].val_len = self.pending[pslot].prev_val_len
+    self.entries[idx].created_ms = self.pending[pslot].prev_created_ms
+    self.entries[idx].stale_ms = self.pending[pslot].prev_stale_ms
+    self.entries[idx].expire_ms = self.pending[pslot].prev_expire_ms
+    self.entries[idx].rev = rev
+    return true
+}
+
+// InvalidatePrefix removes all entries whose keys start with prefix.
+func (mut self: &mut Cache) InvalidatePrefix(prefix: []u8) -> usize {
+    var removed: usize = 0
+    for i in 0..MAX_ENTRIES {
+        if self.entries[i].used {
+            let klen = self.entries[i].key_len as usize
+            if hasPrefix(self.entries[i].key[0..klen], prefix) {
+                self.entries[i].used = false
+                removed = removed + 1
+            }
+        }
+    }
+    if removed > 0 {
+        _ = self.bumpRev()
+    }
+    return removed
+}
+
+func (self: &Cache) Revision() -> u64 {
+    return self.revision
+}
+
+func (self: &Cache) Count() -> usize {
+    var n: usize = 0
+    for i in 0..MAX_ENTRIES {
+        if self.entries[i].used {
+            n = n + 1
+        }
+    }
+    return n
+}

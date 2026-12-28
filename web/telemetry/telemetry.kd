@@ -1,0 +1,686 @@
+pkg shimu.web.telemetry
+
+import std.json
+import std.text
+
+const MAX_COUNTERS: usize = 32
+
+const MAX_GAUGES: usize = 16
+
+const MAX_HISTOGRAMS: usize = 8
+
+const HIST_BUCKETS: usize = 8
+
+const MAX_METRIC_NAME: usize = 48
+
+const TRACE_VERSION_00: u8 = 0x00u8
+
+const TRACE_VERSION_INVALID: u8 = 0xffu8
+
+const TRACE_FLAG_SAMPLED: u8 = 0x01u8
+
+const TRACEPARENT_LEN: usize = 55
+
+const BYTE_DASH: u8 = 45u8
+
+const BYTE_0: u8 = 48u8
+
+const BYTE_9: u8 = 57u8
+
+const BYTE_A_UPPER: u8 = 65u8
+
+const BYTE_Z_UPPER: u8 = 90u8
+
+const BYTE_UNDERSCORE: u8 = 95u8
+
+const BYTE_A_LOWER: u8 = 97u8
+
+const BYTE_F_LOWER: u8 = 102u8
+
+const BYTE_Z_LOWER: u8 = 122u8
+
+const BYTE_COLON: u8 = 58u8
+
+const BYTE_LF: u8 = 10u8
+
+const BYTE_SPACE: u8 = 32u8
+
+const U64_MAX: u64 = 18446744073709551615u64
+
+struct counterSlot {
+    name: [48]u8,
+    name_len: usize,
+    value: u64,
+    used: bool,
+}
+
+struct gaugeSlot {
+    name: [48]u8,
+    name_len: usize,
+    value: i64,
+    used: bool,
+}
+
+struct histogramSlot {
+    name: [48]u8,
+    name_len: usize,
+    bounds: [8]u64,
+    buckets: [8]u64,
+    count: u64,
+    sum: u64,
+    used: bool,
+}
+
+// Registry is a bounded, zero-allocation metrics store supporting Prometheus
+// text exposition and streaming RFC 8259 JSON export.
+struct Registry {
+    counters: [32]counterSlot,
+    gauges: [16]gaugeSlot,
+    histograms: [8]histogramSlot,
+    counter_count: usize,
+    gauge_count: usize,
+    histogram_count: usize,
+}
+
+func isNameStart(b: u8) -> bool {
+    return (b >= BYTE_A_LOWER && b <= BYTE_Z_LOWER) || (b >= BYTE_A_UPPER && b <= BYTE_Z_UPPER) || b == BYTE_UNDERSCORE || b == BYTE_COLON
+}
+
+func isNameChar(b: u8) -> bool {
+    return isNameStart(b) || (b >= BYTE_0 && b <= BYTE_9)
+}
+
+func validMetricName(name: []u8) -> bool {
+    guard name.len > 0 && name.len <= MAX_METRIC_NAME else {
+        return false
+    }
+    guard isNameStart(name[0]) else {
+        return false
+    }
+    for i in 1..name.len {
+        guard isNameChar(name[i]) else {
+            return false
+        }
+    }
+    return true
+}
+
+func copyName(mut dst: []mut u8, src: []u8) {
+    for i, b in src {
+        dst[i] = b
+    }
+}
+
+func defaultBounds() -> [8]u64 {
+    var b: [8]u64
+    b[0] = 1u64
+    b[1] = 5u64
+    b[2] = 10u64
+    b[3] = 25u64
+    b[4] = 50u64
+    b[5] = 100u64
+    b[6] = 250u64
+    b[7] = 1000u64
+    return b
+}
+
+func (mut self: &mut Registry) Init() {
+    self.counter_count = 0
+    self.gauge_count = 0
+    self.histogram_count = 0
+    for i in 0..MAX_COUNTERS {
+        self.counters[i].used = false
+        self.counters[i].name_len = 0
+        self.counters[i].value = 0u64
+    }
+    for i in 0..MAX_GAUGES {
+        self.gauges[i].used = false
+        self.gauges[i].name_len = 0
+        self.gauges[i].value = 0i64
+    }
+    for i in 0..MAX_HISTOGRAMS {
+        self.histograms[i].used = false
+        self.histograms[i].name_len = 0
+        self.histograms[i].count = 0u64
+        self.histograms[i].sum = 0u64
+        for j in 0..HIST_BUCKETS {
+            self.histograms[i].bounds[j] = 0u64
+            self.histograms[i].buckets[j] = 0u64
+        }
+    }
+}
+
+func (self: &Registry) findCounter(name: []u8) -> ?usize {
+    for i in 0..self.counter_count {
+        let len = self.counters[i].name_len
+        if self.counters[i].used && text.Equal(self.counters[i].name[0..len], name) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (self: &Registry) findGauge(name: []u8) -> ?usize {
+    for i in 0..self.gauge_count {
+        let len = self.gauges[i].name_len
+        if self.gauges[i].used && text.Equal(self.gauges[i].name[0..len], name) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (self: &Registry) findHistogram(name: []u8) -> ?usize {
+    for i in 0..self.histogram_count {
+        let len = self.histograms[i].name_len
+        if self.histograms[i].used && text.Equal(self.histograms[i].name[0..len], name) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (mut self: &mut Registry) CounterAdd(name: []u8, delta: u64) -> bool {
+    guard validMetricName(name) else {
+        return false
+    }
+    let found = self.findCounter(name)
+    if found.is_some() {
+        let idx = found.val
+        let cur = self.counters[idx].value
+        if delta > U64_MAX - cur {
+            self.counters[idx].value = U64_MAX
+        } else {
+            self.counters[idx].value = cur + delta
+        }
+        return true
+    }
+    guard self.counter_count < MAX_COUNTERS else {
+        return false
+    }
+    let idx = self.counter_count
+    copyName(self.counters[idx].name[..], name)
+    self.counters[idx].name_len = name.len
+    self.counters[idx].value = delta
+    self.counters[idx].used = true
+    self.counter_count = idx + 1
+    return true
+}
+
+func (mut self: &mut Registry) CounterInc(name: []u8) -> bool {
+    return self.CounterAdd(name, 1u64)
+}
+
+func (self: &Registry) CounterVal(name: []u8) -> ?u64 {
+    let found = self.findCounter(name)
+    guard found.is_some() else {
+        return none
+    }
+    return some(self.counters[found.val].value)
+}
+
+func (mut self: &mut Registry) GaugeSet(name: []u8, value: i64) -> bool {
+    guard validMetricName(name) else {
+        return false
+    }
+    let found = self.findGauge(name)
+    if found.is_some() {
+        self.gauges[found.val].value = value
+        return true
+    }
+    guard self.gauge_count < MAX_GAUGES else {
+        return false
+    }
+    let idx = self.gauge_count
+    copyName(self.gauges[idx].name[..], name)
+    self.gauges[idx].name_len = name.len
+    self.gauges[idx].value = value
+    self.gauges[idx].used = true
+    self.gauge_count = idx + 1
+    return true
+}
+
+func (self: &Registry) GaugeVal(name: []u8) -> ?i64 {
+    let found = self.findGauge(name)
+    guard found.is_some() else {
+        return none
+    }
+    return some(self.gauges[found.val].value)
+}
+
+func (mut self: &mut Registry) RegisterHistogram(name: []u8, bounds: [8]u64) -> bool {
+    guard validMetricName(name) else {
+        return false
+    }
+    for i in 1..HIST_BUCKETS {
+        guard bounds[i] >= bounds[i - 1] else {
+            return false
+        }
+    }
+    guard self.findHistogram(name).is_none() else {
+        return false
+    }
+    guard self.histogram_count < MAX_HISTOGRAMS else {
+        return false
+    }
+    let idx = self.histogram_count
+    copyName(self.histograms[idx].name[..], name)
+    self.histograms[idx].name_len = name.len
+    self.histograms[idx].count = 0u64
+    self.histograms[idx].sum = 0u64
+    for j in 0..HIST_BUCKETS {
+        self.histograms[idx].bounds[j] = bounds[j]
+        self.histograms[idx].buckets[j] = 0u64
+    }
+    self.histograms[idx].used = true
+    self.histogram_count = idx + 1
+    return true
+}
+
+func (mut self: &mut Registry) HistogramObserve(name: []u8, value: u64) -> bool {
+    guard validMetricName(name) else {
+        return false
+    }
+    var found = self.findHistogram(name)
+    if found.is_none() {
+        guard self.RegisterHistogram(name, defaultBounds()) else {
+            return false
+        }
+        found = some(self.histogram_count - 1)
+    }
+    let idx = found.val
+    for j in 0..HIST_BUCKETS {
+        if value <= self.histograms[idx].bounds[j] {
+            if self.histograms[idx].buckets[j] < U64_MAX {
+                self.histograms[idx].buckets[j] = self.histograms[idx].buckets[j] + 1u64
+            }
+            break
+        }
+    }
+    if self.histograms[idx].count < U64_MAX {
+        self.histograms[idx].count = self.histograms[idx].count + 1u64
+    }
+    if value > U64_MAX - self.histograms[idx].sum {
+        self.histograms[idx].sum = U64_MAX
+    } else {
+        self.histograms[idx].sum = self.histograms[idx].sum + value
+    }
+    return true
+}
+
+func putU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
+    guard pos <= out.len else {
+        return text.Bad()
+    }
+    var tmp: [24]u8
+    let n = text.FmtU64(val, tmp[..])
+    guard n > 0 && n <= tmp.len else {
+        return text.Bad()
+    }
+    return text.Put(out, pos, tmp[0..n])
+}
+
+func putI64(mut out: []mut u8, pos: usize, val: i64) -> usize {
+    guard pos <= out.len else {
+        return text.Bad()
+    }
+    var tmp: [24]u8
+    let n = text.FmtI64(val, tmp[..])
+    guard n > 0 && n <= tmp.len else {
+        return text.Bad()
+    }
+    return text.Put(out, pos, tmp[0..n])
+}
+
+// WritePrometheus writes all registered metrics in Prometheus text exposition
+// format into out, returning bytes written or text.Bad() on overflow.
+func (self: &Registry) WritePrometheus(mut out: []mut u8) -> usize {
+    var pos: usize = 0
+    for i in 0..self.counter_count {
+        let name = self.counters[i].name[0..self.counters[i].name_len]
+        pos = text.Put(out, pos, b"# TYPE ")
+        pos = text.Put(out, pos, name)
+        pos = text.Put(out, pos, b" counter\n")
+        pos = text.Put(out, pos, name)
+        pos = text.Byte(out, pos, BYTE_SPACE)
+        pos = putU64(out, pos, self.counters[i].value)
+        pos = text.Byte(out, pos, BYTE_LF)
+        guard pos <= out.len else {
+            return text.Bad()
+        }
+    }
+    for i in 0..self.gauge_count {
+        let name = self.gauges[i].name[0..self.gauges[i].name_len]
+        pos = text.Put(out, pos, b"# TYPE ")
+        pos = text.Put(out, pos, name)
+        pos = text.Put(out, pos, b" gauge\n")
+        pos = text.Put(out, pos, name)
+        pos = text.Byte(out, pos, BYTE_SPACE)
+        pos = putI64(out, pos, self.gauges[i].value)
+        pos = text.Byte(out, pos, BYTE_LF)
+        guard pos <= out.len else {
+            return text.Bad()
+        }
+    }
+    for i in 0..self.histogram_count {
+        let name = self.histograms[i].name[0..self.histograms[i].name_len]
+        pos = text.Put(out, pos, b"# TYPE ")
+        pos = text.Put(out, pos, name)
+        pos = text.Put(out, pos, b" histogram\n")
+        var cum: u64 = 0u64
+        for j in 0..HIST_BUCKETS {
+            if self.histograms[i].buckets[j] > U64_MAX - cum {
+                cum = U64_MAX
+            } else {
+                cum = cum + self.histograms[i].buckets[j]
+            }
+            pos = text.Put(out, pos, name)
+            pos = text.Put(out, pos, b"_bucket{le=\"")
+            pos = putU64(out, pos, self.histograms[i].bounds[j])
+            pos = text.Put(out, pos, b"\"} ")
+            pos = putU64(out, pos, cum)
+            pos = text.Byte(out, pos, BYTE_LF)
+        }
+        pos = text.Put(out, pos, name)
+        pos = text.Put(out, pos, b"_bucket{le=\"+Inf\"} ")
+        pos = putU64(out, pos, self.histograms[i].count)
+        pos = text.Byte(out, pos, BYTE_LF)
+        pos = text.Put(out, pos, name)
+        pos = text.Put(out, pos, b"_sum ")
+        pos = putU64(out, pos, self.histograms[i].sum)
+        pos = text.Byte(out, pos, BYTE_LF)
+        pos = text.Put(out, pos, name)
+        pos = text.Put(out, pos, b"_count ")
+        pos = putU64(out, pos, self.histograms[i].count)
+        pos = text.Byte(out, pos, BYTE_LF)
+        guard pos <= out.len else {
+            return text.Bad()
+        }
+    }
+    return pos
+}
+
+// WriteJSON exports all metrics as RFC 8259 JSON using std.json streaming.
+func (self: &Registry) WriteJSON(mut out: []mut u8) -> usize {
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"counters")
+    json.ObjBegin(&mut w, out)
+    for i in 0..self.counter_count {
+        let name = self.counters[i].name[0..self.counters[i].name_len]
+        json.Key(&mut w, out, name)
+        json.U64Val(&mut w, out, self.counters[i].value)
+    }
+    json.ObjEnd(&mut w, out)
+    json.Key(&mut w, out, b"gauges")
+    json.ObjBegin(&mut w, out)
+    for i in 0..self.gauge_count {
+        let name = self.gauges[i].name[0..self.gauges[i].name_len]
+        json.Key(&mut w, out, name)
+        json.I64Val(&mut w, out, self.gauges[i].value)
+    }
+    json.ObjEnd(&mut w, out)
+    json.Key(&mut w, out, b"histograms")
+    json.ObjBegin(&mut w, out)
+    for i in 0..self.histogram_count {
+        let name = self.histograms[i].name[0..self.histograms[i].name_len]
+        json.Key(&mut w, out, name)
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"count")
+        json.U64Val(&mut w, out, self.histograms[i].count)
+        json.Key(&mut w, out, b"sum")
+        json.U64Val(&mut w, out, self.histograms[i].sum)
+        json.Key(&mut w, out, b"buckets")
+        json.ArrBegin(&mut w, out)
+        var cum: u64 = 0u64
+        for j in 0..HIST_BUCKETS {
+            if self.histograms[i].buckets[j] > U64_MAX - cum {
+                cum = U64_MAX
+            } else {
+                cum = cum + self.histograms[i].buckets[j]
+            }
+            json.ObjBegin(&mut w, out)
+            json.Key(&mut w, out, b"le")
+            json.U64Val(&mut w, out, self.histograms[i].bounds[j])
+            json.Key(&mut w, out, b"count")
+            json.U64Val(&mut w, out, cum)
+            json.ObjEnd(&mut w, out)
+        }
+        json.ArrEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+    }
+    json.ObjEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    guard !w.overflow else {
+        return text.Bad()
+    }
+    return w.pos
+}
+
+// TraceContext holds a parsed W3C Trace Context traceparent value.
+struct TraceContext {
+    version: u8,
+    trace_id: [16]u8,
+    parent_id: [8]u8,
+    flags: u8,
+    remote: bool,
+}
+
+func allZero(data: []u8) -> bool {
+    for b in data {
+        if b != 0u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func (self: &TraceContext) IsSampled() -> bool {
+    return (self.flags & TRACE_FLAG_SAMPLED) != 0u8
+}
+
+func (self: &TraceContext) IsValid() -> bool {
+    return self.version != TRACE_VERSION_INVALID && !allZero(self.trace_id[..]) && !allZero(self.parent_id[..])
+}
+
+func lowerHexNibble(b: u8) -> ?u8 {
+    if b >= BYTE_0 && b <= BYTE_9 {
+        return some(b - BYTE_0)
+    }
+    if b >= BYTE_A_LOWER && b <= BYTE_F_LOWER {
+        return some((b - BYTE_A_LOWER) + 10u8)
+    }
+    return none
+}
+
+func nibbleToHex(n: u8) -> u8 {
+    let v = n & 0x0fu8
+    if v < 10u8 {
+        return BYTE_0 + v
+    }
+    return BYTE_A_LOWER + (v - 10u8)
+}
+
+func decodeLowerHexExact(src: []u8, mut dst: []mut u8) -> bool {
+    guard src.len == dst.len * 2 else {
+        return false
+    }
+    for i in 0..dst.len {
+        let hi = lowerHexNibble(src[i * 2])
+        let lo = lowerHexNibble(src[i * 2 + 1])
+        guard hi.is_some() && lo.is_some() else {
+            return false
+        }
+        dst[i] = (hi.val << 4u8) | lo.val
+    }
+    return true
+}
+
+func encodeLowerHex(src: []u8, mut dst: []mut u8) -> usize {
+    guard dst.len >= src.len * 2 else {
+        return text.Bad()
+    }
+    for i, b in src {
+        dst[i * 2] = nibbleToHex(b >> 4u8)
+        dst[i * 2 + 1] = nibbleToHex(b & 0x0fu8)
+    }
+    return src.len * 2
+}
+
+// ParseTraceParent strictly parses a W3C traceparent header value:
+// lowercase hex only, version != 0xff, exact 4 fields for version 00,
+// non-zero trace-id and parent-id.
+func ParseTraceParent(raw: []u8) -> ?TraceContext {
+    let s = text.TrimAscii(raw)
+    let p0Opt = text.SplitNext(s, 0, BYTE_DASH)
+    guard p0Opt.is_some() else {
+        return none
+    }
+    let p0 = p0Opt.val
+    let p1Opt = text.SplitNext(s, p0.next, BYTE_DASH)
+    guard p1Opt.is_some() else {
+        return none
+    }
+    let p1 = p1Opt.val
+    let p2Opt = text.SplitNext(s, p1.next, BYTE_DASH)
+    guard p2Opt.is_some() else {
+        return none
+    }
+    let p2 = p2Opt.val
+    let p3Opt = text.SplitNext(s, p2.next, BYTE_DASH)
+    guard p3Opt.is_some() else {
+        return none
+    }
+    let p3 = p3Opt.val
+    var ver: [1]u8
+    guard decodeLowerHexExact(s[p0.start..p0.end], ver[..]) else {
+        return none
+    }
+    guard ver[0] != TRACE_VERSION_INVALID else {
+        return none
+    }
+    if ver[0] == TRACE_VERSION_00 {
+        guard p3.end == s.len else {
+            return none
+        }
+    }
+    var tc: TraceContext
+    tc.version = ver[0]
+    guard decodeLowerHexExact(s[p1.start..p1.end], tc.trace_id[..]) else {
+        return none
+    }
+    guard !allZero(tc.trace_id[..]) else {
+        return none
+    }
+    guard decodeLowerHexExact(s[p2.start..p2.end], tc.parent_id[..]) else {
+        return none
+    }
+    guard !allZero(tc.parent_id[..]) else {
+        return none
+    }
+    var fl: [1]u8
+    guard decodeLowerHexExact(s[p3.start..p3.end], fl[..]) else {
+        return none
+    }
+    tc.flags = fl[0]
+    tc.remote = true
+    return some(tc)
+}
+
+// FormatTraceParent encodes tc as `<ver>-<trace_id>-<parent_id>-<flags>` into
+// out, returning TRACEPARENT_LEN (55) or text.Bad() on invalid input or overflow.
+func FormatTraceParent(tc: &TraceContext, mut out: []mut u8) -> usize {
+    guard tc.IsValid() && out.len >= TRACEPARENT_LEN else {
+        return text.Bad()
+    }
+    var ver: [1]u8
+    ver[0] = tc.version
+    var fl: [1]u8
+    fl[0] = tc.flags
+    var pos: usize = 0
+    let n0 = encodeLowerHex(ver[..], out[pos..pos + 2])
+    guard n0 == 2 else {
+        return text.Bad()
+    }
+    pos = pos + 2
+    pos = text.Byte(out, pos, BYTE_DASH)
+    let n1 = encodeLowerHex(tc.trace_id[..], out[pos..pos + 32])
+    guard n1 == 32 else {
+        return text.Bad()
+    }
+    pos = pos + 32
+    pos = text.Byte(out, pos, BYTE_DASH)
+    let n2 = encodeLowerHex(tc.parent_id[..], out[pos..pos + 16])
+    guard n2 == 16 else {
+        return text.Bad()
+    }
+    pos = pos + 16
+    pos = text.Byte(out, pos, BYTE_DASH)
+    let n3 = encodeLowerHex(fl[..], out[pos..pos + 2])
+    guard n3 == 2 else {
+        return text.Bad()
+    }
+    return TRACEPARENT_LEN
+}
+
+// StructuredLog writes a single zero-allocation RFC 8259 JSON log line into a
+// caller-provided mutable buffer using std.json.
+struct StructuredLog {
+    w: json.JsonBuf,
+    buf: []mut u8,
+}
+
+func (mut self: &mut StructuredLog) Init(mut out: []mut u8, ts_ms: i64, level: []u8, msg: []u8) -> bool {
+    self.w = json.JsonInit(out.len)
+    self.buf = out
+    json.ObjBegin(&mut self.w, self.buf)
+    json.Key(&mut self.w, self.buf, b"ts")
+    json.I64Val(&mut self.w, self.buf, ts_ms)
+    json.Key(&mut self.w, self.buf, b"level")
+    json.StrVal(&mut self.w, self.buf, level)
+    json.Key(&mut self.w, self.buf, b"msg")
+    json.StrVal(&mut self.w, self.buf, msg)
+    return !self.w.overflow
+}
+
+func (mut self: &mut StructuredLog) Str(key: []u8, val: []u8) {
+    json.Key(&mut self.w, self.buf, key)
+    json.StrVal(&mut self.w, self.buf, val)
+}
+
+func (mut self: &mut StructuredLog) U64(key: []u8, val: u64) {
+    json.Key(&mut self.w, self.buf, key)
+    json.U64Val(&mut self.w, self.buf, val)
+}
+
+func (mut self: &mut StructuredLog) I64(key: []u8, val: i64) {
+    json.Key(&mut self.w, self.buf, key)
+    json.I64Val(&mut self.w, self.buf, val)
+}
+
+func (mut self: &mut StructuredLog) Bool(key: []u8, val: bool) {
+    json.Key(&mut self.w, self.buf, key)
+    json.BoolVal(&mut self.w, self.buf, val)
+}
+
+func (mut self: &mut StructuredLog) Trace(tc: &TraceContext) {
+    if !tc.IsValid() {
+        return
+    }
+    var tid: [32]u8
+    var sid: [16]u8
+    let _ = encodeLowerHex(tc.trace_id[..], tid[..])
+    let _ = encodeLowerHex(tc.parent_id[..], sid[..])
+    json.Key(&mut self.w, self.buf, b"trace_id")
+    json.StrVal(&mut self.w, self.buf, tid[..])
+    json.Key(&mut self.w, self.buf, b"span_id")
+    json.StrVal(&mut self.w, self.buf, sid[..])
+}
+
+func (mut self: &mut StructuredLog) Finish() -> usize {
+    json.ObjEnd(&mut self.w, self.buf)
+    guard !self.w.overflow else {
+        return text.Bad()
+    }
+    return self.w.pos
+}

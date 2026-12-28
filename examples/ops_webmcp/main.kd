@@ -1,0 +1,411 @@
+pkg main
+
+import std.text
+import shimu.web.ratelimit
+import shimu.web.telemetry
+import shimu.web.webmcp
+
+func contains(hay: []u8, needle: []u8) -> bool {
+    return text.IndexOfSub(hay, needle) >= 0
+}
+
+func makeKey(prefix: []u8, idx: usize, mut out: []mut u8) -> []u8 {
+    var pos = text.Put(out, 0, prefix)
+    var digits: [24]u8
+    let n = text.FmtU64(idx as u64, digits[..])
+    pos = text.Put(out, pos, digits[0..n])
+    return out[0..pos]
+}
+
+func testKeyed() -> bool {
+    var lim: ratelimit.Keyed
+    lim.Init(256)
+    var kbuf: [32]u8
+    // Fill all 256 live slots with limit=2, window=1000ms at t=100.
+    for i in 0..256 {
+        let key = makeKey(b"ip:", i, kbuf[..])
+        guard lim.Allow(key, 2u32, 1000i64, 100i64) else {
+            return false
+        }
+    }
+    guard lim.ActiveCount() == 256 else {
+        return false
+    }
+    // Existing key still has 1 remaining, then gets rejected without extending window.
+    let k0 = makeKey(b"ip:", 0, kbuf[..])
+    guard lim.Remaining(k0, 2u32, 200i64) == 1u32 else {
+        return false
+    }
+    guard lim.Allow(k0, 2u32, 1000i64, 200i64) else {
+        return false
+    }
+    guard lim.Remaining(k0, 2u32, 250i64) == 0u32 else {
+        return false
+    }
+    guard !lim.Allow(k0, 2u32, 1000i64, 900i64) else {
+        return false
+    }
+    // Attacker identity must be rejected when table is full (no active eviction).
+    guard !lim.Allow(b"attacker:new", 2u32, 1000i64, 900i64) else {
+        return false
+    }
+    guard lim.ActiveCount() == 256 else {
+        return false
+    }
+    guard lim.Remaining(k0, 2u32, 900i64) == 0u32 else {
+        return false
+    }
+    // Advance past expiry (t=1100): bounded sweep frees slots and admits new key.
+    guard lim.Allow(b"post:expiry", 2u32, 1000i64, 1100i64) else {
+        return false
+    }
+    let swept = lim.SweepExpired(1100i64)
+    guard swept > 0 && lim.ActiveCount() == 1 else {
+        return false
+    }
+    guard lim.Remaining(k0, 2u32, 1100i64) == 2u32 else {
+        return false
+    }
+    return true
+}
+
+func testTokenBucket() -> bool {
+    var b: ratelimit.TokenBucket
+    b.Init(5u64, 2u64, 1000i64)
+    guard b.Tokens(1000i64) == 5u64 else {
+        return false
+    }
+    guard b.Take(3u64, 1000i64) else {
+        return false
+    }
+    guard b.Tokens(1000i64) == 2u64 else {
+        return false
+    }
+    guard !b.Take(3u64, 1000i64) else {
+        return false
+    }
+    // Backward clock must not mint negative or extra tokens.
+    guard b.Tokens(500i64) == 2u64 else {
+        return false
+    }
+    // +1000ms at 2 tokens/sec -> +2 tokens (total 4).
+    guard b.Tokens(2000i64) == 4u64 else {
+        return false
+    }
+    // Sub-second carry: +500ms -> +1 token (total 5, capped).
+    guard b.Take(4u64, 2500i64) else {
+        return false
+    }
+    guard b.Tokens(2500i64) == 1u64 else {
+        return false
+    }
+    return true
+}
+
+func testTelemetry() -> bool {
+    var reg: telemetry.Registry
+    reg.Init()
+    guard reg.CounterInc(b"http_requests_total") else {
+        return false
+    }
+    guard reg.CounterAdd(b"http_requests_total", 4u64) else {
+        return false
+    }
+    guard reg.CounterVal(b"http_requests_total").unwrap_or(0u64) == 5u64 else {
+        return false
+    }
+    guard reg.GaugeSet(b"active_conns", -3i64) else {
+        return false
+    }
+    guard reg.GaugeVal(b"active_conns").unwrap_or(0i64) == -3i64 else {
+        return false
+    }
+    guard reg.HistogramObserve(b"req_latency_ms", 7u64) else {
+        return false
+    }
+    guard reg.HistogramObserve(b"req_latency_ms", 42u64) else {
+        return false
+    }
+    guard reg.HistogramObserve(b"req_latency_ms", 2500u64) else {
+        return false
+    }
+    // Invalid metric name rejected.
+    guard !reg.CounterInc(b"9bad-name") else {
+        return false
+    }
+    var prom: [2048]u8
+    let pn = reg.WritePrometheus(prom[..])
+    guard pn <= prom.len else {
+        return false
+    }
+    let ps = prom[0..pn]
+    guard contains(ps, b"# TYPE http_requests_total counter\nhttp_requests_total 5\n") else {
+        return false
+    }
+    guard contains(ps, b"active_conns -3\n") else {
+        return false
+    }
+    guard contains(ps, b"req_latency_ms_bucket{le=\"10\"} 1\n") else {
+        return false
+    }
+    guard contains(ps, b"req_latency_ms_bucket{le=\"50\"} 2\n") else {
+        return false
+    }
+    guard contains(ps, b"req_latency_ms_bucket{le=\"+Inf\"} 3\n") else {
+        return false
+    }
+    guard contains(ps, b"req_latency_ms_sum 2549\n") else {
+        return false
+    }
+    var jbuf: [2048]u8
+    let jn = reg.WriteJSON(jbuf[..])
+    guard jn <= jbuf.len else {
+        return false
+    }
+    let js = jbuf[0..jn]
+    guard contains(js, b"\"http_requests_total\":5") else {
+        return false
+    }
+    guard contains(js, b"\"active_conns\":-3") else {
+        return false
+    }
+    guard contains(js, b"\"count\":3") && contains(js, b"\"sum\":2549") else {
+        return false
+    }
+    // W3C traceparent strict parse + roundtrip.
+    let raw_tp = b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let tcOpt = telemetry.ParseTraceParent(raw_tp)
+    guard tcOpt.is_some() else {
+        return false
+    }
+    let tc = tcOpt.val
+    guard tc.IsSampled() && tc.IsValid() && tc.remote else {
+        return false
+    }
+    var tp_out: [64]u8
+    let tpn = telemetry.FormatTraceParent(&tc, tp_out[..])
+    guard tpn == 55 && text.Equal(tp_out[0..tpn], raw_tp) else {
+        return false
+    }
+    // Strict rejections: uppercase, version ff, zero trace-id, zero parent-id, extra field on v00.
+    guard telemetry.ParseTraceParent(b"00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none() else {
+        return false
+    }
+    guard telemetry.ParseTraceParent(b"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none() else {
+        return false
+    }
+    guard telemetry.ParseTraceParent(b"00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none() else {
+        return false
+    }
+    guard telemetry.ParseTraceParent(b"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_none() else {
+        return false
+    }
+    guard telemetry.ParseTraceParent(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra").is_none() else {
+        return false
+    }
+    // Zero-alloc structured JSON log with trace correlation.
+    var lbuf: [512]u8
+    var lg: telemetry.StructuredLog
+    guard lg.Init(lbuf[..], 1700000000i64, b"info", b"ok") else {
+        return false
+    }
+    lg.Str(b"route", b"/mcp")
+    lg.U64(b"status", 200u64)
+    lg.Bool(b"cached", false)
+    lg.Trace(&tc)
+    let ln = lg.Finish()
+    guard ln <= lbuf.len else {
+        return false
+    }
+    let ls = lbuf[0..ln]
+    guard contains(ls, b"\"level\":\"info\"") && contains(ls, b"\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"") else {
+        return false
+    }
+    return true
+}
+
+func testOriginAllowed() -> bool {
+    var empty_backing: [1][]u8
+    let empty = empty_backing[0..0]
+    // Empty origin permitted for non-browser callers.
+    guard webmcp.OriginAllowed(b"", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    // Loopback same-origin permitted.
+    guard webmcp.OriginAllowed(b"http://localhost:8080", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    guard webmcp.OriginAllowed(b"http://127.0.0.1:8080", b"127.0.0.1:8080", false, empty[..]) else {
+        return false
+    }
+    guard webmcp.OriginAllowed(b"http://[::1]:8080", b"[::1]:8080", false, empty[..]) else {
+        return false
+    }
+    guard webmcp.OriginAllowed(b"https://localhost", b"localhost:443", true, empty[..]) else {
+        return false
+    }
+    // Non-loopback rejected without allowlist.
+    guard !webmcp.OriginAllowed(b"https://example.com", b"example.com", true, empty[..]) else {
+        return false
+    }
+    // Cross-port / scheme mismatch rejected.
+    guard !webmcp.OriginAllowed(b"http://localhost:9090", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    guard !webmcp.OriginAllowed(b"https://localhost:8080", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    // Attack vectors: userinfo, path, query, fragment, comma, evil prefix, bad scheme.
+    guard !webmcp.OriginAllowed(b"http://user:pass@localhost:8080", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    guard !webmcp.OriginAllowed(b"http://localhost:8080/path", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    guard !webmcp.OriginAllowed(b"http://localhost:8080?q=1", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    guard !webmcp.OriginAllowed(b"http://localhost:8080#frag", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    guard !webmcp.OriginAllowed(b"http://localhost:8080,http://evil.test", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    guard !webmcp.OriginAllowed(b"http://127.0.0.1.evil.test", b"127.0.0.1.evil.test", false, empty[..]) else {
+        return false
+    }
+    guard !webmcp.OriginAllowed(b"ftp://localhost:8080", b"localhost:8080", false, empty[..]) else {
+        return false
+    }
+    // Explicit allowlist.
+    var allow: [2][]u8
+    allow[0] = b"https://app.example.com"
+    allow[1] = b"https://admin.example.com:8443"
+    guard webmcp.OriginAllowed(b"https://app.example.com:443", b"ignored", true, allow[..]) else {
+        return false
+    }
+    guard webmcp.OriginAllowed(b"https://ADMIN.EXAMPLE.COM:8443", b"ignored", true, allow[..]) else {
+        return false
+    }
+    guard !webmcp.OriginAllowed(b"https://evil.example.com", b"app.example.com", true, allow[..]) else {
+        return false
+    }
+    return true
+}
+
+func testWebMCP() -> bool {
+    var reg: webmcp.Registry
+    reg.Init(b"shimu-ops", b"0.2.0", b"/mcp")
+    guard reg.AddTool(webmcp.ToolDef.{ name: b"ping_node", description: b"Ping a cluster node", input_schema: b"{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}", read_only: true, destructive: false }) else {
+        return false
+    }
+    guard reg.FindTool(b"ping_node").unwrap_or(99) == 0 else {
+        return false
+    }
+    guard reg.FindTool(b"missing").is_none() else {
+        return false
+    }
+    var buf: [2048]u8
+    let mn = reg.WriteManifestJSON(b"operator", buf[..])
+    guard mn <= buf.len else {
+        return false
+    }
+    let manifest = buf[0..mn]
+    guard contains(manifest, b"\"protocol\":\"webmcp-v1\"") else {
+        return false
+    }
+    guard contains(manifest, b"\"mcpEndpoint\":\"/mcp\"") else {
+        return false
+    }
+    guard contains(manifest, b"\"role\":\"operator\"") else {
+        return false
+    }
+    guard contains(manifest, b"\"name\":\"ping_node\"") else {
+        return false
+    }
+    // Parse initialize request + write response.
+    let init_req_raw = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    let init_req = webmcp.ParseRPCRequest(init_req_raw)
+    guard init_req.is_some() && !init_req.val.is_notification else {
+        return false
+    }
+    guard text.Equal(init_req.val.method, b"initialize") && text.Equal(init_req.val.id_raw, b"1") else {
+        return false
+    }
+    let in_len = reg.WriteInitializeJSON(init_req.val.id_raw, buf[..])
+    guard in_len <= buf.len && contains(buf[0..in_len], b"\"protocolVersion\":\"2025-03-26\"") else {
+        return false
+    }
+    // Parse tools/list request + write response.
+    let list_req = webmcp.ParseRPCRequest(b"{\"jsonrpc\":\"2.0\",\"id\":\"req-2\",\"method\":\"tools/list\"}")
+    guard list_req.is_some() && text.Equal(list_req.val.method, b"tools/list") else {
+        return false
+    }
+    let ln = reg.WriteToolsListJSON(list_req.val.id_raw, buf[..])
+    guard ln <= buf.len && contains(buf[0..ln], b"\"id\":\"req-2\"") && contains(buf[0..ln], b"\"ping_node\"") else {
+        return false
+    }
+    // Parse tools/call request + write result and error.
+    let call_raw = b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ping_node\",\"arguments\":{\"id\":\"n1\"}}}"
+    let call_req = webmcp.ParseRPCRequest(call_raw)
+    guard call_req.is_some() else {
+        return false
+    }
+    guard text.Equal(call_req.val.tool_name, b"ping_node") else {
+        return false
+    }
+    guard text.Equal(call_req.val.args_raw, b"{\"id\":\"n1\"}") else {
+        return false
+    }
+    let rn = reg.WriteToolResultJSON(call_req.val.id_raw, b"pong:n1", false, buf[..])
+    guard rn <= buf.len && contains(buf[0..rn], b"\"text\":\"pong:n1\"") else {
+        return false
+    }
+    let en = reg.WriteRPCErrorJSON(b"3", webmcp.CODE_METHOD_NOT_FOUND, b"nope", buf[..])
+    guard en <= buf.len && contains(buf[0..en], b"\"code\":-32601") else {
+        return false
+    }
+    // Notification omits id.
+    let notif = webmcp.ParseRPCRequest(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    guard notif.is_some() && notif.val.is_notification else {
+        return false
+    }
+    // Invalid RPC rejected.
+    guard webmcp.ParseRPCRequest(b"{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}").is_none() else {
+        return false
+    }
+    guard webmcp.ParseRPCRequest(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing").is_none() else {
+        return false
+    }
+    // Form tool attributes with HTML escaping.
+    let fn_len = webmcp.WriteFormToolAttrs(b"deploy", b"Deploy <prod> & \"verify\"", buf[..])
+    guard fn_len <= buf.len else {
+        return false
+    }
+    let attrs = buf[0..fn_len]
+    guard contains(attrs, b"toolname=\"deploy\"") && contains(attrs, b"tooldescription=\"Deploy &lt;prod&gt; &amp; &quot;verify&quot;\"") else {
+        return false
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func main() -> i32 uses /io/stdout:wo {
+    guard testKeyed() else {
+        return 1
+    }
+    guard testTokenBucket() else {
+        return 2
+    }
+    guard testTelemetry() else {
+        return 3
+    }
+    guard testOriginAllowed() else {
+        return 4
+    }
+    guard testWebMCP() else {
+        return 5
+    }
+    println("OPS_WEBMCP_OK")
+    return 0
+}

@@ -1,0 +1,481 @@
+// shimu.web.motion — zero-alloc deterministic spring physics, easing curves,
+// keyframe timelines, and FLIP rect interpolation.
+//
+// Ported from GoSX motion/{damped_spring,ease}.go using std.math for
+// deterministic IEEE 754 binary64 arithmetic on native and wasm32 targets.
+pkg shimu.web.motion
+
+import std.math
+
+const TWO_PI: f64 = 6.283185307179586476925286766559
+
+const MIN_SPRING_FREQUENCY: f64 = 1.0e-12
+
+const MAX_SPRING_FREQUENCY: f64 = 1.0e12
+
+const MAX_SPRING_DAMPING: f64 = 1.0e8
+
+const SETTLED_DECAY: f64 = 745.0
+
+const CRITICAL_BAND: f64 = 1.0e-8
+
+const DEFAULT_POW: f64 = 2.0
+
+const DEFAULT_STEPS: f64 = 4.0
+
+const DEFAULT_BACK_OVERSHOOT: f64 = 1.70158
+
+const MAX_KEYFRAMES: usize = 32
+
+func absF64(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+func sqrtF64(x: f64) -> f64 {
+    if math.IsNaNF64(x) || x < 0.0 {
+        return 0.0
+    }
+    if x == 0.0 || !math.IsFiniteF64(x) {
+        return x
+    }
+    let fr = math.FrexpF64(x)
+    var m = fr.frac
+    var e = fr.exp
+    if (e & 1) != 0 {
+        m = m * 2.0
+        e = e - 1
+    }
+    // Initial guess on [0.5, 2.0) and Newton-Raphson iterations to full f64 precision.
+    var g = 0.5 + 0.5 * m
+    for _ in 0..8 {
+        g = 0.5 * (g + m / g)
+    }
+    return math.LdexpF64(g, e / 2)
+}
+
+func powF64(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 {
+        return 1.0
+    }
+    if exp == 1.0 {
+        return base
+    }
+    if exp == 2.0 {
+        return base * base
+    }
+    if exp == 3.0 {
+        return base * base * base
+    }
+    if base <= 0.0 {
+        return 0.0
+    }
+    return math.ExpF64(exp * math.LogF64(base))
+}
+
+// SpringParams describes a closed-form damped harmonic oscillator:
+// frequency in Hz and damping_ratio (0 oscillates forever, 1 is critical,
+// >1 is overdamped).
+struct SpringParams {
+    frequency: f64,
+    damping_ratio: f64,
+}
+
+// DampedSpring is a stateful scalar spring. A step is exact while its target
+// and parameters stay constant.
+struct DampedSpring {
+    position: f64,
+    velocity: f64,
+}
+
+struct springState {
+    y: f64,
+    v: f64,
+}
+
+func validDampedStep(p: SpringParams, dt: f64) -> bool {
+    return p.frequency > 0.0 && dt > 0.0 && math.IsFiniteF64(dt) && math.IsFiniteF64(p.frequency) && !math.IsNaNF64(p.damping_ratio) && math.IsFiniteF64(p.damping_ratio)
+}
+
+func integrateDamped(y: f64, v: f64, p: SpringParams, dt: f64) -> springState {
+    if !validDampedStep(p, dt) {
+        return springState.{ y: y, v: v }
+    }
+    if p.frequency < MIN_SPRING_FREQUENCY {
+        return springState.{ y: y + v * dt, v: v }
+    }
+    if p.frequency > MAX_SPRING_FREQUENCY {
+        return springState.{ y: 0.0, v: 0.0 }
+    }
+    let w = TWO_PI * p.frequency
+    let z = math.ClampF64(p.damping_ratio, 0.0, MAX_SPRING_DAMPING)
+    // Critically damped regime.
+    if absF64(z - 1.0) < CRITICAL_BAND {
+        if w * dt > SETTLED_DECAY {
+            return springState.{ y: 0.0, v: 0.0 }
+        }
+        let e = math.ExpF64(-w * dt)
+        let k = v + w * y
+        return springState.{ y: e * (y + k * dt), v: e * (v - w * k * dt) }
+    }
+    // Underdamped regime.
+    if z < 1.0 {
+        let a = z * w
+        if a * dt > SETTLED_DECAY {
+            return springState.{ y: 0.0, v: 0.0 }
+        }
+        let wd = w * sqrtF64(1.0 - z * z)
+        let e = math.ExpF64(-a * dt)
+        let sc = math.SinCosF64(wd * dt)
+        let c = sc.cos
+        let s = sc.sin
+        let ny = e * (y * c + ((v + a * y) / wd) * s)
+        let nv = e * (v * c - ((a * v + w * w * y) / wd) * s)
+        return springState.{ y: ny, v: nv }
+    }
+    // Overdamped regime. Stable root formulation prevents cancellation
+    // when damping_ratio is near 1 or very large.
+    let q = sqrtF64(z * z - 1.0)
+    let r2 = -(w * (z + q))
+    let r1 = -w / (z + q)
+    if -r1 * dt > SETTLED_DECAY {
+        return springState.{ y: 0.0, v: 0.0 }
+    }
+    let c1 = (v - r2 * y) / (r1 - r2)
+    let c2 = y - c1
+    let e1 = math.ExpF64(r1 * dt)
+    let e2 = math.ExpF64(r2 * dt)
+    return springState.{ y: c1 * e1 + c2 * e2, v: c1 * r1 * e1 + c2 * r2 * e2 }
+}
+
+func (mut self: &mut DampedSpring) Step(target: f64, p: SpringParams, dt: f64) -> f64 {
+    if !validDampedStep(p, dt) {
+        return self.position
+    }
+    let next = integrateDamped(self.position - target, self.velocity, p, dt)
+    self.position = target + next.y
+    self.velocity = next.v
+    return self.position
+}
+
+func (mut self: &mut DampedSpring) Kick(dv: f64) {
+    self.velocity = self.velocity + dv
+}
+
+func (mut self: &mut DampedSpring) Set(position: f64) {
+    self.position = position
+    self.velocity = 0.0
+}
+
+func (self: &DampedSpring) IsSettled(target: f64, pos_eps: f64, vel_eps: f64) -> bool {
+    return absF64(self.position - target) <= pos_eps && absF64(self.velocity) <= vel_eps
+}
+
+// EaseKind identifies an easing curve.
+enum EaseKind {
+    Linear,
+    InPow,
+    OutPow,
+    InOutPow,
+    CubicBezier,
+    Steps,
+    InBack,
+    OutBack,
+    InOutBack,
+}
+
+// Ease describes a zero-alloc easing curve.
+struct Ease {
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+    kind: EaseKind,
+    argc: u8,
+}
+
+func EaseLinear() -> Ease {
+    return Ease.{ kind: .Linear, a0: 0.0, a1: 0.0, a2: 0.0, a3: 0.0, argc: 0u8 }
+}
+
+func EaseInPow(exp: f64) -> Ease {
+    return Ease.{ kind: .InPow, a0: exp, a1: 0.0, a2: 0.0, a3: 0.0, argc: 1u8 }
+}
+
+func EaseOutPow(exp: f64) -> Ease {
+    return Ease.{ kind: .OutPow, a0: exp, a1: 0.0, a2: 0.0, a3: 0.0, argc: 1u8 }
+}
+
+func EaseInOutPow(exp: f64) -> Ease {
+    return Ease.{ kind: .InOutPow, a0: exp, a1: 0.0, a2: 0.0, a3: 0.0, argc: 1u8 }
+}
+
+func EaseCubicBezier(x1: f64, y1: f64, x2: f64, y2: f64) -> Ease {
+    return Ease.{ kind: .CubicBezier, a0: x1, a1: y1, a2: x2, a3: y2, argc: 4u8 }
+}
+
+func EaseSteps(n: f64) -> Ease {
+    return Ease.{ kind: .Steps, a0: n, a1: 0.0, a2: 0.0, a3: 0.0, argc: 1u8 }
+}
+
+func EaseInBack(overshoot: f64) -> Ease {
+    return Ease.{ kind: .InBack, a0: overshoot, a1: 0.0, a2: 0.0, a3: 0.0, argc: 1u8 }
+}
+
+func EaseOutBack(overshoot: f64) -> Ease {
+    return Ease.{ kind: .OutBack, a0: overshoot, a1: 0.0, a2: 0.0, a3: 0.0, argc: 1u8 }
+}
+
+func EaseInOutBack(overshoot: f64) -> Ease {
+    return Ease.{ kind: .InOutBack, a0: overshoot, a1: 0.0, a2: 0.0, a3: 0.0, argc: 1u8 }
+}
+
+func (self: &Ease) powArg() -> f64 {
+    if self.argc >= 1u8 {
+        return self.a0
+    }
+    return DEFAULT_POW
+}
+
+func (self: &Ease) backArg() -> f64 {
+    if self.argc >= 1u8 {
+        return self.a0
+    }
+    return DEFAULT_BACK_OVERSHOOT
+}
+
+func cubicBezierValue(u: f64, c1: f64, c2: f64) -> f64 {
+    let v = 1.0 - u
+    return 3.0 * v * v * u * c1 + 3.0 * v * u * u * c2 + u * u * u
+}
+
+func cubicBezierDerivX(u: f64, x1: f64, x2: f64) -> f64 {
+    return 3.0 * x1 * (1.0 - u) * (1.0 - 3.0 * u) + 3.0 * x2 * u * (2.0 - 3.0 * u) + 3.0 * u * u
+}
+
+// solveCubicBezierX finds u such that bezierX(u) ≈ x using Newton-Raphson
+// with a bisection fallback to guarantee convergence on flat slopes.
+func solveCubicBezierX(x: f64, x1: f64, x2: f64) -> f64 {
+    var u = x
+    for _ in 0..8 {
+        let bx = cubicBezierValue(u, x1, x2) - x
+        let deriv = cubicBezierDerivX(u, x1, x2)
+        if absF64(deriv) < 1.0e-10 {
+            break
+        }
+        u = u - bx / deriv
+        if u < 0.0 {
+            u = 0.0
+        } else if u > 1.0 {
+            u = 1.0
+        }
+        if absF64(bx) < 1.0e-7 {
+            break
+        }
+    }
+    if absF64(cubicBezierValue(u, x1, x2) - x) > 1.0e-5 {
+        var lo: f64 = 0.0
+        var hi: f64 = 1.0
+        for _ in 0..30 {
+            let mid = (lo + hi) * 0.5
+            let bx = cubicBezierValue(mid, x1, x2)
+            if bx < x {
+                lo = mid
+            } else {
+                hi = mid
+            }
+            if hi - lo < 1.0e-7 {
+                break
+            }
+        }
+        u = (lo + hi) * 0.5
+    }
+    return u
+}
+
+// Apply maps t ∈ [0, 1] to the eased value, clamping t to [0, 1].
+func (self: &Ease) Apply(t: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0
+    }
+    if t >= 1.0 {
+        return 1.0
+    }
+    match self.kind {
+        .Linear => {
+            return t
+        },
+        .InPow => {
+            return powF64(t, self.powArg())
+        },
+        .OutPow => {
+            return 1.0 - powF64(1.0 - t, self.powArg())
+        },
+        .InOutPow => {
+            let p = self.powArg()
+            if t < 0.5 {
+                return 0.5 * powF64(2.0 * t, p)
+            }
+            return 1.0 - 0.5 * powF64(2.0 - 2.0 * t, p)
+        },
+        .CubicBezier => {
+            var x1: f64 = 0.0
+            var y1: f64 = 0.0
+            var x2: f64 = 0.0
+            var y2: f64 = 0.0
+            if self.argc >= 4u8 {
+                x1 = self.a0
+                y1 = self.a1
+                x2 = self.a2
+                y2 = self.a3
+            }
+            let u = solveCubicBezierX(t, x1, x2)
+            return cubicBezierValue(u, y1, y2)
+        },
+        .Steps => {
+            var n = DEFAULT_STEPS
+            if self.argc >= 1u8 && self.a0 >= 1.0 {
+                n = self.a0
+            }
+            return math.FloorF64(t * n) / n
+        },
+        .InBack => {
+            let s = self.backArg()
+            let c3 = s + 1.0
+            return c3 * t * t * t - s * t * t
+        },
+        .OutBack => {
+            let s = self.backArg()
+            let c3 = s + 1.0
+            let t1 = t - 1.0
+            return 1.0 + c3 * t1 * t1 * t1 + s * t1 * t1
+        },
+        .InOutBack => {
+            let s = self.backArg()
+            let s2 = s * 1.525
+            let c3 = s2 + 1.0
+            if t < 0.5 {
+                let tt = 2.0 * t
+                return 0.5 * (c3 * tt * tt * tt - s2 * tt * tt)
+            }
+            let tt = 2.0 * t - 2.0
+            return 0.5 * (c3 * tt * tt * tt + s2 * tt * tt) + 1.0
+        },
+    }
+}
+
+// Keyframe defines a value at a timestamp with the easing curve entering it.
+struct Keyframe {
+    time: f64,
+    value: f64,
+    ease: Ease,
+}
+
+// Timeline holds up to MAX_KEYFRAMES sorted keyframes with zero allocation.
+struct Timeline {
+    frames: [32]Keyframe,
+    len: usize,
+}
+
+func NewTimeline() -> Timeline {
+    var tl: Timeline
+    tl.len = 0
+    return tl
+}
+
+func (mut self: &mut Timeline) AddKeyframe(time: f64, value: f64, ease: Ease) -> bool {
+    guard math.IsFiniteF64(time) && math.IsFiniteF64(value) else {
+        return false
+    }
+    let kf = Keyframe.{ time: time, value: value, ease: ease }
+    // Replace if an exact timestamp already exists.
+    for i in 0..self.len {
+        if self.frames[i].time == time {
+            self.frames[i] = kf
+            return true
+        }
+    }
+    guard self.len < MAX_KEYFRAMES else {
+        return false
+    }
+    var idx = self.len
+    while idx > 0 && self.frames[idx - 1].time > time {
+        self.frames[idx] = self.frames[idx - 1]
+        idx = idx - 1
+    }
+    self.frames[idx] = kf
+    self.len = self.len + 1
+    return true
+}
+
+// Eval evaluates the timeline at time t using the destination keyframe's ease.
+func (self: &Timeline) Eval(t: f64) -> f64 {
+    if self.len == 0 {
+        return 0.0
+    }
+    if t <= self.frames[0].time {
+        return self.frames[0].value
+    }
+    let last = self.len - 1
+    if t >= self.frames[last].time {
+        return self.frames[last].value
+    }
+    for i in 0..last {
+        let a = self.frames[i]
+        let b = self.frames[i + 1]
+        if t <= b.time {
+            let span = b.time - a.time
+            if span <= 0.0 {
+                return b.value
+            }
+            let u = (t - a.time) / span
+            let e = b.ease.Apply(u)
+            return math.LerpF64(a.value, b.value, e)
+        }
+    }
+    return self.frames[last].value
+}
+
+// StaggerDelay returns base + index * step for staggered item choreography.
+func StaggerDelay(index: usize, step: f64, base: f64) -> f64 {
+    if !math.IsFiniteF64(step) || !math.IsFiniteF64(base) {
+        return 0.0
+    }
+    return base + (index as f64) * step
+}
+
+// FlipRect describes a layout bounding rectangle for FLIP transitions.
+struct FlipRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+// FlipDelta is the inverse transform mapping a "last" rect back onto "first".
+struct FlipDelta {
+    dx: f64,
+    dy: f64,
+    sx: f64,
+    sy: f64,
+}
+
+// Invert computes the transform that moves `last` visually onto `self` (first).
+func (self: &FlipRect) Invert(last: &FlipRect) -> FlipDelta {
+    var sx: f64 = 1.0
+    var sy: f64 = 1.0
+    if last.w != 0.0 {
+        sx = self.w / last.w
+    }
+    if last.h != 0.0 {
+        sy = self.h / last.h
+    }
+    return FlipDelta.{ dx: self.x - last.x, dy: self.y - last.y, sx: sx, sy: sy }
+}
+
+// Interpolate linearly blends from `self` (t=0) to `last` (t=1).
+func (self: &FlipRect) Interpolate(last: &FlipRect, t: f64) -> FlipRect {
+    return FlipRect.{ x: math.LerpF64(self.x, last.x, t), y: math.LerpF64(self.y, last.y, t), w: math.LerpF64(self.w, last.w, t), h: math.LerpF64(self.h, last.h, t) }
+}

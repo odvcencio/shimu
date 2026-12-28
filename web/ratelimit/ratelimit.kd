@@ -1,0 +1,362 @@
+pkg shimu.web.ratelimit
+
+const KEYED_SLOTS: usize = 256
+
+const KEYED_MASK: usize = 255
+
+const KEYED_MAX_KEY: usize = 64
+
+const KEYED_SWEEP_BATCH: usize = 64
+
+const SLOT_EMPTY: u8 = 0u8
+
+const SLOT_LIVE: u8 = 1u8
+
+const SLOT_TOMB: u8 = 2u8
+
+const FNV_OFFSET_64: u64 = 14695981039346656037u64
+
+const FNV_PRIME_64: u64 = 1099511628211u64
+
+const ALT_SEED_64: u64 = 0x9e3779b97f4a7c15u64
+
+const ALT_MUL_64: u64 = 0xbf58476d1ce4e5b9u64
+
+const I64_MAX: i64 = 9223372036854775807i64
+
+const U64_MAX: u64 = 18446744073709551615u64
+
+struct keyedSlot {
+    expires_ms: i64,
+    hash1: u64,
+    hash2: u64,
+    key_len: usize,
+    count: u32,
+    state: u8,
+    exact: bool,
+    key: [64]u8,
+}
+
+// Keyed is a bounded, zero-allocation fixed-window limiter inspired by GoSX's
+// ratelimit.Keyed. Active keys are never evicted when full so attacker-created
+// identities cannot displace legitimate limits. Expiry work is bounded per call.
+struct Keyed {
+    slots: [256]keyedSlot,
+    capacity: usize,
+    active: usize,
+    sweep_cursor: usize,
+}
+
+func fnv1a64(data: []u8) -> u64 {
+    var h: u64 = FNV_OFFSET_64
+    for b in data {
+        h = h ^ (b as u64)
+        h = h * FNV_PRIME_64
+    }
+    return h
+}
+
+func altHash64(data: []u8) -> u64 {
+    var h: u64 = ALT_SEED_64 ^ (data.len as u64)
+    for i, b in data {
+        h = h ^ ((b as u64) + ((i as u64) * 31u64))
+        h = h * ALT_MUL_64
+        h = h ^ (h >> 27u64)
+    }
+    return h
+}
+
+func saturatingAddI64(base: i64, delta: i64) -> i64 {
+    if delta > 0i64 && base > I64_MAX - delta {
+        return I64_MAX
+    }
+    return base + delta
+}
+
+func slotMatches(slot: &keyedSlot, key: []u8, h1: u64, h2: u64) -> bool {
+    if slot.state != SLOT_LIVE || slot.hash1 != h1 || slot.key_len != key.len {
+        return false
+    }
+    if !slot.exact {
+        return slot.hash2 == h2
+    }
+    for i, b in key {
+        if slot.key[i] != b {
+            return false
+        }
+    }
+    return true
+}
+
+func storeKey(slot: &mut keyedSlot, key: []u8, h1: u64, h2: u64) {
+    slot.hash1 = h1
+    slot.hash2 = h2
+    slot.key_len = key.len
+    if key.len <= KEYED_MAX_KEY {
+        slot.exact = true
+        for i, b in key {
+            slot.key[i] = b
+        }
+    } else {
+        slot.exact = false
+    }
+}
+
+// Init resets the limiter and bounds live slots to min(capacity, KEYED_SLOTS).
+func (mut self: &mut Keyed) Init(capacity: usize) {
+    var bound = capacity
+    if bound > KEYED_SLOTS {
+        bound = KEYED_SLOTS
+    }
+    self.capacity = bound
+    self.active = 0
+    self.sweep_cursor = 0
+    for i in 0..KEYED_SLOTS {
+        self.slots[i].state = SLOT_EMPTY
+        self.slots[i].expires_ms = 0i64
+        self.slots[i].hash1 = 0u64
+        self.slots[i].hash2 = 0u64
+        self.slots[i].key_len = 0
+        self.slots[i].count = 0u32
+        self.slots[i].exact = false
+    }
+}
+
+func (mut self: &mut Keyed) clearTombsIfEmpty() {
+    if self.active != 0 {
+        return
+    }
+    for i in 0..KEYED_SLOTS {
+        if self.slots[i].state == SLOT_TOMB {
+            self.slots[i].state = SLOT_EMPTY
+        }
+    }
+}
+
+func (mut self: &mut Keyed) expireSome(now_ms: i64, budget: usize) -> usize {
+    var max_scan = budget
+    if max_scan > KEYED_SLOTS {
+        max_scan = KEYED_SLOTS
+    }
+    var expired: usize = 0
+    var idx = self.sweep_cursor
+    for _ in 0..max_scan {
+        if self.slots[idx].state == SLOT_LIVE && now_ms >= self.slots[idx].expires_ms {
+            self.slots[idx].state = SLOT_TOMB
+            if self.active > 0 {
+                self.active = self.active - 1
+            }
+            expired = expired + 1
+        }
+        idx = (idx + 1) & KEYED_MASK
+    }
+    self.sweep_cursor = idx
+    self.clearTombsIfEmpty()
+    return expired
+}
+
+// SweepExpired reclaims expired entries in one bounded pass over KEYED_SLOTS
+// and returns the number of slots freed.
+func (mut self: &mut Keyed) SweepExpired(now_ms: i64) -> usize {
+    return self.expireSome(now_ms, KEYED_SLOTS)
+}
+
+func (self: &Keyed) ActiveCount() -> usize {
+    return self.active
+}
+
+func (self: &Keyed) findLive(key: []u8, h1: u64, h2: u64) -> ?usize {
+    let start = (h1 as usize) & KEYED_MASK
+    for step in 0..KEYED_SLOTS {
+        let idx = (start + step) & KEYED_MASK
+        let st = self.slots[idx].state
+        if st == SLOT_EMPTY {
+            return none
+        }
+        if slotMatches(&self.slots[idx], key, h1, h2) {
+            return some(idx)
+        }
+    }
+    return none
+}
+
+// Allow consumes one unit from key's fixed window at now_ms. Rejections never
+// extend the window, and active keys are never evicted when the table is full.
+func (mut self: &mut Keyed) Allow(key: []u8, limit: u32, window_ms: i64, now_ms: i64) -> bool {
+    guard limit > 0u32 && window_ms > 0i64 && self.capacity > 0 && key.len > 0 else {
+        return false
+    }
+    let h1 = fnv1a64(key)
+    let h2 = altHash64(key)
+    let start = (h1 as usize) & KEYED_MASK
+    var first_free: ?usize = none
+    var found: ?usize = none
+    for step in 0..KEYED_SLOTS {
+        let idx = (start + step) & KEYED_MASK
+        let st = self.slots[idx].state
+        if st == SLOT_EMPTY {
+            if first_free.is_none() {
+                first_free = some(idx)
+            }
+            break
+        }
+        if st == SLOT_TOMB {
+            if first_free.is_none() {
+                first_free = some(idx)
+            }
+            continue
+        }
+        if slotMatches(&self.slots[idx], key, h1, h2) {
+            found = some(idx)
+            break
+        }
+    }
+    if found.is_some() {
+        let idx = found.val
+        if now_ms < self.slots[idx].expires_ms {
+            if self.slots[idx].count >= limit {
+                return false
+            }
+            self.slots[idx].count = self.slots[idx].count + 1u32
+            return true
+        }
+        self.slots[idx].expires_ms = saturatingAddI64(now_ms, window_ms)
+        self.slots[idx].count = 1u32
+        return true
+    }
+    if self.active >= self.capacity {
+        let _ = self.expireSome(now_ms, KEYED_SWEEP_BATCH)
+    }
+    if self.active >= self.capacity {
+        return false
+    }
+    var insert_idx = first_free
+    if insert_idx.is_none() {
+        for step in 0..KEYED_SLOTS {
+            let idx = (start + step) & KEYED_MASK
+            if self.slots[idx].state != SLOT_LIVE {
+                insert_idx = some(idx)
+                break
+            }
+        }
+    }
+    guard insert_idx.is_some() else {
+        return false
+    }
+    let idx = insert_idx.val
+    if self.slots[idx].state == SLOT_LIVE {
+        return false
+    }
+    storeKey(&mut self.slots[idx], key, h1, h2)
+    self.slots[idx].expires_ms = saturatingAddI64(now_ms, window_ms)
+    self.slots[idx].count = 1u32
+    self.slots[idx].state = SLOT_LIVE
+    self.active = self.active + 1
+    return true
+}
+
+// Remaining returns how many requests remain for key in its active window at
+// now_ms, or limit when no active window exists.
+func (self: &Keyed) Remaining(key: []u8, limit: u32, now_ms: i64) -> u32 {
+    guard key.len > 0 else {
+        return 0u32
+    }
+    let h1 = fnv1a64(key)
+    let h2 = altHash64(key)
+    let found = self.findLive(key, h1, h2)
+    guard found.is_some() else {
+        return limit
+    }
+    let idx = found.val
+    if now_ms >= self.slots[idx].expires_ms {
+        return limit
+    }
+    if self.slots[idx].count >= limit {
+        return 0u32
+    }
+    return limit - self.slots[idx].count
+}
+
+// TokenBucket is a deterministic, integer-only token bucket with millisecond
+// refill precision and overflow-safe accumulation.
+struct TokenBucket {
+    capacity: u64,
+    rate_per_sec: u64,
+    tokens: u64,
+    carry_num: u64,
+    last_ms: i64,
+}
+
+func (mut self: &mut TokenBucket) Init(capacity: u64, rate_per_sec: u64, now_ms: i64) {
+    self.capacity = capacity
+    self.rate_per_sec = rate_per_sec
+    self.tokens = capacity
+    self.carry_num = 0u64
+    self.last_ms = now_ms
+}
+
+func computeRefill(self: &TokenBucket, now_ms: i64) -> (u64, u64) {
+    if now_ms <= self.last_ms || self.rate_per_sec == 0u64 {
+        return (self.tokens, self.carry_num)
+    }
+    if self.tokens >= self.capacity {
+        return (self.capacity, 0u64)
+    }
+    let elapsed_ms = (now_ms - self.last_ms) as u64
+    let room = self.capacity - self.tokens
+    let whole_sec = elapsed_ms / 1000u64
+    let rem_ms = elapsed_ms % 1000u64
+    if whole_sec > 0u64 && whole_sec > room / self.rate_per_sec {
+        return (self.capacity, 0u64)
+    }
+    var added: u64 = whole_sec * self.rate_per_sec
+    if added >= room {
+        return (self.capacity, 0u64)
+    }
+    var next_carry: u64 = self.carry_num
+    if rem_ms > 0u64 {
+        if self.rate_per_sec > U64_MAX / 1000u64 {
+            return (self.capacity, 0u64)
+        }
+        let frac_num = rem_ms * self.rate_per_sec
+        if next_carry > U64_MAX - frac_num {
+            return (self.capacity, 0u64)
+        }
+        let total_num = next_carry + frac_num
+        let frac_add = total_num / 1000u64
+        next_carry = total_num % 1000u64
+        if frac_add >= room - added {
+            return (self.capacity, 0u64)
+        }
+        added = added + frac_add
+    }
+    let next_tokens = self.tokens + added
+    if next_tokens >= self.capacity {
+        return (self.capacity, 0u64)
+    }
+    return (next_tokens, next_carry)
+}
+
+func (mut self: &mut TokenBucket) refill(now_ms: i64) {
+    if now_ms <= self.last_ms {
+        return
+    }
+    let (next_tokens, next_carry) = computeRefill(self, now_ms)
+    self.tokens = next_tokens
+    self.carry_num = next_carry
+    self.last_ms = now_ms
+}
+
+func (mut self: &mut TokenBucket) Take(cost: u64, now_ms: i64) -> bool {
+    self.refill(now_ms)
+    if cost > self.tokens {
+        return false
+    }
+    self.tokens = self.tokens - cost
+    return true
+}
+
+func (self: &TokenBucket) Tokens(now_ms: i64) -> u64 {
+    let (avail, _) = computeRefill(self, now_ms)
+    return avail
+}
