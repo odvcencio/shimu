@@ -134,7 +134,9 @@ Key idioms used across the framework and CLI:
 | **Auth & Security** | `web/auth`, `web/oauth`, `web/traps` | HMAC-SHA256 signed sessions & flash cookies (with key rotation & `__Host-session` TLS mode), GitHub OAuth flow & constant-time allowlists, and scanner-probe 404 traps |
 | **KDB v1** | `web/kdb` | Zero-alloc **Kuda DOM Binary v1** encoder/decoder (`web/kdb/kdb.kd`) and `<1.5 KiB` browser ES module applier (`web/kdb/kdb.js`) |
 | **Database & CMS** | `github.com/odvcencio/deltadb/client`, `web/cms` | Bounded pure-Kuda RESP + PGWire client for [DeltaDB](https://github.com/odvcencio/deltadb) and cell-backed Markdown/text CMS (`posts` table with 64 B slugs/titles and 384 B bodies) |
-| **Scene3D & WebGPU** | `scene3d/math`, `scene3d/scene`, `scene3d/sync`, `scene3d/kgpu`, `scene3d/instance`, `scene3d/galaxy` | Column-major matrix math, `@wire` KSCN scene snapshots, KGPU v2 frame encoding, reusable 16/20-float instance packers, and procedural galaxy generation |
+| **Scene3D & WebGPU** | `scene3d/math`, `scene3d/scene`, `scene3d/sync`, `scene3d/kgpu`, `scene3d/instance`, `scene3d/galaxy`, `scene3d/camera` | Column-major matrix math, `@wire` KSCN scene snapshots, KGPU v2 frame encoding, reusable 16/20-float instance packers, procedural galaxy generation, and normalized viewport projection (`camera.Project`) |
+| **Audio** | `audio/wav`, `audio/flac`, `audio/levels`, `audio/playback`, `web/audio` | Bounded RIFF/RF64 WAV and mono/stereo FLAC block decoding, streaming power/burst/mono-loss level meters, zero-alloc stereo gain/mute/RMS playback kernel, and browser AudioWorklet monitor assets |
+| **Animation, Physics & Netplay** | `animation/blend`, `animation/rotation`, `physics/impact`, `net/prediction` | Layer crossfades/envelopes/pairing (`PairLayers`), quaternion pitch limiting & up-axis easing (`LimitPitch`, `AimUpTowardZ`), impulse/capsule sweeps & step-limited separation (`SweepCapsule`, `ClipOverlap`, `LimitStep`, `SeparatePair`), and stick/button prediction guards (`ValidStick`, `HoldAxes`, `RetainLevels`) |
 | **Extras** | `web/dom`, `web/mdpp`, `web/highlight`, `bytes` | Legacy GSXM island helper, Markdown++ & syntax highlighting helpers, and shared byte utilities |
 
 ## KDB v1 (Kuda DOM Binary)
@@ -228,10 +230,149 @@ buffer with a known frame count, including space for trailing chunks. Use
 `wav.StreamHeader` to write just the 44-byte header when streaming to a
 file. Both writers take 16 or 24 for integer PCM and 32 for IEEE float.
 
+For analysis, use `wav.ParseLayout` followed by `wav.DecodeBlock` with two
+equally sized sample buffers. Check the frame count on each call. A short
+block before the file ends signals invalid data. The decoder counts integer
+rail hits before float conversion. The right buffer is zero for mono.
+
+Feed each decoded block to `shimu.audio.levels` to measure power, short
+bursts and loss on folding a stereo recording to mono.
+
+```kd
+var meter = levels.New(48000, 2)
+let used = levels.Feed(&mut meter, left, right)
+if used == left.len && meter.MonoLoss.Ratio > 1.0 {
+    println("Maximum cancellation at frame {}", meter.MonoLoss.Start)
+}
+```
+
+For mono, pass an empty right slice to `Feed`. The meter uses 50 ms hops
+and accepts sample rates divisible by 20 between 8 and 384 kHz. Each peak
+reports the first frame, mean power and power ratio of a 250 ms window.
+A ratio of zero means no window cleared the −50 dBFS gate. A ratio of one
+means no loss or rise. Convert a positive ratio to dB with 10 log₁₀(ratio).
+The burst comparison uses the louder of the two neighboring 500 ms windows
+and leaves a 50 ms gap on each side.
+
+## Decode FLAC in blocks
+
+Import `shimu.audio.flac` for mono or stereo FLAC. Keep the input slice
+unchanged and use one stream at a time. The total frame count can be
+unknown until the final block.
+
+```kd
+let info = flac.Start(data)
+if info.Rate == 0 { return false }
+var left: [4096]f32
+var right: [4096]f32
+while true {
+    let block = flac.Read(data, left[..], right[..])
+    if block.Failed { return false }
+    // Process the first block.Frames samples, even on the last read.
+    if block.Done { break }
+}
+```
+
+`Read` checks frame order, format, frame checksums and the declared
+sample count when present. It does not check the optional STREAMINFO MD5.
+The right plane is zero for mono. `block.Clipped` counts samples at either
+integer rail across the recorded channels.
+
+## Serve byte ranges
+
 For browser playback, `http.ByteRange(value, size)` (from Kuda's `"std/http"`) returns a
 single byte range with an exclusive `end`. If `end` is zero, the range is
 unsatisfiable or malformed. Check for a Range header before parsing it
 so that a normal GET still sends the complete file.
+
+## Monitor browser playback
+
+Add gain, mute and stereo meters to an existing `<audio controls>` player.
+The player still works before the listener enables the monitor.
+
+Build the [playback kernel](audio/playback/playback.kd) from the Shimu
+root with the self-hosted Kuda 0.15.1 compiler.
+
+```sh
+out=$(mktemp -d)
+kuda check audio/playback/playback.kd
+kuda build --target=wasm32 audio/playback/playback.kd "$out/playback.wasm"
+```
+
+The audio modules have no package dependencies and request no capabilities.
+Run the native tests and check the browser module's interface from the
+same shell.
+
+```sh
+kuda verify audio/playback/tests
+kuda run audio/playback/tests
+kuda verify --embed "playback.wasm=$out/playback.wasm" web/audio/tests
+kuda run --embed "playback.wasm=$out/playback.wasm" web/audio/tests
+```
+
+Import `shimu.web.audio` in your server and add
+`--embed "playback.wasm=$out/playback.wasm"` to its native build.
+Serve the bytes returned by each function at the matching URL.
+
+| URL | Response body | Content-Type |
+| --- | --- | --- |
+| `/monitor.js` | [`audio.Host()`](web/audio/host.kd) | `text/javascript` |
+| `/processor.js` | [`audio.Processor()`](web/audio/processor.kd) | `text/javascript` |
+| `/playback.wasm` | [`audio.Module()`](web/audio/module.kd) | `application/wasm` |
+
+Serve the page over HTTPS or on localhost. Set `data-shimu-audio` to the
+player's ID. A gain of 100% leaves the level unchanged. Keep the meters in
+the order shown.
+
+```html
+<audio id="player" controls src="/preview.wav"></audio>
+<section hidden data-shimu-audio="player"
+         data-kernel="/playback.wasm" data-worklet="/processor.js"
+         data-loading="Starting monitor" data-active="Monitor on"
+         data-failed="Monitor unavailable. Try again."
+         data-stopped="Monitor stopped. Reload to reconnect.">
+  <button type="button">Enable monitor</button>
+  <span role="status"></span>
+  <fieldset disabled>
+    <legend>Playback monitor</legend>
+    <label>Gain <input type="range" min="0" max="200" value="100"></label>
+    <output>100%</output>
+    <label><input type="checkbox"> Mute</label>
+    <label>Left peak <meter max="2" value="0"></meter></label>
+    <label>Right peak <meter max="2" value="0"></meter></label>
+    <label>Left RMS <meter max="2" value="0"></meter></label>
+    <label>Right RMS <meter max="2" value="0"></meter></label>
+  </fieldset>
+</section>
+<script defer src="/monitor.js"></script>
+```
+
+The panel stays hidden if the browser lacks Web Audio, AudioWorklet or
+WebAssembly. The host connects the player only after the processor signals
+that it is ready. If loading fails, ordinary playback remains available and
+the listener can retry. If the processor fails after connection, the host
+pauses playback and disables the monitor controls. Reload to reconnect.
+
+The `shimu-playback` worklet sends mono input to both output channels and
+produces silence without input. It reports the current block's four
+levels about 30 times per second.
+
+### Process a block in Kuda
+
+Use `shimu.audio.playback` directly for native audio. Call
+`playback.Block(left, right, frames, gain, muted, levels)` with separate,
+equal-length `[]mut f32` channels, a `u32` frame count, linear `f32` gain,
+a mute flag and a separate `[]mut f32` buffer with at least four slots.
+
+- The result is the number of frames consumed. The block clears the unused
+  tail and measures only active frames. It writes left peak, right peak,
+  left root mean square (RMS) and right RMS after gain.
+- Unity gain preserves finite samples exactly, including values above full
+  scale. Mute and zero gain consume frames and silence both channels.
+- Invalid buffer lengths or a frame count above the channel length or
+  2,147,483,647 return `-1` without writes. If the gain is negative or
+  nonfinite, or the output is nonfinite, `Block` returns `-1` and clears
+  both channels and all four levels.
 
 ## GoSX Parity Wave 1 (`v0.3.0`)
 
@@ -276,7 +417,14 @@ kuda run --no-cache examples/instance/main.kd
 kuda build --no-cache --target=bin -o dist/loopback examples/loopback
 ./dist/loopback
 
-# 5. Optional DeltaDB + CMS + Traps + OAuth integration check (disposable data dir)
+# 5. Audio readers, writers, level meter and HTTP byte ranges
+kuda run --no-cache audio/wav/tests
+kuda run --no-cache examples/wav
+kuda run --no-cache audio/levels/tests
+kuda run --no-cache audio/flac/tests
+kuda run --no-cache net/tests/ranges
+
+# 6. Optional DeltaDB + CMS + Traps + OAuth integration check (disposable data dir)
 deltadbd --pg 127.0.0.1:15432 --resp 127.0.0.1:16379 --data /tmp/shimu-deltadb &
 kuda run --no-cache ./examples/deltadb
 ```

@@ -1,0 +1,263 @@
+pkg shimu.audio.flac
+
+// The reader never fetches a byte past the requested field. The next
+// unloaded byte is also the frame boundary once the zero padding is read.
+struct cursor {
+    pos: usize,
+    available: usize,
+    cache: u64,
+    failed: bool,
+}
+
+var bits: cursor
+
+func get(src: []u8, width: usize) -> u64 {
+    while bits.available < width {
+        if bits.pos == src.len {
+            bits.failed = true
+            return 0
+        }
+        bits.cache = (bits.cache << 8) | (src[bits.pos] as u64)
+        bits.pos += 1
+        bits.available += 8
+    }
+    bits.available -= width
+    return (bits.cache >> bits.available) & ((1u64 << width) - 1)
+}
+
+func signed(src: []u8, width: usize) -> i64 {
+    if width == 0 {
+        return 0
+    }
+    let v = get(src, width) as i64
+    let sign = 1i64 << (width - 1)
+    if v >= sign {
+        return v - sign * 2
+    }
+    return v
+}
+
+func crc8(data: []u8) -> usize {
+    var value = 0usize
+    for i in 0..data.len {
+        value = value ^ (data[i] as usize)
+        for j in 0..8 {
+            if (value & 128) == 0 {
+                value = value << 1
+            } else {
+                value = (value << 1) ^ 7
+            }
+        }
+    }
+    return value & 255
+}
+
+var crcTable: [256]u32
+
+func crc16(data: []u8) -> usize {
+    if crcTable[1] == 0 {
+        for i in 0..256 {
+            var x = (i as u32) << 8
+            for j in 0..8 {
+                if (x & 32768) == 0 {
+                    x = x << 1
+                } else {
+                    x = (x << 1) ^ 32773
+                }
+            }
+            crcTable[i] = x & 65535
+        }
+    }
+    var value = 0u32
+    for i in 0..data.len {
+        let index = ((value >> 8) ^ (data[i] as u32)) & 255
+        value = (value << 8) ^ crcTable[index as usize]
+    }
+    return (value & 65535) as usize
+}
+
+// FLAC uses UTF-8-like unsigned numbers, including five to seven bytes.
+// Reject unnecessary leading groups and malformed continuation bytes.
+func sequence(src: []u8, variable: bool) -> bool {
+    let head = get(src, 8)
+    var number = head
+    if head >= 128 {
+        if head < 194 || head == 255 || (!variable && head == 254) {
+            return false
+        }
+        var mask = 128u64
+        var n = 0usize
+        while (head & mask) != 0 {
+            mask = mask >> 1
+            n += 1
+        }
+        number = head & (mask - 1)
+        for i in 1..n {
+            let next = get(src, 8)
+            if (next & 192) != 128 {
+                return false
+            }
+            number = (number << 6) | (next & 63)
+        }
+        if n > 2 && number < (1u64 << (5 * n - 4)) {
+            return false
+        }
+    }
+    if variable {
+        return number == active.decoded as u64
+    }
+    return number == active.blocks as u64
+}
+
+func block_size(src: []u8, code: usize) -> usize {
+    if code == 0 {
+        return 0
+    }
+    if code == 1 {
+        return 192
+    }
+    if code < 6 {
+        return 576usize << (code - 2)
+    }
+    if code == 6 {
+        return (get(src, 8) as usize) + 1
+    }
+    if code == 7 {
+        return (get(src, 16) as usize) + 1
+    }
+    return 256usize << (code - 8)
+}
+
+func frame_rate(src: []u8, code: usize) -> usize {
+    if code == 0 {
+        return active.info.Rate
+    }
+    if code == 12 {
+        return (get(src, 8) as usize) * 1000
+    }
+    if code == 13 {
+        return get(src, 16) as usize
+    }
+    if code == 14 {
+        return (get(src, 16) as usize) * 10
+    }
+    if code == 15 {
+        return 0
+    }
+    let rates: [12]usize = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]
+    return rates[code]
+}
+
+func channels(src: []u8, assignment: usize, n: usize) -> bool {
+    var aBits = active.info.Bits
+    var bBits = active.info.Bits
+    if assignment == 9 {
+        aBits += 1
+    }
+    if assignment == 8 || assignment == 10 {
+        bBits += 1
+    }
+    if !subframe(src, first[..n], aBits) {
+        return false
+    }
+    if assignment == 0 {
+        return true
+    }
+    if !subframe(src, second[..n], bBits) {
+        return false
+    }
+    if assignment == 1 {
+        return true
+    }
+    for i in 0..n {
+        var a = first[i]
+        var b = second[i]
+        if assignment == 8 {
+            b = a - b
+        } else if assignment == 9 {
+            a += b
+        } else {
+            // mid=floor((L+R)/2), side=L-R. The arithmetic shift
+            // restores the lost low bit for negative odd sides too.
+            let side = b
+            b = a - (side >> 1)
+            a = b + side
+        }
+        if a < -active.rail || a >= active.rail || b < -active.rail || b >= active.rail {
+            return false
+        }
+        first[i] = a
+        second[i] = b
+    }
+    return true
+}
+
+func frame(src: []u8) -> bool {
+    let start = bits.pos
+    if src.len - start < 8 || get(src, 15) != 32764 {
+        return false
+    }
+    let mode = (get(src, 1) as usize) + 1
+    if active.mode != 0 && mode != active.mode {
+        return false
+    }
+    let sizeCode = get(src, 4) as usize
+    let rateCode = get(src, 4) as usize
+    let assignment = get(src, 4) as usize
+    if active.info.Channels == 1 && assignment != 0 {
+        return false
+    }
+    if active.info.Channels == 2 && assignment != 1 && (assignment < 8 || assignment > 10) {
+        return false
+    }
+    let depthCode = get(src, 3) as usize
+    let depths: [8]usize = [0, 8, 12, 0, 16, 20, 24, 32]
+    if depthCode != 0 && depths[depthCode] != active.info.Bits {
+        return false
+    }
+    if get(src, 1) != 0 || !sequence(src, mode == 2) {
+        return false
+    }
+    let n = block_size(src, sizeCode)
+    if n == 0 || n > active.maxBlock || frame_rate(src, rateCode) != active.info.Rate {
+        return false
+    }
+    let header = crc8(src[start..bits.pos])
+    if (get(src, 8) as usize) != header || bits.failed {
+        return false
+    }
+    let end = active.decoded + n
+    if end < active.decoded || (end as u64) > 68719476735u64 {
+        return false
+    }
+    if active.info.Frames != 0 && end > active.info.Frames {
+        return false
+    }
+    if !channels(src, assignment, n) {
+        return false
+    }
+    if get(src, bits.available) != 0 || src.len - bits.pos < 2 {
+        return false
+    }
+    let checksum = crc16(src[start..bits.pos])
+    if (get(src, 16) as usize) != checksum || bits.failed {
+        return false
+    }
+    let size = bits.pos - start
+    if size < active.minFrame || (active.maxFrame > 0 && size > active.maxFrame) {
+        return false
+    }
+    let last = bits.pos == src.len
+    if active.info.Frames != 0 && last != (end == active.info.Frames) {
+        return false
+    }
+    if !last && (n < active.minBlock || (mode == 1 && n != active.maxBlock)) {
+        return false
+    }
+    active.mode = mode
+    active.blocks += 1
+    active.decoded = end
+    active.count = n
+    active.used = 0
+    return true
+}
