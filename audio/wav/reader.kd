@@ -1,0 +1,218 @@
+// Bounded RIFF and RF64 input. A Wave refers to bytes owned by the caller.
+pkg shimu.audio.wav
+
+struct Wave {
+    Rate: u32,
+    Channels: u16,
+    Bits: u16,
+    Frames: usize,
+    DataOffset: usize,
+    Encoding: u16,
+}
+
+// The parser validates each containing record. Keep the leaf reads bounded too.
+func wav_u16(src: []u8, i: usize) -> u16 {
+    if i > src.len || src.len - i < 2 {
+        return 0
+    }
+    return (src[i] as u16) | ((src[i + 1] as u16) << 8)
+}
+
+func wav_u32(src: []u8, i: usize) -> u32 {
+    return (wav_u16(src, i) as u32) | ((wav_u16(src, i + 2) as u32) << 16)
+}
+
+func wav_u64(src: []u8, i: usize) -> u64 {
+    return (wav_u32(src, i) as u64) | ((wav_u32(src, i + 4) as u64) << 32)
+}
+
+func wav_tag(src: []u8, i: usize, tag: str) -> bool {
+    if i > src.len || src.len - i < 4 || tag.len != 4 {
+        return false
+    }
+    return src[i] == tag[0] && src[i + 1] == tag[1] && src[i + 2] == tag[2] && src[i + 3] == tag[3]
+}
+
+// Supported accepts mono or stereo at 8–384 kHz. Encoding 1 denotes signed
+// PCM16, PCM24 or PCM32. Encoding 3 denotes IEEE binary32.
+func Supported(w: &Wave) -> bool {
+    if w.Rate < 8000 || w.Rate > 384000 || w.Channels < 1 || w.Channels > 2 {
+        return false
+    }
+    if w.Encoding == 1 {
+        return w.Bits == 16 || w.Bits == 24 || w.Bits == 32
+    }
+    return w.Encoding == 3 && w.Bits == 32
+}
+
+func wav_stride(w: &Wave) -> usize {
+    return (w.Channels as usize) * ((w.Bits as usize) / 8)
+}
+
+// Check a previously parsed view against the supplied buffer in constant time.
+func Valid(src: []u8, w: &Wave) -> bool {
+    if !Supported(w) || w.Frames == 0 || w.DataOffset > src.len {
+        return false
+    }
+    return w.Frames <= (src.len - w.DataOffset) / wav_stride(w)
+}
+
+// WAVEFORMATEXTENSIBLE stores integer samples left-aligned in the container.
+// Check the full subtype GUID, channel mask and valid precision.
+func wav_subtype(src: []u8, p: usize, n: usize, w: &Wave) -> u16 {
+    if n < 40 {
+        return 0
+    }
+    let extra = wav_u16(src, p + 16) as usize
+    let valid = wav_u16(src, p + 18)
+    if extra < 22 || extra > n - 18 || valid == 0 || valid > w.Bits {
+        return 0
+    }
+    let mask = wav_u32(src, p + 20)
+    if mask != 0 && !(w.Channels == 1 && mask == 4) && !(w.Channels == 2 && mask == 3) {
+        return 0
+    }
+    if wav_u32(src, p + 28) != 0x00100000 || wav_u32(src, p + 32) != 0xaa000080 || wav_u32(src, p + 36) != 0x719b3800 {
+        return 0
+    }
+    let code = wav_u32(src, p + 24)
+    if code == 1 {
+        return 1
+    }
+    if code == 3 && valid == 32 {
+        return 3
+    }
+    return 0
+}
+
+// Parse validates the entire file, including trailing chunks, alignment pads
+// and every float sample. Failure always returns a Wave with zero frames.
+@assert_fact(allocates == none)
+func Parse(src: []u8) -> Wave {
+    let bad = Wave.{  }
+    if src.len < 12 || !wav_tag(src, 8, "WAVE") {
+        return bad
+    }
+    let rf64 = wav_tag(src, 0, "RF64")
+    let size = wav_u32(src, 4)
+    var i = 12usize
+    var large = 0usize
+    var count = 0u64
+    if rf64 {
+        // A leading ds64 describes a single large data chunk without a size table.
+        if size != 0xffffffff || src.len < 48 || !wav_tag(src, 12, "ds64") || wav_u32(src, 16) != 28 || wav_u64(src, 20) != ((src.len - 8) as u64) || wav_u32(src, 44) != 0 {
+            return bad
+        }
+        let bytes = wav_u64(src, 28)
+        count = wav_u64(src, 36)
+        if bytes == 0 || bytes > (src.len as u64) || count == 0 {
+            return bad
+        }
+        large = bytes as usize
+        i = 48
+    } else if !wav_tag(src, 0, "RIFF") || (size as usize) != src.len - 8 {
+        return bad
+    }
+    var w = Wave.{  }
+    var data = 0usize
+    while i < src.len {
+        if src.len - i < 8 {
+            return bad
+        }
+        let p = i + 8
+        var n = wav_u32(src, i + 4) as usize
+        let samples = wav_tag(src, i, "data")
+        if rf64 && samples {
+            if n != 0xffffffff {
+                return bad
+            }
+            n = large
+        }
+        if n > src.len - p {
+            return bad
+        }
+        if samples {
+            if w.DataOffset != 0 || n == 0 {
+                return bad
+            }
+            w.DataOffset = p
+            data = n
+        } else if wav_tag(src, i, "fmt ") {
+            if w.Rate != 0 || n < 16 {
+                return bad
+            }
+            w.Encoding = wav_u16(src, p)
+            w.Channels = wav_u16(src, p + 2)
+            w.Rate = wav_u32(src, p + 4)
+            w.Bits = wav_u16(src, p + 14)
+            if w.Encoding == 0xfffe {
+                w.Encoding = wav_subtype(src, p, n, &w)
+            }
+            if !Supported(&w) {
+                return bad
+            }
+            let stride = wav_stride(&w)
+            if (wav_u16(src, p + 12) as usize) != stride || wav_u32(src, p + 8) != w.Rate * (stride as u32) {
+                return bad
+            }
+        } else if rf64 && wav_tag(src, i, "ds64") {
+            return bad
+        }
+        i = p + n
+        if (n & 1) != 0 {
+            if i == src.len {
+                return bad
+            }
+            i = i + 1
+        }
+    }
+    if w.Rate == 0 || data == 0 {
+        return bad
+    }
+    let stride = wav_stride(&w)
+    if data % stride != 0 {
+        return bad
+    }
+    w.Frames = data / stride
+    if rf64 && count != (w.Frames as u64) {
+        return bad
+    }
+    if w.Encoding == 3 {
+        var pos = w.DataOffset
+        while pos < w.DataOffset + data {
+            if (wav_u32(src, pos) & 0x7f800000) == 0x7f800000 {
+                return bad
+            }
+            pos = pos + 4
+        }
+    }
+    return w
+}
+
+// ReadSample duplicates mono on both channels. A bad read returns silence.
+// Signed PCM uses one exact binary scale after moving the sign to bit 31.
+@assert_fact(allocates == none)
+func ReadSample(src: []u8, w: &Wave, frame: usize, channel: usize) -> f32 {
+    if channel > 1 || frame >= w.Frames || !Valid(src, w) {
+        return 0.0
+    }
+    var pos = w.DataOffset + frame * wav_stride(w)
+    if w.Channels == 2 && channel == 1 {
+        pos = pos + (w.Bits as usize) / 8
+    }
+    var word = 0u32
+    if w.Bits == 16 {
+        word = (wav_u16(src, pos) as u32) << 16
+    } else if w.Bits == 24 {
+        word = ((wav_u16(src, pos) as u32) << 8) | ((src[pos + 2] as u32) << 24)
+    } else {
+        word = wav_u32(src, pos)
+        if w.Encoding == 3 {
+            if (word & 0x7f800000) == 0x7f800000 {
+                return 0.0
+            }
+            return math.f32_from_bits(word)
+        }
+    }
+    return ((word as i32) as f32) / 2147483648.0
+}

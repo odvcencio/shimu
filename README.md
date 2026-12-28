@@ -167,6 +167,30 @@ kuda build --no-cache --target=bin -o dist/shimu-site .
 
 See [`site/README.md`](site/README.md) for routes, deployment (`site/Dockerfile`, `site/scripts/deploy.kd`), and Playwright checks.
 
+## Read and serve WAV audio
+
+Import `shimu.audio.wav` to read a caller-owned slice. Keep the bytes
+alive while using the parsed record.
+
+```kd
+let info = wav.Parse(data)
+if info.Frames > 0 {
+    let first = wav.ReadSample(data, &info, 0, 0)
+    println("First sample {}", first)
+}
+```
+
+The reader accepts mono and stereo RIFF or RF64 with PCM16, PCM24, PCM32
+or 32-bit float data. `wav.HeaderFrames` writes the header for a complete
+buffer with a known frame count, including space for trailing chunks. Use
+`wav.StreamHeader` to write just the 44-byte header when streaming to a
+file. Both writers take 16 or 24 for integer PCM and 32 for IEEE float.
+
+For browser playback, `shimu.net.http.ByteRange(value, size)` returns a
+single byte range with an exclusive `end`. If `end` is zero, the range is
+unsatisfiable or malformed. Check for a Range header before parsing it
+so that a normal GET still sends the complete file.
+
 ## Verification
 
 Run these checks from the Shimu repository root using Kuda v0.12.0+:
