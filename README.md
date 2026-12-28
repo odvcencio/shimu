@@ -1,6 +1,23 @@
-# Shimu
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/shimu-mark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/shimu-mark-light.svg" />
+    <img src="assets/shimu-mark.svg" alt="Shimu mark" width="84" height="84" />
+  </picture>
+</p>
 
-Pure-Kuda web framework named after **ζ Andromedae** (*Tiānshǐmù* 天豕目, "eye of the heavenly pig").
+<h1 align="center">Shimu · ζ Andromedae (<em>Tiānshǐmù</em> 天豕目)</h1>
+
+<p align="center">
+  Pure-Kuda web framework named after <strong>ζ Andromedae</strong> — <em>"eye of the heavenly pig"</em>.<br />
+  Zero-alloc routing, chunked SSR, CSRF actions, freestanding WebAssembly islands, and WebGPU Scene3D.
+</p>
+
+<p align="center">
+  <img src="assets/shimu-emblem.jpg" alt="Shimu geometric star-eye emblem" width="240" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/shimu-mascot.jpg" alt="Shimu cosmic flying piggy mascot" width="240" />
+</p>
 
 Open [Facet](http://127.0.0.1:8080/) in two tabs after starting the example below.
 Enter **Studio** in both tabs. Use **+** in one tab and watch the level, size and
@@ -10,7 +27,7 @@ form submission, field errors and redirect work through ordinary HTTP.
 
 ## Build and run
 
-Use Kuda with the `feat/shimu-gosx-round2` changes and a C23 toolchain.
+Use Kuda v0.12.0+.
 Run from the project root so the server can read both files in `dist/`.
 Kuda emits the browser module directly. The app needs no Node, npm or Go
 runtime. Use the exact loopback origin above for the demo's origin check.
