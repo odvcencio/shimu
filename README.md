@@ -288,13 +288,19 @@ so that a normal GET still sends the complete file.
 Add gain, mute and stereo meters to an existing `<audio controls>` player.
 The player still works before the listener enables the monitor.
 
-Build the [playback kernel](audio/playback/playback.kd) from the Shimu
-root with the self-hosted Kuda 0.15.1 compiler.
+Build the [playback kernel](audio/playback/playback.kd),
+[player controls](web/audio/host/main.kd) and
+[worklet](web/audio/processor/main.kd) from the Shimu root. Use the
+self-hosted Kuda compiler with `browser` in `kuda targets`. The browser
+target generates two JavaScript modules from Kuda. The audio thread runs
+the playback kernel in WebAssembly.
 
 ```sh
 out=$(mktemp -d)
 kuda check audio/playback/playback.kd
 kuda build --target=wasm32 audio/playback/playback.kd "$out/playback.wasm"
+kuda build --target=browser web/audio/host/main.kd "$out/monitor.js"
+kuda build --target=browser web/audio/processor/main.kd "$out/processor.js"
 ```
 
 The audio modules have no package dependencies and request no capabilities.
@@ -304,12 +310,15 @@ same shell.
 ```sh
 kuda verify audio/playback/tests
 kuda run audio/playback/tests
-kuda verify --embed "playback.wasm=$out/playback.wasm" web/audio/tests
-kuda run --embed "playback.wasm=$out/playback.wasm" web/audio/tests
+set -- --embed "playback.wasm=$out/playback.wasm" \
+       --embed "monitor.js=$out/monitor.js" \
+       --embed "processor.js=$out/processor.js"
+kuda verify "$@" web/audio/tests
+kuda run "$@" web/audio/tests
 ```
 
-Import `shimu.web.audio` in your server and add
-`--embed "playback.wasm=$out/playback.wasm"` to its native build.
+Import `shimu.web.audio` in your server. Pass the same three `--embed`
+arguments to its native build.
 Serve the bytes returned by each function at the matching URL.
 
 | URL | Response body | Content-Type |
