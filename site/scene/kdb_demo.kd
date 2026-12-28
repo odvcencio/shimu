@@ -1,0 +1,268 @@
+pkg shimu_site.scene
+
+// Freestanding zero-import wasm32 encoder for KDB1 (Kuda DOM Binary v1).
+// Wire spec:
+//   8-byte header: magic=0x3142444b ("KDB1" u32le),
+//                  flags_ver: u16le (low byte = 1, high byte flags; 0x10 = u32le revision follows),
+//                  op_count: u16le.
+//   @wire(size = 12, align = 4) op header:
+//                  target_id: u32le, val_len: u32le, key_len: u16le, op: u8, flags: u8,
+//                  followed contiguously by key[0..key_len] + val[0..val_len].
+// Opcodes 1..10:
+//   1=KDB_TEXT, 2=KDB_ATTR, 3=KDB_PROP, 4=KDB_CLASS, 5=KDB_STYLE,
+//   6=KDB_HTML, 7=KDB_REMOVE, 8=KDB_APPEND_TEXT, 9=KDB_SIGNAL, 10=KDB_MORPH_LIST.
+
+const KDB_MAGIC: u32 = 0x3142444bu32
+const KDB_VERSION: u16 = 1u16
+const KDB_FLAG_REVISION: u8 = 0x10u8
+
+const KDB_TEXT: u8 = 1u8
+const KDB_ATTR: u8 = 2u8
+const KDB_PROP: u8 = 3u8
+const KDB_CLASS: u8 = 4u8
+const KDB_STYLE: u8 = 5u8
+const KDB_HTML: u8 = 6u8
+const KDB_REMOVE: u8 = 7u8
+const KDB_APPEND_TEXT: u8 = 8u8
+const KDB_SIGNAL: u8 = 9u8
+const KDB_MORPH_LIST: u8 = 10u8
+
+@wire(size = 12, align = 4)
+struct OpHeader {
+    target_id: u32le,
+    val_len: u32le,
+    key_len: u16le,
+    op: u8,
+    flags: u8,
+}
+
+var g_frame: [4096]u8
+var g_frame_len: usize = 0
+var g_ops: u16 = 0u16
+var g_rev: u32 = 1u32
+var g_has_rev: bool = false
+var g_seq: u32 = 0u32
+var g_warm: bool = false
+
+func HashID(s: []u8) -> u32 {
+    var h: u32 = 2166136261u32
+    for i in 0..s.len {
+        h = h ^ (s[i] as u32)
+        h = h * 16777619u32
+    }
+    return h
+}
+
+func putU16(off: usize, v: u16) {
+    g_frame[off] = (v & 0xffu16) as u8
+    g_frame[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func putU32(off: usize, v: u32) {
+    g_frame[off] = (v & 0xffu32) as u8
+    g_frame[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    g_frame[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    g_frame[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func beginFrame(withRev: bool, rev: u32) {
+    g_ops = 0u16
+    g_has_rev = withRev
+    var flags: u8 = 0u8
+    if withRev { flags = KDB_FLAG_REVISION }
+    let fv: u16 = ((flags as u16) << 8u16) | KDB_VERSION
+    putU32(0, KDB_MAGIC)
+    putU16(4, fv)
+    putU16(6, 0u16)
+    if withRev {
+        putU32(8, rev)
+        g_frame_len = 12
+    } else {
+        g_frame_len = 8
+    }
+}
+
+func putOp(op: u8, flags: u8, target: []u8, key: []u8, val: []u8) {
+    let need: usize = 12 + key.len + val.len
+    if g_frame_len + need > 4096 { return }
+    let hdr = OpHeader.{
+        target_id: HashID(target) as u32le,
+        val_len: val.len as u32le,
+        key_len: key.len as u16le,
+        op: op,
+        flags: flags,
+    }
+    let off = g_frame_len
+    putU32(off, hdr.target_id as u32)
+    putU32(off + 4, hdr.val_len as u32)
+    putU16(off + 8, hdr.key_len as u16)
+    g_frame[off + 10] = hdr.op
+    g_frame[off + 11] = hdr.flags
+    var p = off + 12
+    for i in 0..key.len {
+        g_frame[p] = key[i]
+        p = p + 1
+    }
+    for i in 0..val.len {
+        g_frame[p] = val[i]
+        p = p + 1
+    }
+    g_frame_len = p
+    g_ops = g_ops + 1u16
+    putU16(6, g_ops)
+}
+
+func fmtU32(v: u32, dst: []mut u8) -> usize {
+    if v == 0u32 {
+        dst[0] = 48u8
+        return 1
+    }
+    var tmp: [12]u8
+    var x = v
+    var n: usize = 0
+    while x > 0u32 && n < 12 {
+        tmp[n] = (48u32 + (x % 10u32)) as u8
+        x = x / 10u32
+        n = n + 1
+    }
+    for i in 0..n {
+        dst[i] = tmp[n - 1 - i]
+    }
+    return n
+}
+
+func buildTextVal(step: u32, dst: []mut u8) -> usize {
+    let prefix = b"Frame #"
+    var p: usize = 0
+    for i in 0..prefix.len { dst[p] = prefix[i]; p = p + 1 }
+    p = p + fmtU32(step, dst[p..dst.len])
+    let suffix = b" applied over KDB1"
+    for i in 0..suffix.len { dst[p] = suffix[i]; p = p + 1 }
+    return p
+}
+
+func buildBarWidth(step: u32, dst: []mut u8) -> usize {
+    let pct: u32 = 24u32 + ((step * 19u32) % 72u32)
+    var p = fmtU32(pct, dst)
+    dst[p] = 37u8
+    return p + 1
+}
+
+@export("kdb_hash")
+func kdb_hash_status() -> u32 {
+    return HashID(b"status")
+}
+
+@export("kdb_emit")
+func kdb_emit(action: u32) -> u32 {
+    g_seq = g_seq + 1u32
+    if action == 1u32 {
+        // KDB_TEXT
+        beginFrame(false, 0u32)
+        var msg: [64]u8
+        let n = buildTextVal(g_seq, msg[..])
+        putOp(KDB_TEXT, 0u8, b"status", b"", msg[0..n])
+    } else if action == 2u32 {
+        // KDB_ATTR + KDB_PROP
+        beginFrame(false, 0u32)
+        if (g_seq & 1u32) == 1u32 {
+            putOp(KDB_ATTR, 0u8, b"banner", b"data-state", b"armed")
+            putOp(KDB_PROP, 0u8, b"check", b"checked", b"1")
+        } else {
+            putOp(KDB_ATTR, 0u8, b"banner", b"data-state", b"idle")
+            putOp(KDB_PROP, 0u8, b"check", b"checked", b"0")
+        }
+    } else if action == 3u32 {
+        // KDB_CLASS + KDB_STYLE
+        beginFrame(false, 0u32)
+        g_warm = !g_warm
+        var wbuf: [8]u8
+        let wn = buildBarWidth(g_seq, wbuf[..])
+        if g_warm {
+            putOp(KDB_CLASS, 1u8, b"banner", b"is-active", b"1")
+            putOp(KDB_STYLE, 0u8, b"bar", b"width", wbuf[0..wn])
+        } else {
+            putOp(KDB_CLASS, 0u8, b"banner", b"is-active", b"0")
+            putOp(KDB_STYLE, 0u8, b"bar", b"width", wbuf[0..wn])
+        }
+    } else if action == 4u32 {
+        // KDB_HTML (sanitized template fragment)
+        beginFrame(false, 0u32)
+        if (g_seq & 1u32) == 1u32 {
+            putOp(KDB_HTML, 0u8, b"htmlbox", b"", b"<strong>Andromeda</strong> &middot; <em>zeta</em>")
+        } else {
+            putOp(KDB_HTML, 0u8, b"htmlbox", b"", b"<strong>Shimu</strong> &middot; <em>0-import WASM</em>")
+        }
+    } else if action == 5u32 {
+        // KDB_REMOVE
+        beginFrame(false, 0u32)
+        putOp(KDB_REMOVE, 0u8, b"removable", b"", b"")
+    } else if action == 6u32 {
+        // KDB_APPEND_TEXT
+        beginFrame(false, 0u32)
+        var line: [48]u8
+        let pre = b" +ev"
+        var p: usize = 0
+        for i in 0..pre.len { line[p] = pre[i]; p = p + 1 }
+        p = p + fmtU32(g_seq, line[p..line.len])
+        putOp(KDB_APPEND_TEXT, 0u8, b"log", b"", line[0..p])
+    } else if action == 7u32 {
+        // KDB_SIGNAL
+        beginFrame(false, 0u32)
+        var num: [12]u8
+        let n = fmtU32(g_seq * 10u32, num[..])
+        putOp(KDB_SIGNAL, 0u8, b"counter", b"level", num[0..n])
+    } else if action == 8u32 {
+        // KDB_MORPH_LIST (newline-separated rows)
+        beginFrame(false, 0u32)
+        if (g_seq & 1u32) == 1u32 {
+            putOp(KDB_MORPH_LIST, 0u8, b"list", b"li", b"net.http\nweb.kdb\ndb.deltadb\nscene3d.galaxy")
+        } else {
+            putOp(KDB_MORPH_LIST, 0u8, b"list", b"li", b"web.cms\nweb.traps\nweb.oauth\nscene3d.kgpu")
+        }
+    } else if action == 9u32 {
+        // Multi-op burst with 0x10 revision header
+        g_rev = g_rev + 1u32
+        beginFrame(true, g_rev)
+        var num: [12]u8
+        let nn = fmtU32(g_rev * 100u32, num[..])
+        var wbuf: [8]u8
+        let wn = buildBarWidth(g_rev, wbuf[..])
+        putOp(KDB_TEXT, 0u8, b"status", b"", b"Burst synced with u32le revision")
+        putOp(KDB_CLASS, 1u8, b"banner", b"is-active", b"1")
+        putOp(KDB_STYLE, 0u8, b"bar", b"width", wbuf[0..wn])
+        putOp(KDB_SIGNAL, 0u8, b"counter", b"rev", num[0..nn])
+    } else {
+        // Reset frame (action 0 or unknown)
+        g_seq = 0u32
+        g_rev = 1u32
+        g_warm = false
+        beginFrame(true, 1u32)
+        putOp(KDB_TEXT, 0u8, b"status", b"", b"Waiting for a KDB1 patch frame")
+        putOp(KDB_CLASS, 0u8, b"banner", b"is-active", b"0")
+        putOp(KDB_ATTR, 0u8, b"banner", b"data-state", b"idle")
+        putOp(KDB_PROP, 0u8, b"check", b"checked", b"0")
+        putOp(KDB_STYLE, 0u8, b"bar", b"width", b"28%")
+        putOp(KDB_TEXT, 0u8, b"log", b"", b"boot")
+        putOp(KDB_SIGNAL, 0u8, b"counter", b"level", b"0")
+        putOp(KDB_MORPH_LIST, 0u8, b"list", b"li", b"net.http\nweb.kdb\nscene3d.galaxy")
+    }
+    return g_frame_len as u32
+}
+
+@export("kdb_len")
+func kdb_len() -> u32 {
+    return g_frame_len as u32
+}
+
+@export("kdb_ops")
+func kdb_ops() -> u32 {
+    return g_ops as u32
+}
+
+@export("kdb_byte")
+func kdb_byte(idx: u32) -> u32 {
+    let i = idx as usize
+    if i >= g_frame_len { return 0u32 }
+    return g_frame[i] as u32
+}

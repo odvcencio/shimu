@@ -9,8 +9,8 @@
 <h1 align="center">Shimu · ζ Andromedae (<em>Tiānshǐmù</em> 天豕目)</h1>
 
 <p align="center">
-  Pure-Kuda web framework named after <strong>ζ Andromedae</strong> — <em>"eye of the heavenly pig"</em>.<br />
-  Zero-alloc routing, chunked SSR, CSRF actions, freestanding WebAssembly islands, and WebGPU Scene3D.
+  Pure-Kuda web, 3D, and DeltaDB framework named after <strong>ζ Andromedae</strong> — <em>"eye of the heavenly pig"</em>.<br />
+  Zero-alloc routing, chunked SSR, CSRF/OAuth actions, KDB v1 binary DOM patches, DeltaDB CMS, and freestanding WebGPU Scene3D.
 </p>
 
 <p align="center">
@@ -19,130 +19,194 @@
   <img src="assets/shimu-mascot.jpg" alt="Shimu cosmic flying piggy mascot" width="240" />
 </p>
 
-Open [Facet](http://127.0.0.1:8080/) in two tabs after starting the example below.
-Enter **Studio** in both tabs. Use **+** in one tab and watch the level, size and
-crystal change in the other. Save a new level under **Settings** to return to
-the studio with a confirmation. With JavaScript disabled, the same pages,
-form submission, field errors and redirect work through ordinary HTTP.
+Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.12.0+). Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
 
-## Build and run
+## Quickstart
 
-Use Kuda v0.12.0+.
-Run from the project root so the server can read both files in `dist/`.
-Kuda emits the browser module directly. The app needs no Node, npm or Go
-runtime. Use the exact loopback origin above for the demo's origin check.
+### 1. Add Shimu as a Go-style module dependency
+
+Add a versioned dependency to your app's `kuda.toml` (resolved from `$KUDA_MOD_CACHE`, default `~/.cache/kuda/mod`):
+
+```toml
+[package]
+name = "my_app"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+shimu = "github.com/odvcencio/shimu@v0.1.0"
+
+[replace]
+# Optional local override for framework development
+# (also honored via $KUDA_REPLACE="shimu=../shimu"):
+# shimu = "../shimu"
+
+[capabilities]
+allow = ["/net:rw", "/fs:ro", "/env:ro", "/io/stdout:wo", "/clock:ro", "/rand:ro"]
+```
+
+Fetch dependencies with Kuda's module helper:
 
 ```sh
-K=kuda
-mkdir -p dist
-"$K" check --no-cache examples/shimu-app/client.kd
-"$K" run --no-cache examples/shimu-app/client.kd
-"$K" build --target=bin -o dist/selftest main.kd
+kuda run scripts/kuda_get.kd -- github.com/odvcencio/shimu@v0.1.0
+```
+
+### 2. Scaffold an app with the `shimu` CLI
+
+Build the CLI from this checkout, check your toolchain, and scaffold either a fullstack SSR app or a JSON API:
+
+```sh
+export SHIMU_PATH="$PWD"
+kuda build --no-cache -o dist/shimu ./cmd/shimu
+./dist/shimu doctor
+./dist/shimu new journal --template fullstack --name journal --with-cms --with-3d
+cd journal
+kuda check .
+kuda build -o app .
+./app
+```
+
+CLI subcommands and flags (`cmd/shimu/main.kd`):
+
+| Command / Flag | Description |
+| --- | --- |
+| `shimu version` | Prints `shimu 0.1.0 (pure-Kuda web + 3D + DeltaDB framework)` |
+| `shimu doctor` | Checks `KUDA_BIN` (or `PATH`), `ftlc`, `SHIMU_PATH`, and optional `deltadbd` |
+| `shimu help` | Prints CLI usage |
+| `shimu new <dir>` | Scaffolds a new project (refuses to overwrite existing files) |
+| `--template api\|fullstack` | JSON API or fullstack SSR (default `fullstack`) |
+| `--name <pkg>` | Kuda package name (default `app`; max 26 chars; rejects `shimu`, `std`, `x`, `match`) |
+| `--shimu-path <path>` | Local Shimu checkout for templates (defaults to `$SHIMU_PATH` or `/home/draco/work/shimu`) |
+| `--replace <dir>` | Emit a `[replace]` entry pointing `github.com/odvcencio/shimu` to a local checkout |
+| `--with-cms` | Enables DeltaDB blog/CMS routes via `DELTADB_PG_ADDR` |
+| `--with-3d` | Builds the optional freestanding WebGPU galaxy for `fullstack` apps |
+
+For a minimal JSON API, run `./dist/shimu new service --template api --name service`. Both templates expose `GET /api/v1/items` and `POST /api/v1/items`; set `SHIMU_TOKEN` to require a bearer token for writes and `DELTADB_RESP_ADDR` to persist beyond the default 256-byte in-memory buffer.
+
+## Package map
+
+| Layer | Packages | Purpose |
+| --- | --- | --- |
+| **Network** | `net/http`, `net/router`, `net/static`, `net/server`, `net/ws`, `net/sse` | Bounded HTTP/1.1 parser & chunked writer, segment routing, ETag/304 static serving, `poll`-based server loop, WebSocket framing, and Server-Sent Events with `Last-Event-ID` resume |
+| **Web Core** | `web/html`, `web/style`, `web/nav`, `web/action`, `web/seo`, `web/feed` | Escaped HTML/SVG layouts & `.kdm` components, scoped CSS, partial navigation (`X-Shimu-Nav: 1`), CSRF-checked form/JSON actions, sitemap/robots/meta tags, and Atom/RSS feeds |
+| **Auth & Security** | `web/auth`, `web/oauth`, `web/traps` | HMAC-SHA256 signed sessions & flash cookies (with key rotation & `__Host-session` TLS mode), GitHub OAuth flow & constant-time allowlists, and scanner-probe 404 traps |
+| **KDB v1** | `web/kdb` | Zero-alloc **Kuda DOM Binary v1** encoder/decoder (`web/kdb/kdb.kd`) and `<1.5 KiB` browser ES module applier (`web/kdb/kdb.js`) |
+| **Database & CMS** | `db/deltadb`, `web/cms` | Bounded pure-Kuda RESP + PGWire client for [DeltaDB](https://github.com/odvcencio/deltadb) and cell-backed Markdown/text CMS (`posts` table with 64 B slugs/titles and 384 B bodies) |
+| **Scene3D & WebGPU** | `scene3d/math`, `scene3d/scene`, `scene3d/sync`, `scene3d/kgpu`, `scene3d/instance`, `scene3d/galaxy` | Column-major matrix math, `@wire` KSCN scene snapshots, KGPU v2 frame encoding, reusable 16/20-float instance packers, and procedural galaxy generation |
+| **Extras** | `web/dom`, `web/mdpp`, `web/highlight`, `bytes` | Legacy GSXM island helper, Markdown++ & syntax highlighting helpers, and shared byte utilities |
+
+## KDB v1 (Kuda DOM Binary)
+
+KDB v1 (`shimu.web.kdb`) is Shimu's compact, zero-alloc binary DOM patching protocol, replacing legacy `GSXM` 24-byte framing for incremental browser updates.
+
+### Wire layout (little-endian, contiguous, no padding)
+
+| Offset | Size | Field | Description |
+| --- | --- | --- | --- |
+| `0` | `4 B` | `magic` | `0x3142444b` (`"KDB1"` u32le) |
+| `4` | `2 B` | `flags_ver` | Low byte: version (`1`); high byte: flags (`0x10` = revision follows) |
+| `6` | `2 B` | `op_count` | Number of operations in this frame (`u16le`) |
+| `8` | `0 or 4 B` | `revision` | Optional `u32le`, present only when `(flags & 0x10) != 0` |
+| `8` / `12` | `12 B` each | `OpHeader` | `@wire(size = 12, align = 4)`: `target_id: u32le`, `val_len: u32le`, `key_len: u16le`, `op: u8`, `flags: u8`, immediately followed by `key[0..key_len]` and `val[0..val_len]` |
+
+Target IDs are FNV-1a-32 hashes (`offset = 2166136261`, `prime = 16777619`) via `kdb.HashID(name)`, matching `data-kdb="<u32-or-name>"` attributes in the DOM.
+
+### Opcodes (`1..10`)
+
+| Opcode | Constant | Key | Value / Behavior |
+| --- | --- | --- | --- |
+| `1` | `KDB_TEXT` | empty | Sets `el.textContent` |
+| `2` | `KDB_ATTR` | attr name | `setAttribute(k, v)`, or `removeAttribute(k)` when `flags & 1` and value is empty |
+| `3` | `KDB_PROP` | prop name | Sets property (`"true"`/`"false"` -> bool); blocks `__proto__`, `constructor`, `prototype` |
+| `4` | `KDB_CLASS` | class name | Removes on `"0"`/`"-"`, toggles on `"toggle"`, otherwise adds |
+| `5` | `KDB_STYLE` | CSS prop | `style.setProperty(k, v)` or `removeProperty(k)` if empty |
+| `6` | `KDB_HTML` | empty | Sanitized/safe-template only — invokes caller `opts.sanitize(v)` or falls back to `textContent` |
+| `7` | `KDB_REMOVE` | empty | Calls `el.remove()` |
+| `8` | `KDB_APPEND_TEXT` | empty | Safe text-node `el.append(v)` |
+| `9` | `KDB_SIGNAL` | signal name | Calls `opts.onSignal` and dispatches `CustomEvent("kdb:signal")` |
+| `10` | `KDB_MORPH_LIST` | tag (default `"li"`) | Replaces children from `\n`-delimited rows using `textContent` |
+
+### Zero-alloc codec and footprint
+
+- `web/kdb/kdb.kd`: `Writer` (`Init`, `SetRevision`, `PutOp`, `Text`, `Attr`, `Prop`, `Class`, `Style`, `Html`, `Remove`, `AppendText`, `Signal`, `MorphList`, `Finish`) and `Reader` (`ParseHeader`, `NextOp`, `OpKey`, `OpVal`). Compiles with `allocates:null` on `--target=bin` and **`3,452 B` raw (`1,486 B` gzip, `0` imports)** on freestanding `--target=wasm32`.
+- `web/kdb/kdb.js`: **`1,521 B`** (`< 1.5 KiB`) browser ES module `DataView` applier (`hashId`, `applyKdb`). Zero `eval`; zero `innerHTML` for opcodes `1..5` and `7..10`.
+
+### 3-tier pay-for-what-you-use JS budget
+
+`Layout` emits a module script only when `<main>` includes an island or WebGPU canvas:
+
+| Tier | Example routes | JS shipped |
+| --- | --- | --- |
+| Static HTML | `/`, `/docs/*`, `/settings` | **`0 B`** (zero `<script>` tags; native links & forms work without JS) |
+| Island / KDB | `/controls`, `/kdb` | `kdb.js` (`1,521 B`) or `boot.js` only (`gpu.js` is never fetched) |
+| 3D Studio | `/studio`, `/scene3d` | `boot.js`, which lazy-imports `gpu.js` when `<canvas data-shimu-scene>` is present |
+
+## DeltaDB, CMS, Traps, and GitHub OAuth
+
+Use separate `host:port` endpoints for RESP (`DELTADB_RESP_ADDR`) and PGWire (`DELTADB_PG_ADDR`). Set `DELTADB_PASSWORD` when authentication is enabled (both protocols send credentials in plaintext — use a trusted network or tunnel).
+
+| Module | Key APIs & Behavior |
+| --- | --- |
+| `shimu.db.deltadb` | `Config.{addr, user, database, password}`. One bounded TCP connection (3 s deadline) per call. RESP: `RespAuth`, `RespPing`, `RespGet` (byte count or error `2` nil bulk), `RespSet`, `RespSetEx`, `RespDel`, `RespIncr`, `RespExpire`, `RespTTL`, `RespFrame`, `RespParse` (keys ≤ 64 B, values ≤ 256 B). PGWire: `PgExec`, `PgQuery` (writes DataRow frames into caller buffer), `PgIterRows` (advance by `row.next`), `PgAffected`, `WriteSQLEsc`. Errors: `107` disabled, `71` wire, `28` short output, `2` nil, `401` `NOAUTH`, `13` bad password, `23505` duplicate key, `42601` statement error. |
+| `shimu.web.cms` | `Config.{addr, user, database, password, tablePrefix}` (`tablePrefix` ≤ 27 chars). `Post` stores `slug[64]`, `title[64]`, and `body[384]` across six 64-byte DeltaDB cells (`b0..b5`). APIs: `EnsureSchema`, `UpsertPost`, `DeletePost`, `ListPosts` (up to 32 posts, slug order), `GetPostBySlug`, `WritePostSQL`, `ValidPrefix`. Empty `addr` returns error `107`. |
+| `shimu.web.traps` | `IsTrapPath(path)` matches scanner probes (`/.env`, `/.git`, `/wp-admin`, `/wp-login.php`, `/phpmyadmin`, `/actuator`, `/etc/passwd`, etc.) on segment boundaries. `RecordHit(cfg, clientIP, path, ttlSec)` increments `shimu:trap:<ip>` with TTL `1..86400` s (returns `-1` on storage errors). `HandleTrap(fd, cfg, clientIP, path, headOnly)` replies `404` with `Cache-Control: no-store` and `X-Robots-Tag: noindex`, recording hits with a 3600 s TTL without ever letting scanner traffic through. |
+| `shimu.web.oauth` | `SignState` / `VerifyState` (stateless HMAC-SHA256 OAuth state, 16-byte nonce), `BearerMatch` (constant-time header check), `GitHubAuthorizeURL`, `ParseCallback` (rejects error/mixed params), `GitHubTokenReq` (form body for `https://github.com/login/oauth/access_token`), `ParseAccessToken`, `LoginAllowed` (branchless constant-time case-insensitive CSV check), and `IssueSessionCookie` (16-byte session ID via `auth.SetSession`). |
+
+## Shimu docs & showcase site (`site/`)
+
+The flagship Shimu documentation and interactive showcase lives under `site/` with `0 B` JS on `/` and `/docs/*`, a live freestanding `wasm32` KDB v1 inspector on `/kdb`, and a live WebGPU galaxy on `/scene3d`:
+
+```sh
+cd site
+kuda check --no-cache .
+kuda build --no-cache --target=wasm32 -o public/kdb_demo.wasm scene/kdb_demo.kd
+kuda build --no-cache --target=wasm32 -o public/galaxy.wasm scene/galaxy_client.kd
+kuda build --no-cache --target=bin -o dist/shimu-site .
+./dist/shimu-site
+```
+
+See [`site/README.md`](site/README.md) for routes, deployment (`site/Dockerfile`, `site/scripts/deploy.kd`), and Playwright checks.
+
+## Verification
+
+Run these checks from the Shimu repository root using Kuda v0.12.0+:
+
+```sh
+# 1. Core framework selftest (routing, SSR, actions, auth, chunked writer)
+kuda check --no-cache main.kd
+kuda build --no-cache --target=bin -o dist/selftest main.kd
 ./dist/selftest
-"$K" build --target=js --browser-runtime -o dist/boot.js
-"$K" build --target=js --gpu-runtime -o dist/gpu.js
-"$K" build --target=wasm32 -o dist/client.wasm examples/shimu-app/client.kd
-"$K" build --target=bin -o dist/shimu-server cmd/shimu-server
+
+# 2. KDB v1 round-trip test (all opcodes 1..10, revision flag, HashID, truncation, bad magic)
+kuda check --no-cache examples/kdb/main.kd
+kuda build --no-cache --target=bin -o dist/kdb_test examples/kdb/main.kd
+./dist/kdb_test
+kuda build --no-cache --target=wasm32 -o dist/kdb.wasm web/kdb/kdb.kd
+
+# 3. 3D instance packing check
+kuda run --no-cache examples/instance/main.kd
+
+# 4. TCP / UDP / poll loopback probe
+kuda build --no-cache --target=bin -o dist/loopback examples/loopback
+./dist/loopback
+
+# 5. Optional DeltaDB + CMS + Traps + OAuth integration check (disposable data dir)
+deltadbd --pg 127.0.0.1:15432 --resp 127.0.0.1:16379 --data /tmp/shimu-deltadb &
+kuda run --no-cache ./examples/deltadb
+```
+
+### Facet demo app
+
+To run the original Facet demo app (`/` static, `/controls` island, `/studio` WebGPU 3D, `/settings` CSRF form) on `http://127.0.0.1:8080/`:
+
+```sh
+mkdir -p dist
+kuda check --no-cache examples/shimu-app/client.kd
+kuda build --target=js --browser-runtime -o dist/boot.js
+kuda build --target=js --gpu-runtime -o dist/gpu.js
+kuda build --target=wasm32 -o dist/client.wasm examples/shimu-app/client.kd
+kuda build --target=bin -o dist/shimu-server cmd/shimu-server
 ./dist/shimu-server
 ```
 
-The settings form lives in `web/html/settings.kdm`. Regenerate its checked-in
-Kuda source after editing the component, then rebuild the server.
-
-```sh
-"$K" build --emit-kd -o web/html/settings.kd web/html/settings.kdm
-```
-
-## 3-tier pay-for-what-you-use JS budget
-
-`Layout` emits `<script type='module' data-shimu-boot data-shimu-gpu='/gpu.js' src='/boot.js'></script>` only when `<main>` contains `data-shimu-island` or `data-shimu-scene`.
-
-| Tier | Routes | JS shipped |
-| --- | --- | --- |
-| Static HTML | `/`, `/settings` | `0 B` (zero `<script>` tag; native links & form submit work without JS) |
-| Island-only | `/controls` | `dist/boot.js` only (`data-shimu-island`, `$level`; `dist/gpu.js` is never fetched) |
-| 3D Studio | `/studio` | `dist/boot.js`, which lazy-imports `dist/gpu.js` when `<canvas data-shimu-scene>` is present |
-
-## How the five primitives fit together
-
-| Primitive | Where to start | What Facet does |
-| --- | --- | --- |
-| Server | `web/html`, `web/style`, `net/http` | Renders `/`, `/controls`, `/studio` and `/settings` with a shared typed layout, escaped HTML/SVG and scoped CSS. Public pages and CSS support weak ETags and 304. Personal responses use `private, no-store`. |
-| Action | `web/action`, `web/auth` | Validates the settings mutation, signs sessions and flash cookies with HMAC-SHA256, checks CSRF and limits redirects to root-relative paths. |
-| Island | `web/dom`, `examples/shimu-app/client.kd` | Updates the level and percentage islands through `$level`. A dirty mask batches just the changed fields, including presence, into one GSXM message with a 24-byte header. |
-| Engine | `scene3d/{math,scene,sync,kgpu}` | Sends a server-authored `@wire` KSCN snapshot to `scene_frame`. The same zero-import WASM module handles events and encodes KGPU v2 frames for WebGPU. SVG stays visible until the first successful replay. |
-| Hub and navigation | `net/server`, `net/ws`, `net/sse`, `web/nav` | Shares one room across connections, streams snapshots and swaps page metadata and the main region. Keyed elements preserve focus and input state across matching pages. |
-
-Links marked `data-shimu-link` request partials with `X-Shimu-Nav: 1`. Add
-`data-shimu-prefetch` to allow hover prefetch. Forms marked `data-shimu-action`
-submit with a JSON response. Use `data-shimu-native` to opt a link, form or
-region out. Back and forward navigation reuses the same page loader.
-
-## Pack a 3D instance
-
-Write a model matrix and a tint into a reusable row of 20 floats.
-
-```kuda
-import shimu.scene3d.instance
-
-func Pack(row: []mut f32) -> bool {
-    let tint: [4]f64 = [0.25, 0.5, 1.0, 0.75]
-    return instance.WriteInstance(row, 2.0, 0.0, 3.0, 1.0, 1.0, 1.0,
-                                  0.0, 1.0, 0.0, 1.0, tint)
-}
-```
-
-All three writers take a destination, XYZ position and XYZ scale. Each
-returns `false` without changing a short buffer.
-
-- `WriteTransform` takes sine/cosine pairs for Y, X and Z. It applies roll
-  (Z), tilt (X) and turn (Y) and writes `TransformStrideFloats` (16)
-  column-major `f32` values.
-- `WriteInstance` takes the Y and X pairs and appends RGBA in [0, 1] for
-  a total of `InstanceStrideFloats` (20) values.
-- `WriteUpright` takes a shared Y-axis basis and opaque RGB in [0, 255].
-  For a unit quaternion `(0, qy, 0, qw)`, pass `1 - 2*(qy*qy)`,
-  `2*(qw*qy)` and `qy*0` before the three color channels.
-
-Run `kuda run examples/instance/main.kd` to check the [packed rows](examples/instance/main.kd).
-
-## Actions and live data
-
-- `POST /__actions/settings` accepts URL-encoded forms or flat JSON records.
-  Send a whole-number `level` from 1 to 10, the session cookie and either
-  `_kd_csrf` or `X-CSRF-Token`. The optional `__shimu_return_to` preserves a
-  local path, query and fragment. Native success returns 303. With
-  `Accept: application/json` success returns `X-Shimu-Redirect` and a JSON
-  target. Invalid levels return 422 with a field error.
-- `GET /settings` and `GET /session` issue a one-hour signed session.
-  `POST /tap` checks the session and CSRF header. A signed flash cookie
-  expires in 60 seconds and the next page response clears it.
-- `/ws` accepts `up` and `down` in a shared demo room. Each update sends
-  `level,online,revision` as text and the KSCN snapshot as binary.
-  `/events` carries `presence` and Base64 `scene` events. After
-  `Last-Event-ID` the stream resumes numbering with the latest complete
-  state. Intermediate changes coalesce. The client ignores stale revisions.
-
-The demo generates a fresh signing key at startup and uses `shimu_session`
-over local HTTP. A TLS deployment should set its own origin, supply persistent
-32-byte keys to `server.ListenWith` and set `auth.Keys.secure` for Secure
-cookies and `__Host-session`. Rotate by moving the old key to `previous` and
-signing with `current`. Retire the old key after the overlap period.
-
-The room lives in memory. The example polls up to 16 connections, including
-open streams, and limits each slot to 120 read events per minute. It serves
-one HTTP request per connection. Requests fit in 4 KiB, decoded chunked
-action bodies in 2 KiB and unfragmented WebSocket payloads in 2 KiB.
-
-## Network probe
-
-On a host with IPv4 and IPv6 loopback access, run the TCP, UDP and poll
-checks. Both this probe and `selftest` exit 0 on success.
-
-```sh
-"$K" build --target=bin -o dist/loopback examples/loopback
-./dist/loopback
-```
-
-See [compiler gaps](COMPILER_GAPS.md) for the project-aware CLI checks and
-the remaining limits of `verify`.
+See [compiler gaps](COMPILER_GAPS.md) for current `verify` limits and project-aware CLI notes.
