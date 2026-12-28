@@ -186,6 +186,30 @@ buffer with a known frame count, including space for trailing chunks. Use
 `wav.StreamHeader` to write just the 44-byte header when streaming to a
 file. Both writers take 16 or 24 for integer PCM and 32 for IEEE float.
 
+For analysis, use `wav.ParseLayout` followed by `wav.DecodeBlock` with two
+equally sized sample buffers. Check the frame count on each call. A short
+block before the file ends signals invalid data. The decoder counts integer
+rail hits before float conversion. The right buffer is zero for mono.
+
+Feed each decoded block to `shimu.audio.levels` to measure power, short
+bursts and loss on folding a stereo recording to mono.
+
+```kd
+var meter = levels.New(48000, 2)
+let used = levels.Feed(&mut meter, left, right)
+if used == left.len && meter.MonoLoss.Ratio > 1.0 {
+    println("Maximum cancellation at frame {}", meter.MonoLoss.Start)
+}
+```
+
+For mono, pass an empty right slice to `Feed`. The meter uses 50 ms hops
+and accepts sample rates divisible by 20 between 8 and 384 kHz. Each peak
+reports the first frame, mean power and power ratio of a 250 ms window.
+A ratio of zero means no window cleared the −50 dBFS gate. A ratio of one
+means no loss or rise. Convert a positive ratio to dB with 10 log₁₀(ratio).
+The burst comparison uses the louder of the two neighboring 500 ms windows
+and leaves a 50 ms gap on each side.
+
 For browser playback, `shimu.net.http.ByteRange(value, size)` returns a
 single byte range with an exclusive `end`. If `end` is zero, the range is
 unsatisfiable or malformed. Check for a Range header before parsing it
