@@ -297,6 +297,17 @@ kuda check audio/playback/playback.kd
 kuda build --target=wasm32 audio/playback/playback.kd "$out/playback.wasm"
 ```
 
+The audio modules have no package dependencies and request no capabilities.
+Run the native tests and check the browser module's interface from the
+same shell.
+
+```sh
+kuda verify audio/playback/tests
+kuda run audio/playback/tests
+kuda verify --embed "playback.wasm=$out/playback.wasm" web/audio/tests
+kuda run --embed "playback.wasm=$out/playback.wasm" web/audio/tests
+```
+
 Import `shimu.web.audio` in your server and add
 `--embed "playback.wasm=$out/playback.wasm"` to its native build.
 Serve the bytes returned by each function at the matching URL.
