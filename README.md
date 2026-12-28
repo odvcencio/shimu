@@ -283,6 +283,84 @@ single byte range with an exclusive `end`. If `end` is zero, the range is
 unsatisfiable or malformed. Check for a Range header before parsing it
 so that a normal GET still sends the complete file.
 
+## Monitor browser playback
+
+Add gain, mute and stereo meters to an existing `<audio controls>` player.
+The player still works before the listener enables the monitor.
+
+Build the [playback kernel](audio/playback/playback.kd) from the Shimu
+root with the self-hosted Kuda 0.15.1 compiler.
+
+```sh
+out=$(mktemp -d)
+kuda check audio/playback/playback.kd
+kuda build --target=wasm32 audio/playback/playback.kd "$out/playback.wasm"
+```
+
+Import `shimu.web.audio` in your server and add
+`--embed "playback.wasm=$out/playback.wasm"` to its native build.
+Serve the bytes returned by each function at the matching URL.
+
+| URL | Response body | Content-Type |
+| --- | --- | --- |
+| `/monitor.js` | [`audio.Host()`](web/audio/host.kd) | `text/javascript` |
+| `/processor.js` | [`audio.Processor()`](web/audio/processor.kd) | `text/javascript` |
+| `/playback.wasm` | [`audio.Module()`](web/audio/module.kd) | `application/wasm` |
+
+Serve the page over HTTPS or on localhost. Set `data-shimu-audio` to the
+player's ID. A gain of 100% leaves the level unchanged. Keep the meters in
+the order shown.
+
+```html
+<audio id="player" controls src="/preview.wav"></audio>
+<section hidden data-shimu-audio="player"
+         data-kernel="/playback.wasm" data-worklet="/processor.js"
+         data-loading="Starting monitor" data-active="Monitor on"
+         data-failed="Monitor unavailable. Try again."
+         data-stopped="Monitor stopped. Reload to reconnect.">
+  <button type="button">Enable monitor</button>
+  <span role="status"></span>
+  <fieldset disabled>
+    <legend>Playback monitor</legend>
+    <label>Gain <input type="range" min="0" max="200" value="100"></label>
+    <output>100%</output>
+    <label><input type="checkbox"> Mute</label>
+    <label>Left peak <meter max="2" value="0"></meter></label>
+    <label>Right peak <meter max="2" value="0"></meter></label>
+    <label>Left RMS <meter max="2" value="0"></meter></label>
+    <label>Right RMS <meter max="2" value="0"></meter></label>
+  </fieldset>
+</section>
+<script defer src="/monitor.js"></script>
+```
+
+The panel stays hidden if the browser lacks Web Audio, AudioWorklet or
+WebAssembly. The host connects the player only after the processor signals
+that it is ready. If loading fails, ordinary playback remains available and
+the listener can retry. If the processor fails after connection, the host
+pauses playback and disables the monitor controls. Reload to reconnect.
+
+The `shimu-playback` worklet sends mono input to both output channels and
+produces silence without input. It reports the current block's four
+levels about 30 times per second.
+
+### Process a block in Kuda
+
+Use `shimu.audio.playback` directly for native audio. Call
+`playback.Block(left, right, frames, gain, muted, levels)` with separate,
+equal-length `[]mut f32` channels, a `u32` frame count, linear `f32` gain,
+a mute flag and a separate `[]mut f32` buffer with at least four slots.
+
+- The result is the number of frames consumed. The block clears the unused
+  tail and measures only active frames. It writes left peak, right peak,
+  left root mean square (RMS) and right RMS after gain.
+- Unity gain preserves finite samples exactly, including values above full
+  scale. Mute and zero gain consume frames and silence both channels.
+- Invalid buffer lengths or a frame count above the channel length or
+  2,147,483,647 return `-1` without writes. If the gain is negative or
+  nonfinite, or the output is nonfinite, `Block` returns `-1` and clears
+  both channels and all four levels.
+
 ## GoSX Parity Wave 1 (`v0.3.0`)
 
 Zero-alloc, pure-Kuda modules ported from GoSX (all pass `--target=bin` with `allocates:null` and compile cleanly to `--target=wasm32`):
