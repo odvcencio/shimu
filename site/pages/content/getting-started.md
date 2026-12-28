@@ -4,7 +4,7 @@ Shimu is a pure-Kuda web, 3D, and data framework named after **zeta Andromedae**
 
 ## Prerequisites
 
-- **Kuda v0.13.0+** (`kuda` on `PATH` or via `KUDA_BIN`)
+- **Kuda v0.14.0+** (`kuda` on `PATH` or via `KUDA_BIN`) — ships `std/http` in the standard library
 - **`ftlc`** native backend (or `clang` / `gcc` / `zig cc`)
 - Optional **`deltadbd`** when enabling `--with-cms` or RESP counters
 
@@ -14,12 +14,12 @@ Reference Shimu directly in `kuda.toml` using a Go-style versioned dependency, w
 
 ```toml
 [package]
-name = "myapp"
+module = "github.com/example/myapp"
 version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.1.0"
+shimu = "github.com/odvcencio/shimu@v0.4.0"
 
 [replace]
 # Optional local override for development
@@ -53,29 +53,26 @@ For a minimal JSON service, pass `--template api`:
 ./dist/shimu new service --template api --name service
 ```
 
-## Modern Kuda 0.13.0 idioms
+## Modern Kuda 0.14.0 idioms (`std/http` + Shimu)
 
-Shimu embraces Kuda 0.13.0 ergonomics across both applications and core libraries:
+Kuda's `"std/http"` owns HTTP/1.1 protocol, `Request`, `Response`, `ChunkWriter`, `Listener`, and `ByteRange`. Shimu layers framework features (static dir serving, auth/CSRF, WebSockets, SSE, KDB, DeltaDB, Scene3D) cleanly on top — **Go : Kuda :: GoSX : Shimu**:
 
 ```kuda
 import (
-    std.text
-    shimu.net.http
+    "std/http"
+    "std/text"
+    "github.com/odvcencio/shimu/net/static"
 )
 
-const (
-    BYTE_SLASH: u8 = 47u8
-)
-
-func envOr(name: str, fallback: str) -> str uses /env:ro {
-    let val = os.env(name) ?? fallback
-    guard val.len > 0 else { return fallback }
-    return val
-}
-
-func firstByte(s: []u8) -> ?u8 {
-    guard s.len > 0 else { return none }
-    return some(s[0])
+func handle(res: &http.Response, req: &http.Request) uses /net:rw, /fs:ro {
+    if req.Is(.Get, b"/healthz") {
+        res.OK(b"ok\n")
+        return
+    }
+    if static.Serve(res, req, b"public", b"public, max-age=300", true) {
+        return
+    }
+    res.NotFound(b"Not found\n")
 }
 ```
 

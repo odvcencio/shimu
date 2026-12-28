@@ -19,7 +19,11 @@
   <img src="assets/shimu-mascot.jpg" alt="Shimu cosmic flying piggy mascot" width="240" />
 </p>
 
-Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.13.0+). Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
+Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.14.0+). **Go is to Kuda what GoSX is to Shimu**: Kuda's `"std/http"` owns HTTP/1.1 protocol, `Request`, `Response`, `ChunkWriter`, `Listener`, and `ByteRange`, while Shimu layers static serving, routing/CORS, WebSockets, SSE, auth/CSRF, KDB v1, DeltaDB, and WebGPU Scene3D cleanly on top.
+
+> **Docs, KDB v1 studio & WebGPU Scene3D:** **[shimu.m31labs.dev](https://shimu.m31labs.dev)** (built in pure Kuda + Shimu — source in [`site/`](site/)).
+
+Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
 
 ## Quickstart
 
@@ -29,12 +33,12 @@ Add a versioned dependency to your app's `kuda.toml` (resolved from `$KUDA_MOD_C
 
 ```toml
 [package]
-name = "my_app"
+module = "github.com/example/my_app"
 version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.1.0"
+shimu = "github.com/odvcencio/shimu@v0.4.0"
 
 [replace]
 # Optional local override for framework development
@@ -48,7 +52,7 @@ allow = ["/net:rw", "/fs:ro", "/env:ro", "/io/stdout:wo", "/clock:ro", "/rand:ro
 Fetch dependencies with Kuda's module helper:
 
 ```sh
-kuda run scripts/kuda_get.kd -- github.com/odvcencio/shimu@v0.1.0
+kuda run scripts/kuda_get.kd -- github.com/odvcencio/shimu@v0.4.0
 ```
 
 ### 2. Scaffold an app with the `shimu` CLI
@@ -70,7 +74,7 @@ CLI subcommands and flags (`cmd/shimu/main.kd`):
 
 | Command / Flag | Description |
 | --- | --- |
-| `shimu version` | Prints `shimu 0.1.0 (pure-Kuda web + 3D + DeltaDB framework)` |
+| `shimu version` | Prints `shimu 0.4.0 (pure-Kuda web + 3D + DeltaDB framework)` |
 | `shimu doctor` | Checks `KUDA_BIN` (or `PATH`), `ftlc`, `SHIMU_PATH`, and optional `deltadbd` |
 | `shimu help` | Prints CLI usage |
 | `shimu new <dir>` | Scaffolds a new project (refuses to overwrite existing files) |
@@ -83,37 +87,33 @@ CLI subcommands and flags (`cmd/shimu/main.kd`):
 
 For a minimal JSON API, run `./dist/shimu new service --template api --name service`. Both templates expose `GET /api/v1/items` and `POST /api/v1/items`; set `SHIMU_TOKEN` to require a bearer token for writes and `DELTADB_RESP_ADDR` to persist beyond the default 256-byte in-memory buffer.
 
-## Idiomatic Kuda 0.13.0 API style
+## Idiomatic Kuda 0.14.0 API style
 
-Shimu supports both clean receiver methods and backward-compatible free functions so `v0.1.0` callers continue to compile unchanged:
+**Go : Kuda :: GoSX : Shimu** — import HTTP/1.1 primitives from Kuda's `"std/http"` and framework features from `"github.com/odvcencio/shimu/..."`:
 
 ```kuda
 import (
-    std.text
-    shimu.net.http
-    shimu.net.router
-    shimu.web.auth
-    shimu.web.kdb
-    shimu.db.deltadb
-    shimu.web.cms
+    "std/http"
+    "std/text"
+    "github.com/odvcencio/shimu/net/static"
+    "github.com/odvcencio/shimu/web/auth"
+    "github.com/odvcencio/shimu/web/kdb"
+    "github.com/odvcencio/shimu/db/deltadb"
 )
 
-const (
-    BYTE_SLASH: u8 = 47u8
-    BYTE_COLON: u8 = 58u8
-)
-
-func handle(fd: i32, keys: &auth.Keys, kv: &deltadb.Config, cfg: &cms.Config) -> bool uses /net:rw, /env:ro, /clock:ro {
-    let addr = os.env("SHIMU_ADDR") ?? "127.0.0.1:8080"
-    let port = deltadb.PortOpt(str.as_bytes(addr)) ?? 8080
-    guard http.StartChunkedHead(fd, 200, b"text/html; charset=utf-8", b"") else { return false }
-
-    var w = http.NewWriter(fd)
-    let banner = str.as_bytes("""
+func handle(res: &http.Response, req: &http.Request, keys: &auth.Keys) -> bool uses /net:rw, /fs:ro {
+    if req.Is(.Get, b"/healthz") {
+        return res.OK(b"ok\n")
+    }
+    if static.Serve(res, req, b"public", b"public, max-age=300", true) {
+        return true
+    }
+    guard res.StartHTML(200, b"") else { return true }
+    var w = res.Writer()
+    w.WriteStr("""
         <h1>Shimu</h1>
         <p>Pure-Kuda SSR with zero allocations.</p>
         """)
-    w.Write(banner)
     return w.Finish()
 }
 ```
@@ -129,7 +129,7 @@ Key idioms used across the framework and CLI:
 
 | Layer | Packages | Purpose |
 | --- | --- | --- |
-| **Network** | `net/http`, `net/router`, `net/static`, `net/server`, `net/ws`, `net/sse` | Bounded HTTP/1.1 parser & chunked writer, segment routing, ETag/304 static serving, `poll`-based server loop, WebSocket framing, and Server-Sent Events with `Last-Event-ID` resume |
+| **Network** | `net/router`, `net/static`, `net/server`, `net/ws`, `net/sse`, `net/room` | Builds on Kuda's `"std/http"`: segment routing & CORS, ETag/304 static dir/prefix serving, `poll`-based server loop, WebSocket `Handshake`/`Accept`/framing, Server-Sent Events with `Last-Event-ID` resume, and multiplayer room AOI grids |
 | **Web Core** | `web/html`, `web/style`, `web/nav`, `web/action`, `web/seo`, `web/feed` | Escaped HTML/SVG layouts & `.kdm` components, scoped CSS, partial navigation (`X-Shimu-Nav: 1`), CSRF-checked form/JSON actions, sitemap/robots/meta tags, and Atom/RSS feeds |
 | **Auth & Security** | `web/auth`, `web/oauth`, `web/traps` | HMAC-SHA256 signed sessions & flash cookies (with key rotation & `__Host-session` TLS mode), GitHub OAuth flow & constant-time allowlists, and scanner-probe 404 traps |
 | **KDB v1** | `web/kdb` | Zero-alloc **Kuda DOM Binary v1** encoder/decoder (`web/kdb/kdb.kd`) and `<1.5 KiB` browser ES module applier (`web/kdb/kdb.js`) |
@@ -228,7 +228,7 @@ buffer with a known frame count, including space for trailing chunks. Use
 `wav.StreamHeader` to write just the 44-byte header when streaming to a
 file. Both writers take 16 or 24 for integer PCM and 32 for IEEE float.
 
-For browser playback, `shimu.net.http.ByteRange(value, size)` returns a
+For browser playback, `http.ByteRange(value, size)` (from Kuda's `"std/http"`) returns a
 single byte range with an exclusive `end`. If `end` is zero, the range is
 unsatisfiable or malformed. Check for a Range header before parsing it
 so that a normal GET still sends the complete file.
