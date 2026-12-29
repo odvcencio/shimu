@@ -57,7 +57,7 @@ let kd_f=null;
 if(((typeof kd_a.shimu_frame)==="function")){
 const kd_s=kd_a.shimu_frame();
 if((((kd_s[1]!==kd_z)||(!kd_N.isInteger(kd_s[0])))||(kd_s[0]<0))){
-kd_B("Slice");
+kd_B("Invalid island slice");
 }
 kd_f=new (kd_g.Uint8Array)(kd_a.memory.buffer,kd_s[0],kd_z).slice();
 }
