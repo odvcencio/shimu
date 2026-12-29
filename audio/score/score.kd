@@ -1,0 +1,441 @@
+// Sample-accurate Foundry score sequencer with intensity layers, automatic music
+// ducking on heavy cues, and smooth time-dilation pitch + lowpass sweep.
+// Emits voice events directly for shimu.audio.synth with zero JS timers.
+// Pure Kuda with zero std.math / OS / DOM deps (0-import freestanding wasm32-safe).
+pkg shimu.audio.score
+
+const INTENSITY_CALM: u8 = 0u8
+
+const INTENSITY_CLASH: u8 = 1u8
+
+const INTENSITY_BEAST: u8 = 2u8
+
+const INTENSITY_FINAL_ROUND: u8 = 3u8
+
+const INTENSITY_KO: u8 = 4u8
+
+const SWAVE_SINE: u8 = 0u8
+
+const SWAVE_TRI: u8 = 1u8
+
+const SWAVE_SAW: u8 = 2u8
+
+const SWAVE_SQUARE: u8 = 3u8
+
+const SWAVE_WHITE_NOISE: u8 = 4u8
+
+const SWAVE_PINK_NOISE: u8 = 5u8
+
+const SWAVE_CLANK: u8 = 6u8
+
+const SFILTER_OFF: u8 = 0u8
+
+const SFILTER_LP: u8 = 1u8
+
+const SFILTER_BP: u8 = 2u8
+
+const SFILTER_HP: u8 = 3u8
+
+const SBUS_MUSIC: u8 = 2u8
+
+const SCUE_KO: u8 = 3u8
+
+const SCUE_HIT_HEAVY: u8 = 7u8
+
+const SCUE_COUNTER: u8 = 8u8
+
+const SCUE_PUNISH: u8 = 9u8
+
+const SCUE_LAUNCHER: u8 = 10u8
+
+const SCUE_SURGE: u8 = 17u8
+
+const SCUE_HYPER_FLASH: u8 = 19u8
+
+const SCUE_WALL_SPLAT: u8 = 20u8
+
+// Voice event layout mirrors shimu.audio.synth.VoiceSpec plus sample-accurate offset_frame.
+struct ScoreVoiceEvent {
+    offset_frame: u32,
+    wave: u8,
+    bus: u8,
+    priority: u8,
+    filter_mode: u8,
+    freq_hz: f32,
+    freq_end_hz: f32,
+    dur_s: f32,
+    level: f32,
+    pan: f32,
+    depth: f32,
+    attack_s: f32,
+    decay_s: f32,
+    sustain: f32,
+    release_s: f32,
+    cutoff_hz: f32,
+    q: f32,
+}
+
+struct ScoreSequencer {
+    sample_rate: f32,
+    intensity: u8,
+    last_intensity: u8,
+    ko_triggered: bool,
+    step: u32,
+    bpm: f32,
+    samples_to_next: f32,
+    music_base_gain: f32,
+    duck_gain: f32,
+    duck_target: f32,
+    duck_hold_samples: u32,
+    time_scale: f32,
+    target_time_scale: f32,
+    cutoff_hz: f32,
+    enabled: bool,
+}
+
+func scClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x != x || x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func scExp(x: f32) -> f32 {
+    if x != x {
+        return 0.0f32
+    }
+    if x > 40.0f32 {
+        return 1.0e17f32
+    }
+    if x < -40.0f32 {
+        return 0.0f32
+    }
+    let scaled = x * 1.442695f32
+    var k = scaled as i32
+    if scaled < 0.0f32 && (k as f32) > scaled {
+        k -= 1
+    }
+    let r = x - (k as f32) * 0.6931472f32
+    var sum = 1.0f32
+    var term = 1.0f32
+    var n: i32 = 1
+    while n <= 8 {
+        term = term * r / (n as f32)
+        sum += term
+        n += 1
+    }
+    var scale = 1.0f32
+    var rem = k
+    while rem > 0 {
+        scale *= 2.0f32
+        rem -= 1
+    }
+    while rem < 0 {
+        scale *= 0.5f32
+        rem += 1
+    }
+    return sum * scale
+}
+
+func scMidiToHz(midi: i32) -> f32 {
+    return 440.0f32 * scExp(((midi as f32) - 69.0f32) * 0.057762265f32)
+}
+
+func foundryRootMidi(bar: u32) -> i32 {
+    let b = bar & 7u32
+    if b == 0u32 || b == 1u32 || b == 4u32 {
+        return 38
+    }
+    if b == 2u32 {
+        return 34
+    }
+    if b == 3u32 || b == 6u32 {
+        return 36
+    }
+    if b == 5u32 {
+        return 41
+    }
+    return 33
+}
+
+func foundryPhraseOffset(idx: u32) -> i32 {
+    let k = idx & 7u32
+    if k == 0u32 {
+        return 0
+    }
+    if k == 1u32 || k == 5u32 {
+        return 7
+    }
+    if k == 2u32 {
+        return 12
+    }
+    if k == 3u32 {
+        return 15
+    }
+    if k == 4u32 {
+        return 14
+    }
+    if k == 6u32 {
+        return 3
+    }
+    return 5
+}
+
+func foundryCounterOffset(idx: u32) -> i32 {
+    let k = idx & 7u32
+    if k == 0u32 || k == 5u32 {
+        return 12
+    }
+    if k == 1u32 {
+        return 10
+    }
+    if k == 2u32 || k == 6u32 {
+        return 7
+    }
+    if k == 3u32 {
+        return 15
+    }
+    if k == 4u32 {
+        return 14
+    }
+    return 3
+}
+
+func bpmForIntensity(intensity: u8) -> f32 {
+    if intensity == INTENSITY_CALM {
+        return 104.0f32
+    }
+    if intensity == INTENSITY_CLASH {
+        return 130.0f32
+    }
+    if intensity == INTENSITY_BEAST {
+        return 140.0f32
+    }
+    if intensity == INTENSITY_FINAL_ROUND {
+        return 148.0f32
+    }
+    return 100.0f32
+}
+
+func ScoreInit(mut seq: []mut ScoreSequencer, sample_rate: f32) {
+    guard seq.len >= 1 else {
+        return
+    }
+    var sr = sample_rate
+    if sr != sr || sr < 8000.0f32 || sr > 192000.0f32 {
+        sr = 48000.0f32
+    }
+    seq[0] = ScoreSequencer.{ sample_rate: sr, intensity: INTENSITY_CALM, last_intensity: INTENSITY_CALM, ko_triggered: false, step: 0u32, bpm: 104.0f32, samples_to_next: 0.0f32, music_base_gain: 0.72f32, duck_gain: 1.0f32, duck_target: 1.0f32, duck_hold_samples: 0u32, time_scale: 1.0f32, target_time_scale: 1.0f32, cutoff_hz: sr * 0.42f32, enabled: true }
+}
+
+func ScoreSetEnabled(mut seq: []mut ScoreSequencer, enabled: bool) {
+    guard seq.len >= 1 else {
+        return
+    }
+    seq[0].enabled = enabled
+}
+
+func ScoreSetIntensity(mut seq: []mut ScoreSequencer, intensity: u8) {
+    guard seq.len >= 1 else {
+        return
+    }
+    var lvl = intensity
+    if lvl > INTENSITY_KO {
+        lvl = INTENSITY_KO
+    }
+    seq[0].intensity = lvl
+    seq[0].bpm = bpmForIntensity(lvl)
+    if lvl != INTENSITY_KO {
+        seq[0].ko_triggered = false
+    }
+}
+
+func ScoreSetTimeScale(mut seq: []mut ScoreSequencer, scale: f32) {
+    guard seq.len >= 1 else {
+        return
+    }
+    seq[0].target_time_scale = scClamp(scale, 0.25f32, 2.0f32)
+}
+
+func ScoreEffectiveMusicGain(seq: []ScoreSequencer) -> f32 {
+    guard seq.len >= 1 else {
+        return 0.0f32
+    }
+    return seq[0].music_base_gain * seq[0].duck_gain
+}
+
+// ScoreNotifyCue triggers automatic music ducking on heavy hits, counters, surges, or KO.
+func ScoreNotifyCue(mut seq: []mut ScoreSequencer, cue_code: u8, intensity_q1000: u16) -> bool {
+    guard seq.len >= 1 else {
+        return false
+    }
+    let heavy = cue_code == SCUE_HIT_HEAVY || cue_code == SCUE_COUNTER || cue_code == SCUE_PUNISH || cue_code == SCUE_LAUNCHER || cue_code == SCUE_WALL_SPLAT || cue_code == SCUE_SURGE || cue_code == SCUE_HYPER_FLASH || cue_code == SCUE_KO
+    if !heavy {
+        return false
+    }
+    let norm = scClamp((intensity_q1000 as f32) * 0.001f32, 0.2f32, 1.0f32)
+    var target = 0.36f32 - norm * 0.18f32
+    if cue_code == SCUE_SURGE || cue_code == SCUE_HYPER_FLASH || cue_code == SCUE_KO {
+        target = 0.16f32
+    }
+    if target < seq[0].duck_target || seq[0].duck_hold_samples == 0u32 {
+        seq[0].duck_target = scClamp(target, 0.08f32, 0.55f32)
+    }
+    let hold_s = 0.24f32 + norm * 0.28f32
+    seq[0].duck_hold_samples = (hold_s * seq[0].sample_rate) as u32
+    return true
+}
+
+func pushEvent(mut out: []mut ScoreVoiceEvent, count: usize, ev: ScoreVoiceEvent) -> usize {
+    if count >= out.len {
+        return count
+    }
+    out[count] = ev
+    return count + 1
+}
+
+func emitStepEvents(s: ScoreSequencer, offset: u32, mut out: []mut ScoreVoiceEvent, start_count: usize) -> usize {
+    var count = start_count
+    let step = s.step
+    let bar = (step >> 4u32) & 7u32
+    let n = step & 15u32
+    let root_midi = foundryRootMidi(bar)
+    let root_hz = scMidiToHz(root_midi) * s.time_scale
+    let beat_s = (60.0f32 / s.bpm) / s.time_scale
+    let mg = s.music_base_gain * s.duck_gain
+    let fc = s.cutoff_hz
+    let beast = s.intensity == INTENSITY_BEAST || s.intensity == INTENSITY_FINAL_ROUND
+    let final_r = s.intensity == INTENSITY_FINAL_ROUND
+    let live = s.intensity >= INTENSITY_CLASH && s.intensity != INTENSITY_KO
+    // Kick & Foundry sub-bass pattern.
+    let kick_hit = n == 0u32 || n == 6u32 || n == 10u32 || (live && n == 8u32) || (beast && (n == 3u32 || n == 14u32)) || (final_r && n == 15u32)
+    if kick_hit {
+        var kick_lvl = 0.24f32 * mg
+        var bass_lvl = 0.16f32 * mg
+        var bass_wave = SWAVE_TRI
+        if beast {
+            kick_lvl = 0.30f32 * mg
+            bass_lvl = 0.20f32 * mg
+            bass_wave = SWAVE_SAW
+        }
+        count = pushEvent(out, count, ScoreVoiceEvent.{ offset_frame: offset, wave: SWAVE_SINE, bus: SBUS_MUSIC, priority: 3u8, filter_mode: SFILTER_OFF, freq_hz: 148.0f32 * s.time_scale, freq_end_hz: 43.0f32 * s.time_scale, dur_s: 0.22f32, level: kick_lvl, pan: 0.0f32, depth: 0.0f32, attack_s: 0.002f32, decay_s: 0.16f32, sustain: 0.0f32, release_s: 0.04f32, cutoff_hz: fc, q: 0.7f32 })
+        var bass_hz = root_hz
+        if n == 10u32 {
+            bass_hz = root_hz * 1.5f32
+        }
+        count = pushEvent(out, count, ScoreVoiceEvent.{ offset_frame: offset, wave: bass_wave, bus: SBUS_MUSIC, priority: 2u8, filter_mode: SFILTER_LP, freq_hz: bass_hz, freq_end_hz: bass_hz * 0.98f32, dur_s: beat_s * 0.85f32, level: bass_lvl, pan: -0.08f32, depth: 0.0f32, attack_s: 0.004f32, decay_s: 0.14f32, sustain: 0.35f32, release_s: 0.05f32, cutoff_hz: fc * 0.45f32, q: 1.4f32 })
+    }
+    // Snare + filtered noise burst on backbeat.
+    if n == 4u32 || n == 12u32 || (final_r && n == 15u32) {
+        var scale = 1.0f32
+        if n == 15u32 {
+            scale = 0.62f32
+        }
+        count = pushEvent(out, count, ScoreVoiceEvent.{ offset_frame: offset, wave: SWAVE_PINK_NOISE, bus: SBUS_MUSIC, priority: 2u8, filter_mode: SFILTER_BP, freq_hz: 1900.0f32 * s.time_scale, freq_end_hz: 900.0f32 * s.time_scale, dur_s: 0.12f32, level: 0.14f32 * scale * mg, pan: 0.08f32, depth: 0.0f32, attack_s: 0.002f32, decay_s: 0.09f32, sustain: 0.0f32, release_s: 0.03f32, cutoff_hz: fc, q: 1.5f32 })
+    }
+    // Lead phrase / counter-riff.
+    if n == 2u32 || n == 9u32 || n == 14u32 || (beast && (n == 5u32 || n == 11u32)) {
+        var mult = 2.0f32
+        if s.intensity == INTENSITY_CALM {
+            mult = 1.0f32
+        }
+        let off_semi = foundryPhraseOffset(bar + (n >> 2u32))
+        let lead_hz = scMidiToHz(root_midi + off_semi) * mult * s.time_scale
+        var lw = SWAVE_TRI
+        if beast {
+            lw = SWAVE_SAW
+        }
+        count = pushEvent(out, count, ScoreVoiceEvent.{ offset_frame: offset, wave: lw, bus: SBUS_MUSIC, priority: 2u8, filter_mode: SFILTER_LP, freq_hz: lead_hz, freq_end_hz: lead_hz, dur_s: 0.24f32, level: 0.11f32 * mg, pan: 0.22f32, depth: 0.1f32, attack_s: 0.004f32, decay_s: 0.15f32, sustain: 0.2f32, release_s: 0.06f32, cutoff_hz: fc * 0.7f32, q: 1.8f32 })
+    }
+    // Industrial anvil / metallic-clank off-beat accents in BEAST and FINAL_ROUND.
+    if beast && (n == 3u32 || n == 11u32 || (final_r && (n == 7u32 || n == 15u32))) {
+        var clank_hz = 520.0f32
+        if n == 11u32 {
+            clank_hz = 610.0f32
+        } else if n == 7u32 {
+            clank_hz = 465.0f32
+        } else if n == 15u32 {
+            clank_hz = 740.0f32
+        }
+        count = pushEvent(out, count, ScoreVoiceEvent.{ offset_frame: offset, wave: SWAVE_CLANK, bus: SBUS_MUSIC, priority: 3u8, filter_mode: SFILTER_BP, freq_hz: clank_hz * s.time_scale, freq_end_hz: clank_hz * 0.92f32 * s.time_scale, dur_s: 0.14f32, level: 0.11f32 * mg, pan: -0.35f32, depth: 0.15f32, attack_s: 0.0015f32, decay_s: 0.11f32, sustain: 0.0f32, release_s: 0.04f32, cutoff_hz: clank_hz * 1.5f32 * s.time_scale, q: 3.4f32 })
+    }
+    // Overdrive counter-riff during FINAL_ROUND.
+    if final_r && (n == 1u32 || n == 4u32 || n == 12u32) {
+        let riff_hz = scMidiToHz(root_midi + 12 + foundryCounterOffset(bar + (n >> 1u32))) * s.time_scale
+        count = pushEvent(out, count, ScoreVoiceEvent.{ offset_frame: offset, wave: SWAVE_SAW, bus: SBUS_MUSIC, priority: 3u8, filter_mode: SFILTER_LP, freq_hz: riff_hz, freq_end_hz: riff_hz, dur_s: beat_s * 0.34f32, level: 0.10f32 * mg, pan: -0.24f32, depth: 0.05f32, attack_s: 0.003f32, decay_s: 0.10f32, sustain: 0.25f32, release_s: 0.04f32, cutoff_hz: fc * 0.65f32, q: 2.8f32 })
+    }
+    return count
+}
+
+// ScoreAdvance advances the sequencer by `frames` samples and emits sample-accurate
+// ScoreVoiceEvents into `out_events`. Returns number of events emitted.
+func ScoreAdvance(mut seq: []mut ScoreSequencer, frames: usize, mut out_events: []mut ScoreVoiceEvent) -> usize {
+    guard seq.len >= 1 && seq[0].enabled && frames > 0 else {
+        return 0
+    }
+    var s = seq[0]
+    let sr = s.sample_rate
+    if sr <= 0.0f32 {
+        return 0
+    }
+    var count: usize = 0
+    // Handle one-shot KO resolution stinger.
+    if s.intensity == INTENSITY_KO {
+        if !s.ko_triggered {
+            s.ko_triggered = true
+            let chord_0 = 146.83f32 * s.time_scale
+            let chord_1 = 220.0f32 * s.time_scale
+            let chord_2 = 293.66f32 * s.time_scale
+            let chord_3 = 440.0f32 * s.time_scale
+            let mg = s.music_base_gain
+            count = pushEvent(out_events, count, ScoreVoiceEvent.{ offset_frame: 0u32, wave: SWAVE_TRI, bus: SBUS_MUSIC, priority: 6u8, filter_mode: SFILTER_LP, freq_hz: chord_0, freq_end_hz: chord_0 * 0.98f32, dur_s: 0.65f32, level: 0.22f32 * mg, pan: -0.3f32, depth: 0.0f32, attack_s: 0.006f32, decay_s: 0.45f32, sustain: 0.0f32, release_s: 0.18f32, cutoff_hz: s.cutoff_hz, q: 0.9f32 })
+            count = pushEvent(out_events, count, ScoreVoiceEvent.{ offset_frame: 0u32, wave: SWAVE_TRI, bus: SBUS_MUSIC, priority: 6u8, filter_mode: SFILTER_LP, freq_hz: chord_1, freq_end_hz: chord_1, dur_s: 0.65f32, level: 0.18f32 * mg, pan: 0.3f32, depth: 0.0f32, attack_s: 0.006f32, decay_s: 0.45f32, sustain: 0.0f32, release_s: 0.18f32, cutoff_hz: s.cutoff_hz, q: 0.9f32 })
+            count = pushEvent(out_events, count, ScoreVoiceEvent.{ offset_frame: 0u32, wave: SWAVE_TRI, bus: SBUS_MUSIC, priority: 5u8, filter_mode: SFILTER_LP, freq_hz: chord_2, freq_end_hz: chord_2, dur_s: 0.70f32, level: 0.15f32 * mg, pan: -0.15f32, depth: 0.0f32, attack_s: 0.01f32, decay_s: 0.50f32, sustain: 0.0f32, release_s: 0.20f32, cutoff_hz: s.cutoff_hz, q: 0.9f32 })
+            count = pushEvent(out_events, count, ScoreVoiceEvent.{ offset_frame: 0u32, wave: SWAVE_SINE, bus: SBUS_MUSIC, priority: 5u8, filter_mode: SFILTER_OFF, freq_hz: chord_3, freq_end_hz: chord_3, dur_s: 0.72f32, level: 0.12f32 * mg, pan: 0.15f32, depth: 0.0f32, attack_s: 0.01f32, decay_s: 0.50f32, sustain: 0.0f32, release_s: 0.22f32, cutoff_hz: s.cutoff_hz, q: 0.9f32 })
+        }
+        seq[0] = s
+        return count
+    }
+    if s.intensity != s.last_intensity {
+        s.last_intensity = s.intensity
+        s.step = 0u32
+        s.samples_to_next = 0.0f32
+    }
+    // Smooth ducking envelope (~14 ms attack, ~450 ms release).
+    let duck_atk = 1.0f32 - scExp(-1.0f32 / (0.014f32 * sr))
+    let duck_rel = 1.0f32 - scExp(-1.0f32 / (0.160f32 * sr))
+    let ts_alpha = 0.0025f32
+    var i: usize = 0
+    while i < frames {
+        // Smooth time_scale and corresponding lowpass sweep.
+        s.time_scale += (s.target_time_scale - s.time_scale) * ts_alpha
+        var ts_sq = s.time_scale * s.time_scale
+        if ts_sq > 1.0f32 {
+            ts_sq = 1.0f32
+        }
+        let target_fc = scClamp(sr * 0.42f32 * ts_sq, 280.0f32, sr * 0.42f32)
+        s.cutoff_hz += (target_fc - s.cutoff_hz) * ts_alpha
+        // Automatic music ducking update.
+        if s.duck_hold_samples > 0u32 {
+            s.duck_hold_samples -= 1u32
+            s.duck_gain += (s.duck_target - s.duck_gain) * duck_atk
+        } else {
+            s.duck_target = 1.0f32
+            s.duck_gain += (1.0f32 - s.duck_gain) * duck_rel
+        }
+        // Sixteenth-note sample-accurate transport.
+        s.samples_to_next -= s.time_scale
+        if s.samples_to_next <= 0.0f32 {
+            count = emitStepEvents(s, i as u32, out_events, count)
+            let step_samples = (15.0f32 / s.bpm) * sr
+            s.samples_to_next += step_samples
+            s.step += 1u32
+        }
+        i += 1
+    }
+    seq[0] = s
+    return count
+}
