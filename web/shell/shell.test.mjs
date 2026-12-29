@@ -35,15 +35,28 @@ function makeFakeKdb1() {
   return buf;
 }
 
-function makeAudioRecord(seq, cueId, busId, gain, pan) {
+function makeAudioRecord({
+  code,
+  bus,
+  combo = 0,
+  charId = 0,
+  intensityQ1000 = 750,
+  panQ1000 = -500,
+  depthQ1000 = 0,
+  flags = 0,
+  seq,
+}) {
   const buf = new Uint8Array(AUDIO_RECORD_BYTES);
   const dv = new DataView(buf.buffer);
-  dv.setUint32(0, seq, true);
-  dv.setUint16(4, cueId, true);
-  buf[6] = busId;
-  buf[7] = 0;
-  dv.setFloat32(8, gain, true);
-  dv.setFloat32(12, pan, true);
+  buf[0] = code;
+  buf[1] = bus;
+  buf[2] = combo;
+  buf[3] = charId;
+  dv.setUint16(4, intensityQ1000, true);
+  dv.setInt16(6, panQ1000, true);
+  dv.setInt16(8, depthQ1000, true);
+  dv.setUint16(10, flags, true);
+  dv.setUint32(12, seq, true);
   return buf;
 }
 
@@ -69,13 +82,29 @@ test('saveEnvelope / loadEnvelope validate SHSV and SHST magics', () => {
   assert.equal(saveEnvelope(st, 'slot1', bad, SAVE_MAGIC_SHSV), false);
 });
 
-test('decodeAudioCues16 parses packed 16-byte LE records', () => {
-  const rec = makeAudioRecord(7, 19, 2, 0.75, -0.5);
+test('decodeAudioCues16 parses CueRecord16 16-byte LE records', () => {
+  const rec = makeAudioRecord({
+    code: 19,
+    bus: 2,
+    combo: 4,
+    charId: 3,
+    intensityQ1000: 750,
+    panQ1000: -500,
+    depthQ1000: -250,
+    flags: 0x0102,
+    seq: 7,
+  });
   const cues = decodeAudioCues16(rec);
   assert.equal(cues.length, 1);
+  assert.equal(cues[0].code, 19);
+  assert.equal(cues[0].bus, 2);
+  assert.equal(cues[0].combo, 4);
+  assert.equal(cues[0].charId, 3);
+  assert.equal(cues[0].intensityQ1000, 750);
+  assert.equal(cues[0].panQ1000, -500);
+  assert.equal(cues[0].depthQ1000, -250);
+  assert.equal(cues[0].flags, 0x0102);
   assert.equal(cues[0].seq, 7);
-  assert.equal(cues[0].cueId, 19);
-  assert.equal(cues[0].busId, 2);
   assert.ok(Math.abs(cues[0].gain - 0.75) < 1e-6);
   assert.ok(Math.abs(cues[0].pan - -0.5) < 1e-6);
 });
@@ -95,8 +124,11 @@ test('createShimuShell boots wasm, clamps fixed steps, pumps KST1/KDB1/audio, ha
     addEventListener: (t, fn) => docListeners.set(t, fn),
   };
   globalThis.window = { devicePixelRatio: 2, addEventListener: () => {} };
-  globalThis.requestAnimationFrame = () => 42;
-  globalThis.cancelAnimationFrame = () => {};
+  let rafCalls = 0;
+  let lastRafCb = null;
+  let cafCalls = 0;
+  globalThis.requestAnimationFrame = (cb) => { rafCalls++; lastRafCb = cb; return rafCalls; };
+  globalThis.cancelAnimationFrame = () => { cafCalls++; };
 
   let resized = null;
   let roDisconnected = false;
@@ -122,6 +154,7 @@ test('createShimuShell boots wasm, clamps fixed steps, pumps KST1/KDB1/audio, ha
     const played = [];
     const wsGot = [];
     const steps = [];
+    let exportSeq = 0;
     const storage = makeStorage();
     const fakeCanvas = { getBoundingClientRect: () => ({ width: 640, height: 360 }) };
     const renderer = {
@@ -142,11 +175,25 @@ test('createShimuShell boots wasm, clamps fixed steps, pumps KST1/KDB1/audio, ha
       maxSteps: 4,
       kdbFn: (b) => kdbCalls.push(b.byteLength),
       onStep: (dt, input, ctx) => steps.push({ dt, keys: [...input.keys], sum: ctx.exports.add(2, 3) }),
-      onExport: () => ({
-        stageBytes: makeFakeKst1(),
-        kdbBytes: makeFakeKdb1(),
-        audioBytes: makeAudioRecord(1, 17, 1, 0.9, 0.25),
-      }),
+      onExport: () => {
+        exportSeq++;
+        // Frame 1 emits seq=1, frame 2 emits duplicate seq=1 + new seq=2 with identical header bytes.
+        if (exportSeq === 1) {
+          return {
+            stageBytes: makeFakeKst1(),
+            kdbBytes: makeFakeKdb1(),
+            audioBytes: makeAudioRecord({ code: 17, bus: 1, intensityQ1000: 900, panQ1000: 250, seq: 1 }),
+          };
+        }
+        const pair = new Uint8Array(AUDIO_RECORD_BYTES * 2);
+        pair.set(makeAudioRecord({ code: 17, bus: 1, intensityQ1000: 900, panQ1000: 250, seq: 1 }), 0);
+        pair.set(makeAudioRecord({ code: 17, bus: 1, intensityQ1000: 900, panQ1000: 250, seq: 2 }), AUDIO_RECORD_BYTES);
+        return {
+          stageBytes: makeFakeKst1(),
+          kdbBytes: makeFakeKdb1(),
+          audioBytes: pair,
+        };
+      },
       onWsMessage: (b) => wsGot.push(b[0]),
     });
 
@@ -155,14 +202,28 @@ test('createShimuShell boots wasm, clamps fixed steps, pumps KST1/KDB1/audio, ha
     shell.stepFrame(1000);
     // Huge 5-second hitch must clamp to 0.05s => at most 3 steps at 60Hz (<= maxSteps=4).
     shell.stepFrame(6000);
+    // Manual stepFrame must not arm requestAnimationFrame loops.
+    assert.equal(rafCalls, 0);
     assert.ok(steps.length >= 3 && steps.length <= 5, `unexpected steps=${steps.length}`);
     assert.equal(steps[0].sum, 5);
     assert.deepEqual(steps[0].keys, ['KeyU']);
     assert.equal(renders.length, 2);
     assert.equal(kdbCalls.length, 2);
-    // Duplicate audio seq=1 must only play once.
-    assert.equal(played.length, 1);
-    assert.equal(played[0].cueId, 17);
+    // Duplicate audio seq=1 must only play once, while seq=2 with identical header bytes MUST deliver.
+    assert.equal(played.length, 2);
+    assert.equal(played[0].seq, 1);
+    assert.equal(played[0].code, 17);
+    assert.equal(played[1].seq, 2);
+    assert.equal(played[1].code, 17);
+
+    // start() queues exactly one rAF loop; calling start() or stepFrame() again does not overlap.
+    shell.start();
+    shell.start();
+    assert.equal(rafCalls, 1);
+    shell.stepFrame(6016);
+    assert.equal(rafCalls, 1);
+    lastRafCb(6032);
+    assert.equal(rafCalls, 2);
 
     // WS send/recv.
     assert.equal(shell.send(new Uint8Array([9, 8])), true);
@@ -178,6 +239,7 @@ test('createShimuShell boots wasm, clamps fixed steps, pumps KST1/KDB1/audio, ha
     assert.equal(shell.loadSettings('cfg')[4], 3);
 
     shell.dispose();
+    assert.equal(cafCalls, 1);
     assert.equal(roDisconnected, true);
     assert.equal(wsClosed, true);
     assert.equal(shell.stats().disposed, true);

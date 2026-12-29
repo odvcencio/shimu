@@ -18,13 +18,24 @@ export function decodeAudioCues16(bytes) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const out = [];
   for (let off = 0; off + AUDIO_RECORD_BYTES <= u8.byteLength; off += AUDIO_RECORD_BYTES) {
+    // Matches audio/mixer/mixer.kd CueRecord16 wire layout (16B LE):
+    // 0:code(u8), 1:bus(u8), 2:combo(u8), 3:char_id(u8),
+    // 4:intensity_q1000(u16), 6:pan_q1000(i16), 8:depth_q1000(i16),
+    // 10:flags(u16), 12:seq(u32).
+    const intensityQ1000 = dv.getUint16(off + 4, true);
+    const panQ1000 = dv.getInt16(off + 6, true);
     out.push({
-      seq: dv.getUint32(off, true),
-      cueId: dv.getUint16(off + 4, true),
-      busId: u8[off + 6],
-      flags: u8[off + 7],
-      gain: dv.getFloat32(off + 8, true),
-      pan: dv.getFloat32(off + 12, true),
+      code: u8[off],
+      bus: u8[off + 1],
+      combo: u8[off + 2],
+      charId: u8[off + 3],
+      intensityQ1000,
+      panQ1000,
+      depthQ1000: dv.getInt16(off + 8, true),
+      flags: dv.getUint16(off + 10, true),
+      seq: dv.getUint32(off + 12, true),
+      gain: intensityQ1000 / 1000,
+      pan: panQ1000 / 1000,
     });
   }
   return out;
@@ -129,6 +140,7 @@ export async function createShimuShell(options = {}) {
 
   let disposed = false;
   let paused = false;
+  let running = false;
   let rafId = 0;
   let lastTs = 0;
   let accum = 0;
@@ -194,9 +206,9 @@ export async function createShimuShell(options = {}) {
     }
   };
 
-  const tick = (nowMs) => {
+  const tick = (nowMs, scheduleNext = false) => {
     if (disposed) return;
-    rafId = raf(tick);
+    if (scheduleNext && running) rafId = raf(tickFrame);
     const rawDt = lastTs > 0 ? (nowMs - lastTs) / 1000 : fixedDt;
     lastTs = nowMs;
     if (paused) return;
@@ -221,6 +233,7 @@ export async function createShimuShell(options = {}) {
       onError?.(err);
     }
   };
+  const tickFrame = (nowMs) => tick(nowMs, true);
 
   // Input & lifecycle listeners.
   if (doc?.addEventListener) {
@@ -256,7 +269,11 @@ export async function createShimuShell(options = {}) {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    caf(rafId);
+    running = false;
+    if (rafId) {
+      caf(rafId);
+      rafId = 0;
+    }
     abort.abort();
     ro?.disconnect?.();
     ro = null;
@@ -267,8 +284,8 @@ export async function createShimuShell(options = {}) {
 
   return {
     exports,
-    start() { if (!disposed && !rafId) rafId = raf(tick); },
-    stepFrame(nowMs) { tick(nowMs); },
+    start() { if (!disposed && !running) { running = true; rafId = raf(tickFrame); } },
+    stepFrame(nowMs) { tick(nowMs, false); },
     setPaused(v) { paused = !!v; if (paused) keys.clear(); },
     send(bytes) {
       if (ws?.readyState === 1) { ws.send(bytes); return true; }
