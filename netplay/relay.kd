@@ -1,0 +1,498 @@
+// shimu.netplay — Authoritative 2-player input relay validator (zero-alloc, wasm32-safe).
+// Ported from GoSX netplay/relay.go with bounded 128-frame input rings per player.
+// Rewrites forwarded Input packets strictly from the relay's logged inputs so a
+// sender can never alter inputs already confirmed to the opponent.
+pkg shimu.netplay
+
+const VIOLATION_NONE: u8 = 0u8
+
+const VIOLATION_BAD_PACKET: u8 = 1u8
+
+const VIOLATION_NO_RESEND: u8 = 2u8
+
+const VIOLATION_FUTURE: u8 = 3u8
+
+const VIOLATION_IMPOSSIBLE_ACK: u8 = 4u8
+
+const VIOLATION_CONFLICT: u8 = 5u8
+
+const VIOLATION_BAD_DELAY: u8 = 6u8
+
+const VIOLATION_DELAY_CHANGE: u8 = 7u8
+
+const NUM_VIOLATION_KINDS: usize = 8
+
+const RELAY_RING_FRAMES: usize = 128
+
+const RELAY_CP_SLOTS: usize = 16
+
+struct PlayerReport {
+    input_delay: u32,
+    frames_logged: u32,
+    duplicate_entries: u32,
+    conflicting_entries: u32,
+    desyncs: u32,
+    first_desync_frame: u32,
+    violations: u32,
+    violation_counts: [8]u32,
+    first_violation: u8,
+    first_violation_frame: u32,
+    first_violation_tick: u32,
+    impossible_acks: u32,
+    acked_frame: u32,
+    forwarded_ack: u32,
+    ack_lag: u32,
+    max_ack_lag: u32,
+    ack_lag_flagged: bool,
+    last_packet_tick: u32,
+    last_log_tick: u32,
+}
+
+struct RelayConfig {
+    tag: u64,
+    input_size: usize,
+    checksum_interval: u32,
+    prediction_window: u32,
+    max_input_delay: u32,
+    input_slack: u32,
+    ack_lag_slack: u32,
+    spectator_delay_frames: u32,
+}
+
+struct RelayCheckpoint {
+    valid: bool,
+    frame: u32,
+    sum: u64,
+}
+
+struct RelayReport {
+    valid: bool,
+    judged: bool,
+    frame: u32,
+    sum: u64,
+    epoch: u8,
+}
+
+// RelayState holds relay validation state. Caller owns the flat 2-player ring
+// buffer `ring` with size >= 2 * RELAY_RING_FRAMES * cfg.input_size bytes.
+struct RelayState {
+    cfg: RelayConfig,
+    ticks: u32,
+    ended: bool,
+    end_reason: u8,
+    conf_n: u32,
+    spec_cursor: u32,
+    log_n: [2]u32,
+    // Exclusive end of a resend deferred while the peer was behind.
+    deferred_end: [2]u32,
+    ack: [2]u32,
+    delay: [2]u32,
+    delay_set: [2]bool,
+    sent_epoch: [2]u8,
+    acked_epoch: [2]u8,
+    desync_count: u32,
+    desync_frames: [4]u32,
+    cps: [16]RelayCheckpoint,
+    reported: [2][16]RelayReport,
+    players: [2]PlayerReport,
+}
+
+func RelayDefaultConfig(tag: u64, input_size: usize) -> RelayConfig {
+    return RelayConfig.{ tag: tag, input_size: input_size, checksum_interval: 30u32, prediction_window: 8u32, max_input_delay: 3u32, input_slack: 8u32, ack_lag_slack: 30u32, spectator_delay_frames: 180u32 }
+}
+
+func RelayInit(mut st: []mut RelayState, config: RelayConfig) -> bool {
+    var cfg = config
+    if st.len == 0 || cfg.input_size == 0 || cfg.input_size > 16 {
+        return false
+    }
+    if cfg.checksum_interval == 0u32 {
+        cfg.checksum_interval = 30u32
+    }
+    if cfg.prediction_window == 0u32 {
+        cfg.prediction_window = 8u32
+    }
+    if cfg.max_input_delay == 0u32 {
+        cfg.max_input_delay = 3u32
+    }
+    if cfg.input_slack == 0u32 {
+        cfg.input_slack = 8u32
+    }
+    st[0] = RelayState.{ cfg: cfg }
+    return true
+}
+
+func RelayAckLagLimit(st: []RelayState) -> u32 {
+    if st.len == 0 {
+        return 0u32
+    }
+    return st[0].cfg.prediction_window + st[0].cfg.max_input_delay + st[0].cfg.ack_lag_slack
+}
+
+func RelaySpectatorCursor(st: []RelayState) -> u32 {
+    if st.len == 0 {
+        return 0u32
+    }
+    return st[0].spec_cursor
+}
+
+func RelayTick(mut st: []mut RelayState) {
+    if st.len == 0 {
+        return
+    }
+    st[0].ticks += 1u32
+    if st[0].conf_n > st[0].cfg.spectator_delay_frames {
+        st[0].spec_cursor = st[0].conf_n - st[0].cfg.spectator_delay_frames
+    } else {
+        st[0].spec_cursor = 0u32
+    }
+}
+
+func RelayFinish(mut st: []mut RelayState) {
+    if st.len == 0 || st[0].ended {
+        return
+    }
+    st[0].ended = true
+    st[0].end_reason = 2u8 // END_MATCH_OVER
+}
+
+func relayViolate(mut st: []mut RelayState, p: usize, kind: u8, frame: u32) {
+    if st[0].players[p].violations == 0u32 {
+        st[0].players[p].first_violation = kind
+        st[0].players[p].first_violation_frame = frame
+        st[0].players[p].first_violation_tick = st[0].ticks
+    }
+    st[0].players[p].violations += 1u32
+    if (kind as usize) < NUM_VIOLATION_KINDS {
+        st[0].players[p].violation_counts[kind as usize] += 1u32
+    }
+}
+
+func relayResolveDelay(mut st: []mut RelayState, p: usize, raw_delay: u8, start: u32) -> u32 {
+    if raw_delay == 0xffu8 {
+        return st[0].delay[p]
+    }
+    var d = raw_delay as u32
+    if d > st[0].cfg.max_input_delay {
+        relayViolate(st, p, VIOLATION_BAD_DELAY, start)
+        if st[0].delay_set[p] {
+            return st[0].delay[p]
+        }
+        d = st[0].cfg.max_input_delay
+    }
+    if st[0].delay_set[p] {
+        if d != st[0].delay[p] {
+            relayViolate(st, p, VIOLATION_DELAY_CHANGE, start)
+        }
+        return st[0].delay[p]
+    }
+    st[0].delay_set[p] = true
+    st[0].delay[p] = d
+    st[0].players[p].input_delay = d
+    return d
+}
+
+func relayJudge(mut st: []mut RelayState, p: usize, frame: u32) {
+    let k = st[0].cfg.checksum_interval
+    if k == 0u32 || frame == 0u32 || (frame % k) != 0u32 {
+        return
+    }
+    let slot = ((frame / k) as usize) % RELAY_CP_SLOTS
+    if !st[0].cps[slot].valid || st[0].cps[slot].frame != frame {
+        return
+    }
+    if !st[0].reported[p][slot].valid || st[0].reported[p][slot].frame != frame || st[0].reported[p][slot].judged {
+        return
+    }
+    if st[0].sent_epoch[p] != st[0].acked_epoch[p] || st[0].reported[p][slot].epoch != st[0].acked_epoch[p] {
+        return
+    }
+    st[0].reported[p][slot].judged = true
+    if st[0].reported[p][slot].sum == st[0].cps[slot].sum {
+        return
+    }
+    if st[0].players[p].desyncs == 0u32 {
+        st[0].players[p].first_desync_frame = frame
+    }
+    st[0].players[p].desyncs += 1u32
+    var known = false
+    var i: usize = 0
+    while i < (st[0].desync_count as usize) && i < 4 {
+        if st[0].desync_frames[i] == frame {
+            known = true
+        }
+        i += 1
+    }
+    if !known && (st[0].desync_count as usize) < 4 {
+        st[0].desync_frames[st[0].desync_count as usize] = frame
+        st[0].desync_count += 1u32
+    }
+    if st[0].desync_count >= 2u32 {
+        st[0].ended = true
+        st[0].end_reason = 1u8 // END_DESYNC
+        return
+    }
+    st[0].sent_epoch[p] += 1u8
+}
+
+// RelayRecordChecksum records the relay's authoritative state checksum for frame
+// and evaluates any pending peer reports matching it.
+func RelayRecordChecksum(mut st: []mut RelayState, frame: u32, sum: u64) {
+    if st.len == 0 || st[0].ended {
+        return
+    }
+    let k = st[0].cfg.checksum_interval
+    if k == 0u32 || frame == 0u32 || (frame % k) != 0u32 {
+        return
+    }
+    let slot = ((frame / k) as usize) % RELAY_CP_SLOTS
+    st[0].cps[slot] = RelayCheckpoint.{ valid: true, frame: frame, sum: sum }
+    relayJudge(st, 0, frame)
+    relayJudge(st, 1, frame)
+}
+
+// RelayAckResync clears a pending resync epoch for player p and discards old reports.
+func RelayAckResync(mut st: []mut RelayState, player: usize, epoch: u8) -> bool {
+    if st.len == 0 || player > 1 {
+        return false
+    }
+    if st[0].sent_epoch[player] == st[0].acked_epoch[player] || epoch != st[0].sent_epoch[player] {
+        return false
+    }
+    st[0].acked_epoch[player] = epoch
+    st[0].players[player].last_packet_tick = st[0].ticks
+    var i: usize = 0
+    while i < RELAY_CP_SLOTS {
+        st[0].reported[player][i].valid = false
+        i += 1
+    }
+    return true
+}
+
+func relayMeasureLag(mut st: []mut RelayState, p: usize) {
+    let q = 1 - p
+    var lag = 0u32
+    if st[0].log_n[q] > st[0].ack[p] {
+        lag = st[0].log_n[q] - st[0].ack[p]
+    }
+    st[0].players[p].ack_lag = lag
+    if lag > st[0].players[p].max_ack_lag {
+        st[0].players[p].max_ack_lag = lag
+    }
+    if lag > RelayAckLagLimit(st) {
+        st[0].players[p].ack_lag_flagged = true
+    }
+}
+
+func relayRingOffset(input_size: usize, p: usize, frame: u32) -> usize {
+    return (p * RELAY_RING_FRAMES + ((frame as usize) % RELAY_RING_FRAMES)) * input_size
+}
+
+// RelayHandleInputPacket validates an incoming PT_INPUT packet from player (0 or 1),
+// logs new contiguous entries in ring, checks conflicts and checksum reports, and
+// writes an authoritative forwarded PT_INPUT packet to fwd_out (length in fwd_len[0]).
+// True means fwd_out contains a packet. Reserve 1200 bytes. Input can
+// still be logged when a shorter output buffer cannot hold the forward.
+func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player: usize, pkt: []u8, pkt_len: usize, mut fwd_out: []mut u8, mut fwd_len: []mut usize) -> bool {
+    if fwd_len.len > 0 {
+        fwd_len[0] = 0
+    }
+    if st.len == 0 || player > 1 || st[0].ended {
+        return false
+    }
+    let isz = st[0].cfg.input_size
+    if isz == 0 || ring.len < 2 * RELAY_RING_FRAMES * isz {
+        return false
+    }
+    if pkt_len > pkt.len {
+        relayViolate(st, player, VIOLATION_BAD_PACKET, 0u32)
+        return false
+    }
+    let hdr = DecodeHeader(pkt, pkt_len, 2u8 /* PT_INPUT */
+    )
+    if !hdr.ok || hdr.tag != st[0].cfg.tag || pkt_len < 43 {
+        relayViolate(st, player, VIOLATION_BAD_PACKET, 0u32)
+        return false
+    }
+    let count = coreGetU16LE(pkt, 40) as usize
+    let nsums = pkt[42] as usize
+    if nsums > 4 || pkt_len < 43 + nsums * 13 {
+        relayViolate(st, player, VIOLATION_BAD_PACKET, 0u32)
+        return false
+    }
+    let avail = pkt_len - 43 - nsums * 13
+    if count > avail / isz || pkt_len != 43 + count * isz + nsums * 13 {
+        relayViolate(st, player, VIOLATION_BAD_PACKET, 0u32)
+        return false
+    }
+    let frame = coreGetU32LE(pkt, 28)
+    let ack = coreGetU32LE(pkt, 32)
+    let start = coreGetU32LE(pkt, 36)
+    if (count as u32) > 0xffffffffu32 - start {
+        relayViolate(st, player, VIOLATION_BAD_PACKET, start)
+        return false
+    }
+    let end = start + (count as u32)
+    let q = 1 - player
+    st[0].players[player].last_packet_tick = st[0].ticks
+    let d = relayResolveDelay(st, player, hdr.delay, start)
+    let limit = (st[0].log_n[q] as u64) + (st[0].cfg.prediction_window as u64) + (d as u64) + (st[0].cfg.input_slack as u64)
+    var log_count = count
+    if (end as u64) > limit {
+        // A full ring can leave both resends longer than the prediction
+        // window. Process only the in-window prefix so acks can still flow.
+        // Keep count unchanged for the checksum offsets on the wire.
+        let full = st[0].log_n[player] - st[0].ack[q] == (RELAY_RING_FRAMES as u32)
+        let pending = st[0].deferred_end[player] > st[0].log_n[player]
+        if (!full && !pending) || start > st[0].ack[q] || (start as u64) > limit || ack > st[0].log_n[q] {
+            relayViolate(st, player, VIOLATION_FUTURE, start)
+            return false
+        }
+        log_count = (limit - (start as u64)) as usize
+    }
+    var trust = true
+    if ack > st[0].log_n[q] {
+        st[0].players[player].impossible_acks += 1u32
+        relayViolate(st, player, VIOLATION_IMPOSSIBLE_ACK, ack)
+        trust = false
+    }
+    if start > st[0].ack[q] {
+        relayViolate(st, player, VIOLATION_NO_RESEND, start)
+        trust = false
+    }
+    // Log contiguous entries; compare duplicates byte-for-byte for conflicts.
+    var i: usize = 0
+    while i < log_count {
+        let f = start + (i as u32)
+        let src_off = 43 + i * isz
+        if f < st[0].log_n[player] {
+            st[0].players[player].duplicate_entries += 1u32
+            if st[0].log_n[player] - f <= (RELAY_RING_FRAMES as u32) {
+                let roff = relayRingOffset(isz, player, f)
+                var eq = true
+                var b: usize = 0
+                while b < isz {
+                    if ring[roff + b] != pkt[src_off + b] {
+                        eq = false
+                    }
+                    b += 1
+                }
+                if !eq {
+                    st[0].players[player].conflicting_entries += 1u32
+                    relayViolate(st, player, VIOLATION_CONFLICT, f)
+                }
+            }
+        } else if f == st[0].log_n[player] {
+            // Only overwrite acknowledged entries. Keep forwarding the
+            // oldest pending frame until a peer ack frees space. The peer
+            // will resend the remaining suffix with its next packet.
+            if f >= st[0].ack[q] && f - st[0].ack[q] >= (RELAY_RING_FRAMES as u32) {
+                break
+            }
+            let roff = relayRingOffset(isz, player, f)
+            var b: usize = 0
+            while b < isz {
+                ring[roff + b] = pkt[src_off + b]
+                b += 1
+            }
+            st[0].log_n[player] += 1u32
+            st[0].players[player].frames_logged = st[0].log_n[player]
+            st[0].players[player].last_log_tick = st[0].ticks
+        }
+        i += 1
+    }
+    if trust && end > st[0].log_n[player] && end > st[0].deferred_end[player] {
+        st[0].deferred_end[player] = end
+    }
+    var conf = st[0].log_n[0]
+    if st[0].log_n[1] < conf {
+        conf = st[0].log_n[1]
+    }
+    if conf > st[0].conf_n {
+        st[0].conf_n = conf
+        if conf > st[0].cfg.spectator_delay_frames {
+            st[0].spec_cursor = conf - st[0].cfg.spectator_delay_frames
+        } else {
+            st[0].spec_cursor = 0u32
+        }
+    }
+    if trust && ack > st[0].ack[player] {
+        st[0].ack[player] = ack
+        st[0].players[player].acked_frame = ack
+    }
+    relayMeasureLag(st, player)
+    // Process checksum reports embedded after the input entries.
+    let k = st[0].cfg.checksum_interval
+    var s_off = 43 + count * isz
+    i = 0
+    while i < nsums {
+        let rf = coreGetU32LE(pkt, s_off)
+        let rsum = coreGetU64LE(pkt, s_off + 4)
+        let repoch = pkt[s_off + 12]
+        if k > 0u32 && rf > 0u32 && (rf % k) == 0u32 {
+            let slot = ((rf / k) as usize) % RELAY_CP_SLOTS
+            let prev = st[0].reported[player][slot]
+            if !prev.valid || prev.frame != rf || prev.epoch != repoch {
+                st[0].reported[player][slot] = RelayReport.{ valid: true, judged: false, frame: rf, sum: rsum, epoch: repoch }
+                relayJudge(st, player, rf)
+            }
+        }
+        s_off += 13
+        i += 1
+    }
+    // Build authoritative forward packet strictly from the relay's own ring.
+    if fwd_out.len < 43 + nsums * 13 {
+        return false
+    }
+    let f_start = st[0].ack[q]
+    var f_count: usize = 0
+    if st[0].log_n[player] > f_start {
+        f_count = (st[0].log_n[player] - f_start) as usize
+    }
+    if f_count > RELAY_RING_FRAMES {
+        f_count = RELAY_RING_FRAMES
+    }
+    let max_fit = (1200 - 43 - 4 * 13) / isz
+    if f_count > max_fit {
+        f_count = max_fit
+    }
+    let total = 43 + f_count * isz + nsums * 13
+    if total > fwd_out.len {
+        return false
+    }
+    EncodeHeader(st[0].cfg.tag, 2u8, hdr.delay, hdr.has_echo, hdr.seq, hdr.send_us, hdr.echo_us, hdr.hold_us, fwd_out)
+    corePutU32LE(fwd_out, 28, frame)
+    corePutU32LE(fwd_out, 32, st[0].ack[player])
+    corePutU32LE(fwd_out, 36, f_start)
+    corePutU16LE(fwd_out, 40, f_count as u16)
+    fwd_out[42] = nsums as u8
+    i = 0
+    while i < f_count {
+        let roff = relayRingOffset(isz, player, f_start + (i as u32))
+        let dst_off = 43 + i * isz
+        var b: usize = 0
+        while b < isz {
+            fwd_out[dst_off + b] = ring[roff + b]
+            b += 1
+        }
+        i += 1
+    }
+    var fo = 43 + f_count * isz
+    var so = 43 + count * isz
+    i = 0
+    while i < nsums {
+        var b: usize = 0
+        while b < 13 {
+            fwd_out[fo + b] = pkt[so + b]
+            b += 1
+        }
+        fo += 13
+        so += 13
+        i += 1
+    }
+    st[0].players[player].forwarded_ack = st[0].ack[player]
+    if fwd_len.len > 0 {
+        fwd_len[0] = total
+    }
+    return true
+}
