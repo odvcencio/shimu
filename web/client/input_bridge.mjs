@@ -228,23 +228,28 @@ export function createInputBridge(options = {}) {
   const onKeyDown = (e) => {
     if (disposed || !e?.code) return;
     if (preventSet?.has(e.code)) e.preventDefault?.();
-    if (bindings[e.code] === undefined) return;
+    if (doc?.hidden || bindings[e.code] === undefined || (e.repeat && !heldKeys.has(e.code))) return;
+    if (suppressedUntilMs > 0 && now() < suppressedUntilMs) return;
     heldKeys.add(e.code);
   };
 
   const onKeyUp = (e) => {
     if (disposed || !e?.code) return;
+    // Keep a complete press/release between simulation samples, without
+    // latching a direction that was cancelled by its opposite.
+    if (heldKeys.has(e.code) && !doc?.hidden) {
+      const bits = computeKeyMask();
+      const active = socd ? resolveSOCD(bits, socd) : bits;
+      latchedMask = (latchedMask | (active & bindings[e.code] & ~prevMask)) >>> 0;
+    }
     heldKeys.delete(e.code);
   };
 
-  const onBlur = () => {
-    if (disposed) return;
-    heldKeys.clear();
-  };
+  const onBlur = () => suppressAfterPause();
 
   const onVisibilityChange = () => {
     if (disposed) return;
-    if (doc?.hidden) heldKeys.clear();
+    if (doc?.hidden) suppressAfterPause();
   };
 
   if (target?.addEventListener) {
@@ -257,7 +262,7 @@ export function createInputBridge(options = {}) {
   }
 
   const sample = () => {
-    if (disposed) {
+    if (disposed || doc?.hidden) {
       return { mask: 0, latched: 0, analogX: 0, analogY: 0, rawMask: 0, gamepadConnected: false };
     }
     const keyMask = computeKeyMask();

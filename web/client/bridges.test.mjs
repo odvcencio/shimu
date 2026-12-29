@@ -262,3 +262,39 @@ test('createNetBridge frames binary packets and reconnects with exponential back
   net.dispose();
   assert.equal(net.stats().disposed, true);
 });
+
+test('short taps survive a tick, and focus loss clears every pending edge', () => {
+  const target = makeEventTarget();
+  const doc = makeEventTarget();
+  const bridge = createInputBridge({ target, doc, bindings: { KeyX: 16 } });
+  target.dispatch('keydown', { code: 'KeyX' });
+  target.dispatch('keyup', { code: 'KeyX' });
+  assert.equal(bridge.sample().mask, 0);
+  assert.equal(bridge.consumeLatches(), 16);
+  assert.equal(bridge.consumeLatches(), 0);
+  target.dispatch('keydown', { code: 'KeyX' });
+  assert.equal(bridge.sample().mask, 16);
+  target.dispatch('blur');
+  assert.equal(bridge.getMask(), 0);
+  assert.equal(bridge.consumeLatches(), 0);
+  target.dispatch('keydown', { code: 'KeyX', repeat: true });
+  assert.equal(bridge.sample().mask, 0);
+  bridge.dispose();
+});
+
+test('disposing from a state callback prevents socket construction and retry scheduling', () => {
+  MockWebSocket.instances = [];
+  const options = {
+    url: 'wss://example.invalid/relay', WebSocketImpl: MockWebSocket, autoConnect: false,
+    setTimeoutFn() { assert.fail('unexpected retry timer'); },
+  };
+  const first = createNetBridge({ ...options, onStateChange() { first.dispose(); } });
+  assert.equal(first.connect(), false);
+  assert.equal(MockWebSocket.instances.length, 0);
+  const second = createNetBridge({ ...options, onStateChange(state) {
+    if (state === NET_STATE.RECONNECTING) second.dispose();
+  } });
+  assert.ok(second.connect());
+  MockWebSocket.instances[0].onclose({ code: 1006 });
+  assert.equal(second.getState(), NET_STATE.CLOSED);
+});

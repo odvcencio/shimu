@@ -104,6 +104,7 @@ export function createNetBridge(options = {}) {
     attempt += 1;
     const delayMs = computeDelay(attempt);
     setState(NET_STATE.RECONNECTING, { code, reason, delayMs });
+    if (disposed || intentionalClose || state !== NET_STATE.RECONNECTING) return;
     retryTimer = setTimeoutFn(() => {
       retryTimer = null;
       if (!disposed && !intentionalClose) openSocket();
@@ -126,6 +127,7 @@ export function createNetBridge(options = {}) {
       ws = null;
     }
     setState(NET_STATE.CONNECTING);
+    if (disposed || intentionalClose || state !== NET_STATE.CONNECTING) return false;
     let sock;
     try {
       sock = protocols !== undefined
