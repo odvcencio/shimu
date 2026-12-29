@@ -1,37 +1,89 @@
-# CLI and templates
+# Commands and templates
 
-The `shimu` CLI (`cmd/shimu`) checks your toolchain and generates zero-dependency Kuda projects from embedded templates.
+This is the reference for the `shimu` command, its templates and the environment variables of a generated app.
 
-## Subcommands
+## Create an app
 
 ```sh
-shimu version
-shimu doctor
-shimu help
-shimu new <dir> [--template api|fullstack] [--name <pkg>] [--shimu-path <path>] [--with-cms] [--with-3d]
+shimu new nightwatch --template dashboard --name nightwatch
 ```
 
-| Flag | Default | Description |
+| Template | What you get |
+| --- | --- |
+| `fullstack` | A journal with a JSON API. This is the default. |
+| `dashboard` | Nightwatch: file routes, layouts, a signed form, a cache and a chart |
+| `game` | Air Mail: a browser game with a tested simulation |
+| `api` | A JSON API without pages |
+
+| Option | What it does |
+| --- | --- |
+| `--name <name>` | Names the Kuda package. The default is `app`. Use up to 26 letters, digits and `_`, and start with a letter or `_`. |
+| `--with-cms` | Adds posts from DeltaDB |
+| `--with-3d` | Adds a prebuilt galaxy scene. Only for `fullstack`. |
+| `--shimu-path <path>` | The Shimu checkout with the templates. The default is `SHIMU_PATH`, then the current folder. |
+| `--replace <path>` | The checkout that the new app builds against. The default is the one above. |
+
+`shimu new` never writes over a file that exists. The names `shimu`, `std`, `x` and `match` are taken.
+
+The new app builds against your checkout: its `kuda.toml` has a `[replace]` entry with the path. Change that entry when you move either folder.
+
+## Work on an app
+
+| Command | What it does |
+| --- | --- |
+| `shimu doctor` | Checks the compiler, the templates and the types of the server |
+| `shimu check` | Turns the pages into Kuda, builds the browser package and checks the types |
+| `shimu test` | Does the same, then runs the tests in the project folder, `server/`, `pages/` and `client/` |
+| `shimu build` | Writes the server to `bin/app` and the browser package to `public/client.wasm` |
+| `shimu dev` | Builds once and starts the app. Run it again after a change. |
+| `shimu routes` | Lists the pages, with the size of their HTML and CSS |
+| `shimu export` | Writes the static pages and their CSS to `dist/` |
+| `shimu export --check` | Fails when a file in `dist/` is missing, changed or left over |
+| `shimu ui add notice` | Copies a fragment into the app. The other one is `observation`. |
+| `shimu ui diff notice` | Compares your copy with the original |
+| `shimu deploy check` | Builds the app and checks the files for a container |
+| `shimu version`, `shimu help` | Print the version and the options |
+
+`routes`, `export` and `ui` work in an app with file routes, which is what the `dashboard` template makes.
+
+`export` leaves out pages with captures, loaders, fields, fragments or scripts, because those need the server. It does not delete files from an earlier export. `shimu export --check` names them.
+
+The browser package is optional. If `client/main.kd` exists, Shimu compiles the whole `client/` folder. `kuda test client` runs the tests of that folder alone.
+
+## Check a deployment
+
+`shimu deploy check` works on your machine only. It never contacts a cluster. It also follows the imports in your public scripts and reports a file that is missing. Give it limits if you want to keep the page small. The output ends like this:
+
+```text
+$ shimu deploy check --max-js-bytes 65536 --max-wasm-bytes 16384
+Public assets: 6960 B JS, 1663 B Wasm (uncompressed).
+Local build and deployment inputs checked. No cluster changes.
+```
+
+Each limit applies to the sum of all files of that type.
+
+## Set the environment
+
+| Variable | Used by | What it does |
 | --- | --- | --- |
-| `--template` | `fullstack` | `fullstack` SSR app or minimal JSON `api` |
-| `--name` | `app` | Valid Kuda package name (max 26 chars; cannot be `shimu`, `std`, `x`, or `match`) |
-| `--shimu-path` | `$SHIMU_PATH` | Checkout path for templates and manifest dependency |
-| `--with-cms` | `false` | Wires DeltaDB PGWire posts via `shimu.web.cms` |
-| `--with-3d` | `false` | Builds optional WebGPU galaxy page (`fullstack` only) |
+| `KUDA_BIN` | `shimu` | Path of the Kuda compiler. The default is `kuda` on your `PATH`. |
+| `SHIMU_PATH` | `shimu` | Path of the Shimu checkout. The default is the current folder. |
+| `SHIMU_ADDR` | apps | Address to listen on. The default is `127.0.0.1:8080`. |
+| `PORT` | apps | Port on `127.0.0.1`, when `SHIMU_ADDR` is not set |
+| `SHIMU_SECRET` | apps | Key that signs sessions. The app uses the first 32 bytes, and stops if there are fewer. Without a key, sessions end when the app stops. |
+| `SHIMU_TOKEN` | apps | Bearer token that writes to the API must send |
+| `DELTADB_RESP_ADDR` | apps | Address of DeltaDB for keys: items, notes and visits by scanners |
+| `DELTADB_PG_ADDR` | apps with posts | Address of DeltaDB for SQL |
+| `DELTADB_PASSWORD` | apps | Password for both addresses |
+| `DELTADB_USER`, `DELTADB_DATABASE` | apps with posts | User and database for SQL |
 
-## Environment variables
+## Use the items API
 
-| Variable | Used by | Purpose |
-| --- | --- | --- |
-| `KUDA_BIN` | `shimu doctor`, `--with-3d` | Explicit path to the `kuda` compiler binary |
-| `SHIMU_PATH` | `shimu doctor`, `shimu new` | Path to the Shimu checkout (templates), read via `os.env("SHIMU_PATH") ?? ""` |
-| `SHIMU_TOKEN` | generated apps | Optional bearer token guarding `POST /api/v1/items` |
-| `DELTADB_RESP_ADDR` | `deltadb`, `traps` | RESP listener `host:port` (counters and KV) |
-| `DELTADB_PG_ADDR` | `deltadb`, `cms` | PGWire listener `host:port` (SQL posts) |
-| `DELTADB_USER` | `deltadb`, `cms` | Optional PGWire username |
-| `DELTADB_DATABASE` | `deltadb`, `cms` | Optional PGWire database name |
-| `DELTADB_PASSWORD` | `deltadb`, `cms`, `traps` | Optional shared password (trusted network only) |
+Every template answers at `/api/v1/items`. It keeps a list of JSON objects of up to 256 bytes in total, in memory or in DeltaDB.
 
-## Template behavior
+```text
+$ curl -d '{"name":"atlas"}' http://127.0.0.1:8080/api/v1/items
+[{"name":"atlas"}]
+```
 
-Both templates serve `GET /api/v1/items` and accept JSON objects at `POST /api/v1/items`. Without `DELTADB_RESP_ADDR`, the single-writer example stores up to 256 bytes of JSON in memory. `shimu new` refuses to overwrite an existing project directory or file (exit error `17`).
+All templates also have `/healthz`, `/readyz` and `/api/v1/status`.

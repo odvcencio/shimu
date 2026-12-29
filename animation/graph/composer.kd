@@ -1,0 +1,256 @@
+// PoseComposer: deterministic single-pass pipeline combining
+//   FK -> Inertialize -> Impact Spring Impulse -> FootLock -> TwoBoneIK -> EndAim
+// (0-import, freestanding wasm32-safe, zero top-level consts, zero heap allocs).
+pkg shimu.animation.graph
+
+struct ComposerConfig {
+    left_hip_idx: i32,
+    left_knee_idx: i32,
+    left_foot_idx: i32,
+    right_hip_idx: i32,
+    right_knee_idx: i32,
+    right_foot_idx: i32,
+    inert_joint_idx: i32,
+    spring_joint_idx: i32,
+    spring_rest_dir: [3]f64,
+    foot_lock_cfg: FootLockConfig,
+    spring_cfg: SpringBoneConfig,
+    enable_foot_lock: bool,
+    enable_spring: bool,
+}
+
+struct ComposerInput {
+    dt: f64,
+    left_contact: f64,
+    right_contact: f64,
+    spring_impulse: [3]f64,
+    has_hand_ik: bool,
+    hand_ik: TwoBoneIKSpec,
+    has_aim: bool,
+    aim: EndAimSpec,
+}
+
+struct PoseComposer {
+    cfg: ComposerConfig,
+    left_foot: FootLocker,
+    right_foot: FootLocker,
+    spring: SpringBoneState,
+    inertial: InertialVec3,
+}
+
+func ComposerInit(mut c: []mut PoseComposer, cfg: ComposerConfig) {
+    guard c.len >= 1 else {
+        return
+    }
+    c[0].cfg = cfg
+    var lf: FootLocker
+    lf.cfg = NormalizeFootLockConfig(cfg.foot_lock_cfg)
+    c[0].left_foot = lf
+    c[0].right_foot = lf
+    var sp: SpringBoneState
+    sp.cfg = NormalizeSpringBoneConfig(cfg.spring_cfg)
+    c[0].spring = sp
+    var empty_in: InertialVec3
+    c[0].inertial = empty_in
+}
+
+func ComposerTriggerTransition(mut c: []mut PoseComposer, offset: [3]f64, vel: [3]f64, duration: f64) {
+    guard c.len >= 1 else {
+        return
+    }
+    if !agFinite3(offset) || !agFinite3(vel) || !agFinite(duration) || duration <= 0.0 {
+        var empty: InertialVec3
+        c[0].inertial = empty
+        return
+    }
+    c[0].inertial = InertialVec3.{ x0: offset, v0: vel, elapsed: 0.0, duration: duration, active: true }
+}
+
+func compStepInertial(mut c: []mut PoseComposer, dt: f64) -> [3]f64 {
+    if !c[0].inertial.active || c[0].inertial.duration <= 0.0 {
+        return [0.0, 0.0, 0.0]
+    }
+    if agFinite(dt) && dt > 0.0 {
+        c[0].inertial.elapsed += dt
+    }
+    if c[0].inertial.elapsed >= c[0].inertial.duration {
+        c[0].inertial.active = false
+        c[0].inertial.elapsed = c[0].inertial.duration
+        return [0.0, 0.0, 0.0]
+    }
+    let u = agClamp(c[0].inertial.elapsed / c[0].inertial.duration, 0.0, 1.0)
+    let dur = c[0].inertial.duration
+    return [inertialHermite(c[0].inertial.x0[0], c[0].inertial.v0[0], u, dur), inertialHermite(c[0].inertial.x0[1], c[0].inertial.v0[1], u, dur), inertialHermite(c[0].inertial.x0[2], c[0].inertial.v0[2], u, dur)]
+}
+
+func compStepFootLock(fl_in: FootLocker, pos: [3]f64, contact: f64, dt: f64) -> FootLocker {
+    var fl = fl_in
+    if !agFinite3(pos) || !agFinite(contact) {
+        return fl
+    }
+    fl.cfg = NormalizeFootLockConfig(fl.cfg)
+    let c = agClamp(contact, 0.0, 1.0)
+    if c >= fl.cfg.contact_threshold {
+        if !fl.locked {
+            if fl.releasing && fl.has_last_output {
+                fl.anchor = fl.last_output
+            } else {
+                fl.anchor = pos
+            }
+            fl.release_time = 0.0
+            fl.releasing = false
+            fl.locked = true
+        }
+        fl.last_output = flConstrainToAnchor(fl, pos)
+        fl.has_last_output = true
+        return fl
+    }
+    if fl.locked {
+        fl.locked = false
+        fl.releasing = true
+        fl.release_time = 0.0
+        fl.release_from = flConstrainToAnchor(fl, pos)
+    }
+    if !fl.releasing {
+        fl.last_output = pos
+        fl.has_last_output = true
+        return fl
+    }
+    if fl.cfg.release_duration <= 0.0 {
+        fl.anchor = [0.0, 0.0, 0.0]
+        fl.release_from = [0.0, 0.0, 0.0]
+        fl.release_time = 0.0
+        fl.releasing = false
+        fl.last_output = pos
+        fl.has_last_output = true
+        return fl
+    }
+    if agFinite(dt) && dt > 0.0 {
+        fl.release_time = agMin(fl.cfg.release_duration, fl.release_time + dt)
+    }
+    let u = fl.release_time / fl.cfg.release_duration
+    let smooth = u * u * (3.0 - 2.0 * u)
+    var out = agAdd3(fl.release_from, agScale3(agSub3(pos, fl.release_from), smooth))
+    if fl.release_time >= fl.cfg.release_duration {
+        fl.anchor = [0.0, 0.0, 0.0]
+        fl.release_from = [0.0, 0.0, 0.0]
+        fl.release_time = 0.0
+        fl.releasing = false
+        out = pos
+    }
+    fl.last_output = out
+    fl.has_last_output = true
+    return fl
+}
+
+func compStepSpring(sp_in: SpringBoneState, anchor: [3]f64, rd: [3]f64, dt: f64) -> SpringBoneState {
+    var sp = sp_in
+    let cfg = NormalizeSpringBoneConfig(sp.cfg)
+    sp.cfg = cfg
+    if !agFinite3(anchor) {
+        return sp
+    }
+    var step = dt
+    if !agFinite(step) || step < 0.0 {
+        step = 0.0
+    }
+    let root_jump = agLen3(agSub3(anchor, sp.last_anchor))
+    let jump_limit = agMax(0.5, cfg.bone_len * 2.5)
+    if !sp.initialized || root_jump > jump_limit || (step == 0.0 && root_jump > 0.0001) {
+        var tail = agAdd3(anchor, agScale3(rd, cfg.bone_len))
+        if cfg.gravity_power != 0.0 && cfg.stiffness > 0.0 {
+            let g_scale = cfg.gravity_power / (cfg.stiffness * 60.0 + 1.0)
+            tail = sbConstrain(anchor, agAdd3(tail, agScale3(cfg.gravity_dir, g_scale)), cfg.bone_len, rd, cfg.max_angle_rad)
+        }
+        sp.curr_tail = tail
+        sp.prev_tail = tail
+        sp.last_anchor = anchor
+        sp.initialized = true
+        return sp
+    }
+    if step > 0.0 {
+        var damping = 0.0
+        if cfg.drag < 1.0 {
+            damping = agPow(1.0 - cfg.drag, step * 60.0)
+        }
+        let vel = agScale3(agSub3(sp.curr_tail, sp.prev_tail), damping)
+        let stiff = agScale3(rd, cfg.stiffness * cfg.bone_len * step)
+        let grav = agScale3(cfg.gravity_dir, cfg.gravity_power * step)
+        let next_tail = sbConstrain(anchor, agAdd3(agAdd3(sp.curr_tail, vel), agAdd3(stiff, grav)), cfg.bone_len, rd, cfg.max_angle_rad)
+        sp.prev_tail = sp.curr_tail
+        sp.curr_tail = next_tail
+    }
+    sp.last_anchor = anchor
+    return sp
+}
+
+func ComposerStep(mut c: []mut PoseComposer, sk: []SkeletonDesc, mut pose: []mut JointPose, mut fk: []mut FKState, inp: ComposerInput) {
+    guard c.len >= 1 && sk.len >= 1 && pose.len >= 1 && fk.len >= 1 else {
+        return
+    }
+    var n = sk[0].count
+    if n > 64u32 {
+        n = 64u32
+    }
+    // 1. Base FK evaluation.
+    guard EvalFK(sk, pose, fk) else {
+        return
+    }
+    // 2. Inertialize root/pelvis offset decay.
+    if c[0].cfg.inert_joint_idx >= 0 && (c[0].cfg.inert_joint_idx as u32) < n {
+        let off = compStepInertial(c, inp.dt)
+        if off[0] != 0.0 || off[1] != 0.0 || off[2] != 0.0 {
+            let ji = c[0].cfg.inert_joint_idx as usize
+            pose[0].pos[ji] = agAdd3(pose[0].pos[ji], off)
+            EvalFKSubtree(sk, pose, c[0].cfg.inert_joint_idx as u32, fk)
+        }
+    }
+    // 3. Impact spring impulse + secondary motion.
+    if c[0].cfg.enable_spring && c[0].cfg.spring_joint_idx >= 0 && (c[0].cfg.spring_joint_idx as u32) < n {
+        let sj = c[0].cfg.spring_joint_idx as usize
+        if c[0].spring.initialized && (inp.spring_impulse[0] != 0.0 || inp.spring_impulse[1] != 0.0 || inp.spring_impulse[2] != 0.0) {
+            c[0].spring.curr_tail = agAdd3(c[0].spring.curr_tail, inp.spring_impulse)
+        }
+        let anchor = fk[0].world_pos[sj]
+        var rd = agNorm3(agQuatRotate(fk[0].world_rot[sj], c[0].cfg.spring_rest_dir))
+        if agLen3(rd) < 0.000001 {
+            rd = [0.0, -1.0, 0.0]
+        }
+        c[0].spring = compStepSpring(c[0].spring, anchor, rd, inp.dt)
+        let solved_dir = agNorm3(agSub3(c[0].spring.curr_tail, anchor))
+        if agLen3(solved_dir) > 0.000001 {
+            let delta_w = agQuatFromTo(rd, solved_dir, 1.0)
+            let new_w = agQuatNormalize(agQuatMul(delta_w, fk[0].world_rot[sj]))
+            let p_rot = ikParentWorldRot(sk, fk, sj, n)
+            pose[0].rot[sj] = agQuatNormalize(agQuatMul(agQuatConj(p_rot), new_w))
+            EvalFKSubtree(sk, pose, c[0].cfg.spring_joint_idx as u32, fk)
+        }
+    }
+    // 4. FootLock -> TwoBoneIK for legs.
+    if c[0].cfg.enable_foot_lock {
+        if c[0].cfg.left_hip_idx >= 0 && c[0].cfg.left_knee_idx >= 0 && c[0].cfg.left_foot_idx >= 0 && (c[0].cfg.left_foot_idx as u32) < n {
+            let lf_anim = fk[0].world_pos[c[0].cfg.left_foot_idx as usize]
+            c[0].left_foot = compStepFootLock(c[0].left_foot, lf_anim, inp.left_contact, inp.dt)
+            if c[0].left_foot.locked || c[0].left_foot.releasing {
+                let lik = TwoBoneIKSpec.{ root_idx: c[0].cfg.left_hip_idx as u32, mid_idx: c[0].cfg.left_knee_idx as u32, end_idx: c[0].cfg.left_foot_idx as u32, target: c[0].left_foot.last_output, pole: [0.0, 0.0, 0.0], has_pole: false, weight: 1.0, soften: 0.0, target_rot: agQuatIdentity(), has_target_rot: false }
+                let _ = SolveTwoBoneIK(sk, pose, fk, lik)
+            }
+        }
+        if c[0].cfg.right_hip_idx >= 0 && c[0].cfg.right_knee_idx >= 0 && c[0].cfg.right_foot_idx >= 0 && (c[0].cfg.right_foot_idx as u32) < n {
+            let rf_anim = fk[0].world_pos[c[0].cfg.right_foot_idx as usize]
+            c[0].right_foot = compStepFootLock(c[0].right_foot, rf_anim, inp.right_contact, inp.dt)
+            if c[0].right_foot.locked || c[0].right_foot.releasing {
+                let rik = TwoBoneIKSpec.{ root_idx: c[0].cfg.right_hip_idx as u32, mid_idx: c[0].cfg.right_knee_idx as u32, end_idx: c[0].cfg.right_foot_idx as u32, target: c[0].right_foot.last_output, pole: [0.0, 0.0, 0.0], has_pole: false, weight: 1.0, soften: 0.0, target_rot: agQuatIdentity(), has_target_rot: false }
+                let _ = SolveTwoBoneIK(sk, pose, fk, rik)
+            }
+        }
+    }
+    // 5. Optional hand / limb TwoBoneIK.
+    if inp.has_hand_ik {
+        let _ = SolveTwoBoneIK(sk, pose, fk, inp.hand_ik)
+    }
+    // 6. Optional head/spine EndAim.
+    if inp.has_aim {
+        let _ = SolveEndAim(sk, pose, fk, inp.aim)
+    }
+}

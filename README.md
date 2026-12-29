@@ -19,428 +19,462 @@
   <img src="assets/shimu-mascot.jpg" alt="Shimu cosmic flying piggy mascot" width="240" />
 </p>
 
-Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.14.0+). **Go is to Kuda what GoSX is to Shimu**: Kuda's `"std/http"` owns HTTP/1.1 protocol, `Request`, `Response`, `ChunkWriter`, `Listener`, and `ByteRange`, while Shimu layers static serving, routing/CORS, WebSockets, SSE, auth/CSRF, KDB v1, DeltaDB, and WebGPU Scene3D cleanly on top.
+Shimu is a web framework written in [Kuda](https://github.com/odvcencio/kuda). You write pages as plain HTML files, add a few lines of Kuda where a page needs data, and get one native server program with routing, signed forms, live updates and an optional [DeltaDB](https://github.com/odvcencio/deltadb) store.
 
-> **Docs, KDB v1 studio & WebGPU Scene3D:** **[shimu.m31labs.dev](https://shimu.m31labs.dev)** (built in pure Kuda + Shimu — source in [`site/`](site/)).
+The same language also reaches the browser as WebAssembly, so games, 3D scenes and their servers can share code. Your app needs no Node, npm or Go to build or run. Guides and live demos are at [shimu.m31labs.dev](https://shimu.m31labs.dev).
 
-Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
+## Build your first app
 
-## Quickstart
+You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) 0.18.0 or newer on your `PATH`, and a checkout of this repository. The steps take you to Nightwatch, a small observing log with a sky chart, a form and a guide page.
 
-### 1. Add Shimu as a Go-style module dependency
+1. In the checkout, fetch the one dependency (the DeltaDB client) and build the `shimu` command.
 
-Add a versioned dependency to your app's `kuda.toml` (resolved from `$KUDA_MOD_CACHE`, default `~/.cache/kuda/mod`):
+   ```sh
+   kuda get
+   mkdir -p dist
+   kuda build -o dist/shimu cmd/shimu
+   export SHIMU_PATH="$PWD"
+   export PATH="$SHIMU_PATH/dist:$PATH"
+   ```
+
+2. Let `shimu doctor` check the setup. It is fine if it says that `deltadbd` is missing: you only need the database when you want one.
+
+   ```text
+   $ shimu doctor
+   check passed (18 declarations)
+   Missing deltadbd
+   DeltaDB is optional for local development.
+   ```
+
+3. Go to the folder where you keep projects, and create the app.
+
+   ```text
+   $ shimu new nightwatch --template dashboard --name nightwatch
+   Created nightwatch. Run shimu dev inside the project.
+   ```
+
+4. Run its tests, then start it.
+
+   ```text
+   $ cd nightwatch
+   $ shimu test
+   PASS the items API preserves the collection after an invalid write
+   PASS the last object that fits survives overflow
+   $ SHIMU_ADDR=127.0.0.1:28120 shimu dev
+   Listening on port 28120
+   ```
+
+5. Open <http://127.0.0.1:28120/>, choose Orion and save an observation. The links and forms also work with scripting turned off.
+
+![Nightwatch sky chart and observing list](assets/nightwatch.png)
+
+[See the mobile layout](assets/nightwatch-mobile.png).
+
+### Add a page
+
+A folder under `app/` is a URL. Stop the server with Ctrl+C, then add `/about`:
+
+```sh
+mkdir app/about
+echo '<h1>About this observatory</h1>' > app/about/page.html
+echo 'h1 { color: var(--accent) }' > app/about/page.css
+```
+
+`shimu routes` shows what the app serves now, and `shimu dev` builds and starts it again.
+
+```text
+$ shimu routes
+/ server (16493 B markup, 5786 B CSS)
+/about static (1049 B markup, 3473 B CSS)
+/guide static (1734 B markup, 3427 B CSS)
+/log server (1453 B markup, 3427 B CSS)
+/objects/[slug] server (1175 B markup, 3427 B CSS)
+404 server (1149 B markup, 3427 B CSS)
+```
+
+For data, write `{{name}}` in the HTML and give `Data` in `pages/data.kd` a field with that name. Shimu escapes the value, and a misspelled name is a compile error that points at the HTML line. [Your first app](site/pages/content/getting-started.md) continues from here with a page that loads data.
+
+### Pick another template
+
+| Command | What you get |
+| --- | --- |
+| `shimu new nightwatch --template dashboard` | The app above: file routes, layouts, a signed form and a JSON API |
+| `shimu new airmail --template game` | A one-button browser game: the simulation is Kuda, tested natively and compiled to WebAssembly |
+| `shimu new journal --template fullstack --with-cms --with-3d` | A journal with posts from DeltaDB and a prebuilt galaxy scene |
+| `shimu new service --template api` | A JSON API with health and readiness routes, and no pages |
+
+![Air Mail over Cape Juniper](assets/airmail.png)
+
+[The command reference](site/pages/content/cli-templates.md) lists every command, option and environment variable.
+
+## Use the packages
+
+Everything a template does comes from ordinary Kuda packages, and you can use each one on its own. Add Shimu to `kuda.toml`, with a replacement that points at your checkout:
 
 ```toml
-[package]
-module = "github.com/example/my_app"
-version = "0.1.0"
-edition = "2026"
-
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.4.0"
+shimu = "github.com/odvcencio/shimu@v0.7.0"
 
 [replace]
-# Optional local override for framework development
-# (also honored via $KUDA_REPLACE="shimu=../shimu"):
-# shimu = "../shimu"
-
-[capabilities]
-allow = ["/net:rw", "/fs:ro", "/env:ro", "/io/stdout:wo", "/clock:ro", "/rand:ro"]
+"github.com/odvcencio/shimu" = "../shimu"
 ```
 
-Fetch dependencies with Kuda's module helper:
+The samples below are single functions to paste into your own package. They follow one pattern: you own the memory, pass it in as a slice, and get back how much was used.
 
-```sh
-kuda run scripts/kuda_get.kd -- github.com/odvcencio/shimu@v0.4.0
+## Render pages and handle forms: `web/`
+
+[`web/html`](web/html) writes HTML into your buffer. `Markup` copies trusted markup, and `Value` escapes everything else.
+
+```kuda
+import shimu.web.html
+
+func Greeting(mut out: []mut u8, name: []u8) -> usize {
+    var page: html.Writer
+    page.Markup(out, b"<p>Hello, ")
+    page.Value(out, name)
+    page.Markup(out, b"</p>")
+    return page.Finish()
+}
 ```
 
-### 2. Scaffold an app with the `shimu` CLI
+With the name `<Ada>`, the buffer holds `<p>Hello, &lt;Ada&gt;</p>`.
 
-Build the CLI from this checkout, check your toolchain, and scaffold either a fullstack SSR app or a JSON API:
-
-```sh
-export SHIMU_PATH="$PWD"
-kuda build --no-cache -o dist/shimu ./cmd/shimu
-./dist/shimu doctor
-./dist/shimu new journal --template fullstack --name journal --with-cms --with-3d
-cd journal
-kuda check .
-kuda build -o app .
-./app
-```
-
-CLI subcommands and flags (`cmd/shimu/main.kd`):
-
-| Command / Flag | Description |
-| --- | --- |
-| `shimu version` | Prints `shimu 0.4.0 (pure-Kuda web + 3D + DeltaDB framework)` |
-| `shimu doctor` | Checks `KUDA_BIN` (or `PATH`), `ftlc`, `SHIMU_PATH`, and optional `deltadbd` |
-| `shimu help` | Prints CLI usage |
-| `shimu new <dir>` | Scaffolds a new project (refuses to overwrite existing files) |
-| `--template api\|fullstack` | JSON API or fullstack SSR (default `fullstack`) |
-| `--name <pkg>` | Kuda package name (default `app`; max 26 chars; rejects `shimu`, `std`, `x`, `match`) |
-| `--shimu-path <path>` | Local Shimu checkout for templates (defaults to `$SHIMU_PATH` or `/home/draco/work/shimu`) |
-| `--replace <dir>` | Emit a `[replace]` entry pointing `github.com/odvcencio/shimu` to a local checkout |
-| `--with-cms` | Enables DeltaDB blog/CMS routes via `DELTADB_PG_ADDR` |
-| `--with-3d` | Builds the optional freestanding WebGPU galaxy for `fullstack` apps |
-
-For a minimal JSON API, run `./dist/shimu new service --template api --name service`. Both templates expose `GET /api/v1/items` and `POST /api/v1/items`; set `SHIMU_TOKEN` to require a bearer token for writes and `DELTADB_RESP_ADDR` to persist beyond the default 256-byte in-memory buffer.
-
-## Idiomatic Kuda 0.14.0 API style
-
-**Go : Kuda :: GoSX : Shimu** — import HTTP/1.1 primitives from Kuda's `"std/http"` and framework features from `"github.com/odvcencio/shimu/..."`:
+[`web/action`](web/action) reads a submitted form. `Begin` checks the method, the encoding and the signed token from [`web/auth`](web/auth) before you see a single field, so a forged request stops there. `BeginWith` adds a size limit.
 
 ```kuda
 import (
     "std/http"
-    "std/text"
-    "github.com/odvcencio/shimu/net/static"
-    "github.com/odvcencio/shimu/web/auth"
-    "github.com/odvcencio/shimu/web/kdb"
-    "github.com/odvcencio/deltadb/client"
+    shimu.web.action
+    shimu.web.auth
 )
 
-func handle(res: &http.Response, req: &http.Request, keys: &auth.Keys) -> bool uses /net:rw, /fs:ro {
+func SaveNote(res: &http.Response, req: &http.Request, keys: &auth.Keys) -> bool uses /net:rw {
+    var form: action.Form
+    var note: [256]u8
+    guard form.Begin(req, keys, http.NowSeconds()) else {
+        return res.Text(form.status, b"", b"Reload the page and try again.")
+    }
+    let size = form.String(req.body, b"note", note[..], b"Write a note of up to 256 bytes.")
+    guard size > 0 && form.count == 0 else {
+        return res.Text(form.status, b"", form.Error(b"note"))
+    }
+    return res.OK(note[0..size])
+}
+```
+
+[`web/kdb`](web/kdb) sends small binary patches to a page that is already open. This one sets the text of the element marked `data-kdb="status"`, in 25 bytes. In the browser, `applyKdb` from [`web/kdb/kdb.js`](web/kdb/kdb.js) applies it.
+
+```kuda
+import shimu.web.kdb
+
+func Saved(mut out: []mut u8) -> usize {
+    var patch: kdb.Writer
+    guard patch.Init(out) && patch.Text(kdb.HashID(b"status"), b"Saved") else {
+        return 0
+    }
+    return patch.Finish()
+}
+```
+
+More in this folder:
+
+| Package | Use it for |
+| --- | --- |
+| `web/cms`, `web/store`, `web/query` | Posts in DeltaDB, saves that update a cache only after the database accepts them, and the cache itself |
+| `web/oauth`, `web/traps`, `web/ratelimit` | GitHub sign-in, a 404 and a record for scanner probes, and request limits per key |
+| `web/content`, `web/imagepipe`, `web/assetpipe`, `web/font` | Front matter and tables of contents, image sizes, fingerprinted file names, font CSS |
+| `web/seo`, `web/feed`, `web/nav`, `web/style` | Page metadata, RSS, JSON Feed and sitemaps, links and headers for partial page loads, layered CSS |
+| `web/signal`, `web/crdt`, `web/motion` | Values that update each other, data that several people edit and merge, springs and easing |
+| `web/telemetry`, `web/webmcp` | Metrics, trace headers and JSON logs, and tools that a page offers to an AI agent (WebMCP) |
+| [`web/turns`](web/turns/README.md) | Games played in a browser without any script |
+| [`web/runtime`](web/runtime) | Five small JavaScript modules: components, event streams, focus, games and a frame loop |
+
+Read next: [pages and routing](site/pages/content/routing-ssr.md), [forms and sign-in](site/pages/content/auth-oauth.md), [live patches](site/pages/content/kdb-wire.md), [data and posts](site/pages/content/deltadb-cms.md).
+
+## Serve requests: `net/`
+
+A handler gets a request and a response from Kuda's `std/http` and returns whether it answered. [`net/static`](net/static) serves files with an `ETag`, picks a precompressed copy when there is one, and refuses paths that leave the folder.
+
+```kuda
+import (
+    "std/http"
+    shimu.net.static
+)
+
+func Handle(res: &http.Response, req: &http.Request) -> bool uses /net:rw, /fs:ro {
     if req.Is(.Get, b"/healthz") {
         return res.OK(b"ok\n")
     }
-    if static.Serve(res, req, b"public", b"public, max-age=300", true) {
-        return true
+    return static.Serve(res, req, b"public", b"public, max-age=300", true)
+}
+```
+
+The folder also has path matching (`net/route`, `net/router`), a request queue with worker tasks and streamed page regions (`net/server`), WebSocket rooms and matchmaking (`net/ws`), event streams that resume (`net/sse`), 16-seat rooms with entity ownership (`net/room`), and input checks for predicted play (`net/prediction`).
+
+## Draw 3D scenes: `scene3d/`
+
+These packages compute what a WebGPU renderer needs: matrices, cameras, meshes, lights, particles, text and whole frames. This one writes the first object of an instance buffer: a cube at height 1, unrotated and orange.
+
+```kuda
+import shimu.scene3d.instance
+
+func Cube(mut row: []mut f32) -> bool {
+    let orange: [4]f64 = [1.0, 0.5, 0.1, 1.0]
+    return instance.WriteInstance(row, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, orange)
+}
+```
+
+`scene3d/stage` encodes a frame as bytes, and [`web/scene3d/gpu.mjs`](web/scene3d/gpu.mjs) draws those bytes in the browser. `scene3d/gltf` reads models, with skins, morph targets and animation. [The 3D chapter](site/pages/content/scene3d-webgpu.md) walks through a scene.
+
+Three packages prepare data for [Selena](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_BVH.md) shaders: `scene3d/bvh` builds and refits a bounding-volume hierarchy and traces rays against it, `scene3d/fur` grows hair strands and bends them as a character moves, and `scene3d/volumetrics` describes fog and light shafts.
+
+## Play over the network: `netplay/`
+
+Rollback netplay lets each player's game run without waiting for the other. The session guesses missing inputs, and tells you which frame to replay when a guess was wrong.
+
+```kuda
+import shimu.netplay
+
+func Replay(session: &mut netplay.Session, frame: u32, input: []u8) -> u32 {
+    session.PushRemoteInput(1, frame, input)
+    return session.NeedRollback() ?? session.current_frame
+}
+```
+
+The folder also has the packet formats, a relay that checks inputs, spectating, replay files, and the steps of a WebRTC connection that falls back to the relay. Run `kuda run examples/netplay` for two peers that disagree and recover, and read [`netplay/README.md`](netplay/README.md) for the relay.
+
+## Move and collide: `physics/`
+
+`physics/query` answers "what does this ray hit?". `physics/world` simulates bodies, joints and a walking character. `physics/impact`, `physics/contact`, `physics/cloth` and `physics/mount` cover fast collisions, keeping characters apart, cloth, and the forces on parts that are attached to a moving body.
+
+```kuda
+import shimu.physics.query
+
+func DistanceToBall() -> f64 {
+    let forward = query.Ray.{ dz: 1.0 }
+    let hit = query.RaySphere(forward, 0.0, 0.0, 10.0, 2.0, 100.0)
+    guard hit.hit else {
+        return -1.0
     }
-    guard res.StartHTML(200, b"") else { return true }
-    var w = res.Writer()
-    w.WriteStr("""
-        <h1>Shimu</h1>
-        <p>Pure-Kuda SSR with zero allocations.</p>
-        """)
-    return w.Finish()
+    return hit.t
 }
 ```
 
-Key idioms used across the framework and CLI:
-- Grouped `import (...)` and `const (...)` blocks with named byte constants (`BYTE_SLASH: u8 = 47u8`).
-- `guard ... else { ... }` for flat early-exit preconditions and `os.env("...") ?? "..."` for optional defaults.
-- `?T` optionals (`router.MatchOpt`, `router.Param1`, `deltadb.PortOpt`, `kr.NextOp() -> ?Op`) paired with `some(v)` / `none`.
-- Receiver methods (`func (r: &mut ...)`) on core types (`ChunkWriter`, `kdb.Writer`, `kdb.Reader`, `auth.Keys`, `deltadb.Config`, `cms.Config`, `cms.Post`), with free-function delegators kept for compatibility.
-- `for i, b in slice` / `for b in slice` iteration and Swift-style dedented `"""..."""` multiline strings.
+The ball's center is 10 units away and its radius is 2, so the answer is 8.
 
-## Package map
+## Move characters: `animation/`
 
-| Layer | Packages | Purpose |
-| --- | --- | --- |
-| **Network** | `net/router`, `net/static`, `net/server`, `net/ws`, `net/sse`, `net/room` | Builds on Kuda's `"std/http"`: segment routing & CORS, ETag/304 static dir/prefix serving, `poll`-based server loop, WebSocket `Handshake`/`Accept`/framing, Server-Sent Events with `Last-Event-ID` resume, and multiplayer room AOI grids |
-| **Web Core** | `web/html`, `web/style`, `web/nav`, `web/action`, `web/seo`, `web/feed` | Escaped HTML/SVG layouts & `.kdm` components, scoped CSS, partial navigation (`X-Shimu-Nav: 1`), CSRF-checked form/JSON actions, sitemap/robots/meta tags, and Atom/RSS feeds |
-| **Auth & Security** | `web/auth`, `web/oauth`, `web/traps` | HMAC-SHA256 signed sessions & flash cookies (with key rotation & `__Host-session` TLS mode), GitHub OAuth flow & constant-time allowlists, and scanner-probe 404 traps |
-| **KDB v1** | `web/kdb` | Zero-alloc **Kuda DOM Binary v1** encoder/decoder (`web/kdb/kdb.kd`) and `<1.5 KiB` browser ES module applier (`web/kdb/kdb.js`) |
-| **Database & CMS** | `github.com/odvcencio/deltadb/client`, `web/cms` | Bounded pure-Kuda RESP + PGWire client for [DeltaDB](https://github.com/odvcencio/deltadb) and cell-backed Markdown/text CMS (`posts` table with 64 B slugs/titles and 384 B bodies) |
-| **Scene3D & WebGPU** | `scene3d/math`, `scene3d/scene`, `scene3d/sync`, `scene3d/kgpu`, `scene3d/instance`, `scene3d/galaxy`, `scene3d/camera` | Column-major matrix math, `@wire` KSCN scene snapshots, KGPU v2 frame encoding, reusable 16/20-float instance packers, procedural galaxy generation, and normalized viewport projection (`camera.Project`) |
-| **Audio** | `audio/wav`, `audio/flac`, `audio/levels`, `audio/playback`, `web/audio` | Bounded RIFF/RF64 WAV and mono/stereo FLAC block decoding, streaming power/burst/mono-loss level meters, zero-alloc stereo gain/mute/RMS playback kernel, and browser AudioWorklet monitor assets |
-| **Animation, Physics & Netplay** | `animation/blend`, `animation/rotation`, `physics/impact`, `net/prediction` | Layer crossfades/envelopes/pairing (`PairLayers`), quaternion pitch limiting & up-axis easing (`LimitPitch`, `AimUpTowardZ`), impulse/capsule sweeps & step-limited separation (`SweepCapsule`, `ClipOverlap`, `LimitStep`, `SeparatePair`), and stick/button prediction guards (`ValidStick`, `HoldAxes`, `RetainLevels`) |
-| **Extras** | `web/dom`, `web/mdpp`, `web/highlight`, `bytes` | Legacy GSXM island helper, Markdown++ & syntax highlighting helpers, and shared byte utilities |
+`animation/graph` holds skeletons, inverse kinematics, foot locking and motion matching. The smaller packages answer one question each: blending clips (`blend`), reaching a point with an arm (`reach`), limiting a pitch (`rotation`), balance (`support`), and swinging chains and recoil (`secondary`).
 
-## KDB v1 (Kuda DOM Binary)
+```kuda
+import shimu.animation.blend
 
-KDB v1 (`shimu.web.kdb`) is Shimu's compact, zero-alloc binary DOM patching protocol, replacing legacy `GSXM` 24-byte framing for incremental browser updates.
-
-### Wire layout (little-endian, contiguous, no padding)
-
-| Offset | Size | Field | Description |
-| --- | --- | --- | --- |
-| `0` | `4 B` | `magic` | `0x3142444b` (`"KDB1"` u32le) |
-| `4` | `2 B` | `flags_ver` | Low byte: version (`1`); high byte: flags (`0x10` = revision follows) |
-| `6` | `2 B` | `op_count` | Number of operations in this frame (`u16le`) |
-| `8` | `0 or 4 B` | `revision` | Optional `u32le`, present only when `(flags & 0x10) != 0` |
-| `8` / `12` | `12 B` each | `OpHeader` | `@wire(size = 12, align = 4)`: `target_id: u32le`, `val_len: u32le`, `key_len: u16le`, `op: u8`, `flags: u8`, immediately followed by `key[0..key_len]` and `val[0..val_len]` |
-
-Target IDs are FNV-1a-32 hashes (`offset = 2166136261`, `prime = 16777619`) via `kdb.HashID(name)`, matching `data-kdb="<u32-or-name>"` attributes in the DOM.
-
-### Opcodes (`1..10`)
-
-| Opcode | Constant | Key | Value / Behavior |
-| --- | --- | --- | --- |
-| `1` | `KDB_TEXT` | empty | Sets `el.textContent` |
-| `2` | `KDB_ATTR` | attr name | `setAttribute(k, v)`, or `removeAttribute(k)` when `flags & 1` and value is empty |
-| `3` | `KDB_PROP` | prop name | Sets property (`"true"`/`"false"` -> bool); blocks `__proto__`, `constructor`, `prototype` |
-| `4` | `KDB_CLASS` | class name | Removes on `"0"`/`"-"`, toggles on `"toggle"`, otherwise adds |
-| `5` | `KDB_STYLE` | CSS prop | `style.setProperty(k, v)` or `removeProperty(k)` if empty |
-| `6` | `KDB_HTML` | empty | Sanitized/safe-template only — invokes caller `opts.sanitize(v)` or falls back to `textContent` |
-| `7` | `KDB_REMOVE` | empty | Calls `el.remove()` |
-| `8` | `KDB_APPEND_TEXT` | empty | Safe text-node `el.append(v)` |
-| `9` | `KDB_SIGNAL` | signal name | Calls `opts.onSignal` and dispatches `CustomEvent("kdb:signal")` |
-| `10` | `KDB_MORPH_LIST` | tag (default `"li"`) | Replaces children from `\n`-delimited rows using `textContent` |
-
-### Zero-alloc codec and footprint
-
-- `web/kdb/kdb.kd`: `Writer` (`Init`, `SetRevision`, `PutOp`, `Text`, `Attr`, `Prop`, `Class`, `Style`, `Html`, `Remove`, `AppendText`, `Signal`, `MorphList`, `Finish` — available as both `kw.<Method>(...)` and `kdb.<Method>(&mut kw, ...)`) and `Reader` (`ParseHeader`, `NextOp`, `OpKey`, `OpVal` — with `kr.NextOp() -> ?Op`, `op.Key(frame)`, `op.Val(frame)`). Compiles with `allocates:null` on `--target=bin` and **`3,452 B` raw (`1,486 B` gzip, `0` imports)** on freestanding `--target=wasm32`.
-- `web/kdb/kdb.js`: **`1,521 B`** (`< 1.5 KiB`) browser ES module `DataView` applier (`hashId`, `applyKdb`). Zero `eval`; zero `innerHTML` for opcodes `1..5` and `7..10`.
-
-### 3-tier pay-for-what-you-use JS budget
-
-`Layout` emits a module script only when `<main>` includes an island or WebGPU canvas:
-
-| Tier | Example routes | JS shipped |
-| --- | --- | --- |
-| Static HTML | `/`, `/docs/*`, `/settings` | **`0 B`** (zero `<script>` tags; native links & forms work without JS) |
-| Island / KDB | `/controls`, `/kdb` | `kdb.js` (`1,521 B`) or `boot.js` only (`gpu.js` is never fetched) |
-| 3D Studio | `/studio`, `/scene3d` | `boot.js`, which lazy-imports `gpu.js` when `<canvas data-shimu-scene>` is present |
-
-## DeltaDB, CMS, Traps, and GitHub OAuth
-
-Use separate `host:port` endpoints for RESP (`DELTADB_RESP_ADDR`) and PGWire (`DELTADB_PG_ADDR`). Set `DELTADB_PASSWORD` when authentication is enabled (both protocols send credentials in plaintext — use a trusted network or tunnel).
-
-| Module | Key APIs & Behavior |
-| --- | --- |
-| `github.com/odvcencio/deltadb/client` | `Config.{addr, user, database, password}`. One bounded TCP connection (3 s deadline) per call. RESP: `RespAuth`, `RespPing`, `RespGet` (byte count or error `2` nil bulk), `RespSet`, `RespSetEx`, `RespDel`, `RespIncr`, `RespExpire`, `RespTTL`, `RespFrame`, `RespParse` (keys ≤ 64 B, values ≤ 256 B). PGWire: `PgExec`, `PgQuery` (writes DataRow frames into caller buffer), `PgIterRows` (advance by `row.next`), `PgAffected`, `WriteSQLEsc`. Errors: `107` disabled, `71` wire, `28` short output, `2` nil, `401` `NOAUTH`, `13` bad password, `23505` duplicate key, `42601` statement error. |
-| `shimu.web.cms` | `Config.{addr, user, database, password, tablePrefix}` (`tablePrefix` ≤ 27 chars). `Post` stores `slug[64]`, `title[64]`, and `body[384]` across six 64-byte DeltaDB cells (`b0..b5`). APIs: `EnsureSchema`, `UpsertPost`, `DeletePost`, `ListPosts` (up to 32 posts, slug order), `GetPostBySlug`, `WritePostSQL`, `ValidPrefix`. Empty `addr` returns error `107`. |
-| `shimu.web.traps` | `IsTrapPath(path)` matches scanner probes (`/.env`, `/.git`, `/wp-admin`, `/wp-login.php`, `/phpmyadmin`, `/actuator`, `/etc/passwd`, etc.) on segment boundaries. `RecordHit(cfg, clientIP, path, ttlSec)` increments `shimu:trap:<ip>` with TTL `1..86400` s (returns `-1` on storage errors). `HandleTrap(fd, cfg, clientIP, path, headOnly)` replies `404` with `Cache-Control: no-store` and `X-Robots-Tag: noindex`, recording hits with a 3600 s TTL without ever letting scanner traffic through. |
-| `shimu.web.oauth` | `SignState` / `VerifyState` (stateless HMAC-SHA256 OAuth state, 16-byte nonce), `BearerMatch` (constant-time header check), `GitHubAuthorizeURL`, `ParseCallback` (rejects error/mixed params), `GitHubTokenReq` (form body for `https://github.com/login/oauth/access_token`), `ParseAccessToken`, `LoginAllowed` (branchless constant-time case-insensitive CSV check), and `IssueSessionCookie` (16-byte session ID via `auth.SetSession`). |
-
-## Shimu docs & showcase site (`site/`)
-
-The flagship Shimu documentation and interactive showcase lives under `site/` with `0 B` JS on `/` and `/docs/*`, a live freestanding `wasm32` KDB v1 inspector on `/kdb`, and a live WebGPU galaxy on `/scene3d`:
-
-```sh
-cd site
-kuda check --no-cache .
-kuda build --no-cache --target=wasm32 -o public/kdb_demo.wasm scene/kdb_demo.kd
-kuda build --no-cache --target=wasm32 -o public/galaxy.wasm scene/galaxy_client.kd
-kuda build --no-cache --target=bin -o dist/shimu-site .
-./dist/shimu-site
-```
-
-See [`site/README.md`](site/README.md) for routes, deployment (`site/Dockerfile`, `site/scripts/deploy.kd`), and Playwright checks.
-
-## Read and serve WAV audio
-
-Import `shimu.audio.wav` to read a caller-owned slice. Keep the bytes
-alive while using the parsed record.
-
-```kd
-let info = wav.Parse(data)
-if info.Frames > 0 {
-    let first = wav.ReadSample(data, &info, 0, 0)
-    println("First sample {}", first)
+func Heading(from: f64, to: f64, t: f64) -> f64 {
+    return blend.Turn(from, to, t, 360.0)
 }
 ```
 
-The reader accepts mono and stereo RIFF or RF64 with PCM16, PCM24, PCM32
-or 32-bit float data. `wav.HeaderFrames` writes the header for a complete
-buffer with a known frame count, including space for trailing chunks. Use
-`wav.StreamHeader` to write just the 44-byte header when streaming to a
-file. Both writers take 16 or 24 for integer PCM and 32 for IEEE float.
+Halfway from 350° to 10° this gives 360, not 180, because `Turn` takes the short way round.
 
-For analysis, use `wav.ParseLayout` followed by `wav.DecodeBlock` with two
-equally sized sample buffers. Check the frame count on each call. A short
-block before the file ends signals invalid data. The decoder counts integer
-rail hits before float conversion. The right buffer is zero for mono.
+## Work with sound: `audio/`
 
-Feed each decoded block to `shimu.audio.levels` to measure power, short
-bursts and loss on folding a stereo recording to mono.
+`audio/mixer`, `audio/synth`, `audio/score` and `audio/spatial` make game sound: buses and ducking, a 16-voice synthesizer, layered music, and pitch and pan from positions. `audio/wav` and `audio/flac` decode files, `audio/levels` measures them, and `audio/playback` applies gain and measures peaks in one pass.
 
-```kd
-var meter = levels.New(48000, 2)
-let used = levels.Feed(&mut meter, left, right)
-if used == left.len && meter.MonoLoss.Ratio > 1.0 {
-    println("Maximum cancellation at frame {}", meter.MonoLoss.Start)
+```kuda
+import shimu.audio.wav
+
+func Seconds(file: []u8) -> f64 {
+    let info = wav.Parse(file)
+    guard info.Frames > 0 else {
+        return 0.0
+    }
+    return (info.Frames as f64) / (info.Rate as f64)
 }
 ```
 
-For mono, pass an empty right slice to `Feed`. The meter uses 50 ms hops
-and accepts sample rates divisible by 20 between 8 and 384 kHz. Each peak
-reports the first frame, mean power and power ratio of a 250 ms window.
-A ratio of zero means no window cleared the −50 dBFS gate. A ratio of one
-means no loss or rise. Convert a positive ratio to dB with 10 log₁₀(ratio).
-The burst comparison uses the louder of the two neighboring 500 ms windows
-and leaves a 50 ms gap on each side.
+[Decode, measure and play audio](#decode-measure-and-play-audio) has the details that are easy to get wrong.
 
-## Decode FLAC in blocks
+## Read input: `input/`
 
-Import `shimu.audio.flac` for mono or stereo FLAC. Keep the input slice
-unchanged and use one stream at a time. The total frame count can be
-unknown until the final block.
+`input/actions` turns keys and buttons into actions that a simulation can read once per step. It also remembers early button presses, matches motions and chords, and rebinds controls. `input/gamepad` applies dead zones, `input/controller` steps a virtual pad, and `input/prompt` names the buttons of the player's own controller.
 
-```kd
-let info = flac.Start(data)
-if info.Rate == 0 { return false }
-var left: [4096]f32
-var right: [4096]f32
-while true {
-    let block = flac.Read(data, left[..], right[..])
-    if block.Failed { return false }
-    // Process the first block.Frames samples, even on the last read.
-    if block.Done { break }
+```kuda
+import shimu.input.actions
+
+// True once when the jump button was pressed less than six steps ago.
+func Jump(mut presses: []mut actions.PressBuffer) -> bool {
+    return actions.BufferedTicks(presses, 0u32, 6u64) && actions.BufferConsume(presses, 0u32)
 }
 ```
 
-`Read` checks frame order, format, frame checksums and the declared
-sample count when present. It does not check the optional STREAMINFO MD5.
-The right plane is zero for mono. `block.Clipped` counts samples at either
-integer rail across the recorded channels.
+For actions as a bit mask, call `TickSample` when a device changes, `TickPulse` for a command from the page, and `TickTake` once per step. When the order of commands matters, `QueuePush` and `QueueTake` keep it. `kuda run examples/input` shows a tap that starts and ends between two steps and still counts.
 
-## Serve byte ranges
+## Run a game: `game/`
 
-For browser playback, `http.ByteRange(value, size)` (from Kuda's `"std/http"`) returns a
-single byte range with an exclusive `end`. If `end` is zero, the range is
-unsatisfiable or malformed. Check for a Range header before parsing it
-so that a normal GET still sends the complete file.
+[`game/runtime`](game/runtime/runtime.kd) runs a simulation at a fixed rate, whatever the frame rate of the screen. You give it the time since the last frame, and it says how many steps to run and which buttons each step sees.
 
-## Monitor browser playback
+```kuda
+import shimu.game.runtime
 
-Add gain, mute and stereo meters to an existing `<audio controls>` player.
-The player still works before the listener enables the monitor.
+func TwoSteps() -> bool {
+    var loop: [1]runtime.Loop
+    var steps: [8]runtime.Step
+    if !runtime.Init(loop, 16666667i64, true) {
+        return false
+    }
+    runtime.Sample(loop, 1u32)
+    let plan = runtime.Advance(loop, 33333334i64, steps)
+    return plan.sim_steps == 2u32 && steps[0].input.pressed == 1u32 && steps[1].input.pressed == 0u32
+}
+```
 
-Build the [playback kernel](audio/playback/playback.kd) from the Shimu
-root with the self-hosted Kuda 0.15.1 compiler.
+- Run the first `plan.sim_steps` entries of `steps`, then draw between the last two states with `plan.alpha`.
+- The length of `steps` is the most steps one frame may run. `true` in `Init` keeps the rest for later, and `false` drops it.
+- Copy the loop together with your world to save a checkpoint.
+
+Around it are menus and screens (`flow`, `focus`), saves and settings (`storage`, `settings`), replays and training tools (`replay`, `training`, `prove`), opponents and crowds (`fighterai`, `teamai`, `navmesh`), and the rules of a fighting game (`fighter`, `arena3d`, `drama`, `feel`). `clock` and `netsync` keep time.
+
+## Get the same result everywhere: `det/`
+
+Two machines that replay a match need the same numbers, bit for bit. `det/rng` is a seeded random stream, `det/fixed` is fixed-point arithmetic with 32 fraction bits, and `det/math` has the usual functions without the platform's math library.
+
+```kuda
+import shimu.det.rng
+
+func RollDice(seed: u64) -> u64 {
+    var dice: rng.Stream
+    dice.Init(seed)
+    return dice.NextRange(1u64, 6u64)
+}
+```
+
+`RollDice(42)` is 2 on every run and on every machine.
+
+## Prepare game assets: `assetpipe/`
+
+Tools for a build step: `quantize` packs mesh positions and normals and splits meshes into small clusters, `motionbake` compresses rotations and drops keyframes that do not matter, `ibl` bakes environment lighting, and `ktx2` writes the textures.
+
+```kuda
+import shimu.assetpipe.quantize
+
+func PackUp() -> u32 {
+    return quantize.OctEncode16(0.0f32, 1.0f32, 0.0f32)
+}
+```
+
+A normal takes 12 bytes as three `f32` values, and 4 bytes after `OctEncode16`. `OctDecode16` turns it back.
+
+## Join byte strings: `bytes/`
+
+`bytes.Put` copies one slice into another at a position and returns the next position. It calls `text.Put` of Kuda's `std/text`, which is the one to use in new code.
+
+```kuda
+import shimu.bytes
+
+func Name(mut out: []mut u8) -> usize {
+    let end = bytes.Put(out, 0, b"night")
+    return bytes.Put(out, end, b"watch")
+}
+```
+
+## Decode, measure and play audio
+
+**WAV.** The reader takes mono and stereo RIFF or RF64 files with 16, 24 or 32-bit integers or 32-bit floats. `ParseLayout` and `DecodeBlock` read a long file in blocks. `HeaderFrames` writes the header of a complete buffer, and `StreamHeader` writes only the 44 bytes in front of a stream. Both take 16 or 24 bits for integers and 32 bits for floats.
+
+**FLAC.** Keep the input unchanged and decode one stream at a time. Process `block.Frames` samples even on the last read, then stop at `Done`.
+
+```kuda
+import shimu.audio.flac
+
+func CountFrames(file: []u8) -> usize {
+    guard flac.Start(file).Rate > 0 else {
+        return 0
+    }
+    var left: [4096]f32
+    var right: [4096]f32
+    var total: usize = 0
+    while true {
+        let block = flac.Read(file, left[..], right[..])
+        guard !block.Failed else {
+            return 0
+        }
+        total += block.Frames
+        if block.Done {
+            break
+        }
+    }
+    return total
+}
+```
+
+`Read` checks the frame order, the format, the checksums of the frames and the declared length. It does not check the optional MD5 of the whole file. For mono, the right channel is zero.
+
+**Levels.** `levels.New(rate, channels)` makes a meter, for rates from 8 to 384 kHz that are a multiple of 20 Hz, and `levels.Feed` adds a block to it. `Burst` is the loudest 250 ms against its neighbors, and `MonoLoss` is the worst loss when stereo is folded to mono. Both are ratios of power: 0 means that nothing was above −50 dBFS, and 10 · log₁₀(ratio) converts to dB. For mono, pass an empty right slice.
+
+**A monitor for the browser's player.** `web/audio` adds gain, mute and four meters to an ordinary `<audio controls>` element. The player keeps working if the monitor cannot start.
+
+1. Compile the audio kernel to WebAssembly.
+
+   ```sh
+   mkdir -p dist
+   kuda build --target=wasm32 audio/playback/playback.kd dist/playback.wasm
+   ```
+
+2. Import `shimu.web.audio` in your server, and add `--embed "playback.wasm=dist/playback.wasm"` to its `kuda build` command.
+3. Serve the three files, each with its own type.
+
+   | URL | Bytes | Content-Type |
+   | --- | --- | --- |
+   | `/monitor.js` | `audio.Host()` | `text/javascript` |
+   | `/processor.js` | `audio.Processor()` | `text/javascript` |
+   | `/playback.wasm` | `audio.Module()` | `application/wasm` |
+
+4. Add the panel to a page that comes over HTTPS or from localhost. Keep the meters in this order.
+
+   ```html
+   <audio id="player" controls src="/preview.wav"></audio>
+   <section hidden data-shimu-audio="player"
+            data-kernel="/playback.wasm" data-worklet="/processor.js"
+            data-loading="Starting monitor" data-active="Monitor on"
+            data-failed="Monitor unavailable. Try again."
+            data-stopped="Monitor stopped. Reload to reconnect.">
+     <button type="button">Enable monitor</button>
+     <span role="status"></span>
+     <fieldset disabled>
+       <legend>Playback monitor</legend>
+       <label>Gain <input type="range" min="0" max="200" value="100"></label>
+       <output>100%</output>
+       <label><input type="checkbox"> Mute</label>
+       <label>Left peak <meter max="2" value="0"></meter></label>
+       <label>Right peak <meter max="2" value="0"></meter></label>
+       <label>Left RMS <meter max="2" value="0"></meter></label>
+       <label>Right RMS <meter max="2" value="0"></meter></label>
+     </fieldset>
+   </section>
+   <script defer src="/monitor.js"></script>
+   ```
+
+The panel stays hidden in a browser without Web Audio, AudioWorklet or WebAssembly. If the processor fails while it runs, the monitor pauses the player and asks for a reload.
+
+## Change Shimu itself
+
+Run these from the root of the checkout. `kuda test` takes one package folder, and a test program under `examples/` or a `tests/` folder is an ordinary program that exits with 0.
 
 ```sh
-out=$(mktemp -d)
-kuda check audio/playback/playback.kd
-kuda build --target=wasm32 audio/playback/playback.kd "$out/playback.wasm"
+kuda check .
+kuda test game/runtime
+kuda run examples/netplay
+node --test cmd/shimu/cli.test.mjs web/runtime/runtime.test.mjs
 ```
 
-The audio modules have no package dependencies and request no capabilities.
-Run the native tests and check the browser module's interface from the
-same shell.
+- `examples/deltadb` writes to the database that `DELTADB_RESP_ADDR` and `DELTADB_PG_ADDR` name, so give it one that you can throw away.
+- `kuda verify --protocol net/server/handler.protocol net/server` checks how the request readers hand over work, and `web/store/handler.protocol` does the same for the order of a save.
+- The site serves copies of `web/kdb/kdb.js` and `web/runtime/engine.js` from `site/public/`. Copy them again after a change.
+- The documentation site, `examples/markup` and the older Facet demo (`cmd/shimu-server`) still need the Go-based compiler, the retired predecessor of `kuda`. [Compiler gaps](COMPILER_GAPS.md) says why.
 
-```sh
-kuda verify audio/playback/tests
-kuda run audio/playback/tests
-kuda verify --embed "playback.wasm=$out/playback.wasm" web/audio/tests
-kuda run --embed "playback.wasm=$out/playback.wasm" web/audio/tests
-```
+## Read next
 
-Import `shimu.web.audio` in your server and add
-`--embed "playback.wasm=$out/playback.wasm"` to its native build.
-Serve the bytes returned by each function at the matching URL.
-
-| URL | Response body | Content-Type |
-| --- | --- | --- |
-| `/monitor.js` | [`audio.Host()`](web/audio/host.kd) | `text/javascript` |
-| `/processor.js` | [`audio.Processor()`](web/audio/processor.kd) | `text/javascript` |
-| `/playback.wasm` | [`audio.Module()`](web/audio/module.kd) | `application/wasm` |
-
-Serve the page over HTTPS or on localhost. Set `data-shimu-audio` to the
-player's ID. A gain of 100% leaves the level unchanged. Keep the meters in
-the order shown.
-
-```html
-<audio id="player" controls src="/preview.wav"></audio>
-<section hidden data-shimu-audio="player"
-         data-kernel="/playback.wasm" data-worklet="/processor.js"
-         data-loading="Starting monitor" data-active="Monitor on"
-         data-failed="Monitor unavailable. Try again."
-         data-stopped="Monitor stopped. Reload to reconnect.">
-  <button type="button">Enable monitor</button>
-  <span role="status"></span>
-  <fieldset disabled>
-    <legend>Playback monitor</legend>
-    <label>Gain <input type="range" min="0" max="200" value="100"></label>
-    <output>100%</output>
-    <label><input type="checkbox"> Mute</label>
-    <label>Left peak <meter max="2" value="0"></meter></label>
-    <label>Right peak <meter max="2" value="0"></meter></label>
-    <label>Left RMS <meter max="2" value="0"></meter></label>
-    <label>Right RMS <meter max="2" value="0"></meter></label>
-  </fieldset>
-</section>
-<script defer src="/monitor.js"></script>
-```
-
-The panel stays hidden if the browser lacks Web Audio, AudioWorklet or
-WebAssembly. The host connects the player only after the processor signals
-that it is ready. If loading fails, ordinary playback remains available and
-the listener can retry. If the processor fails after connection, the host
-pauses playback and disables the monitor controls. Reload to reconnect.
-
-The `shimu-playback` worklet sends mono input to both output channels and
-produces silence without input. It reports the current block's four
-levels about 30 times per second.
-
-### Process a block in Kuda
-
-Use `shimu.audio.playback` directly for native audio. Call
-`playback.Block(left, right, frames, gain, muted, levels)` with separate,
-equal-length `[]mut f32` channels, a `u32` frame count, linear `f32` gain,
-a mute flag and a separate `[]mut f32` buffer with at least four slots.
-
-- The result is the number of frames consumed. The block clears the unused
-  tail and measures only active frames. It writes left peak, right peak,
-  left root mean square (RMS) and right RMS after gain.
-- Unity gain preserves finite samples exactly, including values above full
-  scale. Mute and zero gain consume frames and silence both channels.
-- Invalid buffer lengths or a frame count above the channel length or
-  2,147,483,647 return `-1` without writes. If the gain is negative or
-  nonfinite, or the output is nonfinite, `Block` returns `-1` and clears
-  both channels and all four levels.
-
-## GoSX Parity Wave 1 (`v0.3.0`)
-
-Zero-alloc, pure-Kuda modules ported from GoSX (all pass `--target=bin` with `allocates:null` and compile cleanly to `--target=wasm32`):
-
-| Package | Key APIs | Example |
-| --- | --- | --- |
-| `shimu.det.rng` | SplitMix64 `Mix64`, `Hash1`/`Hash2`/`Hash3`, `Stream` (`NextU64`, `NextRange`, `NextF64`, `Chance`, `Skip`, `Fork`), `Noise2D` | `examples/netplay/main.kd` |
-| `shimu.netplay` | v1 LE wire codec (`PT_HELLO`..`PT_SPEC_ACK`), N-player rollback `Session`, `SnapshotRing`, `EventLedger`, `GNRP` v1 replay archive | `examples/netplay/main.kd` |
-| `shimu.web.crdt` | `LamportClock`, `LWWReg`, `PNCounter`, `ORSet` (dot-tagged), `RGAText`, LE wire codecs, `EmitKDB` | `examples/crdt/main.kd` |
-| `shimu.net.room` | Transport-agnostic 16-seat `Room` + fenced ownership + presence codec (`RMP1`), `AOIGrid` | `examples/crdt/main.kd` |
-| `shimu.web.motion` | Closed-form `DampedSpring`, 9-curve `Ease` (incl. Newton+bisection `CubicBezier`), `Timeline`, `FlipRect` | `examples/motion_signal/main.kd` |
-| `shimu.web.signal` | 64-node diamond-glitch-free reactive `Graph`, batching, `DirtyMask`, `BindKDB` | `examples/motion_signal/main.kd` |
-| `shimu.web.query` | 32-entry SWR + revision-checked optimistic `Cache` with prefix invalidation | `examples/motion_signal/main.kd` |
-| `shimu.web.content` | `SplitFrontmatter`, `Collection`, `ExtractTOC`, `ReadingMinutes` | `examples/content_assets/main.kd` |
-| `shimu.web.imagepipe` | Header-only `PNG`/`GIF`/`WebP`/`JPEG`/`SVG` prober with dimension/pixel limits, non-upscaling `Ladder`, `WriteSrcSet` | `examples/content_assets/main.kd` |
-| `shimu.web.assetpipe` | `FingerprintHex`, `HashedPath`, 64-entry `Manifest` JSON roundtrip | `examples/content_assets/main.kd` |
-| `shimu.web.ratelimit` | Attacker-resistant 256-slot `Keyed` limiter (never evicts active keys when full) + integer `TokenBucket` | `examples/ops_webmcp/main.kd` |
-| `shimu.web.telemetry` | Bounded metric `Registry` (counters, gauges, histograms; Prometheus + JSON), W3C `TraceContext`, `StructuredLog` | `examples/ops_webmcp/main.kd` |
-| `shimu.web.webmcp` | Fail-closed `OriginAllowed`, `webmcp-v1` manifest & JSON-RPC 2.0 server (`std.json`), `WriteFormToolAttrs` | `examples/ops_webmcp/main.kd` |
-
-## Verification
-
-Run these checks from the Shimu repository root using Kuda v0.13.0+:
-
-```sh
-# 1. Core framework selftest (routing, SSR, actions, auth, chunked writer)
-kuda check --no-cache main.kd
-kuda build --no-cache --target=bin -o dist/selftest main.kd
-./dist/selftest
-
-# 2. KDB v1 round-trip test (all opcodes 1..10, revision flag, HashID, truncation, bad magic)
-kuda check --no-cache examples/kdb/main.kd
-kuda build --no-cache --target=bin -o dist/kdb_test examples/kdb/main.kd
-./dist/kdb_test
-kuda build --no-cache --target=wasm32 -o dist/kdb.wasm web/kdb/kdb.kd
-
-# 3. 3D instance packing check
-kuda run --no-cache examples/instance/main.kd
-
-# 4. TCP / UDP / poll loopback probe
-kuda build --no-cache --target=bin -o dist/loopback examples/loopback
-./dist/loopback
-
-# 5. Audio readers, writers, level meter and HTTP byte ranges
-kuda run --no-cache audio/wav/tests
-kuda run --no-cache examples/wav
-kuda run --no-cache audio/levels/tests
-kuda run --no-cache audio/flac/tests
-kuda run --no-cache net/tests/ranges
-
-# 6. Optional DeltaDB + CMS + Traps + OAuth integration check (disposable data dir)
-deltadbd --pg 127.0.0.1:15432 --resp 127.0.0.1:16379 --data /tmp/shimu-deltadb &
-kuda run --no-cache ./examples/deltadb
-```
-
-### Facet demo app
-
-To run the original Facet demo app (`/` static, `/controls` island, `/studio` WebGPU 3D, `/settings` CSRF form) on `http://127.0.0.1:8080/`:
-
-```sh
-mkdir -p dist
-kuda check --no-cache examples/shimu-app/client.kd
-kuda build --target=js --browser-runtime -o dist/boot.js
-kuda build --target=js --gpu-runtime -o dist/gpu.js
-kuda build --target=wasm32 -o dist/client.wasm examples/shimu-app/client.kd
-kuda build --target=bin -o dist/shimu-server cmd/shimu-server
-./dist/shimu-server
-```
-
-See [compiler gaps](COMPILER_GAPS.md) for current `verify` limits and project-aware CLI notes.
+- [The guides](site/pages/content/getting-started.md): nine chapters, also served by [the site](site/README.md).
+- [Compiler gaps](COMPILER_GAPS.md): what Shimu waits for in Kuda, with programs that show it.
+- [Kuda](https://github.com/odvcencio/kuda): the language and its compiler.
+- [DeltaDB](https://github.com/odvcencio/deltadb): the database server that Shimu's client talks to, also written in Kuda.

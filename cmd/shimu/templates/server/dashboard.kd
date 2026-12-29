@@ -1,0 +1,214 @@
+pkg server
+
+import (
+    std.http
+    std.text
+    shimu.net.server as app
+    shimu.net.static
+    shimu.web.action
+    shimu.web.query
+    shimu.web.store
+    "github.com/odvcencio/deltadb/client" as deltadb
+    starter.pages
+)
+
+struct Entry {
+    body: [256]u8,
+    size: usize,
+}
+
+func (e: &Entry) Read() -> []u8 {
+    if e.size == 0 {
+        return b"No observations yet."
+    }
+    return e.body[0..e.size]
+}
+
+// One dispatcher owns the notebook and its read cache. Without DeltaDB
+// the entries themselves hold the authoritative values until restart.
+struct Pages {
+    notes: [3]Entry,
+    cache: query.Cache,
+}
+
+struct Observation {
+    slug: [32]u8,
+    note: [256]u8,
+    size: usize,
+    id: usize,
+}
+
+func (o: &mut Observation) Decode(form: &mut action.Form, body: []u8, data: &mut pages.Data) {
+    let n = form.String(body, b"slug", o.slug[..], b"Select a target.")
+    o.id = data.Load(o.slug[0..n])
+    if o.id == 0 && form.Error(b"slug").len == 0 {
+        form.Reject(b"slug", b"Unknown target.")
+    }
+    o.size = form.String(body, b"note", o.note[..], b"Write an observation of up to 256 bytes.")
+}
+
+func noteResource(id: usize) -> query.Resource {
+    var key = b"starter:note:orion"
+    if id == 2 {
+        key = b"starter:note:taurus"
+    } else if id == 3 {
+        key = b"starter:note:pleiades"
+    }
+    return query.Resource.{ key: key, stale_ms: 5000u64, expire_ms: 30000u64 }
+}
+
+func (book: &mut Pages) Save(cfg: &Config, o: &Observation) -> bool uses /net:rw, /clock:ro {
+    guard o.id > 0 && o.id <= book.notes.len && o.size <= o.note.len else {
+        return false
+    }
+    let value = text.TrimAscii(o.note[0..o.size])
+    guard value.len > 0 else {
+        return false
+    }
+    let r = noteResource(o.id)
+    if cfg.kv.addr.len > 0 {
+        let saved = store.Save(&cfg.kv, &mut book.cache, r.key, value)
+        return saved.err == 0
+    }
+    let i = o.id - 1
+    book.notes[i].size = text.Put(book.notes[i].body[..], 0, value)
+    return r.InvalidateAfter(&mut book.cache, true)
+}
+
+// A stale read can survive a temporary store outage until its hard expiry.
+// A cache miss after a confirmed save must read the new value or fail.
+func (book: &mut Pages) LoadNote(cfg: &Config, id: usize, now: u64) -> bool uses /net:rw, /clock:ro {
+    guard id > 0 && id <= book.notes.len else {
+        return false
+    }
+    let r = noteResource(id)
+    let hit = r.Read(&book.cache, now)
+    let i = id - 1
+    if hit.is_some() && !hit.val.stale {
+        return true
+    }
+    if cfg.kv.addr.len > 0 {
+        var next: Entry
+        let result = cfg.kv.Get(r.key, next.body[..])
+        if result.err == 0 {
+            next.size = result.val
+            guard next.size <= next.body.len && text.ValidUTF8(next.body[0..next.size]) else {
+                return false
+            }
+        } else {
+            match result {
+                deltadb.ClientErr.Nil => {},
+                _ => {
+                    return hit.is_some()
+                },
+            }
+        }
+        book.notes[i] = next
+    }
+    return r.Store(&mut book.cache, book.notes[i].body[0..book.notes[i].size], now) != 0u64
+}
+
+func observationJSON(res: &http.Response, form: &action.Form) -> bool uses /net:rw {
+    var out: [1024]u8
+    let n = form.JSON(out[..])
+    guard n <= out.len else {
+        return res.JSON(500, b"Cache-Control: no-store\r\n", b"{\"ok\":false}")
+    }
+    return res.JSON(form.status, b"Cache-Control: no-store\r\n", out[0..n])
+}
+
+func page(res: &http.Response, req: &http.Request, cfg: &Config, book: &mut Pages) -> bool uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    if req.Prefix(.Get, b"/_shimu/").is_some() {
+        return static.Serve(res, req, b"public", b"public, max-age=31536000, immutable", true)
+    }
+    if req.Is(.Get, b"/chart.js") || req.Is(.Get, b"/island.js") || req.Is(.Get, b"/focus.js") || req.Is(.Get, b"/client.wasm") {
+        return static.Serve(res, req, b"public", b"no-cache", true)
+    }
+    var data: pages.Data
+    var doc: app.Document
+    var status: usize = 200
+    var pattern = pages.Find(req.path)
+    let detail = b"/objects/[slug]"
+    let now = http.NowSeconds()
+    var csrf: [76]u8
+    var flash: [80]u8
+    var observation: Observation
+    let nowMs = (now as u64) * 1000u64
+    if req.IsPost() {
+        var handlers: [1]action.Handler
+        handlers[0] = action.Handler.{ name: b"log", id: 1 }
+        if action.Resolve(req.path, handlers[..]) != 1 {
+            return false
+        }
+        var form: action.Form
+        let asJSON = action.Encoding(req.Header(b"Content-Type")) == 2 || action.Encoding(req.Header(b"Accept")) == 2
+        let policy = action.Policy.{ allowed: true, maxBytes: 2048 }
+        guard form.BeginWith(req, &cfg.keys, now, policy) else {
+            if asJSON {
+                return observationJSON(res, &form)
+            }
+            return res.Text(form.status, b"Cache-Control: no-store\r\n", b"Could not submit. Reload the page and try again.")
+        }
+        observation.Decode(&mut form, req.body, &mut data)
+        if asJSON {
+            if form.status == 200 && !book.Save(cfg, &observation) {
+                form.status = 503
+            }
+            return observationJSON(res, &form)
+        }
+        if observation.id == 0 {
+            return res.Text(400, b"Cache-Control: no-store\r\n", b"Unknown target.")
+        }
+        if form.status == 200 {
+            var headers: [512]u8
+            let pos = cfg.keys.Flash(headers[..], 0, b"Observation saved.", now)
+            guard pos <= headers.len else {
+                return res.Text(500, b"", b"Could not sign confirmation.")
+            }
+            let end = text.Put(headers[..], pos, b"Location: /log\r\nCache-Control: no-store\r\n")
+            if book.Save(cfg, &observation) {
+                return res.Text(303, headers[0..end], b"")
+            }
+            form.Reject(b"note", b"Could not save this observation. Try again.")
+            form.status = 503
+        }
+        data.note = observation.note[0..observation.size]
+        data.problem = form.Error(b"note")
+        pattern = detail
+        status = form.status
+    } else if !req.IsGet() {
+        return false
+    } else if !pages.Prepare(&mut data, pattern, req.path) {
+        pattern = b""
+    } else if text.Equal(pattern, detail) && data.id > 0 && data.id <= book.notes.len {
+        guard book.LoadNote(cfg, data.id, nowMs) else {
+            return res.Text(503, b"Cache-Control: no-store\r\n", b"Cannot load this observation.")
+        }
+        let i = data.id - 1
+        data.note = book.notes[i].body[0..book.notes[i].size]
+    }
+    if text.Equal(pattern, b"/log") {
+        for i in 0..book.notes.len {
+            guard book.LoadNote(cfg, i + 1, nowMs) else {
+                return res.Text(503, b"Cache-Control: no-store\r\n", b"Cannot load the notebook.")
+            }
+        }
+    }
+    if pattern.len == 0 {
+        status = 404
+    }
+    if text.Equal(pattern, detail) || text.Equal(pattern, b"/log") {
+        let session = doc.Session(&cfg.keys, req, now, csrf[..], flash[..])
+        guard session.err == 0 else {
+            return res.Text(500, b"", b"Cannot start a session.")
+        }
+        data.csrf = csrf[..]
+        data.flash = flash[0..session.val]
+    }
+    data.orion = book.notes[0].Read()
+    data.taurus = book.notes[1].Read()
+    data.pleiades = book.notes[2].Read()
+    var out: [32768]u8
+    let size = pages.Render(pattern, &data, out[..])
+    return doc.Send(res, status, out[..], size)
+}

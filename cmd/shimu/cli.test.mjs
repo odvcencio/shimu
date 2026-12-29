@@ -1,0 +1,340 @@
+import test, { after } from "node:test"
+import assert from "node:assert/strict"
+import { execFileSync, spawn } from "node:child_process"
+import { once } from "node:events"
+import { gzipSync, brotliCompressSync } from "node:zlib"
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+
+const root = fileURLToPath(new URL("../../", import.meta.url))
+const tmp = mkdtempSync(join(tmpdir(), "shimu-cli-"))
+after(() => rmSync(tmp, { recursive: true, force: true }))
+const cli = join(tmp, "shimu")
+const env = { PATH: process.env.PATH, HOME: process.env.HOME, SHIMU_PATH: root, TMPDIR: tmp }
+if (process.env.KUDA_BIN) env.KUDA_BIN = process.env.KUDA_BIN
+const run = (cwd, ...args) => execFileSync(cli, args, { cwd, env, stdio: "pipe", encoding: "utf8", timeout: 30000 })
+execFileSync(env.KUDA_BIN || "kuda", ["build", "-o", cli, "cmd/shimu"], { cwd: root, env })
+
+function scaffold(template, ...args) {
+  const dir = join(tmp, template + " app")
+  run(root, "new", dir, "--template", template, ...args)
+  assert.throws(() => run(root, "new", dir))
+  run(dir, "check")
+  assert.match(run(dir, "test"), /PASS the items API/)
+  run(dir, "deploy", "check")
+  return dir
+}
+
+async function serve(dir, check) {
+  const child = spawn("./bin/app", ["--addr", "127.0.0.1:0"], { cwd: dir, env })
+  try {
+    const port = await Promise.race([
+      once(child.stdout, "data").then(([data]) => /port (\d+)/.exec(data.toString())[1]),
+      once(child, "exit").then(([code]) => { throw new Error("Server exited " + code) }),
+    ])
+    await check((path, init) => fetch("http://127.0.0.1:" + port + path, { redirect: "manual", ...init }))
+  } finally {
+    if (child.exitCode == null) {
+      const exit = once(child, "exit")
+      child.kill()
+      await exit
+    }
+  }
+}
+
+test("API and journal build from the checkout, with distinct web assets", async () => {
+  assert.match(run(root, "doctor"), /Shimu checkout/)
+  const api = scaffold("api")
+  assert.ok(!existsSync(join(api, "client/main.kd")))
+  assert.ok(!existsSync(join(api, "public/client.wasm")))
+  await serve(api, async get => {
+    assert.equal((await get("/readyz")).status, 200)
+    assert.equal((await get("/")).status, 404)
+    const result = await get("/api/v1/items", { method: "POST", body: '{"name":"sky"}' })
+    assert.deepEqual(await result.json(), [{ name: "sky" }])
+  })
+  const site = scaffold("fullstack", "--name", "journal", "--with-cms", "--with-3d")
+  await serve(site, async get => {
+    for (const path of ["/", "/blog", "/blog/first-light", "/about", "/feed.xml", "/sitemap.xml"]) {
+      const response = await get(path)
+      assert.equal(response.status, 200, path)
+      assert.doesNotMatch(await response.text(), /<script/i)
+    }
+    assert.match(await (await get("/galaxy")).text(), /galaxy-canvas/)
+    for (const path of ["/galaxy-host.js", "/engine.js", "/galaxy.wasm"]) assert.equal((await get(path)).status, 200)
+  })
+})
+
+test("nested layouts, typed fields, static export, and a signed form round trip", async () => {
+  const dir = scaffold("dashboard", "--name", "atlas")
+  const entry = join(dir, "client/main.kd")
+  const source = readFileSync(entry, "utf8")
+  assert.equal(source, readFileSync(join(root, "game/focus/focus.kd"), "utf8"))
+  writeFileSync(entry, "invalid module")
+  assert.throws(() => run(dir, "check"), /client\/main\.kd/)
+  writeFileSync(entry, source)
+  const routes = run(dir, "routes")
+  assert.match(routes, /\/guide static/)
+  assert.match(routes, /\/objects\/\[slug\] server/)
+  const generated = join(dir, "pages/routes_gen.kd")
+  const first = readFileSync(generated, "utf8")
+  run(dir, "build")
+  assert.equal(readFileSync(generated, "utf8"), first)
+  run(dir, "export")
+  const guide = readFileSync(join(dir, "dist/guide/index.html"), "utf8")
+  assert.doesNotMatch(guide, /<script/i)
+  assert.ok(existsSync(join(dir, "dist", /href="(\/_shimu\/[^"]+)"/.exec(guide)[1])))
+  assert.ok(!existsSync(join(dir, "dist/log/index.html")))
+  await serve(dir, async get => {
+    assert.equal((await get("/focus.js")).status, 200)
+    const response = await get("/client.wasm")
+    assert.equal(response.headers.get("content-type"), "application/wasm")
+    assert.ok(readFileSync(join(dir, "public/client.wasm")).length <= 2048)
+    const { module, instance } = await WebAssembly.instantiateStreaming(response)
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    const rules = instance.exports
+    assert.equal(rules.PadPress(0, 1 << 15), 6)
+    assert.equal(rules.PadPress(1, 1), 0)
+    assert.equal(rules.InRow(2, 0, 6), 1)
+    assert.equal(rules.InRow(2, 1, 6), 1)
+    assert.equal(rules.Walk(4, 3, 4, false), 0)
+    assert.equal(rules.StepRange(0, 10, 3, 9, 1, true), 10)
+    const ptr = rules.memory.grow(1) * 65536
+    new Uint8Array(rules.memory.buffer, ptr, 4).set([1, 0, 1, 1])
+    assert.equal(rules.StepChoice(ptr, 4, 0, 1), 2)
+    assert.equal(rules.StepChoice(ptr, 4, 0, -1), 3)
+    assert.equal(await (await get("/guide")).text(), guide)
+    const css = await get(/href="(\/_shimu\/style\.[a-f0-9]{12}\.css)"/.exec(guide)[1])
+    assert.match(css.headers.get("cache-control"), /immutable/)
+    assert.doesNotMatch(await css.text(), /\.toggles/)
+    for (const path of ["/objects/x", "/objects/orion/extra", "/objects/%2F", "/other"]) {
+      assert.equal((await get(path)).status, 404, path)
+    }
+    const detail = await get("/objects/orion?source=chart")
+    const html = await detail.text()
+    assert.match(html, /class="back"/)
+    assert.match(html, /<h1>Orion<\/h1>/)
+    assert.doesNotMatch(html, /<script/i)
+    const cookie = detail.headers.get("set-cookie").split(";")[0]
+    const token = /name="_kd_csrf" value="([^"]+)"/.exec(html)[1]
+    const post = (note, csrf = token) => get("/__actions/log", {
+      method: "POST", headers: { cookie }, body: new URLSearchParams({ slug: "orion", note, _kd_csrf: csrf })
+    })
+    assert.equal((await post("one", "bad")).status, 403)
+    const invalid = await post("   ")
+    assert.equal(invalid.status, 422)
+    assert.match(await invalid.text(), /role="alert">Write an observation/)
+    assert.equal((await post("x".repeat(257))).status, 422)
+    const saved = await post("<b>blue</b> & gold")
+    assert.equal(saved.status, 303)
+    assert.equal(saved.headers.get("location"), "/log")
+    const flash = saved.headers.get("set-cookie").split(";")[0]
+    const log = await get("/log", { headers: { cookie: cookie + "; " + flash } })
+    assert.match(log.headers.get("set-cookie"), /Max-Age=0/)
+    const rendered = await log.text()
+    assert.match(rendered, /Observation saved/)
+    assert.match(rendered, /&lt;b&gt;blue&lt;\/b&gt; &amp; gold/)
+    assert.doesNotMatch(await (await get("/log", { headers: { cookie } })).text(), /Observation saved/)
+  })
+  mkdirSync(join(dir, "app/objects/new"))
+  writeFileSync(join(dir, "app/objects/new/page.html"), "<h1>Literal sibling</h1>")
+  run(dir, "build")
+  await serve(dir, async get => {
+    assert.match(await (await get("/objects/new")).text(), /Literal sibling/)
+  })
+  run(dir, "ui", "add", "notice")
+  run(dir, "ui", "diff", "notice")
+  const local = join(dir, "app/ui/notice.html")
+  writeFileSync(local, "Local changes")
+  assert.throws(() => run(dir, "ui", "diff", "notice"))
+  assert.throws(() => run(dir, "ui", "add", "notice"))
+  assert.equal(readFileSync(local, "utf8"), "Local changes")
+  writeFileSync(join(dir, "app/guide/page.html"), "{{typo}}")
+  assert.throws(() => run(dir, "check"))
+  mkdirSync(join(dir, "app/objects/[second]"))
+  writeFileSync(join(dir, "app/objects/[second]/page.html"), "Conflict")
+  assert.throws(() => run(dir, "routes"), error => error.stdout.includes("Conflicting routes"))
+})
+
+test("game ships the tested Kuda package as a freestanding browser client", async () => {
+  const dir = scaffold("game", "--name", "airmail")
+  assert.match(run(dir, "test"), /PASS a pilot/)
+  const testPath = join(dir, "client/flight_test.kd")
+  const tests = readFileSync(testPath, "utf8")
+  writeFileSync(testPath, tests + '\ntest "broken" { assert(false) }\n')
+  assert.throws(() => run(dir, "test"), error => error.stdout.includes("Tests failed in client"))
+  writeFileSync(testPath, tests)
+  await serve(dir, async get => {
+    const home = await get("/")
+    assert.equal(home.status, 200)
+    assert.match(await home.text(), /Air Mail/)
+    for (const asset of ["coast.svg", "plane.svg", "flight.js", "game.js", "engine.js", "flight.css"]) {
+      assert.equal((await get("/" + asset)).status, 200, asset)
+    }
+    assert.equal((await get("/client/route.kd")).status, 404)
+    const response = await get("/client.wasm")
+    assert.match(response.headers.get("content-type"), /application\/wasm/)
+    const { module, instance } = await WebAssembly.instantiateStreaming(response)
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    const api = instance.exports
+    const world = api.memory.grow(1) * 65536
+    assert.equal(api.Init(world, 1), 1)
+    assert.equal(api.Seconds(world, 1), 30)
+    api.Pause(world, 1, 1)
+    api.Frame(world, 1, 1_000_000_000n)
+    assert.equal(api.Ticks(world, 1), 0)
+    api.Pause(world, 1, 0)
+    for (let i = 0; i < 1800; i++) {
+      const next = api.Score(world, 1)
+      api.Sample(world, 1, +(next < api.Count() && api.Height(world, 1) > api.LetterY(next)))
+      assert.equal(api.Frame(world, 1, 16_666_667n), +(i === 1799))
+    }
+    assert.equal(api.Score(world, 1), 18)
+    assert.equal(api.Seconds(world, 1), 0)
+    api.Init(world, 1)
+    assert.equal(api.Score(world, 1), 0)
+    assert.equal(api.Height(world, 1), 0.45)
+  })
+  rmSync(join(dir, "public/plane.svg"))
+  assert.throws(() => run(dir, "deploy", "check"), error => error.stdout.includes("plane.svg"))
+  writeFileSync(join(dir, "client/route.kd"), "invalid sibling")
+  assert.throws(() => run(dir, "check"), error => error.stdout.includes("Could not build the client package"))
+  rmSync(join(dir, "client/main.kd"))
+  assert.throws(() => run(dir, "check"), error => error.stdout.includes("Missing client/main.kd"))
+})
+
+test("static files revalidate equal-size edits and compressed representations", async () => {
+  const dir = join(tmp, "static")
+  run(root, "new", dir, "--template", "game")
+  run(dir, "build")
+  const path = join(dir, "public/skin.css")
+  writeFileSync(path, "a{color:red}")
+  await serve(dir, async get => {
+    const request = (tag, encoding = "identity") => get("/skin.css", { headers: {
+      "Accept-Encoding": encoding, ...(tag && { "If-None-Match": tag })
+    } })
+    const initial = await request()
+    const old = initial.headers.get("etag")
+    assert.ok(old)
+    assert.equal(await initial.text(), "a{color:red}")
+    writeFileSync(path, "a{color:tan}")
+    const edited = await request(old)
+    assert.equal(edited.status, 200)
+    assert.equal(await edited.text(), "a{color:tan}")
+    const tag = edited.headers.get("etag")
+    assert.ok(tag && tag !== old)
+    assert.equal(edited.headers.get("vary"), "Accept-Encoding")
+    const head = await get("/skin.css", { method: "HEAD", headers: { "Accept-Encoding": "identity" } })
+    assert.equal(head.headers.get("etag"), tag)
+    assert.equal(head.headers.get("content-length"), "12")
+    assert.equal(await head.text(), "")
+    const fresh = await request(old + ", " + tag.replace(/^W\//, ""))
+    assert.equal(fresh.status, 304)
+    assert.equal(fresh.headers.get("etag"), tag)
+    assert.equal(fresh.headers.get("vary"), "Accept-Encoding")
+    assert.equal(await fresh.text(), "")
+    writeFileSync(path + ".gz", gzipSync("a{color:tan}"))
+    writeFileSync(path + ".br", brotliCompressSync("a{color:tan}"))
+    for (const encoding of ["gzip", "br"]) {
+      const encoded = await request(tag, encoding)
+      assert.equal(encoded.status, 200)
+      assert.equal(encoded.headers.get("content-encoding"), encoding)
+      assert.equal(await encoded.text(), "a{color:tan}")
+      const compressedTag = encoded.headers.get("etag")
+      assert.ok(compressedTag && compressedTag !== tag)
+      assert.equal((await request(compressedTag, encoding)).status, 304)
+    }
+    writeFileSync(path, "")
+    const empty = await request(tag)
+    assert.equal(empty.status, 200)
+    assert.equal(await empty.text(), "")
+    writeFileSync(path, Buffer.alloc(65536, 32))
+    const limit = await request(tag)
+    assert.ok(limit.headers.get("etag"))
+    assert.equal((await limit.arrayBuffer()).byteLength, 65536)
+    writeFileSync(path, Buffer.alloc(65537, 32))
+    const large = await request(tag)
+    assert.equal(large.status, 200)
+    assert.equal((await large.arrayBuffer()).byteLength, 65537)
+    assert.equal(large.headers.get("etag"), null)
+    assert.equal((await request("*")).status, 304)
+  })
+})
+
+test("compiler diagnostics retain the page, layout and UI fragment source locations", () => {
+  const dir = join(tmp, "diagnostics")
+  run(root, "new", dir, "--template", "dashboard")
+  writeFileSync(join(dir, "app/guide/layout.html"), "<header>{{missingHeader}}</header>\n<Slot />\n{{missingFooter}}")
+  writeFileSync(join(dir, "app/guide/page.html"), "<h1>Guide</h1>\n<p>{{typo}}</p>\n{{>note}}")
+  writeFileSync(join(dir, "app/ui/note.html"), "<span>\n{{missingNote}}\n</span>")
+  for (const action of ["check", "build"]) {
+    assert.throws(() => run(dir, action), error => {
+      const output = error.stdout + error.stderr
+      assert.match(output, /app\/guide\/page.html:2 {{typo}}/)
+      assert.match(output, /app\/guide\/layout.html:1 {{missingHeader}}/)
+      assert.match(output, /app\/guide\/layout.html:3 {{missingFooter}}/)
+      assert.match(output, /app\/ui\/note.html:2 {{missingNote}}/)
+      assert.doesNotMatch(output, /routes_gen.kd/)
+      return true
+    })
+  }
+})
+
+test("static verification rejects stale, missing and retired files without rewriting the export", () => {
+  const dir = join(tmp, "publish")
+  run(root, "new", dir, "--template", "dashboard")
+  const verify = () => run(dir, "export", "--check")
+  const guide = join(dir, "dist/guide/index.html")
+  const page = join(dir, "app/guide/page.html")
+  assert.throws(verify, error => error.stdout.includes("Missing dist/_shimu"))
+  assert.equal(existsSync(join(dir, "dist")), false)
+  run(dir, "export")
+  assert.match(verify(), /matches current routes/)
+  const html = readFileSync(guide, "utf8")
+  const css = join(dir, "dist", /href="(\/_shimu\/[^"]+)"/.exec(html)[1])
+  rmSync(css)
+  assert.throws(verify, error => error.stdout.includes("dist/_shimu/style."))
+  assert.equal(existsSync(css), false)
+  run(dir, "export")
+  writeFileSync(page, "<h1>Changed</h1>")
+  assert.throws(() => run(dir, "deploy", "check"), error => error.stdout.includes("stale dist/guide/index.html"))
+  assert.equal(readFileSync(guide, "utf8"), html)
+  run(dir, "export")
+  assert.match(run(dir, "deploy", "check"), /matches current routes/)
+  writeFileSync(page, "<h1>{{name}}</h1>")
+  assert.throws(verify, error => error.stdout.includes("Stale export dist/guide/index.html"))
+  rmSync(guide)
+  assert.match(verify(), /matches current routes/)
+})
+
+test("deploy checks local ES module imports and optional raw JS and Wasm budgets", () => {
+  const dir = join(tmp, "imports")
+  run(root, "new", dir, "--template", "api")
+  const deploy = (...args) => run(dir, "deploy", "check", ...args)
+  mkdirSync(join(dir, "public/lib"), { recursive: true })
+  const entry = [
+    '// import "./comment.js"',
+    '/* export * from "./example.js" */',
+    "const example = 'import(\"./inert.js\")'",
+    'import "https://example.invalid/external.js"; import("./computed-" + name)',
+    'import { feature } from "./lib/feature.mjs?v=2"',
+  ].join("\n")
+  writeFileSync(join(dir, "public/main.js"), entry)
+  assert.throws(deploy, error => error.stdout.includes("public/main.js:5 Missing import ./lib/feature.mjs"))
+  // Split the keyword across a read boundary in a bundle larger than 256 KiB.
+  const padding = " ".repeat(17 * 16384 - 3)
+  writeFileSync(join(dir, "public/lib/feature.mjs"), padding + 'import "./missing.js"')
+  assert.throws(deploy, error => error.stdout.includes("public/lib/feature.mjs:1 Missing import ./missing.js"))
+  const mod = padding + 'export * from "../main.js"\nimport("/more.js#feature")'
+  writeFileSync(join(dir, "public/lib/feature.mjs"), mod)
+  assert.throws(deploy, error => error.stdout.includes("public/lib/feature.mjs:2 Missing import /more.js"))
+  writeFileSync(join(dir, "public/more.js"), "")
+  writeFileSync(join(dir, "public/demo.wasm"), Buffer.from("0061736d01000000", "hex"))
+  const bytes = Buffer.byteLength(entry + mod)
+  assert.ok(deploy("--max-js-bytes", String(bytes), "--max-wasm-bytes", "8").includes(bytes + " B JS, 8 B Wasm"))
+  assert.throws(() => deploy("--max-js-bytes", String(bytes - 1)), error => error.stdout.includes("JS exceeds"))
+  assert.throws(() => deploy("--max-wasm-bytes", "0"), error => error.stdout.includes("Wasm exceeds"))
+  assert.throws(() => deploy("--max-js-bytes", "5KB"), error => error.status === 2)
+})

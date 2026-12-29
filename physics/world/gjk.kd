@@ -1,0 +1,880 @@
+// shimu.physics.world — Zero-alloc 3D convex GJK intersection, closest-point
+// distance, EPA penetration normal/depth, and conservative-advancement sweep.
+// Pure Kuda with zero std.math / OS deps; builds directly for freestanding wasm32 (0 imports).
+pkg shimu.physics.world
+
+const GJK_SHAPE_SPHERE: u8 = 0u8
+
+const GJK_SHAPE_CAPSULE: u8 = 1u8
+
+const GJK_SHAPE_OBB: u8 = 2u8
+
+const GJK_SHAPE_HULL: u8 = 3u8
+
+const GJK_MAX_HULL_VERTS: usize = 32
+
+const GJK_MAX_ITERS: u32 = 32u32
+
+const EPA_MAX_ITERS: u32 = 64u32
+
+const EPA_MAX_VERTS: usize = 64
+
+const EPA_MAX_FACES: usize = 128
+
+const EPA_MAX_HORIZON: usize = 48
+
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+struct Quat3 {
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+}
+
+struct ConvexShape {
+    kind: u8,
+    center: Vec3,
+    rot: Quat3,
+    ext: Vec3,
+    radius: f64,
+    hull_count: u32,
+    hull: [32]Vec3,
+}
+
+struct GJKResult {
+    hit: bool,
+    distance: f64,
+    normal: Vec3,
+    depth: f64,
+    point_a: Vec3,
+    point_b: Vec3,
+}
+
+struct SweepResult {
+    hit: bool,
+    t: f64,
+    normal: Vec3,
+    point: Vec3,
+}
+
+struct MinkPt {
+    diff: Vec3,
+    on_a: Vec3,
+    on_b: Vec3,
+}
+
+struct GJKSimplex {
+    pts: [4]MinkPt,
+    count: u32,
+}
+
+struct EPAFace {
+    a: u32,
+    b: u32,
+    c: u32,
+    normal: Vec3,
+    dist: f64,
+}
+
+struct EPAEdge {
+    from: u32,
+    to: u32,
+}
+
+// Caller-owned EPA workspace avoids allocating large polytope arrays on the
+// 64 KiB freestanding wasm32 page-0 stack.
+struct EPAWorkspace {
+    verts: [64]MinkPt,
+    faces: [128]EPAFace,
+    horizon: [48]EPAEdge,
+}
+
+func v3(x: f64, y: f64, z: f64) -> Vec3 {
+    return Vec3.{ x: x, y: y, z: z }
+}
+
+func v3Add(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+func v3Sub(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+func v3Neg(a: Vec3) -> Vec3 {
+    return Vec3.{ x: -a.x, y: -a.y, z: -a.z }
+}
+
+func v3Scale(a: Vec3, s: f64) -> Vec3 {
+    return Vec3.{ x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+func v3Dot(a: Vec3, b: Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+func v3Cross(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+func v3Len2(a: Vec3) -> f64 {
+    return v3Dot(a, a)
+}
+
+func v3Len(a: Vec3) -> f64 {
+    return pwSqrt(v3Len2(a))
+}
+
+func v3Norm(a: Vec3) -> Vec3 {
+    let l = v3Len(a)
+    if l <= 1.0e-15 {
+        return Vec3.{ x: 0.0, y: 1.0, z: 0.0 }
+    }
+    return v3Scale(a, 1.0 / l)
+}
+
+func qIdentity() -> Quat3 {
+    return Quat3.{ x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+func qNorm(q: Quat3) -> Quat3 {
+    let l = pwSqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if l <= 1.0e-15 {
+        return qIdentity()
+    }
+    let inv = 1.0 / l
+    return Quat3.{ x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+func qMul(a: Quat3, b: Quat3) -> Quat3 {
+    return Quat3.{ x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z }
+}
+
+func qConj(q: Quat3) -> Quat3 {
+    return Quat3.{ x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+func qRotate(q_in: Quat3, v: Vec3) -> Vec3 {
+    let q = qNorm(q_in)
+    let u = v3(q.x, q.y, q.z)
+    let t = v3Scale(v3Cross(u, v), 2.0)
+    return v3Add(v, v3Add(v3Scale(t, q.w), v3Cross(u, t)))
+}
+
+func qInvRotate(q: Quat3, v: Vec3) -> Vec3 {
+    return qRotate(qConj(q), v)
+}
+
+func qFromAxisAngle(axis: Vec3, angle: f64) -> Quat3 {
+    // Pure-Kuda Taylor sin/cos valid for small-to-moderate angles after mod.
+    if !(angle == angle) || angle > 1.0e15 || angle < -1.0e15 {
+        return qIdentity()
+    }
+    let pi = 3.141592653589793
+    let two_pi = 6.283185307179586
+    let q = (angle + pi) / two_pi
+    let ki = q as i64
+    var kf = ki as f64
+    if q < kf {
+        kf -= 1.0
+    }
+    let a = angle - kf * two_pi
+    let half = 0.5 * a
+    let h2 = half * half
+    var s = half
+    var term = half
+    var k: u32 = 1u32
+    while k < 8u32 {
+        let d = (2u32 * k) as f64
+        term = -term * h2 / (d * (d + 1.0))
+        s += term
+        k += 1u32
+    }
+    var c = 1.0
+    var cterm = 1.0
+    k = 1u32
+    while k < 8u32 {
+        let d = (2u32 * k) as f64
+        cterm = -cterm * h2 / ((d - 1.0) * d)
+        c += cterm
+        k += 1u32
+    }
+    let n = v3Norm(axis)
+    return qNorm(Quat3.{ x: n.x * s, y: n.y * s, z: n.z * s, w: c })
+}
+
+func MakeSphere(center: Vec3, radius: f64) -> ConvexShape {
+    let r = pwMax(0.0, radius)
+    return ConvexShape.{ kind: GJK_SHAPE_SPHERE, center: center, rot: qIdentity(), ext: v3(r, 0.0, 0.0), radius: r }
+}
+
+func MakeCapsule(center: Vec3, rot: Quat3, radius: f64, half_height: f64) -> ConvexShape {
+    let r = pwMax(0.0, radius)
+    let hh = pwMax(0.0, half_height)
+    return ConvexShape.{ kind: GJK_SHAPE_CAPSULE, center: center, rot: qNorm(rot), ext: v3(r, hh, 0.0), radius: r + hh }
+}
+
+func MakeOBB(center: Vec3, rot: Quat3, half_ext: Vec3) -> ConvexShape {
+    let hx = pwMax(0.0, half_ext.x)
+    let hy = pwMax(0.0, half_ext.y)
+    let hz = pwMax(0.0, half_ext.z)
+    return ConvexShape.{ kind: GJK_SHAPE_OBB, center: center, rot: qNorm(rot), ext: v3(hx, hy, hz), radius: pwSqrt(hx * hx + hy * hy + hz * hz) }
+}
+
+func MakeHull(center: Vec3, rot: Quat3, verts: []Vec3, count: usize) -> ConvexShape {
+    var s: ConvexShape
+    s.kind = GJK_SHAPE_HULL
+    s.center = center
+    s.rot = qNorm(rot)
+    var n = count
+    if n > verts.len {
+        n = verts.len
+    }
+    if n > GJK_MAX_HULL_VERTS {
+        n = GJK_MAX_HULL_VERTS
+    }
+    var max_r2 = 0.0
+    var i: usize = 0
+    while i < n {
+        s.hull[i] = verts[i]
+        let l2 = v3Len2(verts[i])
+        if l2 > max_r2 {
+            max_r2 = l2
+        }
+        i += 1
+    }
+    s.hull_count = n as u32
+    s.radius = pwSqrt(max_r2)
+    return s
+}
+
+func ConvexSupport(s: ConvexShape, dir: Vec3) -> Vec3 {
+    if s.kind == GJK_SHAPE_SPHERE {
+        let l = v3Len(dir)
+        if l <= 1.0e-15 {
+            return s.center
+        }
+        return v3Add(s.center, v3Scale(dir, s.ext.x / l))
+    }
+    if s.kind == GJK_SHAPE_CAPSULE {
+        let ldir = qInvRotate(s.rot, dir)
+        var sy = s.ext.y
+        if ldir.y < 0.0 {
+            sy = -s.ext.y
+        }
+        let end_local = v3(0.0, sy, 0.0)
+        let l = v3Len(ldir)
+        var pt_local = end_local
+        if l > 1.0e-15 {
+            pt_local = v3Add(end_local, v3Scale(ldir, s.ext.x / l))
+        }
+        return v3Add(s.center, qRotate(s.rot, pt_local))
+    }
+    if s.kind == GJK_SHAPE_OBB {
+        let ldir = qInvRotate(s.rot, dir)
+        var sx = s.ext.x
+        if ldir.x < 0.0 {
+            sx = -s.ext.x
+        }
+        var sy = s.ext.y
+        if ldir.y < 0.0 {
+            sy = -s.ext.y
+        }
+        var sz = s.ext.z
+        if ldir.z < 0.0 {
+            sz = -s.ext.z
+        }
+        return v3Add(s.center, qRotate(s.rot, v3(sx, sy, sz)))
+    }
+    // Convex hull
+    if s.hull_count == 0u32 {
+        return s.center
+    }
+    let ldir = qInvRotate(s.rot, dir)
+    var best_i: usize = 0
+    var best_d = v3Dot(s.hull[0], ldir)
+    var hcount = s.hull_count as usize
+    if hcount > GJK_MAX_HULL_VERTS {
+        hcount = GJK_MAX_HULL_VERTS
+    }
+    var i: usize = 1
+    while i < hcount {
+        let d = v3Dot(s.hull[i], ldir)
+        if d > best_d {
+            best_d = d
+            best_i = i
+        }
+        i += 1
+    }
+    return v3Add(s.center, qRotate(s.rot, s.hull[best_i]))
+}
+
+func minkSupport(a: ConvexShape, b: ConvexShape, dir: Vec3) -> MinkPt {
+    let pa = ConvexSupport(a, dir)
+    let pb = ConvexSupport(b, v3Neg(dir))
+    return MinkPt.{ diff: v3Sub(pa, pb), on_a: pa, on_b: pb }
+}
+
+func anyPerp(v: Vec3) -> Vec3 {
+    var axis = v3(1.0, 0.0, 0.0)
+    if pwAbs(v.x) > pwAbs(v.y) {
+        axis = v3(0.0, 1.0, 0.0)
+    }
+    var p = v3Cross(v, axis)
+    if v3Len2(p) <= 1.0e-18 {
+        p = v3Cross(v, v3(0.0, 0.0, 1.0))
+    }
+    return p
+}
+
+func faceSeparates(p0: Vec3, p1: Vec3, p2: Vec3, inner: Vec3) -> bool {
+    var n = v3Cross(v3Sub(p1, p0), v3Sub(p2, p0))
+    if v3Len2(n) <= 1.0e-24 {
+        return false
+    }
+    if v3Dot(n, v3Sub(inner, p0)) > 0.0 {
+        n = v3Neg(n)
+    }
+    return v3Dot(n, v3Neg(p0)) > 0.0
+}
+
+struct ReduceOut {
+    contains: bool,
+    dir: Vec3,
+    simplex: GJKSimplex,
+}
+
+func reduceLine(s_in: GJKSimplex) -> ReduceOut {
+    var s = s_in
+    let newest = s.pts[1]
+    let other = s.pts[0]
+    let ao = v3Neg(newest.diff)
+    let ab = v3Sub(other.diff, newest.diff)
+    if v3Dot(ab, ao) > 0.0 {
+        var dir = v3Cross(v3Cross(ab, ao), ab)
+        if v3Len2(dir) <= 1.0e-18 {
+            dir = anyPerp(ab)
+        }
+        return ReduceOut.{ contains: false, dir: dir, simplex: s }
+    }
+    s.pts[0] = newest
+    s.count = 1u32
+    return ReduceOut.{ contains: false, dir: ao, simplex: s }
+}
+
+func reduceTriAB(s_in: GJKSimplex, a: MinkPt, b: MinkPt, ab: Vec3, ao: Vec3) -> ReduceOut {
+    var s = s_in
+    if v3Dot(ab, ao) > 0.0 {
+        s.pts[0] = b
+        s.pts[1] = a
+        s.count = 2u32
+        var dir = v3Cross(v3Cross(ab, ao), ab)
+        if v3Len2(dir) <= 1.0e-18 {
+            dir = anyPerp(ab)
+        }
+        return ReduceOut.{ contains: false, dir: dir, simplex: s }
+    }
+    s.pts[0] = a
+    s.count = 1u32
+    return ReduceOut.{ contains: false, dir: ao, simplex: s }
+}
+
+func reduceTri(s_in: GJKSimplex) -> ReduceOut {
+    var s = s_in
+    let a = s.pts[2]
+    let b = s.pts[1]
+    let c = s.pts[0]
+    let ao = v3Neg(a.diff)
+    let ab = v3Sub(b.diff, a.diff)
+    let ac = v3Sub(c.diff, a.diff)
+    let abc = v3Cross(ab, ac)
+    if v3Dot(v3Cross(abc, ac), ao) > 0.0 {
+        if v3Dot(ac, ao) > 0.0 {
+            s.pts[0] = c
+            s.pts[1] = a
+            s.count = 2u32
+            var dir = v3Cross(v3Cross(ac, ao), ac)
+            if v3Len2(dir) <= 1.0e-18 {
+                dir = anyPerp(ac)
+            }
+            return ReduceOut.{ contains: false, dir: dir, simplex: s }
+        }
+        return reduceTriAB(s, a, b, ab, ao)
+    }
+    if v3Dot(v3Cross(ab, abc), ao) > 0.0 {
+        return reduceTriAB(s, a, b, ab, ao)
+    }
+    if v3Len2(abc) <= 1.0e-18 {
+        return reduceTriAB(s, a, b, ab, ao)
+    }
+    if v3Dot(abc, ao) > 0.0 {
+        s.pts[0] = c
+        s.pts[1] = b
+        s.pts[2] = a
+        s.count = 3u32
+        return ReduceOut.{ contains: false, dir: abc, simplex: s }
+    }
+    s.pts[0] = b
+    s.pts[1] = c
+    s.pts[2] = a
+    s.count = 3u32
+    return ReduceOut.{ contains: false, dir: v3Neg(abc), simplex: s }
+}
+
+func reduceTetra(s_in: GJKSimplex) -> ReduceOut {
+    var s = s_in
+    let a = s.pts[3]
+    let b = s.pts[2]
+    let c = s.pts[1]
+    let d = s.pts[0]
+    if faceSeparates(a.diff, b.diff, c.diff, d.diff) {
+        s.pts[0] = c
+        s.pts[1] = b
+        s.pts[2] = a
+        s.count = 3u32
+        return reduceTri(s)
+    }
+    if faceSeparates(a.diff, c.diff, d.diff, b.diff) {
+        s.pts[0] = d
+        s.pts[1] = c
+        s.pts[2] = a
+        s.count = 3u32
+        return reduceTri(s)
+    }
+    if faceSeparates(a.diff, d.diff, b.diff, c.diff) {
+        s.pts[0] = b
+        s.pts[1] = d
+        s.pts[2] = a
+        s.count = 3u32
+        return reduceTri(s)
+    }
+    return ReduceOut.{ contains: true, dir: v3(0.0, 0.0, 0.0), simplex: s }
+}
+
+func reduceSimplex(s: GJKSimplex) -> ReduceOut {
+    if s.count == 2u32 {
+        return reduceLine(s)
+    }
+    if s.count == 3u32 {
+        return reduceTri(s)
+    }
+    if s.count == 4u32 {
+        return reduceTetra(s)
+    }
+    return ReduceOut.{ contains: false, dir: v3Neg(s.pts[0].diff), simplex: s }
+}
+
+struct Bary3 {
+    u: f64,
+    v: f64,
+    w: f64,
+}
+
+func barycentric(p0: Vec3, p1: Vec3, p2: Vec3, q: Vec3) -> Bary3 {
+    let e0 = v3Sub(p1, p0)
+    let e1 = v3Sub(p2, p0)
+    let e2 = v3Sub(q, p0)
+    let d00 = v3Dot(e0, e0)
+    let d01 = v3Dot(e0, e1)
+    let d11 = v3Dot(e1, e1)
+    let d20 = v3Dot(e2, e0)
+    let d21 = v3Dot(e2, e1)
+    let denom = d00 * d11 - d01 * d01
+    if pwAbs(denom) <= 1.0e-24 {
+        return Bary3.{ u: 1.0, v: 0.0, w: 0.0 }
+    }
+    var v = (d11 * d20 - d01 * d21) / denom
+    var w = (d00 * d21 - d01 * d20) / denom
+    var u = 1.0 - v - w
+    u = pwClamp(u, 0.0, 1.0)
+    v = pwClamp(v, 0.0, 1.0)
+    w = pwClamp(w, 0.0, 1.0)
+    let sum = u + v + w
+    if sum <= 1.0e-18 {
+        return Bary3.{ u: 1.0, v: 0.0, w: 0.0 }
+    }
+    return Bary3.{ u: u / sum, v: v / sum, w: w / sum }
+}
+
+struct FaceBuild {
+    ok: bool,
+    face: EPAFace,
+}
+
+func makeSeedFace(verts: []MinkPt, ia: u32, ib_in: u32, ic_in: u32, inner: Vec3) -> FaceBuild {
+    var ib = ib_in
+    var ic = ic_in
+    let p0 = verts[ia as usize].diff
+    var n = v3Cross(v3Sub(verts[ib as usize].diff, p0), v3Sub(verts[ic as usize].diff, p0))
+    let l2 = v3Len2(n)
+    if l2 <= 1.0e-24 {
+        return FaceBuild.{ ok: false }
+    }
+    n = v3Scale(n, 1.0 / pwSqrt(l2))
+    if v3Dot(n, v3Sub(inner, p0)) > 0.0 {
+        n = v3Neg(n)
+        let tmp = ib
+        ib = ic
+        ic = tmp
+    }
+    return FaceBuild.{ ok: true, face: EPAFace.{ a: ia, b: ib, c: ic, normal: n, dist: v3Dot(n, p0) } }
+}
+
+func makeWoundFace(verts: []MinkPt, ia: u32, ib: u32, ic: u32) -> FaceBuild {
+    let p0 = verts[ia as usize].diff
+    let n = v3Cross(v3Sub(verts[ib as usize].diff, p0), v3Sub(verts[ic as usize].diff, p0))
+    let l2 = v3Len2(n)
+    if l2 <= 1.0e-24 {
+        return FaceBuild.{ ok: false }
+    }
+    let un = v3Scale(n, 1.0 / pwSqrt(l2))
+    return FaceBuild.{ ok: true, face: EPAFace.{ a: ia, b: ib, c: ic, normal: un, dist: v3Dot(un, p0) } }
+}
+
+func addHorizon(mut horizon: []mut EPAEdge, count_in: usize, from: u32, to: u32) -> usize {
+    var i: usize = 0
+    while i < count_in {
+        if horizon[i].from == to && horizon[i].to == from {
+            var j = i
+            while j + 1 < count_in {
+                horizon[j] = horizon[j + 1]
+                j += 1
+            }
+            return count_in - 1
+        }
+        i += 1
+    }
+    if count_in < horizon.len {
+        horizon[count_in] = EPAEdge.{ from: from, to: to }
+        return count_in + 1
+    }
+    return count_in
+}
+
+func runEPA(a: ConvexShape, b: ConvexShape, simplex: GJKSimplex, mut ws: []mut EPAWorkspace) -> GJKResult {
+    var out: GJKResult
+    if simplex.count != 4u32 || ws.len == 0 {
+        return out
+    }
+    var vc: usize = 0
+    while vc < 4 {
+        ws[0].verts[vc] = simplex.pts[vc]
+        vc += 1
+    }
+    var fc: usize = 0
+    let f0 = makeSeedFace(ws[0].verts[..], 1u32, 2u32, 3u32, ws[0].verts[0].diff)
+    let f1 = makeSeedFace(ws[0].verts[..], 0u32, 2u32, 3u32, ws[0].verts[1].diff)
+    let f2 = makeSeedFace(ws[0].verts[..], 0u32, 1u32, 3u32, ws[0].verts[2].diff)
+    let f3 = makeSeedFace(ws[0].verts[..], 0u32, 1u32, 2u32, ws[0].verts[3].diff)
+    if !f0.ok || !f1.ok || !f2.ok || !f3.ok {
+        return out
+    }
+    ws[0].faces[0] = f0.face
+    ws[0].faces[1] = f1.face
+    ws[0].faces[2] = f2.face
+    ws[0].faces[3] = f3.face
+    fc = 4
+    let min_r = pwMin(a.radius, b.radius)
+    var tol = 1.0e-4 * min_r
+    if tol < 1.0e-9 {
+        tol = 1.0e-9
+    }
+    let slack = 1.0e-12
+    var best: EPAFace
+    var have_best = false
+    var iter: u32 = 0u32
+    while iter < EPA_MAX_ITERS {
+        var best_i: i32 = -1
+        var best_d = 1.0e300
+        var i: usize = 0
+        while i < fc {
+            if ws[0].faces[i].dist < best_d {
+                best_d = ws[0].faces[i].dist
+                best_i = i as i32
+            }
+            i += 1
+        }
+        if best_i < 0 {
+            break
+        }
+        let face = ws[0].faces[best_i as usize]
+        if face.dist < -slack || (have_best && face.dist < best.dist - slack) {
+            break
+        }
+        best = face
+        have_best = true
+        let next = minkSupport(a, b, face.normal)
+        if v3Dot(next.diff, face.normal) - face.dist < tol {
+            break
+        }
+        if vc >= EPA_MAX_VERTS || fc + EPA_MAX_HORIZON > EPA_MAX_FACES {
+            break
+        }
+        var dup = false
+        i = 0
+        while i < vc {
+            if v3Len2(v3Sub(ws[0].verts[i].diff, next.diff)) <= 1.0e-20 {
+                dup = true
+                break
+            }
+            i += 1
+        }
+        if dup {
+            break
+        }
+        let new_idx = vc as u32
+        ws[0].verts[vc] = next
+        vc += 1
+        var hc: usize = 0
+        var kept: usize = 0
+        var overflow = false
+        i = 0
+        while i < fc {
+            let cand = ws[0].faces[i]
+            if v3Dot(cand.normal, next.diff) - cand.dist > -slack {
+                if hc + 3 > EPA_MAX_HORIZON {
+                    overflow = true
+                    break
+                }
+                hc = addHorizon(ws[0].horizon[..], hc, cand.a, cand.b)
+                hc = addHorizon(ws[0].horizon[..], hc, cand.b, cand.c)
+                hc = addHorizon(ws[0].horizon[..], hc, cand.c, cand.a)
+            } else {
+                ws[0].faces[kept] = cand
+                kept += 1
+            }
+            i += 1
+        }
+        if overflow {
+            break
+        }
+        fc = kept
+        var degen = false
+        i = 0
+        while i < hc {
+            let edge = ws[0].horizon[i]
+            let nf = makeWoundFace(ws[0].verts[..], edge.from, edge.to, new_idx)
+            if !nf.ok {
+                degen = true
+                break
+            }
+            ws[0].faces[fc] = nf.face
+            fc += 1
+            i += 1
+        }
+        if degen || fc == 0 {
+            break
+        }
+        iter += 1u32
+    }
+    if !have_best {
+        return out
+    }
+    let proj = v3Scale(best.normal, best.dist)
+    let va = ws[0].verts[best.a as usize]
+    let vb = ws[0].verts[best.b as usize]
+    let vc_p = ws[0].verts[best.c as usize]
+    let bc = barycentric(va.diff, vb.diff, vc_p.diff, proj)
+    let pa = v3Add(v3Scale(va.on_a, bc.u), v3Add(v3Scale(vb.on_a, bc.v), v3Scale(vc_p.on_a, bc.w)))
+    let pb = v3Add(v3Scale(va.on_b, bc.u), v3Add(v3Scale(vb.on_b, bc.v), v3Scale(vc_p.on_b, bc.w)))
+    out.hit = true
+    out.distance = 0.0
+    out.normal = best.normal
+    out.depth = pwMax(best.dist, 0.0)
+    out.point_a = pa
+    out.point_b = pb
+    return out
+}
+
+func closestFromSimplex(s: GJKSimplex) -> GJKResult {
+    var out: GJKResult
+    if s.count == 1u32 {
+        out.point_a = s.pts[0].on_a
+        out.point_b = s.pts[0].on_b
+    } else if s.count == 2u32 {
+        let a = s.pts[0]
+        let b = s.pts[1]
+        let ab = v3Sub(b.diff, a.diff)
+        let denom = v3Len2(ab)
+        var t = 0.0
+        if denom > 1.0e-24 {
+            t = pwClamp(-v3Dot(a.diff, ab) / denom, 0.0, 1.0)
+        }
+        out.point_a = v3Add(a.on_a, v3Scale(v3Sub(b.on_a, a.on_a), t))
+        out.point_b = v3Add(a.on_b, v3Scale(v3Sub(b.on_b, a.on_b), t))
+    } else if s.count >= 3u32 {
+        let a = s.pts[0]
+        let b = s.pts[1]
+        let c = s.pts[2]
+        let bc = barycentric(a.diff, b.diff, c.diff, v3(0.0, 0.0, 0.0))
+        out.point_a = v3Add(v3Scale(a.on_a, bc.u), v3Add(v3Scale(b.on_a, bc.v), v3Scale(c.on_a, bc.w)))
+        out.point_b = v3Add(v3Scale(a.on_b, bc.u), v3Add(v3Scale(b.on_b, bc.v), v3Scale(c.on_b, bc.w)))
+    }
+    let delta = v3Sub(out.point_b, out.point_a)
+    let d = v3Len(delta)
+    out.distance = d
+    if d > 1.0e-15 {
+        out.normal = v3Scale(delta, 1.0 / d)
+    } else {
+        out.normal = v3(1.0, 0.0, 0.0)
+    }
+    return out
+}
+
+func gjkHasPt(simplex: GJKSimplex, p: Vec3) -> bool {
+    var i: u32 = 0u32
+    while i < simplex.count {
+        if v3Len2(v3Sub(simplex.pts[i as usize].diff, p)) <= 1.0e-18 {
+            return true
+        }
+        i += 1u32
+    }
+    return false
+}
+
+func gjkConverged(simplex: GJKSimplex, next: MinkPt, dir: Vec3) -> bool {
+    let dl = v3Len(dir)
+    if dl <= 1.0e-15 {
+        return true
+    }
+    let u = v3Scale(dir, 1.0 / dl)
+    let cur = closestFromSimplex(simplex)
+    let closest = v3Sub(cur.point_a, cur.point_b)
+    return v3Dot(next.diff, u) - v3Dot(closest, u) <= 1.0e-6 * pwMax(1.0, cur.distance)
+}
+
+// GJKDistance computes the shortest separating distance and witness points
+// between two convex shapes. Returns hit=true with distance=0 when overlapping.
+func GJKDistance(a: ConvexShape, b: ConvexShape) -> GJKResult {
+    var simplex: GJKSimplex
+    var dir = v3Sub(b.center, a.center)
+    if v3Len2(dir) <= 1.0e-18 {
+        dir = v3(1.0, 0.0, 0.0)
+    }
+    simplex.pts[0] = minkSupport(a, b, dir)
+    simplex.count = 1u32
+    dir = v3Neg(simplex.pts[0].diff)
+    if v3Len2(dir) <= 1.0e-18 {
+        var zero = closestFromSimplex(simplex)
+        zero.hit = true
+        zero.distance = 0.0
+        return zero
+    }
+    var i: u32 = 0u32
+    while i < GJK_MAX_ITERS {
+        let next = minkSupport(a, b, dir)
+        if (v3Dot(next.diff, dir) < 0.0 && gjkConverged(simplex, next, dir)) || gjkHasPt(simplex, next.diff) || simplex.count >= 4u32 {
+            return closestFromSimplex(simplex)
+        }
+        simplex.pts[simplex.count as usize] = next
+        simplex.count += 1u32
+        let red = reduceSimplex(simplex)
+        simplex = red.simplex
+        if red.contains {
+            return GJKResult.{ hit: true, distance: 0.0, normal: v3(0.0, 1.0, 0.0) }
+        }
+        if v3Len2(red.dir) <= 1.0e-18 {
+            return closestFromSimplex(simplex)
+        }
+        let est = closestFromSimplex(simplex)
+        dir = v3Sub(est.point_b, est.point_a)
+        if v3Len2(dir) <= 1.0e-18 {
+            dir = red.dir
+        }
+        i += 1u32
+    }
+    return closestFromSimplex(simplex)
+}
+
+// GJKIntersect runs GJK and, on overlap, expands the enclosing tetrahedron
+// with EPA to produce penetration normal (A->B), depth, and witness points.
+func GJKIntersect(a: ConvexShape, b: ConvexShape, mut ws: []mut EPAWorkspace) -> GJKResult {
+    var simplex: GJKSimplex
+    var dir = v3Sub(b.center, a.center)
+    if v3Len2(dir) <= 1.0e-18 {
+        dir = v3(1.0, 0.0, 0.0)
+    }
+    simplex.pts[0] = minkSupport(a, b, dir)
+    simplex.count = 1u32
+    dir = v3Neg(simplex.pts[0].diff)
+    if v3Len2(dir) <= 1.0e-18 {
+        return closestFromSimplex(simplex)
+    }
+    var i: u32 = 0u32
+    while i < GJK_MAX_ITERS {
+        let next = minkSupport(a, b, dir)
+        if (v3Dot(next.diff, dir) < 0.0 && gjkConverged(simplex, next, dir)) || gjkHasPt(simplex, next.diff) || simplex.count >= 4u32 {
+            return closestFromSimplex(simplex)
+        }
+        simplex.pts[simplex.count as usize] = next
+        simplex.count += 1u32
+        let red = reduceSimplex(simplex)
+        simplex = red.simplex
+        if red.contains {
+            let epa = runEPA(a, b, simplex, ws)
+            if epa.hit {
+                return epa
+            }
+            return GJKResult.{ hit: true, distance: 0.0, normal: v3Norm(v3Sub(b.center, a.center)) }
+        }
+        if v3Len2(red.dir) <= 1.0e-18 {
+            return closestFromSimplex(simplex)
+        }
+        let est = closestFromSimplex(simplex)
+        dir = v3Sub(est.point_b, est.point_a)
+        if v3Len2(dir) <= 1.0e-18 {
+            dir = red.dir
+        }
+        i += 1u32
+    }
+    return closestFromSimplex(simplex)
+}
+
+// SweepConvex casts moving convex shape A against moving shape B over [0, max_t]
+// using conservative advancement.
+func SweepConvex(a_in: ConvexShape, vel_a: Vec3, b_in: ConvexShape, vel_b: Vec3, max_t: f64, mut ws: []mut EPAWorkspace) -> SweepResult {
+    var out: SweepResult
+    if max_t <= 0.0 {
+        return out
+    }
+    let rel = v3Sub(vel_a, vel_b)
+    var a = a_in
+    var b = b_in
+    var t = 0.0
+    var i: u32 = 0u32
+    while i < 32u32 {
+        let res = GJKIntersect(a, b, ws)
+        if res.hit {
+            out.hit = true
+            out.t = t
+            out.normal = res.normal
+            out.point = v3Scale(v3Add(res.point_a, res.point_b), 0.5)
+            return out
+        }
+        if res.distance <= 1.0e-5 {
+            out.hit = true
+            out.t = t
+            out.normal = res.normal
+            out.point = v3Scale(v3Add(res.point_a, res.point_b), 0.5)
+            return out
+        }
+        let closing = v3Dot(rel, res.normal)
+        if closing <= 1.0e-9 {
+            return out
+        }
+        let dt = res.distance / closing
+        if !(dt == dt) || dt < 0.0 || t + dt > max_t {
+            return out
+        }
+        t += dt
+        a.center = v3Add(a_in.center, v3Scale(vel_a, t))
+        b.center = v3Add(b_in.center, v3Scale(vel_b, t))
+        i += 1u32
+    }
+    return out
+}

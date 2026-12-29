@@ -1,0 +1,616 @@
+// Zero-alloc, deterministic destructible arena props and rigid debris shards.
+// Supports up to 32 breakable panels/railings/pillars/grates (INTACT -> CRACKED
+// -> SHATTERED), directional impact impulses, up to 96 rigid DebrisPiece shards
+// with gravity/bounce/friction/sleep/fade, and column-major 4x4 TRS packing.
+// Freestanding wasm32-safe (no std.math, no slice struct fields, no ?T).
+pkg shimu.scene3d.destruct
+
+const MAX_PROPS: usize = 32
+
+const MAX_DEBRIS: usize = 96
+
+const PROP_PANEL: u8 = 0u8
+
+const PROP_RAILING: u8 = 1u8
+
+const PROP_PILLAR: u8 = 2u8
+
+const PROP_GRATE: u8 = 3u8
+
+const STATE_INTACT: u8 = 0u8
+
+const STATE_CRACKED: u8 = 1u8
+
+const STATE_SHATTERED: u8 = 2u8
+
+struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+struct Quat {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+struct DestructProp {
+    active: bool,
+    kind: u8,
+    state: u8,
+    shard_count: u8,
+    hp: f32,
+    max_hp: f32,
+    crack_ratio: f32,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    normal: Vec3,
+    hit_flash: f32,
+}
+
+struct DebrisPiece {
+    active: bool,
+    sleeping: bool,
+    prop_idx: u8,
+    kind: u8,
+    pos: Vec3,
+    vel: Vec3,
+    ang_vel: Vec3,
+    rot: Quat,
+    scale: Vec3,
+    restitution: f32,
+    friction: f32,
+    age: f32,
+    max_life: f32,
+    fade: f32,
+}
+
+struct DestructWorld {
+    prop_count: u32,
+    debris_cursor: u32,
+    rng_state: u64,
+    floor_y: f32,
+    gravity: f32,
+    props: [32]DestructProp,
+    debris: [96]DebrisPiece,
+}
+
+struct ImpactResult {
+    hit: bool,
+    prop_idx: i32,
+    prev_state: u8,
+    new_state: u8,
+    spawned: u32,
+}
+
+func dsAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func dsMin(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func dsMax(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func dsClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func dsFinite(x: f32) -> bool {
+    return x == x && (x - x) == 0.0f32
+}
+
+func dsFiniteVec3(v: Vec3) -> bool {
+    return dsFinite(v.x) && dsFinite(v.y) && dsFinite(v.z)
+}
+
+func dsFiniteQuat(q: Quat) -> bool {
+    return dsFinite(q.x) && dsFinite(q.y) && dsFinite(q.z) && dsFinite(q.w)
+}
+
+func dsSqrt(x: f32) -> f32 {
+    if !(x > 0.0f32) || !dsFinite(x) {
+        return 0.0f32
+    }
+    var m = x
+    var scale: f32 = 1.0f32
+    while m >= 65536.0f32 {
+        m *= 1.0f32 / 65536.0f32
+        scale *= 256.0f32
+    }
+    while m >= 4.0f32 {
+        m *= 0.25f32
+        scale *= 2.0f32
+    }
+    while m < 0.0000152587890625f32 {
+        m *= 65536.0f32
+        scale *= 1.0f32 / 256.0f32
+    }
+    while m < 0.25f32 {
+        m *= 4.0f32
+        scale *= 0.5f32
+    }
+    var g: f32 = 1.0f32
+    var i: usize = 0
+    while i < 8 {
+        g = 0.5f32 * (g + (m / g))
+        i += 1
+    }
+    return g * scale
+}
+
+func dsRngNext(mut w: []mut DestructWorld) -> u64 {
+    var z = w[0].rng_state + 0x9e3779b97f4a7c15u64
+    w[0].rng_state = z
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    return z ^ (z >> 31u64)
+}
+
+// Deterministic uniform in [0, 1).
+func dsRng01(mut w: []mut DestructWorld) -> f32 {
+    let r = dsRngNext(w)
+    let u = ((r >> 40u64) & 0xffffffu64) as u32
+    return (u as f32) / 16777216.0f32
+}
+
+// Deterministic uniform in [-1, 1].
+func dsRngSigned(mut w: []mut DestructWorld) -> f32 {
+    return dsRng01(w) * 2.0f32 - 1.0f32
+}
+
+func dsNormalizeVec3(v: Vec3) -> Vec3 {
+    if !dsFiniteVec3(v) {
+        return Vec3.{ x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    }
+    let m = dsMax(dsAbs(v.x), dsMax(dsAbs(v.y), dsAbs(v.z)))
+    if !dsFinite(m) || m <= 0.000001f32 {
+        return Vec3.{ x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    }
+    let sx = v.x / m
+    let sy = v.y / m
+    let sz = v.z / m
+    let len = dsSqrt(sx * sx + sy * sy + sz * sz)
+    if len <= 0.000001f32 || !dsFinite(len) {
+        return Vec3.{ x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    }
+    let inv = 1.0f32 / len
+    return Vec3.{ x: sx * inv, y: sy * inv, z: sz * inv }
+}
+
+func dsNormalizeQuat(q: Quat) -> Quat {
+    if !dsFiniteQuat(q) {
+        return Quat.{ x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    }
+    let m = dsMax(dsMax(dsAbs(q.x), dsAbs(q.y)), dsMax(dsAbs(q.z), dsAbs(q.w)))
+    if !dsFinite(m) || m <= 0.000001f32 {
+        return Quat.{ x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    }
+    let sx = q.x / m
+    let sy = q.y / m
+    let sz = q.z / m
+    let sw = q.w / m
+    let len = dsSqrt(sx * sx + sy * sy + sz * sz + sw * sw)
+    if len <= 0.000001f32 || !dsFinite(len) {
+        return Quat.{ x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    }
+    let inv = 1.0f32 / len
+    return Quat.{ x: sx * inv, y: sy * inv, z: sz * inv, w: sw * inv }
+}
+
+func dsIntegrateQuat(q: Quat, ang: Vec3, dt: f32) -> Quat {
+    // dq = 0.5 * (0, wx, wy, wz) * q
+    let hx = 0.5f32 * ang.x * dt
+    let hy = 0.5f32 * ang.y * dt
+    let hz = 0.5f32 * ang.z * dt
+    let nx = q.x + (hx * q.w + hy * q.z - hz * q.y)
+    let ny = q.y + (hy * q.w + hz * q.x - hx * q.z)
+    let nz = q.z + (hz * q.w + hx * q.y - hy * q.x)
+    let nw = q.w + (-hx * q.x - hy * q.y - hz * q.z)
+    return dsNormalizeQuat(Quat.{ x: nx, y: ny, z: nz, w: nw })
+}
+
+// Returns normalized squared distance (d/max_r)^2 in [0, 1] when within max_r,
+// or 2.0 when outside or when inputs overflow.
+func dsNormDistSqToAABB(p: Vec3, lo: Vec3, hi: Vec3, max_r: f32) -> f32 {
+    if !dsFinite(max_r) || max_r <= 0.0f32 || !dsFiniteVec3(p) || !dsFiniteVec3(lo) || !dsFiniteVec3(hi) {
+        return 2.0f32
+    }
+    let cx = dsClamp(p.x, lo.x, hi.x)
+    let cy = dsClamp(p.y, lo.y, hi.y)
+    let cz = dsClamp(p.z, lo.z, hi.z)
+    let dx = p.x - cx
+    let dy = p.y - cy
+    let dz = p.z - cz
+    if !dsFinite(dx) || !dsFinite(dy) || !dsFinite(dz) {
+        return 2.0f32
+    }
+    let nx = dx / max_r
+    let ny = dy / max_r
+    let nz = dz / max_r
+    if !dsFinite(nx) || !dsFinite(ny) || !dsFinite(nz) {
+        return 2.0f32
+    }
+    if dsAbs(nx) > 1.0f32 || dsAbs(ny) > 1.0f32 || dsAbs(nz) > 1.0f32 {
+        return 2.0f32
+    }
+    let nd2 = nx * nx + ny * ny + nz * nz
+    if !dsFinite(nd2) || nd2 > 1.0f32 {
+        return 2.0f32
+    }
+    return nd2
+}
+
+func dsEmptyProp() -> DestructProp {
+    return DestructProp.{ active: false, kind: PROP_PANEL, state: STATE_INTACT, shard_count: 6u8, hp: 0.0f32, max_hp: 0.0f32, crack_ratio: 0.5f32, aabb_min: Vec3.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }, aabb_max: Vec3.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }, normal: Vec3.{ x: 0.0f32, y: 0.0f32, z: 1.0f32 }, hit_flash: 0.0f32 }
+}
+
+func dsEmptyDebris() -> DebrisPiece {
+    return DebrisPiece.{ active: false, sleeping: false, prop_idx: 0u8, kind: PROP_PANEL, pos: Vec3.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }, vel: Vec3.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }, ang_vel: Vec3.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }, rot: Quat.{ x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }, scale: Vec3.{ x: 1.0f32, y: 1.0f32, z: 1.0f32 }, restitution: 0.38f32, friction: 0.72f32, age: 0.0f32, max_life: 6.0f32, fade: 1.0f32 }
+}
+
+func DestructInit(mut w: []mut DestructWorld, seed: u64, floor_y: f32) {
+    if w.len == 0 {
+        return
+    }
+    w[0].prop_count = 0u32
+    w[0].debris_cursor = 0u32
+    var s = seed
+    if s == 0u64 {
+        s = 0x5f3759df12345678u64
+    }
+    w[0].rng_state = s
+    if dsFinite(floor_y) {
+        w[0].floor_y = floor_y
+    } else {
+        w[0].floor_y = 0.0f32
+    }
+    w[0].gravity = -19.6f32
+    var i: usize = 0
+    while i < MAX_PROPS {
+        w[0].props[i] = dsEmptyProp()
+        i += 1
+    }
+    i = 0
+    while i < MAX_DEBRIS {
+        w[0].debris[i] = dsEmptyDebris()
+        i += 1
+    }
+}
+
+func DestructAddProp(mut w: []mut DestructWorld, kind: u8, max_hp: f32, crack_ratio: f32, shard_count: u8, aabb_min: Vec3, aabb_max: Vec3, normal: Vec3) -> i32 {
+    if w.len == 0 || (w[0].prop_count as usize) >= MAX_PROPS {
+        return -1
+    }
+    if !dsFiniteVec3(aabb_min) || !dsFiniteVec3(aabb_max) || !dsFiniteVec3(normal) {
+        return -1
+    }
+    let lo = Vec3.{ x: dsMin(aabb_min.x, aabb_max.x), y: dsMin(aabb_min.y, aabb_max.y), z: dsMin(aabb_min.z, aabb_max.z) }
+    let hi = Vec3.{ x: dsMax(aabb_min.x, aabb_max.x), y: dsMax(aabb_min.y, aabb_max.y), z: dsMax(aabb_min.z, aabb_max.z) }
+    if !dsFinite(hi.x - lo.x) || !dsFinite(hi.y - lo.y) || !dsFinite(hi.z - lo.z) {
+        return -1
+    }
+    let idx = w[0].prop_count as usize
+    var hp = max_hp
+    if !dsFinite(hp) || hp <= 0.0f32 {
+        hp = 100.0f32
+    }
+    var cr = crack_ratio
+    if !dsFinite(cr) || cr <= 0.0f32 || cr >= 1.0f32 {
+        cr = 0.5f32
+    }
+    var sc = shard_count
+    if sc < 2u8 {
+        sc = 2u8
+    }
+    if sc > 16u8 {
+        sc = 16u8
+    }
+    w[0].props[idx] = DestructProp.{ active: true, kind: kind, state: STATE_INTACT, shard_count: sc, hp: hp, max_hp: hp, crack_ratio: cr, aabb_min: lo, aabb_max: hi, normal: dsNormalizeVec3(normal), hit_flash: 0.0f32 }
+    w[0].prop_count += 1u32
+    return idx as i32
+}
+
+func dsSpawnShards(mut w: []mut DestructWorld, prop_idx: usize, hit_pos: Vec3, dir: Vec3, impulse: f32, count: u32) -> u32 {
+    let p = w[0].props[prop_idx]
+    var span_x = p.aabb_max.x - p.aabb_min.x
+    var span_y = p.aabb_max.y - p.aabb_min.y
+    var span_z = p.aabb_max.z - p.aabb_min.z
+    if !dsFinite(span_x) || span_x < 0.15f32 {
+        span_x = 0.15f32
+    }
+    if !dsFinite(span_y) || span_y < 0.15f32 {
+        span_y = 0.15f32
+    }
+    if !dsFinite(span_z) || span_z < 0.15f32 {
+        span_z = 0.15f32
+    }
+    let safe_impulse = if dsFinite(impulse) {
+        dsMax(1.0f32, impulse)
+    } else {
+        1.0f32
+    }
+    let nd = dsNormalizeVec3(dir)
+    var spawned: u32 = 0u32
+    while spawned < count {
+        let slot = (w[0].debris_cursor as usize) % MAX_DEBRIS
+        w[0].debris_cursor = (w[0].debris_cursor + 1u32) % (MAX_DEBRIS as u32)
+        let rx = dsRng01(w)
+        let ry = dsRng01(w)
+        let rz = dsRng01(w)
+        let px = p.aabb_min.x + rx * span_x
+        let py = dsMax(w[0].floor_y + 0.08f32, p.aabb_min.y + ry * span_y)
+        let pz = p.aabb_min.z + rz * span_z
+        let speed = safe_impulse * (0.65f32 + dsRng01(w) * 0.7f32)
+        let jx = dsRngSigned(w) * 1.4f32
+        let jy = 1.6f32 + dsRng01(w) * 3.2f32
+        let jz = dsRngSigned(w) * 1.4f32
+        let base_s = 0.10f32 + dsRng01(w) * 0.18f32
+        var sx = base_s
+        var sy = base_s
+        var sz = base_s
+        if p.kind == PROP_RAILING {
+            sx = base_s * 1.8f32
+            sy = base_s * 0.45f32
+            sz = base_s * 0.45f32
+        } else if p.kind == PROP_PANEL || p.kind == PROP_GRATE {
+            sx = base_s * 1.3f32
+            sy = base_s * 1.1f32
+            sz = base_s * 0.3f32
+        } else {
+            sy = base_s * 1.6f32
+        }
+        let vx = nd.x * speed + (px - hit_pos.x) * 0.35f32 + jx
+        let vy = nd.y * speed * 0.65f32 + jy
+        let vz = nd.z * speed + (pz - hit_pos.z) * 0.35f32 + jz
+        var rest: f32 = 0.38f32
+        var fric: f32 = 0.72f32
+        if p.kind == PROP_RAILING || p.kind == PROP_GRATE {
+            rest = 0.46f32
+            fric = 0.66f32
+        }
+        let q = dsNormalizeQuat(Quat.{ x: dsRngSigned(w), y: dsRngSigned(w), z: dsRngSigned(w), w: 0.5f32 + dsRng01(w) })
+        w[0].debris[slot] = DebrisPiece.{ active: true, sleeping: false, prop_idx: prop_idx as u8, kind: p.kind, pos: Vec3.{ x: px, y: py, z: pz }, vel: Vec3.{ x: vx, y: vy, z: vz }, ang_vel: Vec3.{ x: dsRngSigned(w) * 10.0f32, y: dsRngSigned(w) * 10.0f32, z: dsRngSigned(w) * 10.0f32 }, rot: q, scale: Vec3.{ x: sx, y: sy, z: sz }, restitution: rest, friction: fric, age: 0.0f32, max_life: 5.0f32 + dsRng01(w) * 3.0f32, fade: 1.0f32 }
+        spawned += 1u32
+    }
+    return spawned
+}
+
+func ApplyWallImpact(mut w: []mut DestructWorld, hit_pos: Vec3, strike_dir: Vec3, damage: f32, impulse: f32, radius: f32) -> ImpactResult {
+    let miss = ImpactResult.{ hit: false, prop_idx: -1, prev_state: STATE_INTACT, new_state: STATE_INTACT, spawned: 0u32 }
+    if w.len == 0 || !dsFinite(damage) || damage <= 0.0f32 || !dsFinite(impulse) || impulse < 0.0f32 || !dsFinite(radius) || radius < 0.0f32 || !dsFiniteVec3(hit_pos) || !dsFiniteVec3(strike_dir) {
+        return miss
+    }
+    let max_r = dsMax(0.01f32, radius)
+    var best_idx: i32 = -1
+    var best_nd2: f32 = 1.0f32
+    var i: usize = 0
+    let pcount = w[0].prop_count as usize
+    while i < pcount && i < MAX_PROPS {
+        let p = w[0].props[i]
+        if p.active && p.state != STATE_SHATTERED {
+            let nd2 = dsNormDistSqToAABB(hit_pos, p.aabb_min, p.aabb_max, max_r)
+            if nd2 <= best_nd2 {
+                best_nd2 = nd2
+                best_idx = i as i32
+            }
+        }
+        i += 1
+    }
+    if best_idx < 0 {
+        return miss
+    }
+    let idx = best_idx as usize
+    let prev = w[0].props[idx].state
+    var next_hp = w[0].props[idx].hp - damage
+    if next_hp < 0.0f32 {
+        next_hp = 0.0f32
+    }
+    w[0].props[idx].hp = next_hp
+    w[0].props[idx].hit_flash = 1.0f32
+    var next_state = prev
+    let crack_hp = w[0].props[idx].max_hp * w[0].props[idx].crack_ratio
+    if next_hp <= 0.0f32 {
+        next_state = STATE_SHATTERED
+    } else if next_hp <= crack_hp {
+        next_state = STATE_CRACKED
+    }
+    w[0].props[idx].state = next_state
+    var to_spawn: u32 = 2u32
+    if next_state == STATE_SHATTERED {
+        to_spawn = w[0].props[idx].shard_count as u32
+    } else if prev == STATE_INTACT && next_state == STATE_CRACKED {
+        let half = (w[0].props[idx].shard_count as u32) / 2u32
+        if half > 2u32 {
+            to_spawn = half
+        }
+    }
+    let spawned = dsSpawnShards(w, idx, hit_pos, strike_dir, impulse, to_spawn)
+    return ImpactResult.{ hit: true, prop_idx: best_idx, prev_state: prev, new_state: next_state, spawned: spawned }
+}
+
+func StepDestruct(mut w: []mut DestructWorld, dt: f32) -> u32 {
+    if w.len == 0 || !dsFinite(dt) || dt <= 0.0f32 {
+        return 0u32
+    }
+    var step = dt
+    if step > 0.05f32 {
+        step = 0.05f32
+    }
+    let pcount = w[0].prop_count as usize
+    var pi: usize = 0
+    while pi < pcount && pi < MAX_PROPS {
+        if w[0].props[pi].hit_flash > 0.0f32 {
+            w[0].props[pi].hit_flash = dsMax(0.0f32, w[0].props[pi].hit_flash - step * 4.5f32)
+        }
+        pi += 1
+    }
+    let floor_y = w[0].floor_y
+    let grav = w[0].gravity
+    let lin_drag = dsMax(0.0f32, 1.0f32 - step * 0.18f32)
+    let spin_drag = dsMax(0.0f32, 1.0f32 - step * 1.15f32)
+    var active_count: u32 = 0u32
+    var i: usize = 0
+    while i < MAX_DEBRIS {
+        var d = w[0].debris[i]
+        if d.active {
+            d.age += step
+            if d.age >= d.max_life {
+                d.active = false
+                d.fade = 0.0f32
+            } else {
+                let remain = d.max_life - d.age
+                if remain < 1.0f32 {
+                    d.fade = dsClamp(remain, 0.0f32, 1.0f32)
+                } else {
+                    d.fade = 1.0f32
+                }
+                if !d.sleeping {
+                    if !dsFiniteVec3(d.pos) || !dsFiniteVec3(d.vel) || !dsFiniteVec3(d.ang_vel) || !dsFiniteQuat(d.rot) {
+                        d.active = false
+                        d.fade = 0.0f32
+                        w[0].debris[i] = d
+                        i += 1
+                        continue
+                    }
+                    d.vel.y += grav * step
+                    d.vel.x *= lin_drag
+                    d.vel.z *= lin_drag
+                    d.pos.x += d.vel.x * step
+                    d.pos.y += d.vel.y * step
+                    d.pos.z += d.vel.z * step
+                    let half_h = dsMax(0.02f32, d.scale.y * 0.5f32)
+                    let min_y = floor_y + half_h
+                    if d.pos.y <= min_y {
+                        d.pos.y = min_y
+                        if d.vel.y < 0.0f32 {
+                            d.vel.y = -d.vel.y * d.restitution
+                            if dsAbs(d.vel.y) < 0.28f32 {
+                                d.vel.y = 0.0f32
+                            }
+                        }
+                        d.vel.x *= d.friction
+                        d.vel.z *= d.friction
+                        d.ang_vel.x *= d.friction * 0.85f32
+                        d.ang_vel.y *= d.friction * 0.85f32
+                        d.ang_vel.z *= d.friction * 0.85f32
+                        let lin_spd = d.vel.x * d.vel.x + d.vel.y * d.vel.y + d.vel.z * d.vel.z
+                        let ang_spd = d.ang_vel.x * d.ang_vel.x + d.ang_vel.y * d.ang_vel.y + d.ang_vel.z * d.ang_vel.z
+                        if lin_spd < 0.02f32 && ang_spd < 0.08f32 {
+                            d.vel = Vec3.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+                            d.ang_vel = Vec3.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+                            d.sleeping = true
+                        }
+                    } else {
+                        d.ang_vel.x *= spin_drag
+                        d.ang_vel.y *= spin_drag
+                        d.ang_vel.z *= spin_drag
+                    }
+                    d.rot = dsIntegrateQuat(d.rot, d.ang_vel, step)
+                }
+                active_count += 1u32
+            }
+            w[0].debris[i] = d
+        }
+        i += 1
+    }
+    return active_count
+}
+
+// Packs column-major 4x4 TRS matrices (16 f32s per active debris shard) into out.
+// Optionally stores fade alpha in out_fade (pass empty slice to skip).
+func PackDebrisTransformsF32(w: []DestructWorld, mut out: []mut f32, mut out_fade: []mut f32) -> u32 {
+    if w.len == 0 {
+        return 0u32
+    }
+    var count: u32 = 0u32
+    let max_out = out.len / 16
+    var i: usize = 0
+    while i < MAX_DEBRIS && (count as usize) < max_out {
+        let d = w[0].debris[i]
+        if d.active && dsFiniteVec3(d.pos) && dsFiniteQuat(d.rot) && dsFiniteVec3(d.scale) && dsFinite(d.fade) {
+            let q = d.rot
+            let xx = q.x * q.x
+            let yy = q.y * q.y
+            let zz = q.z * q.z
+            let xy = q.x * q.y
+            let xz = q.x * q.z
+            let yz = q.y * q.z
+            let wx = q.w * q.x
+            let wy = q.w * q.y
+            let wz = q.w * q.z
+            let sx = d.scale.x * d.fade
+            let sy = d.scale.y * d.fade
+            let sz = d.scale.z * d.fade
+            let base = (count as usize) * 16
+            // Column 0
+            out[base + 0] = (1.0f32 - 2.0f32 * (yy + zz)) * sx
+            out[base + 1] = (2.0f32 * (xy + wz)) * sx
+            out[base + 2] = (2.0f32 * (xz - wy)) * sx
+            out[base + 3] = 0.0f32
+            // Column 1
+            out[base + 4] = (2.0f32 * (xy - wz)) * sy
+            out[base + 5] = (1.0f32 - 2.0f32 * (xx + zz)) * sy
+            out[base + 6] = (2.0f32 * (yz + wx)) * sy
+            out[base + 7] = 0.0f32
+            // Column 2
+            out[base + 8] = (2.0f32 * (xz + wy)) * sz
+            out[base + 9] = (2.0f32 * (yz - wx)) * sz
+            out[base + 10] = (1.0f32 - 2.0f32 * (xx + yy)) * sz
+            out[base + 11] = 0.0f32
+            // Column 3 (translation)
+            out[base + 12] = d.pos.x
+            out[base + 13] = d.pos.y
+            out[base + 14] = d.pos.z
+            out[base + 15] = 1.0f32
+            if (count as usize) < out_fade.len {
+                out_fade[count as usize] = d.fade
+            }
+            count += 1u32
+        }
+        i += 1
+    }
+    return count
+}
+
+func DestructActiveDebris(w: []DestructWorld) -> u32 {
+    if w.len == 0 {
+        return 0u32
+    }
+    var n: u32 = 0u32
+    var i: usize = 0
+    while i < MAX_DEBRIS {
+        if w[0].debris[i].active {
+            n += 1u32
+        }
+        i += 1
+    }
+    return n
+}
+
+func DestructPropState(w: []DestructWorld, prop_idx: u32) -> u8 {
+    if w.len == 0 || (prop_idx as usize) >= (w[0].prop_count as usize) {
+        return STATE_SHATTERED
+    }
+    return w[0].props[prop_idx as usize].state
+}

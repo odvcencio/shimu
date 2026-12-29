@@ -14,14 +14,6 @@ const BYTE_SLASH: u8 = 47u8
 
 const BYTE_BACKSLASH: u8 = 92u8
 
-const BYTE_LOWER_B: u8 = 98u8
-
-const BYTE_LOWER_G: u8 = 103u8
-
-const BYTE_LOWER_R: u8 = 114u8
-
-const BYTE_LOWER_Z: u8 = 122u8
-
 const BYTE_DEL: u8 = 127u8
 
 func endsWithExt(path: []u8, ext: []u8) -> bool {
@@ -131,101 +123,125 @@ func SafeJoin(baseDir: []u8, reqPath: []u8, mut out: []mut u8) -> usize {
     return n
 }
 
-func fileSizeIfExists(path: str) -> u64 uses /fs:ro {
+// Keep the response and its validator on the same bytes. Large files use
+// http.StreamFile without a size-only validator or an extra hashing pass.
+func readAsset(path: str, mut body: []mut u8) -> ?u64 uses /fs:ro {
     let f = fs.open_ro(path)
     guard f.err == 0 else {
-        return 0u64
+        return none
     }
     defer fs.close(f.val)
-    let sz = fs.fsize(f.val)
-    guard sz.err == 0 else {
-        return 0u64
+    let size = fs.fsize(f.val)
+    guard size.err == 0 else {
+        return none
     }
-    return sz.val
+    if size.val <= (body.len as u64) {
+        let end = size.val as usize
+        var pos: usize = 0
+        while pos < end {
+            let read = fs.pread(f.val, pos as u64, body[pos..end])
+            guard read.err == 0 && read.val > 0 else {
+                return none
+            }
+            pos += read.val
+        }
+    }
+    return some(size.val)
 }
 
-// ServeDir serves a file under baseDir with optional .br/.gz negotiation, weak ETag 304,
-// and HEAD support. Returns false when the file does not exist or path is unsafe.
+// A 304 carries the same Vary, Cache-Control and ETag as the 200.
+func notModified(fd: i32, headers: []u8) -> bool uses /net:rw {
+    var head: [1024]u8
+    var n = http.Head(head[..], 304, headers)
+    n = text.Put(head[..], n, b"Connection: close\r\n\r\n")
+    guard n <= head.len else {
+        return false
+    }
+    var pos: usize = 0
+    while pos < n {
+        let sent = net.write_timeout(fd, head[pos..n], 500)
+        guard sent.err == 0 && sent.val > 0 else {
+            return false
+        }
+        pos += sent.val
+    }
+    return true
+}
+
+// ServeDir negotiates .br/.gz, GET and HEAD. Representations up to 64 KiB
+// get weak content ETags. Returns false if the path is invalid or absent.
 func ServeDir(fd: i32, req: []u8, headers: usize, method: usize, baseDir: []u8, reqPath: []u8, cacheControl: []u8, tryPrecompressed: bool) -> bool uses /net:rw, /fs:ro {
     guard web.SafeValue(cacheControl) else {
         return false
     }
     var pathBuf: [512]u8
     let baseLen = SafeJoin(baseDir, reqPath, pathBuf[..])
-    guard baseLen > 0 && baseLen <= 504 else {
+    guard baseLen > 0 && baseLen <= pathBuf.len - 3 else {
+        return false
+    }
+    var body: [65536]u8
+    var size: ?u64 = none
+    var encoding: []u8 = b""
+    var useLen = baseLen
+    if tryPrecompressed && http.AcceptsEncoding(req, headers, b"br") {
+        useLen = text.Put(pathBuf[..], baseLen, b".br")
+        size = readAsset(pathBuf[0..useLen].as_str(), body[..])
+        encoding = b"br"
+    }
+    if size.is_none() && tryPrecompressed && http.AcceptsEncoding(req, headers, b"gzip") {
+        useLen = text.Put(pathBuf[..], baseLen, b".gz")
+        size = readAsset(pathBuf[0..useLen].as_str(), body[..])
+        encoding = b"gzip"
+    }
+    if size.is_none() {
+        useLen = baseLen
+        size = readAsset(pathBuf[0..useLen].as_str(), body[..])
+        encoding = b""
+    }
+    guard size.is_some() else {
+        return false
+    }
+    var extra: [512]u8
+    var n: usize = 0
+    if tryPrecompressed {
+        n = text.Put(extra[..], n, b"Vary: Accept-Encoding\r\n")
+    }
+    if cacheControl.len > 0 {
+        n = text.Put(extra[..], n, b"Cache-Control: ")
+        n = text.Put(extra[..], n, cacheControl)
+        n = text.Put(extra[..], n, b"\r\n")
+    }
+    var tag: [26]u8
+    var tn: usize = 0
+    if size.val <= (body.len as u64) {
+        tn = web.WeakETag(body[0..size.val as usize], tag[..])
+        guard tn <= tag.len else {
+            return false
+        }
+        n = text.Put(extra[..], n, b"ETag: ")
+        n = text.Put(extra[..], n, tag[0..tn])
+        n = text.Put(extra[..], n, b"\r\n")
+    }
+    guard n <= extra.len else {
+        return false
+    }
+    if web.IfNoneMatch(web.Header(req, headers, b"If-None-Match"), tag[0..tn]) {
+        return notModified(fd, extra[0..n])
+    }
+    if encoding.len > 0 {
+        n = text.Put(extra[..], n, b"Content-Encoding: ")
+        n = text.Put(extra[..], n, encoding)
+        n = text.Put(extra[..], n, b"\r\n")
+    }
+    guard n <= extra.len else {
         return false
     }
     let mime = MimeType(reqPath)
-    var useLen = baseLen
-    var encoding: []u8 = b""
-    var fileSize: u64 = 0u64
-    if tryPrecompressed {
-        if http.AcceptsEncoding(req, headers, b"br") {
-            pathBuf[baseLen] = BYTE_DOT
-            pathBuf[baseLen + 1] = BYTE_LOWER_B
-            pathBuf[baseLen + 2] = BYTE_LOWER_R
-            let sz = fileSizeIfExists(str.from_bytes(pathBuf[0..baseLen + 3]))
-            if sz > 0 {
-                useLen = baseLen + 3
-                encoding = b"br"
-                fileSize = sz
-            }
-        }
-        if fileSize == 0 && http.AcceptsEncoding(req, headers, b"gzip") {
-            pathBuf[baseLen] = BYTE_DOT
-            pathBuf[baseLen + 1] = BYTE_LOWER_G
-            pathBuf[baseLen + 2] = BYTE_LOWER_Z
-            let sz = fileSizeIfExists(str.from_bytes(pathBuf[0..baseLen + 3]))
-            if sz > 0 {
-                useLen = baseLen + 3
-                encoding = b"gzip"
-                fileSize = sz
-            }
-        }
+    if size.val > (body.len as u64) {
+        return http.StreamFile(fd, pathBuf[0..useLen].as_str(), mime, extra[0..n], http.IsHead(method))
     }
-    if fileSize == 0 {
-        fileSize = fileSizeIfExists(str.from_bytes(pathBuf[0..baseLen]))
-        guard fileSize > 0 else {
-            return false
-        }
-    }
-    var etagBuf: [48]u8
-    var en = text.Put(etagBuf[..], 0, b"W/\"")
-    var numBuf: [24]u8
-    let nn = text.FmtU64(fileSize, numBuf[..])
-    guard nn <= 24 else {
-        return false
-    }
-    en = text.Put(etagBuf[..], en, numBuf[0..nn])
-    if encoding.len > 0 {
-        en = text.Put(etagBuf[..], en, b"-")
-        en = text.Put(etagBuf[..], en, encoding)
-    }
-    en = text.Put(etagBuf[..], en, b"\"")
-    let etag = etagBuf[0..en]
-    let inm = web.Header(req, headers, b"If-None-Match")
-    if inm.len > 0 && text.Equal(inm, etag) {
-        return http.SendNotModified(fd, etag, cacheControl)
-    }
-    var extra: [512]u8
-    var xn: usize = 0
-    xn = text.Put(extra[..], xn, b"ETag: ")
-    xn = text.Put(extra[..], xn, etag)
-    xn = text.Put(extra[..], xn, b"\r\n")
-    if cacheControl.len > 0 {
-        xn = text.Put(extra[..], xn, b"Cache-Control: ")
-        xn = text.Put(extra[..], xn, cacheControl)
-        xn = text.Put(extra[..], xn, b"\r\n")
-    }
-    if encoding.len > 0 {
-        xn = text.Put(extra[..], xn, b"Content-Encoding: ")
-        xn = text.Put(extra[..], xn, encoding)
-        xn = text.Put(extra[..], xn, b"\r\nVary: Accept-Encoding\r\n")
-    }
-    guard xn <= 512 else {
-        return false
-    }
-    return http.StreamFile(fd, str.from_bytes(pathBuf[0..useLen]), mime, extra[0..xn], http.IsHead(method))
+    let res = http.Response.{ fd: fd, headOnly: http.IsHead(method) }
+    return res.Send(200, mime, extra[0..n], body[0..size.val as usize])
 }
 
 // Serve serves a file under baseDir for an http.Request/Response pair.

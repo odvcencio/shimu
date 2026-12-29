@@ -1,0 +1,1047 @@
+// Zero-alloc, deterministic 16-voice stereo synthesizer for 48 kHz AudioWorklets.
+// Reuses shimu/audio/mixer 16-byte LE cue wire layout and shimu/audio/spatial
+// constant-power panning, distance attenuation, and Doppler pitch formulas.
+// Pure Kuda with zero std.math / OS / DOM deps (0-import freestanding wasm32-safe).
+pkg shimu.audio.synth
+
+const SAMPLE_RATE_DEFAULT: f32 = 48000.0f32
+
+const MAX_SYNTH_VOICES: usize = 16
+
+const CUE_RECORD_SIZE: usize = 16
+
+const SPEED_OF_SOUND: f32 = 343.0f32
+
+const WAVE_SINE: u8 = 0u8
+
+const WAVE_TRI: u8 = 1u8
+
+const WAVE_SAW: u8 = 2u8
+
+const WAVE_SQUARE: u8 = 3u8
+
+const WAVE_WHITE_NOISE: u8 = 4u8
+
+const WAVE_PINK_NOISE: u8 = 5u8
+
+const WAVE_CLANK: u8 = 6u8
+
+const FILTER_OFF: u8 = 0u8
+
+const FILTER_LP: u8 = 1u8
+
+const FILTER_BP: u8 = 2u8
+
+const FILTER_HP: u8 = 3u8
+
+const BUS_SFX: u8 = 0u8
+
+const BUS_FOLEY: u8 = 1u8
+
+const BUS_MUSIC: u8 = 2u8
+
+const ENV_IDLE: u8 = 0u8
+
+const ENV_ATTACK: u8 = 1u8
+
+const ENV_DECAY: u8 = 2u8
+
+const ENV_SUSTAIN: u8 = 3u8
+
+const ENV_RELEASE: u8 = 4u8
+
+// Cue codes matching Shimu / Feral Surge 16-byte LE audio cue protocol.
+const CUE_NONE: u8 = 0u8
+
+const CUE_ROUND: u8 = 1u8
+
+const CUE_FIGHT: u8 = 2u8
+
+const CUE_KO: u8 = 3u8
+
+const CUE_ROUND_END: u8 = 4u8
+
+const CUE_MATCH: u8 = 5u8
+
+const CUE_HIT_LIGHT: u8 = 6u8
+
+const CUE_HIT_HEAVY: u8 = 7u8
+
+const CUE_COUNTER: u8 = 8u8
+
+const CUE_PUNISH: u8 = 9u8
+
+const CUE_LAUNCHER: u8 = 10u8
+
+const CUE_BLOCK: u8 = 11u8
+
+const CUE_JUST_GUARD: u8 = 12u8
+
+const CUE_GUARD_CANCEL: u8 = 13u8
+
+const CUE_ARMOR: u8 = 14u8
+
+const CUE_THROW: u8 = 15u8
+
+const CUE_THROW_TECH: u8 = 16u8
+
+const CUE_SURGE: u8 = 17u8
+
+const CUE_SURGE_READY: u8 = 18u8
+
+const CUE_HYPER_FLASH: u8 = 19u8
+
+const CUE_WALL_SPLAT: u8 = 20u8
+
+const CUE_WHIFF_LIGHT: u8 = 21u8
+
+const CUE_WHIFF_HEAVY: u8 = 22u8
+
+const CUE_WHIFF_BEAST: u8 = 23u8
+
+const CUE_DASH: u8 = 24u8
+
+const CUE_LAND: u8 = 25u8
+
+const CUE_LAND_BEAST: u8 = 26u8
+
+// Compact stereo Schroeder reverb buffer (4 combs + 2 allpasses per channel).
+// Left combs:  1117, 1301, 1487, 1699  (sum 5604)
+// Right combs: 1151, 1327, 1511, 1723  (sum 5712)
+// Left AP:     227, 347                (sum 574)
+// Right AP:    241, 359                (sum 600)
+// Total f32 samples: 12490 (~49 KB)
+const REV_BUF_LEN: usize = 12490
+
+struct VoiceSpec {
+    wave: u8,
+    bus: u8,
+    priority: u8,
+    filter_mode: u8,
+    freq_hz: f32,
+    freq_end_hz: f32,
+    dur_s: f32,
+    level: f32,
+    pan: f32,
+    depth: f32,
+    attack_s: f32,
+    decay_s: f32,
+    sustain: f32,
+    release_s: f32,
+    cutoff_hz: f32,
+    q: f32,
+}
+
+struct CuePacket16 {
+    code: u8,
+    bus: u8,
+    combo: u8,
+    char_id: u8,
+    intensity_q1000: u16,
+    pan_q1000: i16,
+    depth_q1000: i16,
+    flags: u16,
+    seq: u32,
+}
+
+struct SynthVoice {
+    active: bool,
+    wave: u8,
+    filter_mode: u8,
+    env_stage: u8,
+    bus: u8,
+    priority: u8,
+    age: u32,
+    hold_samples: u32,
+    phase: f32,
+    phase2: f32,
+    phase3: f32,
+    freq: f32,
+    freq_end: f32,
+    freq_step: f32,
+    gain_l: f32,
+    gain_r: f32,
+    env: f32,
+    attack_rate: f32,
+    decay_rate: f32,
+    sustain: f32,
+    release_rate: f32,
+    cutoff_hz: f32,
+    q: f32,
+    ic1eq: f32,
+    ic2eq: f32,
+}
+
+struct SynthEngine {
+    sample_rate: f32,
+    master_gain: f32,
+    music_gain: f32,
+    sfx_gain: f32,
+    reverb_mix: f32,
+    drive: f32,
+    time_scale: f32,
+    target_time_scale: f32,
+    global_cutoff_hz: f32,
+    global_ic1_l: f32,
+    global_ic2_l: f32,
+    global_ic1_r: f32,
+    global_ic2_r: f32,
+    limiter_env: f32,
+    rng_state: u32,
+    pink_b0: f32,
+    pink_b1: f32,
+    pink_b2: f32,
+    rev_pos: [12]u32,
+    rev_lp: [8]f32,
+    rev_buf: [12490]f32,
+    voices: [16]SynthVoice,
+}
+
+// Pure-Kuda math helpers (zero std.math dependency).
+func syIsFinite(x: f32) -> bool {
+    return x == x && x < 1.0e30f32 && x > -1.0e30f32
+}
+
+func syAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func syClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x != x || x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func syMax(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func syMin(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func sySin(rad: f32) -> f32 {
+    let pi = 3.1415927f32
+    let tau = 6.2831855f32
+    let half_pi = 1.5707964f32
+    var x = rad
+    if !syIsFinite(x) {
+        return 0.0f32
+    }
+    // Wrap into [-pi, pi]; reject magnitudes where x/tau would overflow i32 on wasm32.
+    if x > pi || x < -pi {
+        let q = x / tau
+        if !syIsFinite(q) || q > 1.0e6f32 || q < -1.0e6f32 {
+            return 0.0f32
+        }
+        let k = q as i32
+        x -= (k as f32) * tau
+        if x > pi {
+            x -= tau
+        } else if x < -pi {
+            x += tau
+        }
+    }
+    if x > half_pi {
+        x = pi - x
+    } else if x < -half_pi {
+        x = -pi - x
+    }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    return x - x3 * 0.16666667f32 + x5 * 0.008333334f32 - x7 * 0.0001984127f32
+}
+
+func syCos(rad: f32) -> f32 {
+    return sySin(rad + 1.5707964f32)
+}
+
+func syTanApprox(rad: f32) -> f32 {
+    let x = syClamp(rad, 0.0001f32, 1.35f32)
+    let c = syCos(x)
+    if syAbs(c) < 0.001f32 {
+        return 1000.0f32
+    }
+    return sySin(x) / c
+}
+
+// Fast rational tanh soft-clipper: continuous, bounded in [-1, 1], zero NaN.
+func sySoftClip(x: f32) -> f32 {
+    if !syIsFinite(x) {
+        return 0.0f32
+    }
+    if x <= -3.0f32 {
+        return -1.0f32
+    }
+    if x >= 3.0f32 {
+        return 1.0f32
+    }
+    let x2 = x * x
+    return x * (27.0f32 + x2) / (27.0f32 + 9.0f32 * x2)
+}
+
+func syExp(x: f32) -> f32 {
+    if !syIsFinite(x) {
+        return 0.0f32
+    }
+    if x > 40.0f32 {
+        return 1.0e17f32
+    }
+    if x < -40.0f32 {
+        return 0.0f32
+    }
+    let scaled = x * 1.442695f32
+    var k = scaled as i32
+    if scaled < 0.0f32 && (k as f32) > scaled {
+        k -= 1
+    }
+    let r = x - (k as f32) * 0.6931472f32
+    var sum = 1.0f32
+    var term = 1.0f32
+    var n: i32 = 1
+    while n <= 8 {
+        term = term * r / (n as f32)
+        sum += term
+        n += 1
+    }
+    var scale = 1.0f32
+    var rem = k
+    while rem > 0 {
+        scale *= 2.0f32
+        rem -= 1
+    }
+    while rem < 0 {
+        scale *= 0.5f32
+        rem += 1
+    }
+    return sum * scale
+}
+
+func syMidiToHz(midi: f32) -> f32 {
+    return 440.0f32 * syExp((midi - 69.0f32) * 0.057762265f32)
+}
+
+func syNextNoise(mut eng: []mut SynthEngine) -> f32 {
+    var x = eng[0].rng_state
+    if x == 0u32 {
+        x = 0x9e3779b9u32
+    }
+    x ^= x << 13u32
+    x ^= x >> 17u32
+    x ^= x << 5u32
+    eng[0].rng_state = x
+    // Map upper 24 bits into [-1.0, 1.0].
+    let u = ((x >> 8u32) as f32) * (1.0f32 / 8388608.0f32) - 1.0f32
+    return syClamp(u, -1.0f32, 1.0f32)
+}
+
+func syPinkNoise(mut eng: []mut SynthEngine) -> f32 {
+    let w = syNextNoise(eng)
+    let b0 = 0.99765f32 * eng[0].pink_b0 + w * 0.099046f32
+    let b1 = 0.96300f32 * eng[0].pink_b1 + w * 0.2965164f32
+    let b2 = 0.57000f32 * eng[0].pink_b2 + w * 1.0526913f32
+    eng[0].pink_b0 = b0
+    eng[0].pink_b1 = b1
+    eng[0].pink_b2 = b2
+    return syClamp((b0 + b1 + b2 + w * 0.1848f32) * 0.22f32, -1.0f32, 1.0f32)
+}
+
+// Constant-power panning + inverse distance attenuation matching shimu/audio/spatial.
+func SynthStereoGains(pan: f32, depth: f32) -> [2]f32 {
+    let p = syClamp(pan, -1.0f32, 1.0f32)
+    let theta = (p + 1.0f32) * 0.7853982f32
+    var d = depth
+    if !syIsFinite(d) || d < 0.0f32 {
+        d = 0.0f32
+    }
+    let atten = 1.0f32 / (1.0f32 + d * 0.45f32)
+    return [syCos(theta) * atten, sySin(theta) * atten]
+}
+
+// Radial Doppler pitch shift matching shimu/audio/spatial (343 m/s, 0.95*c, [0.5, 2.0]).
+func SynthDopplerPitch(listener_v_radial: f32, source_v_radial: f32, factor: f32) -> f32 {
+    if !syIsFinite(listener_v_radial) || !syIsFinite(source_v_radial) || !syIsFinite(factor) || factor <= 0.0f32 {
+        return 1.0f32
+    }
+    let max_rad = SPEED_OF_SOUND * 0.95f32
+    let vl = syClamp(listener_v_radial * factor, -max_rad, max_rad)
+    let vs = syClamp(source_v_radial * factor, -max_rad, max_rad)
+    let ratio = (SPEED_OF_SOUND + vl) / (SPEED_OF_SOUND + vs)
+    if !syIsFinite(ratio) {
+        return 1.0f32
+    }
+    return syClamp(ratio, 0.5f32, 2.0f32)
+}
+
+func revOff(idx: usize) -> usize {
+    if idx == 0 {
+        return 0
+    }
+    if idx == 1 {
+        return 1117
+    }
+    if idx == 2 {
+        return 2418
+    }
+    if idx == 3 {
+        return 3905
+    }
+    if idx == 4 {
+        return 5604
+    }
+    if idx == 5 {
+        return 6755
+    }
+    if idx == 6 {
+        return 8082
+    }
+    if idx == 7 {
+        return 9593
+    }
+    if idx == 8 {
+        return 11316
+    }
+    if idx == 9 {
+        return 11543
+    }
+    if idx == 10 {
+        return 11890
+    }
+    return 12131
+}
+
+func revLen(idx: usize) -> usize {
+    if idx == 0 {
+        return 1117
+    }
+    if idx == 1 {
+        return 1301
+    }
+    if idx == 2 {
+        return 1487
+    }
+    if idx == 3 {
+        return 1699
+    }
+    if idx == 4 {
+        return 1151
+    }
+    if idx == 5 {
+        return 1327
+    }
+    if idx == 6 {
+        return 1511
+    }
+    if idx == 7 {
+        return 1723
+    }
+    if idx == 8 {
+        return 227
+    }
+    if idx == 9 {
+        return 347
+    }
+    if idx == 10 {
+        return 241
+    }
+    return 359
+}
+
+func SynthReset(mut eng: []mut SynthEngine) {
+    guard eng.len >= 1 else {
+        return
+    }
+    var i: usize = 0
+    while i < MAX_SYNTH_VOICES {
+        eng[0].voices[i] = SynthVoice.{  }
+        i += 1
+    }
+    i = 0
+    while i < 12 {
+        eng[0].rev_pos[i] = 0u32
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        eng[0].rev_lp[i] = 0.0f32
+        i += 1
+    }
+    i = 0
+    while i < REV_BUF_LEN {
+        eng[0].rev_buf[i] = 0.0f32
+        i += 1
+    }
+    eng[0].global_ic1_l = 0.0f32
+    eng[0].global_ic2_l = 0.0f32
+    eng[0].global_ic1_r = 0.0f32
+    eng[0].global_ic2_r = 0.0f32
+    eng[0].limiter_env = 1.0f32
+    eng[0].pink_b0 = 0.0f32
+    eng[0].pink_b1 = 0.0f32
+    eng[0].pink_b2 = 0.0f32
+    eng[0].rng_state = 0x51a7f391u32
+}
+
+func SynthInit(mut eng: []mut SynthEngine, sample_rate: f32) {
+    guard eng.len >= 1 else {
+        return
+    }
+    var sr = sample_rate
+    if !syIsFinite(sr) || sr < 8000.0f32 || sr > 192000.0f32 {
+        sr = SAMPLE_RATE_DEFAULT
+    }
+    eng[0].sample_rate = sr
+    eng[0].master_gain = 0.90f32
+    eng[0].music_gain = 0.72f32
+    eng[0].sfx_gain = 0.95f32
+    eng[0].reverb_mix = 0.16f32
+    eng[0].drive = 1.15f32
+    eng[0].time_scale = 1.0f32
+    eng[0].target_time_scale = 1.0f32
+    eng[0].global_cutoff_hz = sr * 0.42f32
+    SynthReset(eng)
+}
+
+func SynthSetTimeScale(mut eng: []mut SynthEngine, scale: f32) {
+    guard eng.len >= 1 else {
+        return
+    }
+    eng[0].target_time_scale = syClamp(scale, 0.25f32, 2.0f32)
+}
+
+func SynthSetMusicGain(mut eng: []mut SynthEngine, gain: f32) {
+    guard eng.len >= 1 else {
+        return
+    }
+    eng[0].music_gain = syClamp(gain, 0.0f32, 1.5f32)
+}
+
+func SynthSetReverbMix(mut eng: []mut SynthEngine, mix: f32) {
+    guard eng.len >= 1 else {
+        return
+    }
+    eng[0].reverb_mix = syClamp(mix, 0.0f32, 0.8f32)
+}
+
+func SynthSetDrive(mut eng: []mut SynthEngine, drive: f32) {
+    guard eng.len >= 1 else {
+        return
+    }
+    eng[0].drive = syClamp(drive, 0.5f32, 4.0f32)
+}
+
+func SynthActiveVoices(eng: []SynthEngine) -> u32 {
+    guard eng.len >= 1 else {
+        return 0u32
+    }
+    var count: u32 = 0u32
+    var i: usize = 0
+    while i < MAX_SYNTH_VOICES {
+        if eng[0].voices[i].active {
+            count += 1u32
+        }
+        i += 1
+    }
+    return count
+}
+
+func SynthTrigger(mut eng: []mut SynthEngine, spec: VoiceSpec) -> i32 {
+    guard eng.len >= 1 else {
+        return -1i32
+    }
+    let sr = eng[0].sample_rate
+    if sr <= 0.0f32 {
+        return -1i32
+    }
+    let level = syClamp(spec.level, 0.0f32, 2.0f32)
+    if level <= 0.0001f32 {
+        return -1i32
+    }
+    // Find idle voice or steal lowest priority (oldest on tie).
+    var slot: i32 = -1i32
+    var victim: usize = 0
+    var victim_prio: u8 = eng[0].voices[0].priority
+    var victim_age: u32 = eng[0].voices[0].age
+    var i: usize = 0
+    while i < MAX_SYNTH_VOICES {
+        if !eng[0].voices[i].active {
+            slot = i as i32
+            break
+        }
+        let vp = eng[0].voices[i].priority
+        let va = eng[0].voices[i].age
+        if vp < victim_prio || (vp == victim_prio && va > victim_age) {
+            victim = i
+            victim_prio = vp
+            victim_age = va
+        }
+        i += 1
+    }
+    if slot < 0i32 {
+        if spec.priority < victim_prio {
+            return -1i32
+        }
+        slot = victim as i32
+    }
+    let f0 = syClamp(spec.freq_hz, 20.0f32, sr * 0.42f32)
+    var f1 = spec.freq_end_hz
+    if f1 <= 0.0f32 {
+        f1 = f0
+    }
+    f1 = syClamp(f1, 20.0f32, sr * 0.42f32)
+    let dur_s = syClamp(spec.dur_s, 0.008f32, 8.0f32)
+    let total_samples = (dur_s * sr) as u32
+    let atk_s = syClamp(spec.attack_s, 0.0015f32, 4.0f32)
+    let dec_s = syClamp(spec.decay_s, 0.004f32, 8.0f32)
+    let rel_s = syClamp(spec.release_s, 0.006f32, 8.0f32)
+    let gains = SynthStereoGains(spec.pan, spec.depth)
+    var v = SynthVoice.{  }
+    v.active = true
+    v.wave = spec.wave
+    v.filter_mode = spec.filter_mode
+    v.env_stage = ENV_ATTACK
+    v.bus = spec.bus
+    v.priority = spec.priority
+    v.age = 0u32
+    v.hold_samples = total_samples
+    v.phase = 0.0f32
+    v.phase2 = 0.0f32
+    v.phase3 = 0.0f32
+    v.freq = f0
+    v.freq_end = f1
+    if total_samples > 0u32 {
+        v.freq_step = (f1 - f0) / (total_samples as f32)
+    } else {
+        v.freq_step = 0.0f32
+    }
+    v.gain_l = gains[0] * level
+    v.gain_r = gains[1] * level
+    v.env = 0.0f32
+    v.attack_rate = 1.0f32 / (atk_s * sr)
+    v.decay_rate = 1.0f32 / (dec_s * sr)
+    v.sustain = syClamp(spec.sustain, 0.0f32, 1.0f32)
+    v.release_rate = 1.0f32 / (rel_s * sr)
+    var cutoff = spec.cutoff_hz
+    if cutoff <= 0.0f32 {
+        cutoff = sr * 0.35f32
+    }
+    v.cutoff_hz = syClamp(cutoff, 40.0f32, sr * 0.42f32)
+    v.q = syClamp(spec.q, 0.5f32, 10.0f32)
+    eng[0].voices[slot as usize] = v
+    return slot
+}
+
+func syGetU16LE(buf: []u8, off: usize) -> u16 {
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+func syGetU32LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+func DecodeCuePacket16(src: []u8, off: usize, mut out: []mut CuePacket16) -> bool {
+    guard out.len >= 1 && off <= src.len && src.len - off >= CUE_RECORD_SIZE else {
+        return false
+    }
+    out[0].code = src[off]
+    out[0].bus = src[off + 1]
+    out[0].combo = src[off + 2]
+    out[0].char_id = src[off + 3]
+    out[0].intensity_q1000 = syGetU16LE(src, off + 4)
+    out[0].pan_q1000 = syGetU16LE(src, off + 6) as i16
+    out[0].depth_q1000 = syGetU16LE(src, off + 8) as i16
+    out[0].flags = syGetU16LE(src, off + 10)
+    out[0].seq = syGetU32LE(src, off + 12)
+    return true
+}
+
+// ApplyCuePacket decodes a 16-byte LE cue packet (shimu/audio/mixer wire layout),
+// applies spatial pan + distance attenuation and pitch modulation, and triggers voices.
+func ApplyCuePacket(mut eng: []mut SynthEngine, pkt: []u8, off: usize, pitch_mul: f32) -> bool {
+    var rec: [1]CuePacket16
+    if !DecodeCuePacket16(pkt, off, rec) {
+        return false
+    }
+    let c = rec[0]
+    if c.code == CUE_NONE {
+        return false
+    }
+    let intensity = syClamp((c.intensity_q1000 as f32) * 0.001f32, 0.05f32, 1.5f32)
+    let pan = syClamp((c.pan_q1000 as f32) * 0.001f32, -1.0f32, 1.0f32)
+    var depth = (c.depth_q1000 as f32) * 0.001f32
+    if depth < 0.0f32 {
+        depth = 0.0f32
+    }
+    var pm = pitch_mul
+    if !syIsFinite(pm) || pm <= 0.0f32 {
+        pm = 1.0f32
+    }
+    pm = syClamp(pm, 0.5f32, 2.0f32)
+    let char_shift = 1.0f32 + ((c.char_id % 5u8) as f32) * 0.025f32
+    let combo_lift = 1.0f32 + syMin(c.combo as f32, 12.0f32) * 0.02f32
+    let p = pm * char_shift
+    let bus = c.bus
+    var triggered = false
+    if c.code == CUE_HIT_LIGHT || c.code == CUE_WHIFF_LIGHT {
+        var lvl = intensity * 0.36f32
+        if c.code == CUE_WHIFF_LIGHT {
+            lvl = intensity * 0.22f32
+            if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_PINK_NOISE, bus: bus, priority: 2u8, filter_mode: FILTER_BP, freq_hz: 1400.0f32 * p, freq_end_hz: 700.0f32 * p, dur_s: 0.08f32, level: lvl, pan: pan, depth: depth, attack_s: 0.003f32, decay_s: 0.05f32, sustain: 0.0f32, release_s: 0.03f32, cutoff_hz: 1400.0f32 * p, q: 1.8f32 }) >= 0i32 {
+                triggered = true
+            }
+        } else {
+            if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_SINE, bus: bus, priority: 4u8, filter_mode: FILTER_OFF, freq_hz: 210.0f32 * p * combo_lift, freq_end_hz: 68.0f32 * p, dur_s: 0.11f32, level: lvl, pan: pan, depth: depth, attack_s: 0.002f32, decay_s: 0.08f32, sustain: 0.0f32, release_s: 0.04f32, cutoff_hz: 3200.0f32, q: 0.7f32 }) >= 0i32 {
+                triggered = true
+            }
+            if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_WHITE_NOISE, bus: bus, priority: 3u8, filter_mode: FILTER_BP, freq_hz: 2200.0f32 * p, freq_end_hz: 900.0f32 * p, dur_s: 0.06f32, level: lvl * 0.55f32, pan: pan, depth: depth, attack_s: 0.0015f32, decay_s: 0.045f32, sustain: 0.0f32, release_s: 0.02f32, cutoff_hz: 2400.0f32, q: 2.2f32 }) >= 0i32 {
+                triggered = true
+            }
+        }
+        return triggered
+    }
+    if c.code == CUE_HIT_HEAVY || c.code == CUE_COUNTER || c.code == CUE_PUNISH || c.code == CUE_LAUNCHER || c.code == CUE_WALL_SPLAT {
+        if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_SINE, bus: bus, priority: 6u8, filter_mode: FILTER_OFF, freq_hz: 150.0f32 * p * combo_lift, freq_end_hz: 38.0f32, dur_s: 0.24f32, level: intensity * 0.55f32, pan: pan, depth: depth, attack_s: 0.002f32, decay_s: 0.18f32, sustain: 0.0f32, release_s: 0.08f32, cutoff_hz: 2000.0f32, q: 0.7f32 }) >= 0i32 {
+            triggered = true
+        }
+        if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_CLANK, bus: bus, priority: 5u8, filter_mode: FILTER_BP, freq_hz: 480.0f32 * p, freq_end_hz: 410.0f32 * p, dur_s: 0.17f32, level: intensity * 0.34f32, pan: pan, depth: depth, attack_s: 0.0015f32, decay_s: 0.14f32, sustain: 0.0f32, release_s: 0.05f32, cutoff_hz: 1200.0f32 * p, q: 3.2f32 }) >= 0i32 {
+            triggered = true
+        }
+        if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_WHITE_NOISE, bus: bus, priority: 4u8, filter_mode: FILTER_LP, freq_hz: 1800.0f32, freq_end_hz: 400.0f32, dur_s: 0.12f32, level: intensity * 0.28f32, pan: pan, depth: depth, attack_s: 0.0015f32, decay_s: 0.09f32, sustain: 0.0f32, release_s: 0.04f32, cutoff_hz: 2200.0f32, q: 1.4f32 }) >= 0i32 {
+            triggered = true
+        }
+        return triggered
+    }
+    if c.code == CUE_BLOCK || c.code == CUE_JUST_GUARD || c.code == CUE_GUARD_CANCEL || c.code == CUE_ARMOR {
+        var f_clank = 620.0f32 * p
+        if c.code == CUE_JUST_GUARD {
+            f_clank = 920.0f32 * p
+        }
+        return SynthTrigger(eng, VoiceSpec.{ wave: WAVE_CLANK, bus: bus, priority: 5u8, filter_mode: FILTER_BP, freq_hz: f_clank, freq_end_hz: f_clank * 0.92f32, dur_s: 0.16f32, level: intensity * 0.42f32, pan: pan, depth: depth, attack_s: 0.0015f32, decay_s: 0.12f32, sustain: 0.0f32, release_s: 0.05f32, cutoff_hz: f_clank * 1.6f32, q: 3.6f32 }) >= 0i32
+    }
+    if c.code == CUE_SURGE || c.code == CUE_HYPER_FLASH || c.code == CUE_KO {
+        if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_SINE, bus: bus, priority: 8u8, filter_mode: FILTER_OFF, freq_hz: 96.0f32 * p, freq_end_hz: 30.0f32, dur_s: 0.56f32, level: intensity * 0.62f32, pan: pan, depth: depth, attack_s: 0.003f32, decay_s: 0.42f32, sustain: 0.0f32, release_s: 0.18f32, cutoff_hz: 1600.0f32, q: 0.8f32 }) >= 0i32 {
+            triggered = true
+        }
+        if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_SAW, bus: bus, priority: 7u8, filter_mode: FILTER_LP, freq_hz: 185.0f32 * p, freq_end_hz: 72.0f32 * p, dur_s: 0.48f32, level: intensity * 0.28f32, pan: pan, depth: depth, attack_s: 0.004f32, decay_s: 0.34f32, sustain: 0.0f32, release_s: 0.16f32, cutoff_hz: 980.0f32, q: 2.6f32 }) >= 0i32 {
+            triggered = true
+        }
+        if SynthTrigger(eng, VoiceSpec.{ wave: WAVE_CLANK, bus: bus, priority: 7u8, filter_mode: FILTER_BP, freq_hz: 520.0f32 * p, freq_end_hz: 440.0f32 * p, dur_s: 0.24f32, level: intensity * 0.32f32, pan: pan, depth: depth, attack_s: 0.002f32, decay_s: 0.18f32, sustain: 0.0f32, release_s: 0.08f32, cutoff_hz: 1400.0f32, q: 3.4f32 }) >= 0i32 {
+            triggered = true
+        }
+        return triggered
+    }
+    // Generic foley / round / dash / land / whiff fallback.
+    var w = WAVE_TRI
+    var f_start = 240.0f32 * p
+    var f_end = 140.0f32 * p
+    if c.code == CUE_FIGHT || c.code == CUE_SURGE_READY {
+        f_start = 440.0f32 * p
+        f_end = 660.0f32 * p
+    } else if c.code == CUE_DASH || c.code == CUE_WHIFF_HEAVY || c.code == CUE_WHIFF_BEAST {
+        w = WAVE_PINK_NOISE
+        f_start = 900.0f32 * p
+        f_end = 360.0f32 * p
+    } else if c.code == CUE_LAND || c.code == CUE_LAND_BEAST {
+        w = WAVE_SINE
+        f_start = 110.0f32 * p
+        f_end = 42.0f32
+    }
+    return SynthTrigger(eng, VoiceSpec.{ wave: w, bus: bus, priority: 3u8, filter_mode: FILTER_LP, freq_hz: f_start, freq_end_hz: f_end, dur_s: 0.16f32, level: intensity * 0.34f32, pan: pan, depth: depth, attack_s: 0.002f32, decay_s: 0.12f32, sustain: 0.0f32, release_s: 0.05f32, cutoff_hz: 2400.0f32, q: 1.2f32 }) >= 0i32
+}
+
+func syOsc(phase: f32, wave: u8) -> f32 {
+    if wave == WAVE_SINE {
+        return sySin(phase * 6.2831855f32)
+    }
+    if wave == WAVE_TRI {
+        if phase < 0.25f32 {
+            return phase * 4.0f32
+        }
+        if phase < 0.75f32 {
+            return 2.0f32 - phase * 4.0f32
+        }
+        return phase * 4.0f32 - 4.0f32
+    }
+    if wave == WAVE_SAW {
+        return phase * 2.0f32 - 1.0f32
+    }
+    if wave == WAVE_SQUARE {
+        if phase < 0.5f32 {
+            return 1.0f32
+        }
+        return -1.0f32
+    }
+    return 0.0f32
+}
+
+// Cytomic TPT SVF step: unconditionally stable across cutoff/Q sweeps.
+func sySvfProcess(x: f32, mode: u8, g: f32, k: f32, a1: f32, a2: f32, a3: f32, ic1: f32, ic2: f32) -> [3]f32 {
+    let v3 = x - ic2
+    let v1 = a1 * ic1 + a2 * v3
+    let v2 = ic2 + a2 * ic1 + a3 * v3
+    var next1 = 2.0f32 * v1 - ic1
+    var next2 = 2.0f32 * v2 - ic2
+    if !syIsFinite(next1) {
+        next1 = 0.0f32
+    }
+    if !syIsFinite(next2) {
+        next2 = 0.0f32
+    }
+    var out = v2
+    if mode == FILTER_BP {
+        out = v1
+    } else if mode == FILTER_HP {
+        out = x - k * v1 - v2
+    }
+    if !syIsFinite(out) {
+        out = 0.0f32
+    }
+    return [out, next1, next2]
+}
+
+// RenderBlock synthesizes `frames` stereo samples into planar left/right buffers.
+// Output is strictly deterministic, finite, and brickwall-limited to [-1.0, 1.0].
+func RenderBlock(mut eng: []mut SynthEngine, mut left: []mut f32, mut right: []mut f32, frames: usize) -> i32 {
+    guard eng.len >= 1 else {
+        return -1i32
+    }
+    if left.len != right.len || frames > left.len {
+        return -1i32
+    }
+    let sr = eng[0].sample_rate
+    if sr <= 0.0f32 {
+        return -1i32
+    }
+    let inv_sr = 1.0f32 / sr
+    let pi = 3.1415927f32
+    let ts_smooth = 0.0025f32
+    let rev_mix = eng[0].reverb_mix
+    let drive = eng[0].drive
+    let master_gain = eng[0].master_gain
+    let music_gain = eng[0].music_gain
+    let sfx_gain = eng[0].sfx_gain
+    let lim_rel = 1.0f32 - syExp(-1.0f32 / (0.050f32 * sr))
+    var s: usize = 0
+    while s < frames {
+        // Smooth time-scale drives both pitch ratio and master lowpass sweep.
+        let cur_ts = eng[0].time_scale + (eng[0].target_time_scale - eng[0].time_scale) * ts_smooth
+        eng[0].time_scale = cur_ts
+        let target_fc = syClamp(sr * 0.42f32 * syMin(cur_ts * cur_ts, 1.0f32), 260.0f32, sr * 0.42f32)
+        eng[0].global_cutoff_hz += (target_fc - eng[0].global_cutoff_hz) * ts_smooth
+        var mix_l = 0.0f32
+        var mix_r = 0.0f32
+        var vi: usize = 0
+        while vi < MAX_SYNTH_VOICES {
+            if eng[0].voices[vi].active {
+                var v = eng[0].voices[vi]
+                // ADSR envelope advance.
+                if v.env_stage == ENV_ATTACK {
+                    v.env += v.attack_rate
+                    if v.env >= 1.0f32 {
+                        v.env = 1.0f32
+                        v.env_stage = ENV_DECAY
+                    }
+                } else if v.env_stage == ENV_DECAY {
+                    v.env -= v.decay_rate * (1.0f32 - v.sustain)
+                    if v.env <= v.sustain {
+                        v.env = v.sustain
+                        v.env_stage = ENV_SUSTAIN
+                    }
+                } else if v.env_stage == ENV_SUSTAIN {
+                    v.env = v.sustain
+                } else if v.env_stage == ENV_RELEASE {
+                    v.env -= v.release_rate
+                    if v.env <= 0.0001f32 || !syIsFinite(v.release_rate) || v.release_rate <= 0.0f32 {
+                        v.env = 0.0f32
+                        v.active = false
+                        v.env_stage = ENV_IDLE
+                    }
+                }
+                v.age += 1u32
+                if v.active && v.env_stage != ENV_RELEASE && v.age >= v.hold_samples {
+                    v.env_stage = ENV_RELEASE
+                }
+                if v.active {
+                    let f_eff = syClamp(v.freq * cur_ts, 20.0f32, sr * 0.42f32)
+                    var sample = 0.0f32
+                    if v.wave == WAVE_WHITE_NOISE {
+                        sample = syNextNoise(eng)
+                    } else if v.wave == WAVE_PINK_NOISE {
+                        sample = syPinkNoise(eng)
+                    } else if v.wave == WAVE_CLANK {
+                        // 3-partial inharmonic metallic-clank modal voice (1.0, 1.47, 2.13).
+                        let p1 = syOsc(v.phase, WAVE_TRI)
+                        let p2 = syOsc(v.phase2, WAVE_SQUARE) * 0.62f32
+                        let p3 = syOsc(v.phase3, WAVE_TRI) * 0.42f32
+                        sample = (p1 + p2 + p3) * 0.55f32
+                        v.phase2 += f_eff * 1.47f32 * inv_sr
+                        if v.phase2 >= 1.0f32 {
+                            v.phase2 -= 1.0f32
+                        }
+                        v.phase3 += f_eff * 2.13f32 * inv_sr
+                        if v.phase3 >= 1.0f32 {
+                            v.phase3 -= 1.0f32
+                        }
+                    } else {
+                        sample = syOsc(v.phase, v.wave)
+                    }
+                    v.phase += f_eff * inv_sr
+                    if v.phase >= 1.0f32 {
+                        v.phase -= 1.0f32
+                    }
+                    v.freq += v.freq_step
+                    if v.filter_mode != FILTER_OFF {
+                        let g = syTanApprox(pi * v.cutoff_hz * inv_sr)
+                        let k = 1.0f32 / v.q
+                        let a1 = 1.0f32 / (1.0f32 + g * (g + k))
+                        let a2 = g * a1
+                        let a3 = g * a2
+                        let res = sySvfProcess(sample, v.filter_mode, g, k, a1, a2, a3, v.ic1eq, v.ic2eq)
+                        sample = res[0]
+                        v.ic1eq = res[1]
+                        v.ic2eq = res[2]
+                    }
+                    var bg = sfx_gain
+                    if v.bus == BUS_MUSIC {
+                        bg = music_gain
+                    }
+                    let amp = sample * v.env * bg
+                    mix_l += amp * v.gain_l
+                    mix_r += amp * v.gain_r
+                }
+                eng[0].voices[vi] = v
+            }
+            vi += 1
+        }
+        // Soft-clip waveshaper.
+        mix_l = sySoftClip(mix_l * drive)
+        mix_r = sySoftClip(mix_r * drive)
+        // Lightweight stereo Schroeder reverb (4 damped combs + 2 allpasses per channel).
+        if rev_mix > 0.0001f32 {
+            let in_m = (mix_l + mix_r) * 0.5f32
+            var comb_l = 0.0f32
+            var comb_r = 0.0f32
+            var ci: usize = 0
+            while ci < 4 {
+                let off_l = revOff(ci)
+                let len_l = revLen(ci)
+                let pos_l = eng[0].rev_pos[ci] as usize
+                let yl = eng[0].rev_buf[off_l + pos_l]
+                let lp_l = eng[0].rev_lp[ci] * 0.25f32 + yl * 0.75f32
+                eng[0].rev_lp[ci] = lp_l
+                eng[0].rev_buf[off_l + pos_l] = syClamp(in_m + lp_l * 0.78f32, -4.0f32, 4.0f32)
+                var np_l = pos_l + 1
+                if np_l >= len_l {
+                    np_l = 0
+                }
+                eng[0].rev_pos[ci] = np_l as u32
+                comb_l += yl
+                let ri = ci + 4
+                let off_r = revOff(ri)
+                let len_r = revLen(ri)
+                let pos_r = eng[0].rev_pos[ri] as usize
+                let yr = eng[0].rev_buf[off_r + pos_r]
+                let lp_r = eng[0].rev_lp[ri] * 0.25f32 + yr * 0.75f32
+                eng[0].rev_lp[ri] = lp_r
+                eng[0].rev_buf[off_r + pos_r] = syClamp(in_m + lp_r * 0.78f32, -4.0f32, 4.0f32)
+                var np_r = pos_r + 1
+                if np_r >= len_r {
+                    np_r = 0
+                }
+                eng[0].rev_pos[ri] = np_r as u32
+                comb_r += yr
+                ci += 1
+            }
+            var ap_l = comb_l * 0.25f32
+            var ap_r = comb_r * 0.25f32
+            var ai: usize = 0
+            while ai < 2 {
+                let il = 8 + ai
+                let off_l = revOff(il)
+                let len_l = revLen(il)
+                let pos_l = eng[0].rev_pos[il] as usize
+                let buf_l = eng[0].rev_buf[off_l + pos_l]
+                let out_l = -ap_l + buf_l
+                eng[0].rev_buf[off_l + pos_l] = syClamp(ap_l + buf_l * 0.5f32, -4.0f32, 4.0f32)
+                var np_l = pos_l + 1
+                if np_l >= len_l {
+                    np_l = 0
+                }
+                eng[0].rev_pos[il] = np_l as u32
+                ap_l = out_l
+                let ir = 10 + ai
+                let off_r = revOff(ir)
+                let len_r = revLen(ir)
+                let pos_r = eng[0].rev_pos[ir] as usize
+                let buf_r = eng[0].rev_buf[off_r + pos_r]
+                let out_r = -ap_r + buf_r
+                eng[0].rev_buf[off_r + pos_r] = syClamp(ap_r + buf_r * 0.5f32, -4.0f32, 4.0f32)
+                var np_r = pos_r + 1
+                if np_r >= len_r {
+                    np_r = 0
+                }
+                eng[0].rev_pos[ir] = np_r as u32
+                ap_r = out_r
+                ai += 1
+            }
+            mix_l = mix_l * (1.0f32 - rev_mix) + ap_l * rev_mix
+            mix_r = mix_r * (1.0f32 - rev_mix) + ap_r * rev_mix
+        }
+        // Global time-dilation lowpass sweep (transparent when time_scale >= 0.99).
+        if eng[0].global_cutoff_hz < sr * 0.415f32 {
+            let g = syTanApprox(pi * eng[0].global_cutoff_hz * inv_sr)
+            let k = 1.4142135f32
+            let a1 = 1.0f32 / (1.0f32 + g * (g + k))
+            let a2 = g * a1
+            let a3 = g * a2
+            let rl = sySvfProcess(mix_l, FILTER_LP, g, k, a1, a2, a3, eng[0].global_ic1_l, eng[0].global_ic2_l)
+            mix_l = rl[0]
+            eng[0].global_ic1_l = rl[1]
+            eng[0].global_ic2_l = rl[2]
+            let rr = sySvfProcess(mix_r, FILTER_LP, g, k, a1, a2, a3, eng[0].global_ic1_r, eng[0].global_ic2_r)
+            mix_r = rr[0]
+            eng[0].global_ic1_r = rr[1]
+            eng[0].global_ic2_r = rr[2]
+        }
+        mix_l *= master_gain
+        mix_r *= master_gain
+        // Master brickwall limiter (ceiling 0.96, hard clamp [-1.0, 1.0]).
+        let peak = syMax(syAbs(mix_l), syAbs(mix_r))
+        var target_gain = 1.0f32
+        if peak > 0.96f32 {
+            target_gain = 0.96f32 / peak
+        }
+        if target_gain < eng[0].limiter_env {
+            eng[0].limiter_env = target_gain
+        } else {
+            eng[0].limiter_env += (target_gain - eng[0].limiter_env) * lim_rel
+        }
+        mix_l = syClamp(mix_l * eng[0].limiter_env, -1.0f32, 1.0f32)
+        mix_r = syClamp(mix_r * eng[0].limiter_env, -1.0f32, 1.0f32)
+        if !syIsFinite(mix_l) {
+            mix_l = 0.0f32
+        }
+        if !syIsFinite(mix_r) {
+            mix_r = 0.0f32
+        }
+        left[s] = mix_l
+        right[s] = mix_r
+        s += 1
+    }
+    return frames as i32
+}

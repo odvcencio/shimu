@@ -1,0 +1,287 @@
+// Pure-Kuda deterministic 3D spatial audio: Doppler pitch shift, constant-power
+// stereo panning, and distance attenuation models (0-import freestanding wasm32-safe).
+pkg shimu.audio.spatial
+
+const DEFAULT_SPEED_OF_SOUND: f64 = 343.0
+
+const MODEL_LINEAR: u32 = 0u32
+
+const MODEL_INVERSE: u32 = 1u32
+
+const MODEL_EXPONENTIAL: u32 = 2u32
+
+func spIsFinite(x: f64) -> bool {
+    return x == x && x < 1.0e308 && x > -1.0e308
+}
+
+func spClamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+func spSqrt(x: f64) -> f64 {
+    if x <= 0.0 || x != x {
+        return 0.0
+    }
+    var g = x
+    if g < 1.0 {
+        g = 1.0
+    }
+    var i: i32 = 0
+    while i < 24 {
+        g = 0.5 * (g + x / g)
+        i += 1
+    }
+    return g
+}
+
+func spSin(a: f64) -> f64 {
+    let pi = 3.141592653589793
+    let tau = 6.283185307179586
+    let half_pi = 1.5707963267948966
+    var x = a
+    while x > pi {
+        x -= tau
+    }
+    while x < -pi {
+        x += tau
+    }
+    if x > half_pi {
+        x = pi - x
+    } else if x < -half_pi {
+        x = -pi - x
+    }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    let x9 = x7 * x2
+    return x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0
+}
+
+func spCos(a: f64) -> f64 {
+    return spSin(a + 1.5707963267948966)
+}
+
+func spExp(x: f64) -> f64 {
+    if x != x {
+        return 0.0
+    }
+    if x > 700.0 {
+        return 1.0e304
+    }
+    if x < -700.0 {
+        return 0.0
+    }
+    let ln2 = 0.6931471805599453
+    let scaled = x * 1.4426950408889634
+    var k = scaled as i64
+    if scaled < 0.0 && (k as f64) > scaled {
+        k -= 1
+    }
+    let r = x - (k as f64) * ln2
+    var term = 1.0
+    var sum = 1.0
+    var n: i64 = 1
+    while n <= 12 {
+        term = term * r / (n as f64)
+        sum += term
+        n += 1
+    }
+    var scale = 1.0
+    var rem = k
+    while rem > 0 {
+        scale *= 2.0
+        rem -= 1
+    }
+    while rem < 0 {
+        scale *= 0.5
+        rem += 1
+    }
+    return sum * scale
+}
+
+func spLn(x: f64) -> f64 {
+    if x <= 0.0 || x != x {
+        return 0.0
+    }
+    var m = x
+    var k: i64 = 0
+    while m >= 2.0 {
+        m *= 0.5
+        k += 1
+    }
+    while m < 0.5 {
+        m *= 2.0
+        k -= 1
+    }
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    var p = t
+    var sum = t
+    var n: i64 = 1
+    while n <= 14 {
+        p *= t2
+        sum += p / ((2 * n + 1) as f64)
+        n += 1
+    }
+    return 2.0 * sum + (k as f64) * 0.6931471805599453
+}
+
+func spPow(base: f64, exp: f64) -> f64 {
+    if base <= 0.0 || !spIsFinite(base) || !spIsFinite(exp) {
+        return 0.0
+    }
+    return spExp(exp * spLn(base))
+}
+
+func finiteVec3(v: [3]f64) -> bool {
+    return spIsFinite(v[0]) && spIsFinite(v[1]) && spIsFinite(v[2])
+}
+
+struct DopplerConfig {
+    factor: f64,
+    speed_of_sound: f64,
+    min_pitch: f64,
+    max_pitch: f64,
+}
+
+func DefaultDopplerConfig() -> DopplerConfig {
+    var cfg: DopplerConfig
+    cfg.factor = 1.0
+    cfg.speed_of_sound = DEFAULT_SPEED_OF_SOUND
+    cfg.min_pitch = 0.5
+    cfg.max_pitch = 2.0
+    return cfg
+}
+
+func normalizeDoppler(c: DopplerConfig) -> DopplerConfig {
+    var out = c
+    if !spIsFinite(out.factor) || out.factor <= 0.0 {
+        out.factor = 0.0
+    }
+    if !spIsFinite(out.speed_of_sound) || out.speed_of_sound <= 0.0 {
+        out.speed_of_sound = DEFAULT_SPEED_OF_SOUND
+    }
+    if !spIsFinite(out.min_pitch) || out.min_pitch <= 0.0 {
+        out.min_pitch = 0.5
+    }
+    if !spIsFinite(out.max_pitch) || out.max_pitch <= 0.0 {
+        out.max_pitch = 2.0
+    }
+    if out.max_pitch < out.min_pitch {
+        out.max_pitch = out.min_pitch
+    }
+    return out
+}
+
+// ComputeDopplerPitch matches GoSX game/audio/doppler.go:
+// 343 m/s speed of sound, 0.95*c radial clamp, [0.5, 2.0] pitch clamp.
+func ComputeDopplerPitch(l_pos: [3]f64, l_vel: [3]f64, s_pos: [3]f64, s_vel: [3]f64, cfg: DopplerConfig) -> f64 {
+    let c = normalizeDoppler(cfg)
+    if c.factor <= 0.0 {
+        return 1.0
+    }
+    if !finiteVec3(l_pos) || !finiteVec3(l_vel) || !finiteVec3(s_pos) || !finiteVec3(s_vel) {
+        return 1.0
+    }
+    if l_vel[0] == 0.0 && l_vel[1] == 0.0 && l_vel[2] == 0.0 && s_vel[0] == 0.0 && s_vel[1] == 0.0 && s_vel[2] == 0.0 {
+        return 1.0
+    }
+    let dx = s_pos[0] - l_pos[0]
+    let dy = s_pos[1] - l_pos[1]
+    let dz = s_pos[2] - l_pos[2]
+    let dist = spSqrt(dx * dx + dy * dy + dz * dz)
+    if dist <= 1.0e-6 {
+        return 1.0
+    }
+    let nx = dx / dist
+    let ny = dy / dist
+    let nz = dz / dist
+    let max_rad = c.speed_of_sound * 0.95
+    let v_listener = spClamp((l_vel[0] * nx + l_vel[1] * ny + l_vel[2] * nz) * c.factor, -max_rad, max_rad)
+    let v_source = spClamp((s_vel[0] * nx + s_vel[1] * ny + s_vel[2] * nz) * c.factor, -max_rad, max_rad)
+    let ratio = (c.speed_of_sound + v_listener) / (c.speed_of_sound + v_source)
+    if !spIsFinite(ratio) {
+        return 1.0
+    }
+    return spClamp(ratio, c.min_pitch, c.max_pitch)
+}
+
+struct StereoGains {
+    pan: f64,
+    left: f64,
+    right: f64,
+}
+
+// ComputeStereoPan computes constant-power stereo panning (left^2 + right^2 = 1.0).
+func ComputeStereoPan(l_pos: [3]f64, l_right: [3]f64, s_pos: [3]f64, max_pan: f64) -> StereoGains {
+    var center: StereoGains
+    center.pan = 0.0
+    center.left = 0.7071067811865476
+    center.right = 0.7071067811865476
+    if !finiteVec3(l_pos) || !finiteVec3(l_right) || !finiteVec3(s_pos) || !spIsFinite(max_pan) {
+        return center
+    }
+    let dx = s_pos[0] - l_pos[0]
+    let dy = s_pos[1] - l_pos[1]
+    let dz = s_pos[2] - l_pos[2]
+    let d_len = spSqrt(dx * dx + dy * dy + dz * dz)
+    let r_len = spSqrt(l_right[0] * l_right[0] + l_right[1] * l_right[1] + l_right[2] * l_right[2])
+    if d_len <= 1.0e-6 || r_len <= 1.0e-6 {
+        return center
+    }
+    let mp = spClamp(max_pan, 0.0, 1.0)
+    let dot = (dx * l_right[0] + dy * l_right[1] + dz * l_right[2]) / (d_len * r_len)
+    let pan = spClamp(dot, -1.0, 1.0) * mp
+    let theta = (pan + 1.0) * 0.7853981633974483
+    var out: StereoGains
+    out.pan = pan
+    out.left = spCos(theta)
+    out.right = spSin(theta)
+    return out
+}
+
+// ComputeDistanceGain matches WebAudio linear/inverse/exponential attenuation models.
+func ComputeDistanceGain(dist: f64, ref_dist: f64, max_dist: f64, rolloff: f64, model: u32) -> f64 {
+    if !spIsFinite(dist) || !spIsFinite(ref_dist) || !spIsFinite(max_dist) || !spIsFinite(rolloff) {
+        return 1.0
+    }
+    var r = ref_dist
+    if r <= 0.0 {
+        r = 1.0
+    }
+    var m = max_dist
+    if m < r {
+        m = r
+    }
+    var rf = rolloff
+    if rf < 0.0 {
+        rf = 0.0
+    }
+    var d = dist
+    if d < r {
+        d = r
+    }
+    if model == MODEL_LINEAR {
+        if m <= r {
+            return 1.0
+        }
+        let clamped_d = spClamp(d, r, m)
+        return spClamp(1.0 - rf * (clamped_d - r) / (m - r), 0.0, 1.0)
+    }
+    if model == MODEL_EXPONENTIAL {
+        return spClamp(spPow(d / r, -rf), 0.0, 1.0)
+    }
+    // MODEL_INVERSE (default)
+    let denom = r + rf * (d - r)
+    if denom <= 0.0 {
+        return 1.0
+    }
+    return spClamp(r / denom, 0.0, 1.0)
+}

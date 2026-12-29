@@ -1,0 +1,177 @@
+// shimu.netplay — Freestanding wasm32-clean netplay v1 core (0 imports, zero-alloc).
+// No ?T returns, no &mut struct refs, no subslices, no `for x in slice` loops.
+pkg shimu.netplay
+
+// ChecksumBytes computes the 64-bit FNV-1a checksum of data[0..n] without subslicing.
+func ChecksumBytes(data: []u8, n: usize) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    var i: usize = 0
+    while i < n && i < data.len {
+        h = (h ^ (data[i] as u64)) * 1099511628211u64
+        i += 1
+    }
+    return h
+}
+
+func corePutU16LE(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 0xffu16) as u8
+    dst[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func corePutU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func corePutU64LE(mut dst: []mut u8, off: usize, v: u64) {
+    corePutU32LE(dst, off, (v & 0xffffffffu64) as u32)
+    corePutU32LE(dst, off + 4, (v >> 32u64) as u32)
+}
+
+func coreGetU16LE(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func coreGetU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func coreGetU64LE(src: []u8, off: usize) -> u64 {
+    return (coreGetU32LE(src, off) as u64) | ((coreGetU32LE(src, off + 4) as u64) << 32u64)
+}
+
+func CoreIdTag(id: []u8) -> u64 {
+    if id.len < 8 {
+        return 0u64
+    }
+    return (id[0] as u64) | ((id[1] as u64) << 8u64) | ((id[2] as u64) << 16u64) | ((id[3] as u64) << 24u64) | ((id[4] as u64) << 32u64) | ((id[5] as u64) << 40u64) | ((id[6] as u64) << 48u64) | ((id[7] as u64) << 56u64)
+}
+
+// CoreHeader is the decoded 28-byte common header for Hello and Input packets.
+struct CoreHeader {
+    ok: bool,
+    tag: u64,
+    seq: u32,
+    send_us: u32,
+    echo_us: u32,
+    hold_us: u32,
+    typ: u8,
+    delay: u8,
+    has_echo: bool,
+}
+
+// EncodeHeader writes the 28-byte netplay v1 packet header into dst.
+// Returns 28 on success or 0 if dst is too short.
+func EncodeHeader(tag: u64, typ: u8, delay: u8, has_echo: bool, seq: u32, send_us: u32, echo_us: u32, hold_us: u32, mut dst: []mut u8) -> usize {
+    if dst.len < 28 {
+        return 0
+    }
+    dst[0] = 1u8 // PROTO_VERSION
+    dst[1] = typ
+    corePutU64LE(dst, 2, tag)
+    dst[10] = delay
+    var fl = 0u8
+    if has_echo {
+        fl = 1u8
+    }
+    dst[11] = fl
+    corePutU32LE(dst, 12, seq)
+    corePutU32LE(dst, 16, send_us)
+    corePutU32LE(dst, 20, echo_us)
+    corePutU32LE(dst, 24, hold_us)
+    return 28
+}
+
+// DecodeHeader parses and validates the 28-byte common header for expected_typ.
+func DecodeHeader(src: []u8, src_len: usize, expected_typ: u8) -> CoreHeader {
+    if src_len < 28 || src.len < 28 || src[0] != 1u8 || src[1] != expected_typ {
+        return CoreHeader.{ ok: false }
+    }
+    var h = CoreHeader.{  }
+    h.ok = true
+    h.typ = src[1]
+    h.tag = coreGetU64LE(src, 2)
+    h.delay = src[10]
+    h.has_echo = (src[11] & 1u8) != 0u8
+    h.seq = coreGetU32LE(src, 12)
+    h.send_us = coreGetU32LE(src, 16)
+    h.echo_us = coreGetU32LE(src, 20)
+    h.hold_us = coreGetU32LE(src, 24)
+    return h
+}
+
+// RingSave stores state[0..state_len] into the flat caller-owned snapshot ring.
+// Returns the FNV-1a 64 checksum on success, or 0 on bounds failure.
+func RingSave(mut ring: []mut u8, mut meta_frame: []mut u32, mut meta_size: []mut u32, mut meta_sum: []mut u64, mut meta_valid: []mut u8, slot_stride: usize, slots: usize, frame: u32, state: []u8, state_len: usize) -> u64 {
+    if slots == 0 || slot_stride == 0 || state_len > slot_stride || state_len > state.len {
+        return 0u64
+    }
+    if ring.len < slots * slot_stride || meta_frame.len < slots || meta_size.len < slots || meta_sum.len < slots || meta_valid.len < slots {
+        return 0u64
+    }
+    let idx = (frame as usize) % slots
+    let base = idx * slot_stride
+    let sum = ChecksumBytes(state, state_len)
+    var i: usize = 0
+    while i < state_len {
+        ring[base + i] = state[i]
+        i += 1
+    }
+    meta_frame[idx] = frame
+    meta_size[idx] = state_len as u32
+    meta_sum[idx] = sum
+    meta_valid[idx] = 1u8
+    return sum
+}
+
+// RingLoad copies the saved snapshot for frame into out.
+// Returns bytes copied on success, or -1 on miss or short output buffer.
+func RingLoad(ring: []u8, meta_frame: []u32, meta_size: []u32, meta_valid: []u8, slot_stride: usize, slots: usize, frame: u32, mut out: []mut u8) -> i32 {
+    if slots == 0 || slot_stride == 0 || ring.len < slots * slot_stride {
+        return -1i32
+    }
+    if meta_frame.len < slots || meta_size.len < slots || meta_valid.len < slots {
+        return -1i32
+    }
+    let idx = (frame as usize) % slots
+    if meta_valid[idx] == 0u8 || meta_frame[idx] != frame {
+        return -1i32
+    }
+    let sz = meta_size[idx] as usize
+    if sz > slot_stride || sz > out.len {
+        return -1i32
+    }
+    let base = idx * slot_stride
+    var i: usize = 0
+    while i < sz {
+        out[i] = ring[base + i]
+        i += 1
+    }
+    return sz as i32
+}
+
+// RingChecksumAt writes the stored checksum for frame into out_sum[0].
+func RingChecksumAt(meta_frame: []u32, meta_sum: []u64, meta_valid: []u8, slots: usize, frame: u32, mut out_sum: []mut u64) -> bool {
+    if slots == 0 || out_sum.len == 0 || meta_frame.len < slots || meta_sum.len < slots || meta_valid.len < slots {
+        return false
+    }
+    let idx = (frame as usize) % slots
+    if meta_valid[idx] == 0u8 || meta_frame[idx] != frame {
+        return false
+    }
+    out_sum[0] = meta_sum[idx]
+    return true
+}
+
+// RingClearFrom invalidates every slot whose stored frame is >= frame.
+func RingClearFrom(meta_frame: []u32, mut meta_valid: []mut u8, slots: usize, frame: u32) {
+    var i: usize = 0
+    while i < slots && i < meta_frame.len && i < meta_valid.len {
+        if meta_valid[i] != 0u8 && meta_frame[i] >= frame {
+            meta_valid[i] = 0u8
+        }
+        i += 1
+    }
+}

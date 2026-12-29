@@ -1,0 +1,319 @@
+pkg main
+
+import std.text
+
+struct Assets {
+    js: u64,
+    wasm: u64,
+    maxJS: u64,
+    maxWasm: u64,
+    limitJS: bool,
+    limitWasm: bool,
+}
+
+func (a: &mut Assets) Options() -> bool uses /env:ro {
+    var i: usize = 3
+    while i < os.argc() {
+        if i + 1 >= os.argc() {
+            return false
+        }
+        let option = str.as_bytes(os.argv(i))
+        let raw = str.as_bytes(os.argv(i + 1))
+        let n = match text.ParseUint(raw) {
+            Result.Ok(number) => number,
+            _ => {
+                return false
+            },
+        }
+        if text.Equal(option, b"--max-js-bytes") && !a.limitJS {
+            a.limitJS = true
+            a.maxJS = n
+        } else if text.Equal(option, b"--max-wasm-bytes") && !a.limitWasm {
+            a.limitWasm = true
+            a.maxWasm = n
+        } else {
+            return false
+        }
+        i += 2
+    }
+    return true
+}
+
+func sameFile(dir: []u8, name: []u8, expected: []u8) -> !void uses /fs:ro, /io/stdout:wo {
+    var path: [512]u8
+    let n = join(path[..], dir, name)
+    guard n <= path.len else {
+        fail ERR_NAMETOOLONG
+    }
+    var buf: [32768]u8
+    let got = read(path[0..n], buf[..])
+    if got.err != 0 || !text.Equal(expected, buf[0..got.val]) {
+        println("Missing or stale {}. Run shimu export.", path[0..n].as_str())
+        fail ERR_PROTO
+    }
+}
+
+func suffix(path: []u8, ext: []u8) -> bool {
+    return path.len >= ext.len && text.Equal(path[path.len - ext.len..path.len], ext)
+}
+
+// Resolve local URL segments against the importing module. Query strings and
+// fragments do not participate in file lookup. Never leave the public tree.
+func localModule(dir: []u8, spec: []u8) -> bool uses /fs:ro {
+    if spec.len == 0 || (spec[0] != 46 && spec[0] != BYTE_SLASH) || (spec.len > 1 && spec[0] == BYTE_SLASH && spec[1] == BYTE_SLASH) {
+        return true
+    }
+    var path: [1024]u8
+    var n = text.Put(path[..], 0, dir)
+    if spec[0] == BYTE_SLASH {
+        n = b"public".len
+    }
+    var i: usize = 0
+    while i < spec.len && spec[i] != 63 && spec[i] != 35 {
+        let start = i
+        while i < spec.len && spec[i] != BYTE_SLASH && spec[i] != 63 && spec[i] != 35 {
+            i += 1
+        }
+        let part = spec[start..i]
+        if text.Equal(part, b"..") {
+            while n > b"public".len && path[n - 1] != BYTE_SLASH {
+                n -= 1
+            }
+            if n > b"public".len {
+                n -= 1
+            }
+        } else if part.len > 0 && !text.Equal(part, b".") {
+            n = text.Byte(path[..], n, BYTE_SLASH)
+            n = text.Put(path[..], n, part)
+            if n > path.len {
+                return false
+            }
+        }
+        if i < spec.len && spec[i] == BYTE_SLASH {
+            i += 1
+        }
+    }
+    return n > b"public".len && exists(path[0..n])
+}
+
+func word(c: u8) -> bool {
+    let lower = text.LowerASCII(c)
+    return (lower >= BYTE_LOWER_A && lower <= BYTE_LOWER_Z) || (c >= BYTE_DIGIT_0 && c <= BYTE_DIGIT_9) || c == BYTE_UNDER || c == 36
+}
+
+// Carry lexer state across reads. A large bundle should cost the same
+// scratch space as a small module and only the requested budgets apply.
+struct ModuleScan {
+    line: usize,
+    lineComment: bool,
+    blockComment: bool,
+    star: bool,
+    slash: bool,
+    quote: u8,
+    escape: bool,
+    token: [6]u8,
+    length: usize,
+    expect: bool,
+    dynamic: bool,
+    call: bool,
+    pending: bool,
+    spec: [1024]u8,
+    size: usize,
+}
+
+func (m: &ModuleScan) CheckImport(dir: []u8, file: []u8) -> !void uses /fs:ro, /io/stdout:wo {
+    if m.size > m.spec.len {
+        println("{}:{} Import path too long.", file.as_str(), m.line)
+        fail ERR_NAMETOOLONG
+    }
+    if !localModule(dir, m.spec[0..m.size]) {
+        println("{}:{} Missing import {}", file.as_str(), m.line, m.spec[0..m.size].as_str())
+        fail ERR_NOENT
+    }
+}
+
+// Check literal side-effect imports, import/export ... from and import("...").
+// Leave bare names, external URLs and computed expressions to the browser.
+func (m: &mut ModuleScan) Feed(dir: []u8, file: []u8, src: []u8) -> !void uses /fs:ro, /io/stdout:wo {
+    for c in src {
+        if c == 10 {
+            m.line += 1
+            m.lineComment = false
+        }
+        if m.lineComment {
+            continue
+        }
+        if m.blockComment {
+            m.blockComment = !(m.star && c == BYTE_SLASH)
+            m.star = c == 42
+            continue
+        }
+        if m.quote != 0 {
+            if !m.escape && c == m.quote {
+                if m.expect {
+                    if m.call {
+                        m.pending = true
+                    } else {
+                        m.CheckImport(dir, file)?
+                    }
+                }
+                m.quote = 0
+                m.expect = false
+            } else {
+                m.escape = !m.escape && c == BYTE_BACKSLASH
+                if m.expect {
+                    if m.size == 0 && c != BYTE_SLASH && c != 46 {
+                        m.expect = false
+                    } else {
+                        m.size = text.Byte(m.spec[..], m.size, c)
+                    }
+                }
+            }
+            continue
+        }
+        if m.slash {
+            m.slash = false
+            if c == BYTE_SLASH || c == 42 {
+                m.lineComment = c == BYTE_SLASH
+                m.blockComment = c == 42
+                m.star = false
+                continue
+            }
+            m.dynamic = false
+            m.expect = false
+        }
+        if m.pending && c > 32 {
+            if c == 41 || c == 44 {
+                m.CheckImport(dir, file)?
+            }
+            m.pending = false
+        }
+        if word(c) {
+            if m.length < m.token.len {
+                m.token[m.length] = c
+            }
+            m.length += 1
+            continue
+        }
+        if m.length > 0 {
+            m.call = false
+            m.dynamic = m.length == 6 && text.Equal(m.token[..], b"import")
+            m.expect = m.dynamic || (m.length == 4 && text.Equal(m.token[0..4], b"from"))
+            m.length = 0
+        }
+        if c <= 32 {
+            continue
+        }
+        if c == BYTE_SLASH {
+            m.slash = true
+            continue
+        }
+        if c == BYTE_QUOTE || c == 39 || c == 96 {
+            m.quote = c
+            m.size = 0
+            m.expect = m.expect && c != 96
+        } else {
+            m.call = c == 40 && m.dynamic
+            m.expect = m.call
+        }
+        m.dynamic = false
+    }
+}
+
+func (a: &mut Assets) Count(dir: []u8, file: []u8) -> !void uses /fs:ro, /io/stdout:wo {
+    let wasm = suffix(file, b".wasm")
+    if !wasm && !suffix(file, b".js") && !suffix(file, b".mjs") {
+        return
+    }
+    let fd = fs.open_ro(file.as_str())?
+    defer fs.close(fd)
+    let bytes = fs.fsize(fd)?
+    if wasm {
+        a.wasm += bytes
+    } else {
+        a.js += bytes
+        var scan: ModuleScan
+        scan.line = 1
+        var buf: [16384]u8
+        var pos: u64 = 0
+        while pos < bytes {
+            let n = fs.pread(fd, pos, buf[..])?
+            guard n > 0 else {
+                fail ERR_IO
+            }
+            scan.Feed(dir, file, buf[0..n])?
+            pos += n as u64
+        }
+    }
+}
+
+// Compare against the current route set too. A deleted page or one which
+// acquired a loader must no longer be served by an earlier static export.
+func expectedExport(file: []u8, routes: []RouteFile) -> bool {
+    for route in routes {
+        if route.exported {
+            var path: [300]u8
+            var n = text.Put(path[..], text.Put(path[..], 0, b"dist"), route.path[0..route.size])
+            if path[n - 1] != BYTE_SLASH {
+                n = text.Byte(path[..], n, BYTE_SLASH)
+            }
+            n = text.Put(path[..], n, b"index.html")
+            if text.Equal(file, path[0..n]) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func (a: &mut Assets) Walk(dir: []u8, depth: usize, routes: []RouteFile) -> !void uses /fs:ro, /io/stdout:wo {
+    guard depth <= 16 else {
+        fail ERR_NAMETOOLONG
+    }
+    var buf: [32768]u8
+    let size = fs.list(dir.as_str(), buf)?
+    guard size < buf.len - 280 else {
+        fail ERR_NOSPC
+    }
+    var i: usize = 0
+    while i < size {
+        let entry = dirEntry(buf[0..size], i)?
+        i = entry.next
+        let name = buf[entry.start..entry.end]
+        if name.len == 0 || name[0] == 46 {
+            continue
+        }
+        var path: [1024]u8
+        let n = join(path[..], dir, name)
+        guard n <= path.len else {
+            fail ERR_NAMETOOLONG
+        }
+        let file = path[0..n]
+        if entry.kind == 4 {
+            a.Walk(file, depth + 1, routes)?
+        } else if routes.len > 0 {
+            if text.Equal(name, b"index.html") && !expectedExport(file, routes) {
+                println("Stale export {}. Remove it before publishing.", file.as_str())
+                fail ERR_PROTO
+            }
+        } else {
+            a.Count(dir, file)?
+        }
+    }
+}
+
+func (a: &mut Assets) Check() -> !void uses /fs:ro, /io/stdout:wo {
+    if exists(b"public") {
+        var empty: [1]RouteFile
+        a.Walk(b"public", 0, empty[0..0])?
+    }
+    println("Public assets: {} B JS, {} B Wasm (uncompressed).", a.js, a.wasm)
+    if a.limitJS && a.js > a.maxJS {
+        println("JS exceeds the {} B budget.", a.maxJS)
+        fail ERR_NOSPC
+    }
+    if a.limitWasm && a.wasm > a.maxWasm {
+        println("Wasm exceeds the {} B budget.", a.maxWasm)
+        fail ERR_NOSPC
+    }
+}

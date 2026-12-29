@@ -1,0 +1,505 @@
+// shimu.scene3d.bvh implements an exact SELENA_BVH linear escape-index BVH
+// builder, 60 Hz refitter, CPU reference ray tracer, and GPU vec4 packers.
+//
+// GPU storage layout (matches Kuda docs/SELENA_BVH.md byte-for-byte):
+//   Node (32 B = 2 vec4):
+//     node[2*i + 0] = (minX, minY, minZ, escapeOrFirstTri)
+//     node[2*i + 1] = (maxX, maxY, maxZ, leafCountOrZero)
+//   Triangle (48 B = 3 vec4):
+//     tri[3*slot + 0] = (ax, ay, az, faceId)
+//     tri[3*slot + 1] = (bx, by, bz, 0)
+//     tri[3*slot + 2] = (cx, cy, cz, 0)
+//
+// Zero heap allocation, zero std.math imports, freestanding wasm32-clean.
+pkg shimu.scene3d.bvh
+
+const BVH_LEAF_TARGET: u32 = 4u32
+
+const BVH_MAX_DEPTH: usize = 32
+
+const BVH_NODE_FLOATS: usize = 8
+
+const BVH_TRI_FLOATS: usize = 12
+
+struct BVHTri {
+    a: [3]f32,
+    b: [3]f32,
+    c: [3]f32,
+    face_id: u32,
+}
+
+struct BVHNode {
+    min_b: [3]f32,
+    max_b: [3]f32,
+    escape_or_first: u32,
+    count: u32, // 0 = branch, >0 = leaf triangle count
+}
+
+struct BVHHit {
+    valid: bool,
+    slot: u32,
+    face_id: u32,
+    t: f32,
+    u: f32,
+    v: f32,
+}
+
+struct BVHBuildFrame {
+    start: u32,
+    end: u32,
+    node_idx: u32,
+    stage: u32, // 0 = need build, 1 = waiting escape fixup
+}
+
+func bvhMinF(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func bvhMaxF(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func bvhAbsF(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func bvhIsFinite(x: f32) -> bool {
+    return (x == x) && ((x - x) == 0.0f32)
+}
+
+func bvhTriBounds(tri: BVHTri) -> [6]f32 {
+    var out: [6]f32
+    out[0] = bvhMinF(tri.a[0], bvhMinF(tri.b[0], tri.c[0]))
+    out[1] = bvhMinF(tri.a[1], bvhMinF(tri.b[1], tri.c[1]))
+    out[2] = bvhMinF(tri.a[2], bvhMinF(tri.b[2], tri.c[2]))
+    out[3] = bvhMaxF(tri.a[0], bvhMaxF(tri.b[0], tri.c[0]))
+    out[4] = bvhMaxF(tri.a[1], bvhMaxF(tri.b[1], tri.c[1]))
+    out[5] = bvhMaxF(tri.a[2], bvhMaxF(tri.b[2], tri.c[2]))
+    return out
+}
+
+func bvhTriCentroid(tri: BVHTri, axis: usize) -> f32 {
+    return (tri.a[axis] + tri.b[axis] + tri.c[axis]) * 0.33333334f32
+}
+
+func bvhRangeBounds(tris: []BVHTri, order: []u32, start: u32, end: u32) -> [6]f32 {
+    var out: [6]f32 = [1.0e30f32, 1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32]
+    var i = start as usize
+    let stop = end as usize
+    while i < stop {
+        let tb = bvhTriBounds(tris[order[i] as usize])
+        out[0] = bvhMinF(out[0], tb[0])
+        out[1] = bvhMinF(out[1], tb[1])
+        out[2] = bvhMinF(out[2], tb[2])
+        out[3] = bvhMaxF(out[3], tb[3])
+        out[4] = bvhMaxF(out[4], tb[4])
+        out[5] = bvhMaxF(out[5], tb[5])
+        i += 1
+    }
+    return out
+}
+
+func bvhLongestAxis(bounds: [6]f32) -> usize {
+    let ex = bounds[3] - bounds[0]
+    let ey = bounds[4] - bounds[1]
+    let ez = bounds[5] - bounds[2]
+    if ex >= ey && ex >= ez {
+        return 0
+    }
+    if ey >= ez {
+        return 1
+    }
+    return 2
+}
+
+// Initializes identity triangle order 0..tris.len.
+func InitBVHOrder(mut order: []mut u32, count: usize) -> bool {
+    if order.len < count {
+        return false
+    }
+    var i: usize = 0
+    while i < count {
+        order[i] = i as u32
+        i += 1
+    }
+    return true
+}
+
+// Iterative midpoint BVH builder emitting linear preorder escape-index nodes
+// matching SELENA_BVH layout. Returns node count (0 on invalid/overflow input).
+func BuildBVH(tris: []BVHTri, mut order: []mut u32, mut nodes: []mut BVHNode, mut stack: []mut BVHBuildFrame) -> u32 {
+    let n_tris = tris.len
+    if n_tris == 0 || n_tris > 16777216 || order.len < n_tris || nodes.len == 0 || stack.len < BVH_MAX_DEPTH * 2 {
+        return 0u32
+    }
+    for i in 0..n_tris {
+        if (order[i] as usize) >= n_tris {
+            return 0u32
+        }
+    }
+    var sp: usize = 0
+    stack[0].start = 0u32
+    stack[0].end = n_tris as u32
+    stack[0].node_idx = 0u32
+    stack[0].stage = 0u32
+    sp = 1
+    var node_count: u32 = 0u32
+    while sp > 0 {
+        sp -= 1
+        let fr = stack[sp]
+        if fr.stage == 1u32 {
+            // Patch branch escape index once the entire left+right subtree is emitted.
+            nodes[fr.node_idx as usize].escape_or_first = node_count
+            continue
+        }
+        if (node_count as usize) >= nodes.len {
+            return 0u32
+        }
+        let idx = node_count
+        node_count += 1u32
+        let bounds = bvhRangeBounds(tris, order, fr.start, fr.end)
+        var nd: BVHNode
+        nd.min_b = [bounds[0], bounds[1], bounds[2]]
+        nd.max_b = [bounds[3], bounds[4], bounds[5]]
+        let span = fr.end - fr.start
+        if span <= BVH_LEAF_TARGET {
+            nd.escape_or_first = fr.start
+            nd.count = span
+            nodes[idx as usize] = nd
+            continue
+        }
+        if sp + 3 > stack.len {
+            return 0u32
+        }
+        // Partition along longest centroid axis using midpoint split.
+        let axis = bvhLongestAxis(bounds)
+        let mid_val = (bounds[axis] + bounds[axis + 3]) * 0.5f32
+        var lo = fr.start as usize
+        var hi = (fr.end as usize) - 1
+        while lo <= hi {
+            if bvhTriCentroid(tris[order[lo] as usize], axis) <= mid_val {
+                lo += 1
+            } else {
+                let tmp = order[lo]
+                order[lo] = order[hi]
+                order[hi] = tmp
+                if hi == 0 {
+                    break
+                }
+                hi -= 1
+            }
+        }
+        var mid = lo as u32
+        // Reserve 22 levels for balanced splits of up to 2^24 triangles.
+        // Selena rejects any leaf containing more than four slots.
+        if sp >= (BVH_MAX_DEPTH - 22) * 2 || mid == fr.start || mid == fr.end {
+            mid = fr.start + (span / 2u32)
+        }
+        nd.escape_or_first = 0u32
+        nd.count = 0u32
+        nodes[idx as usize] = nd
+        // Push escape patch frame first, then right child, then left child (preorder!).
+        stack[sp].start = fr.start
+        stack[sp].end = fr.end
+        stack[sp].node_idx = idx
+        stack[sp].stage = 1u32
+        sp += 1
+        stack[sp].start = mid
+        stack[sp].end = fr.end
+        stack[sp].node_idx = 0u32
+        stack[sp].stage = 0u32
+        sp += 1
+        stack[sp].start = fr.start
+        stack[sp].end = mid
+        stack[sp].node_idx = 0u32
+        stack[sp].stage = 0u32
+        sp += 1
+    }
+    return node_count
+}
+
+// Fast 60 Hz bottom-up refit updating node AABBs in place while preserving topology.
+func RefitBVH(tris: []BVHTri, order: []u32, mut nodes: []mut BVHNode, node_count: u32) -> bool {
+    if node_count == 0u32 || (node_count as usize) > nodes.len {
+        return false
+    }
+    var idx = node_count
+    while idx > 0u32 {
+        idx -= 1u32
+        let nd = nodes[idx as usize]
+        if nd.count > 0u32 {
+            let start = nd.escape_or_first
+            let end = start + nd.count
+            if end < start || nd.count > BVH_LEAF_TARGET || (end as usize) > order.len {
+                return false
+            }
+            for i in (start as usize)..(end as usize) {
+                if (order[i] as usize) >= tris.len {
+                    return false
+                }
+            }
+            let b = bvhRangeBounds(tris, order, start, end)
+            nodes[idx as usize].min_b = [b[0], b[1], b[2]]
+            nodes[idx as usize].max_b = [b[3], b[4], b[5]]
+        } else {
+            let esc = nd.escape_or_first
+            if idx + 1u32 >= esc || esc > node_count {
+                return false
+            }
+            var mn: [3]f32 = [1.0e30f32, 1.0e30f32, 1.0e30f32]
+            var mx: [3]f32 = [-1.0e30f32, -1.0e30f32, -1.0e30f32]
+            var c = idx + 1u32
+            while c < esc {
+                let cn = nodes[c as usize]
+                mn[0] = bvhMinF(mn[0], cn.min_b[0])
+                mn[1] = bvhMinF(mn[1], cn.min_b[1])
+                mn[2] = bvhMinF(mn[2], cn.min_b[2])
+                mx[0] = bvhMaxF(mx[0], cn.max_b[0])
+                mx[1] = bvhMaxF(mx[1], cn.max_b[1])
+                mx[2] = bvhMaxF(mx[2], cn.max_b[2])
+                if cn.count > 0u32 {
+                    c += 1u32
+                } else {
+                    c = cn.escape_or_first
+                }
+            }
+            nodes[idx as usize].min_b = mn
+            nodes[idx as usize].max_b = mx
+        }
+    }
+    return true
+}
+
+func bvhRayAABB(origin: [3]f32, dir: [3]f32, min_b: [3]f32, max_b: [3]f32, t_min: f32, t_max: f32) -> bool {
+    var lo = t_min
+    var hi = t_max
+    var axis: usize = 0
+    while axis < 3 {
+        let d = dir[axis]
+        if d == 0.0f32 {
+            if origin[axis] < min_b[axis] || origin[axis] > max_b[axis] {
+                return false
+            }
+        } else {
+            var t0 = (min_b[axis] - origin[axis]) / d
+            var t1 = (max_b[axis] - origin[axis]) / d
+            if t0 > t1 {
+                let tmp = t0
+                t0 = t1
+                t1 = tmp
+            }
+            lo = bvhMaxF(lo, t0)
+            hi = bvhMinF(hi, t1)
+            if lo > hi {
+                return false
+            }
+        }
+        axis += 1
+    }
+    return true
+}
+
+// Double-sided Möller-Trumbore ray-triangle test matching SELENA_BVH visibility rules.
+func bvhRayTri(origin: [3]f32, dir: [3]f32, tri: BVHTri, t_min: f32, t_max: f32) -> BVHHit {
+    var miss: BVHHit
+    // Widen products so the determinant test is independent of scene units.
+    let e1x = (tri.b[0] as f64) - (tri.a[0] as f64)
+    let e1y = (tri.b[1] as f64) - (tri.a[1] as f64)
+    let e1z = (tri.b[2] as f64) - (tri.a[2] as f64)
+    let e2x = (tri.c[0] as f64) - (tri.a[0] as f64)
+    let e2y = (tri.c[1] as f64) - (tri.a[1] as f64)
+    let e2z = (tri.c[2] as f64) - (tri.a[2] as f64)
+    let hx = (dir[1] as f64) * e2z - (dir[2] as f64) * e2y
+    let hy = (dir[2] as f64) * e2x - (dir[0] as f64) * e2z
+    let hz = (dir[0] as f64) * e2y - (dir[1] as f64) * e2x
+    let det = e1x * hx + e1y * hy + e1z * hz
+    if det == 0.0 {
+        return miss
+    }
+    let inv_det = 1.0 / det
+    let sx = (origin[0] as f64) - (tri.a[0] as f64)
+    let sy = (origin[1] as f64) - (tri.a[1] as f64)
+    let sz = (origin[2] as f64) - (tri.a[2] as f64)
+    let u = inv_det * (sx * hx + sy * hy + sz * hz)
+    if u < 0.0 || u > 1.0 {
+        return miss
+    }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = inv_det * ((dir[0] as f64) * qx + (dir[1] as f64) * qy + (dir[2] as f64) * qz)
+    if v < 0.0 || u + v > 1.0 {
+        return miss
+    }
+    let t = ((e2x * qx + e2y * qy + e2z * qz) / det) as f32
+    if !(t >= t_min && t <= t_max) {
+        return miss
+    }
+    var hit: BVHHit
+    hit.valid = true
+    hit.face_id = tri.face_id
+    hit.t = t
+    hit.u = u as f32
+    hit.v = v as f32
+    return hit
+}
+
+// CPU reference closest-hit traversal matching SELENA_BVH escape-index traversal.
+func ClosestBVH(tris: []BVHTri, order: []u32, nodes: []BVHNode, node_count: u32, origin: [3]f32, dir: [3]f32, t_min: f32, t_max: f32) -> BVHHit {
+    var best: BVHHit
+    best.t = t_max
+    if (node_count as usize) > nodes.len || !(t_min >= 0.0f32 && t_max >= t_min) {
+        return best
+    }
+    var i: u32 = 0u32
+    while i < node_count {
+        let nd = nodes[i as usize]
+        if !bvhRayAABB(origin, dir, nd.min_b, nd.max_b, t_min, best.t) {
+            if nd.count > 0u32 {
+                i += 1u32
+            } else {
+                if nd.escape_or_first <= i || nd.escape_or_first > node_count {
+                    return best
+                }
+                i = nd.escape_or_first
+            }
+            continue
+        }
+        if nd.count > 0u32 {
+            var s = nd.escape_or_first as usize
+            let end = s + (nd.count as usize)
+            if nd.count > BVH_LEAF_TARGET || end < s || end > order.len {
+                return best
+            }
+            while s < end {
+                if (order[s] as usize) >= tris.len {
+                    return best
+                }
+                let tri = tris[order[s] as usize]
+                let h = bvhRayTri(origin, dir, tri, t_min, best.t)
+                if h.valid && (!best.valid || h.t < best.t || (h.t == best.t && h.face_id < best.face_id)) {
+                    best = h
+                    best.slot = s as u32
+                }
+                s += 1
+            }
+        }
+        i += 1u32
+    }
+    return best
+}
+
+// CPU reference any-hit shadow/occlusion query (returns immediately on hit).
+func AnyBVH(tris: []BVHTri, order: []u32, nodes: []BVHNode, node_count: u32, origin: [3]f32, dir: [3]f32, t_min: f32, t_max: f32) -> bool {
+    if (node_count as usize) > nodes.len || !(t_min >= 0.0f32 && t_max >= t_min) {
+        return false
+    }
+    var i: u32 = 0u32
+    while i < node_count {
+        let nd = nodes[i as usize]
+        if !bvhRayAABB(origin, dir, nd.min_b, nd.max_b, t_min, t_max) {
+            if nd.count > 0u32 {
+                i += 1u32
+            } else {
+                if nd.escape_or_first <= i || nd.escape_or_first > node_count {
+                    return false
+                }
+                i = nd.escape_or_first
+            }
+            continue
+        }
+        if nd.count > 0u32 {
+            var s = nd.escape_or_first as usize
+            let end = s + (nd.count as usize)
+            if nd.count > BVH_LEAF_TARGET || end < s || end > order.len {
+                return false
+            }
+            while s < end {
+                if (order[s] as usize) >= tris.len {
+                    return false
+                }
+                let tri = tris[order[s] as usize]
+                if bvhRayTri(origin, dir, tri, t_min, t_max).valid {
+                    return true
+                }
+                s += 1
+            }
+        }
+        i += 1u32
+    }
+    return false
+}
+
+// Packs nodes into exact SELENA_BVH GPU storage layout (2 vec4 = 8 f32 per node).
+func PackBVHNodesF32(nodes: []BVHNode, node_count: u32, mut out: []mut f32) -> usize {
+    let n = node_count as usize
+    if n == 0 || n > nodes.len || n > 16777216 || out.len < n * BVH_NODE_FLOATS {
+        return 0
+    }
+    var i: usize = 0
+    while i < n {
+        let nd = nodes[i]
+        if !bvhIsFinite(nd.min_b[0]) || !bvhIsFinite(nd.min_b[1]) || !bvhIsFinite(nd.min_b[2]) || !bvhIsFinite(nd.max_b[0]) || !bvhIsFinite(nd.max_b[1]) || !bvhIsFinite(nd.max_b[2]) {
+            return 0
+        }
+        if nd.count > BVH_LEAF_TARGET || nd.escape_or_first > 16777216u32 - nd.count {
+            return 0
+        }
+        let o = i * BVH_NODE_FLOATS
+        out[o + 0] = nd.min_b[0]
+        out[o + 1] = nd.min_b[1]
+        out[o + 2] = nd.min_b[2]
+        out[o + 3] = nd.escape_or_first as f32
+        out[o + 4] = nd.max_b[0]
+        out[o + 5] = nd.max_b[1]
+        out[o + 6] = nd.max_b[2]
+        out[o + 7] = nd.count as f32
+        i += 1
+    }
+    return n * BVH_NODE_FLOATS
+}
+
+// Packs ordered triangles into exact SELENA_BVH GPU storage layout (3 vec4 = 12 f32 per tri).
+func PackBVHTrianglesF32(tris: []BVHTri, order: []u32, tri_count: usize, mut out: []mut f32) -> usize {
+    if tri_count == 0 || tri_count > order.len || tri_count > 16777216 || out.len < tri_count * BVH_TRI_FLOATS {
+        return 0
+    }
+    var s: usize = 0
+    while s < tri_count {
+        let ti = order[s] as usize
+        if ti >= tris.len {
+            return 0
+        }
+        let tr = tris[ti]
+        if !bvhIsFinite(tr.a[0]) || !bvhIsFinite(tr.a[1]) || !bvhIsFinite(tr.a[2]) || !bvhIsFinite(tr.b[0]) || !bvhIsFinite(tr.b[1]) || !bvhIsFinite(tr.b[2]) || !bvhIsFinite(tr.c[0]) || !bvhIsFinite(tr.c[1]) || !bvhIsFinite(tr.c[2]) {
+            return 0
+        }
+        if tr.face_id >= 16777216u32 {
+            return 0
+        }
+        let o = s * BVH_TRI_FLOATS
+        out[o + 0] = tr.a[0]
+        out[o + 1] = tr.a[1]
+        out[o + 2] = tr.a[2]
+        out[o + 3] = tr.face_id as f32
+        out[o + 4] = tr.b[0]
+        out[o + 5] = tr.b[1]
+        out[o + 6] = tr.b[2]
+        out[o + 7] = 0.0f32
+        out[o + 8] = tr.c[0]
+        out[o + 9] = tr.c[1]
+        out[o + 10] = tr.c[2]
+        out[o + 11] = 0.0f32
+        s += 1
+    }
+    return tri_count * BVH_TRI_FLOATS
+}

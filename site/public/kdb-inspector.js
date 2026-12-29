@@ -1,2 +1,44 @@
-// KDB v1 inspector
-const T=new TextDecoder,E=new TextEncoder,D=document,$=i=>D.getElementById(i),N=[,"TEXT","ATTR","PROP","CLASS","STYLE","HTML","REMOVE","APPEND_TEXT","SIGNAL","MORPH_LIST"],H=s=>{let h=2166136261;for(const b of E.encode(s))h=Math.imul(h^b,16777619);return h>>>0},M=new Map([...D.querySelectorAll("[data-kdb]")].map(e=>[H(e.dataset.kdb),e])),P=(x,n)=>x.toString(16).padStart(n,0),A=b=>{const v=new DataView(b.buffer,b.byteOffset,b.byteLength);if(b.length<8||v.getUint32(0,1)!=0x3142444b)return;const f=v.getUint16(4,1),c=v.getUint16(6,1),R=f>>8&16,ops=[];let o=R?12:8,rev=R?v.getUint32(8,1):null;for(let i=0;i<c&&o+12<=b.length;i++){const id=v.getUint32(o,1),vl=v.getUint32(o+4,1),kl=v.getUint16(o+8,1),op=b[o+10],fl=b[o+11];o+=12;const k=T.decode(b.subarray(o,o+kl)),d=T.decode(b.subarray(o+kl,o+kl+vl));o+=kl+vl;const e=M.get(id);if(e){if(op==1||op==9)e.textContent=d;else if(op==2)e.setAttribute(k,d);else if(op==3)e[k]=d==1;else if(op==4)e.classList.toggle(k,d==1||fl==1);else if(op==5)e.style[k]=d;else if(op==6)e.innerHTML=d;else if(op==7)e.hidden=1;else if(op==8)e.textContent+=d;else if(op==10)e.replaceChildren(...d.split("\n").map(t=>Object.assign(D.createElement(k||"li"),{textContent:t})));}ops.push(`${N[op]||op} #${P(id,8)} ${k}="${d}"`);}return{n:b.length,c,rev,ops};};(async()=>{const m=await WebAssembly.compile(await(await fetch("/kdb_demo.wasm")).arrayBuffer()),x=(await WebAssembly.instantiate(m,{})).exports;$("kdb-imports").textContent=WebAssembly.Module.imports(m).length;const run=a=>{if(!a)M.get(H("removable")).hidden=0;const n=x.kdb_emit(a),b=Uint8Array.from({length:n},(_,i)=>x.kdb_byte(i)),r=A(b);if(!r)return;$("kdb-bytes").textContent=r.n+" B";$("kdb-ops").textContent=r.c;$("kdb-rev").textContent=r.rev??"none";$("kdb-hex").textContent=[...b].map(y=>P(y,2)).join(" ");$("kdb-log-ops").textContent=r.ops.join("\n");};D.querySelectorAll("[data-kdb-act]").forEach(e=>e.onclick=()=>run(+e.dataset.kdbAct));run(0);})();
+import { applyKdb } from "./kdb.js"
+
+const get = id => document.getElementById(id)
+const names = ["", "TEXT", "ATTR", "PROP", "CLASS", "STYLE", "HTML", "REMOVE", "APPEND_TEXT", "SIGNAL", "MORPH_LIST"]
+const hex = (n, size) => n.toString(16).padStart(size, "0")
+const removable = document.querySelector('[data-kdb="removable"]')
+const anchor = document.createComment("removable")
+removable.before(anchor)
+const box = document.querySelector('[data-kdb="htmlbox"]')
+const original = box.cloneNode(true)
+const templates = new Set([
+  "<strong>Andromeda</strong> &middot; <em>zeta</em>",
+  "<strong>Shimu</strong> &middot; <em>0-import WASM</em>"
+])
+const module = await WebAssembly.compile(await (await fetch("/kdb_demo.wasm")).arrayBuffer())
+const wasm = (await WebAssembly.instantiate(module, {})).exports
+get("kdb-imports").textContent = WebAssembly.Module.imports(module).length
+
+function run(action) {
+  if (action === 0) {
+    anchor.after(removable)
+    box.replaceChildren(...original.cloneNode(true).childNodes)
+  }
+  const length = wasm.kdb_emit(action)
+  const bytes = Uint8Array.from({ length }, (_, i) => wasm.kdb_byte(i))
+  const ops = []
+  const result = applyKdb(bytes, document, {
+    sanitize: value => templates.has(value) ? value : "",
+    onSignal(id, key, value, el) { el.textContent = value },
+    onOp(op, id, key, value) {
+      ops.push(names[op] + " #" + hex(id, 8) + " " + key + "=" + JSON.stringify(value))
+    }
+  })
+  if (!result) throw new Error("Invalid KDB frame")
+  get("kdb-bytes").textContent = length + " B"
+  get("kdb-ops").textContent = ops.length
+  get("kdb-rev").textContent = result.rev ?? "none"
+  get("kdb-hex").textContent = [...bytes].map(x => hex(x, 2)).join(" ")
+  get("kdb-log-ops").textContent = ops.join("\n")
+}
+for (const button of document.querySelectorAll("[data-kdb-act]")) {
+  button.addEventListener("click", () => run(Number(button.dataset.kdbAct)))
+}
+run(0)

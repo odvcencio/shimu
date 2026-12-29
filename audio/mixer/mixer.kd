@@ -1,0 +1,495 @@
+// Zero-alloc, deterministic audio bus mixer, ducking graph, voice gate,
+// and 16-byte LE cue wire codec. Freestanding wasm32-safe (0 imports).
+pkg shimu.audio.mixer
+
+const MAX_BUSES: usize = 16
+
+const MAX_DUCKS: usize = 8
+
+const MAX_DUCK_SLOTS: usize = 128
+
+const MAX_VOICES: usize = 32
+
+const MAX_COOLDOWNS: usize = 32
+
+func clamp01(v: f64) -> f64 {
+    if v != v || v < 0.0 {
+        return 0.0
+    }
+    if v > 1.0 {
+        return 1.0
+    }
+    return v
+}
+
+// Pure-Kuda exp(x) via base-2 reduction and 11-term Taylor polynomial.
+func expF64(x: f64) -> f64 {
+    if x != x {
+        return 0.0
+    }
+    if x > 700.0 {
+        return 1.0e304
+    }
+    if x < -700.0 {
+        return 0.0
+    }
+    let ln2 = 0.6931471805599453
+    let inv_ln2 = 1.4426950408889634
+    let scaled = x * inv_ln2
+    var k = scaled as i64
+    if scaled < 0.0 && (k as f64) > scaled {
+        k -= 1
+    }
+    let r = x - (k as f64) * ln2
+    var term = 1.0
+    var sum = 1.0
+    var n: i64 = 1
+    while n <= 12 {
+        term = term * r / (n as f64)
+        sum += term
+        n += 1
+    }
+    var scale = 1.0
+    var rem = k
+    while rem > 0 {
+        scale *= 2.0
+        rem -= 1
+    }
+    while rem < 0 {
+        scale *= 0.5
+        rem += 1
+    }
+    return sum * scale
+}
+
+struct BusGraph {
+    parent: [16]i8,
+    volume: [16]f64,
+    muted: [16]bool,
+    current_gain: [16]f64,
+    target_gain: [16]f64,
+    ramp_tau: [16]f64,
+    duck_key: [128]u32,
+    duck_amount: [128]f64,
+    duck_active: [128]bool,
+}
+
+func busDesiredGainMut(g: []mut BusGraph, id: usize) -> f64 {
+    if g[0].muted[id] {
+        return 0.0
+    }
+    var duck = 1.0
+    let base = id * MAX_DUCKS
+    var s: usize = 0
+    while s < MAX_DUCKS {
+        if g[0].duck_active[base + s] && g[0].duck_amount[base + s] < duck {
+            duck = g[0].duck_amount[base + s]
+        }
+        s += 1
+    }
+    return clamp01(g[0].volume[id]) * duck
+}
+
+func MixerInit(mut g: []mut BusGraph) {
+    guard g.len >= 1 else {
+        return
+    }
+    var i: usize = 0
+    while i < MAX_BUSES {
+        g[0].parent[i] = -1i8
+        g[0].volume[i] = 1.0
+        g[0].muted[i] = false
+        g[0].current_gain[i] = 1.0
+        g[0].target_gain[i] = 1.0
+        g[0].ramp_tau[i] = 0.0
+        i += 1
+    }
+    i = 0
+    while i < MAX_DUCK_SLOTS {
+        g[0].duck_key[i] = 0u32
+        g[0].duck_amount[i] = 1.0
+        g[0].duck_active[i] = false
+        i += 1
+    }
+}
+
+func BusConfigure(mut g: []mut BusGraph, id: usize, parent: i8, volume: f64, muted: bool) -> bool {
+    guard g.len >= 1 && id < MAX_BUSES else {
+        return false
+    }
+    // Validate the entire chain before mutating any bus.
+    var ancestor = parent
+    var hops: usize = 0
+    while ancestor >= 0i8 {
+        let p = ancestor as usize
+        if p >= MAX_BUSES || p == id || hops >= MAX_BUSES {
+            return false
+        }
+        ancestor = g[0].parent[p]
+        hops += 1
+    }
+    g[0].parent[id] = parent
+    g[0].volume[id] = clamp01(volume)
+    g[0].muted[id] = muted
+    let target = busDesiredGainMut(g, id)
+    g[0].target_gain[id] = target
+    g[0].current_gain[id] = target
+    g[0].ramp_tau[id] = 0.0
+    return true
+}
+
+func BusSetVolume(mut g: []mut BusGraph, id: usize, volume: f64) {
+    guard g.len >= 1 && id < MAX_BUSES else {
+        return
+    }
+    g[0].volume[id] = clamp01(volume)
+    let target = busDesiredGainMut(g, id)
+    g[0].target_gain[id] = target
+    if g[0].ramp_tau[id] <= 0.0 {
+        g[0].current_gain[id] = target
+    }
+}
+
+func BusSetMuted(mut g: []mut BusGraph, id: usize, muted: bool) {
+    guard g.len >= 1 && id < MAX_BUSES else {
+        return
+    }
+    g[0].muted[id] = muted
+    let target = busDesiredGainMut(g, id)
+    g[0].target_gain[id] = target
+    if g[0].ramp_tau[id] <= 0.0 {
+        g[0].current_gain[id] = target
+    }
+}
+
+// BusDuck lowers a bus by key in [0, 1] over seconds (lowest active duck wins).
+// Uses time constant seconds/3 (reaches ~95% of target in seconds).
+func BusDuck(mut g: []mut BusGraph, id: usize, key: u32, amount: f64, seconds: f64) -> bool {
+    guard g.len >= 1 && id < MAX_BUSES && key != 0u32 else {
+        return false
+    }
+    let amt = clamp01(amount)
+    let base = id * MAX_DUCKS
+    var free_slot: i32 = -1
+    var found: i32 = -1
+    var s: usize = 0
+    while s < MAX_DUCKS {
+        if g[0].duck_active[base + s] {
+            if g[0].duck_key[base + s] == key {
+                found = s as i32
+                break
+            }
+        } else if free_slot < 0 {
+            free_slot = s as i32
+        }
+        s += 1
+    }
+    var slot = found
+    if slot < 0 {
+        slot = free_slot
+    }
+    if slot < 0 {
+        return false
+    }
+    let idx = base + (slot as usize)
+    g[0].duck_key[idx] = key
+    g[0].duck_amount[idx] = amt
+    g[0].duck_active[idx] = true
+    let target = busDesiredGainMut(g, id)
+    g[0].target_gain[id] = target
+    if seconds > 0.0 && seconds == seconds {
+        g[0].ramp_tau[id] = seconds / 3.0
+    } else {
+        g[0].ramp_tau[id] = 0.0
+        g[0].current_gain[id] = target
+    }
+    return true
+}
+
+// BusUnduck removes key's duck; the bus recovers over seconds (tau = seconds/3).
+func BusUnduck(mut g: []mut BusGraph, id: usize, key: u32, seconds: f64) -> bool {
+    guard g.len >= 1 && id < MAX_BUSES && key != 0u32 else {
+        return false
+    }
+    let base = id * MAX_DUCKS
+    var found = false
+    var s: usize = 0
+    while s < MAX_DUCKS {
+        if g[0].duck_active[base + s] && g[0].duck_key[base + s] == key {
+            g[0].duck_active[base + s] = false
+            g[0].duck_key[base + s] = 0u32
+            g[0].duck_amount[base + s] = 1.0
+            found = true
+            break
+        }
+        s += 1
+    }
+    if !found {
+        return false
+    }
+    let target = busDesiredGainMut(g, id)
+    g[0].target_gain[id] = target
+    if seconds > 0.0 && seconds == seconds {
+        g[0].ramp_tau[id] = seconds / 3.0
+    } else {
+        g[0].ramp_tau[id] = 0.0
+        g[0].current_gain[id] = target
+    }
+    return true
+}
+
+func MixerStep(mut g: []mut BusGraph, dt: f64) {
+    guard g.len >= 1 && dt > 0.0 && dt == dt else {
+        return
+    }
+    var i: usize = 0
+    while i < MAX_BUSES {
+        let tau = g[0].ramp_tau[i]
+        let target = g[0].target_gain[i]
+        if tau <= 0.0 {
+            g[0].current_gain[i] = target
+        } else {
+            let alpha = 1.0 - expF64(-dt / tau)
+            let next = g[0].current_gain[i] + (target - g[0].current_gain[i]) * alpha
+            var diff = target - next
+            if diff < 0.0 {
+                diff = -diff
+            }
+            if diff < 0.0005 {
+                g[0].current_gain[i] = target
+                g[0].ramp_tau[i] = 0.0
+            } else {
+                g[0].current_gain[i] = next
+            }
+        }
+        i += 1
+    }
+}
+
+// BusEffectiveGain multiplies gains along the ancestor chain. Returns 0.0 if any bus is muted.
+func BusEffectiveGain(g: []BusGraph, id: usize) -> f64 {
+    guard g.len >= 1 && id < MAX_BUSES else {
+        return 0.0
+    }
+    var gain = 1.0
+    var cur: i32 = id as i32
+    var hops: usize = 0
+    while cur >= 0 && hops < MAX_BUSES {
+        let idx = cur as usize
+        if idx >= MAX_BUSES {
+            return 0.0
+        }
+        if g[0].muted[idx] {
+            return 0.0
+        }
+        gain *= g[0].current_gain[idx]
+        cur = g[0].parent[idx] as i32
+        hops += 1
+    }
+    return gain
+}
+
+// CueGate manages 32 active voices with priority stealing (oldest on tie)
+// and per-cue cooldown frames.
+struct CueGate {
+    frame: u32,
+    voice_active: [32]bool,
+    voice_cue: [32]u32,
+    voice_prio: [32]i32,
+    voice_start: [32]u32,
+    voice_rem: [32]u32,
+    cd_cue: [32]u32,
+    cd_rem: [32]u32,
+}
+
+func CueGateInit(mut gate: []mut CueGate) {
+    guard gate.len >= 1 else {
+        return
+    }
+    gate[0].frame = 0u32
+    var i: usize = 0
+    while i < MAX_VOICES {
+        gate[0].voice_active[i] = false
+        gate[0].voice_cue[i] = 0u32
+        gate[0].voice_prio[i] = 0
+        gate[0].voice_start[i] = 0u32
+        gate[0].voice_rem[i] = 0u32
+        i += 1
+    }
+    i = 0
+    while i < MAX_COOLDOWNS {
+        gate[0].cd_cue[i] = 0u32
+        gate[0].cd_rem[i] = 0u32
+        i += 1
+    }
+}
+
+func CueGateTick(mut gate: []mut CueGate) {
+    guard gate.len >= 1 else {
+        return
+    }
+    gate[0].frame += 1u32
+    var i: usize = 0
+    while i < MAX_VOICES {
+        if gate[0].voice_active[i] {
+            if gate[0].voice_rem[i] <= 1u32 {
+                gate[0].voice_active[i] = false
+                gate[0].voice_rem[i] = 0u32
+            } else {
+                gate[0].voice_rem[i] -= 1u32
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < MAX_COOLDOWNS {
+        if gate[0].cd_rem[i] > 0u32 {
+            gate[0].cd_rem[i] -= 1u32
+            if gate[0].cd_rem[i] == 0u32 {
+                gate[0].cd_cue[i] = 0u32
+            }
+        }
+        i += 1
+    }
+}
+
+func CueGateActiveCount(gate: []CueGate) -> u32 {
+    guard gate.len >= 1 else {
+        return 0u32
+    }
+    var count: u32 = 0u32
+    var i: usize = 0
+    while i < MAX_VOICES {
+        if gate[0].voice_active[i] {
+            count += 1u32
+        }
+        i += 1
+    }
+    return count
+}
+
+func CueGateTryPlay(mut gate: []mut CueGate, cue_id: u32, priority: i32, duration_frames: u32, cooldown_frames: u32) -> i32 {
+    guard gate.len >= 1 && duration_frames > 0u32 else {
+        return -1
+    }
+    // Check cooldown table
+    var cd_slot: i32 = -1
+    var i: usize = 0
+    while i < MAX_COOLDOWNS {
+        if gate[0].cd_rem[i] > 0u32 && gate[0].cd_cue[i] == cue_id {
+            return -1
+        }
+        if gate[0].cd_rem[i] == 0u32 && cd_slot < 0 {
+            cd_slot = i as i32
+        }
+        i += 1
+    }
+    // Never steal a voice if the requested cooldown cannot be tracked.
+    if cooldown_frames > 0u32 && cd_slot < 0 {
+        return -1
+    }
+    // Find free voice slot or steal lowest-priority (oldest on tie)
+    var free_idx: i32 = -1
+    var victim_idx: i32 = 0
+    var victim_prio = gate[0].voice_prio[0]
+    var victim_start = gate[0].voice_start[0]
+    i = 0
+    while i < MAX_VOICES {
+        if !gate[0].voice_active[i] {
+            free_idx = i as i32
+            break
+        }
+        let p = gate[0].voice_prio[i]
+        let st = gate[0].voice_start[i]
+        if p < victim_prio || (p == victim_prio && st < victim_start) {
+            victim_idx = i as i32
+            victim_prio = p
+            victim_start = st
+        }
+        i += 1
+    }
+    var target = free_idx
+    if target < 0 {
+        if priority < victim_prio {
+            return -1
+        }
+        target = victim_idx
+    }
+    let t = target as usize
+    gate[0].voice_active[t] = true
+    gate[0].voice_cue[t] = cue_id
+    gate[0].voice_prio[t] = priority
+    gate[0].voice_start[t] = gate[0].frame
+    gate[0].voice_rem[t] = duration_frames
+    if cooldown_frames > 0u32 && cd_slot >= 0 {
+        let cs = cd_slot as usize
+        gate[0].cd_cue[cs] = cue_id
+        gate[0].cd_rem[cs] = cooldown_frames
+    }
+    return target
+}
+
+// Canonical 16-byte LE cue record matching Shimu fight audio wire format.
+struct CueRecord16 {
+    code: u8,
+    bus: u8,
+    combo: u8,
+    char_id: u8,
+    intensity_q1000: u16,
+    pan_q1000: i16,
+    depth_q1000: i16,
+    flags: u16,
+    seq: u32,
+}
+
+func putU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    buf[off] = (v & 0xffu16) as u8
+    buf[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func getU16LE(buf: []u8, off: usize) -> u16 {
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+func EncodeCue16(rec: CueRecord16, mut out: []mut u8, off: usize) -> bool {
+    guard off <= out.len && out.len - off >= 16 else {
+        return false
+    }
+    out[off] = rec.code
+    out[off + 1] = rec.bus
+    out[off + 2] = rec.combo
+    out[off + 3] = rec.char_id
+    putU16LE(out, off + 4, rec.intensity_q1000)
+    putU16LE(out, off + 6, rec.pan_q1000 as u16)
+    putU16LE(out, off + 8, rec.depth_q1000 as u16)
+    putU16LE(out, off + 10, rec.flags)
+    putU32LE(out, off + 12, rec.seq)
+    return true
+}
+
+func DecodeCue16(src: []u8, off: usize, mut out: []mut CueRecord16) -> bool {
+    guard out.len >= 1 && off <= src.len && src.len - off >= 16 else {
+        return false
+    }
+    out[0].code = src[off]
+    out[0].bus = src[off + 1]
+    out[0].combo = src[off + 2]
+    out[0].char_id = src[off + 3]
+    out[0].intensity_q1000 = getU16LE(src, off + 4)
+    out[0].pan_q1000 = getU16LE(src, off + 6) as i16
+    out[0].depth_q1000 = getU16LE(src, off + 8) as i16
+    out[0].flags = getU16LE(src, off + 10)
+    out[0].seq = getU32LE(src, off + 12)
+    return true
+}

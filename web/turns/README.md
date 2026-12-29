@@ -1,36 +1,131 @@
-# Turn-based pages
+# Pages that take turns
 
-Use `shimu.web.turns` to run a game or another interactive scene on a Linux server. The browser receives ordinary HTML and one lossless PNG. It needs no script runtime.
+`shimu.web.turns` runs a game or another interactive scene on your server. The browser gets HTML with one PNG picture in it, and needs no script. Each move is an ordinary form.
 
-1. Serve GET and POST at `/play` over HTTPS. Keep a fixed array of `turns.Room` entries and a matching array of application states. Serialize the whole turn, including rendering.
-2. Call `turns.Begin` with the request, the room slice, a monotonic clock and an idle timeout in the same units. It uses `/dev/urandom` for the secure, HTTP-only session cookie. If the index equals the slice length, redirect expired submissions to GET or report a full server for a new visitor.
-3. Reset the indexed application state when `fresh` is true. Only apply a nonzero `action` that is valid in the current scene. A stale form produces no action.
-4. Call `Form`, then `Button` or `Region` for each choice. Close the form in your page. `Region` positions a transparent button over an image in a relatively positioned container. Supply the original image dimensions. Style hover and keyboard focus so players can find the targets.
-5. Pass `Frame` a string builder positioned inside an image source attribute and a slice of packed RGB pixels (0xRRGGBB). For N = (1 + 3 × width) × height bytes of scanlines, reserve N + ceil(9 × N / 8) + 80 scratch bytes and room for base64 in the builder. Handle a false return before sending.
-6. Finish with `Send` to set the cookie on the first visit, disable caching and send the rendered page.
+## Build one page
 
-The room table and the application state live in one process. Restarting that process clears the visits. Run `kuda test web/turns` from the Shimu root.
+This page shows a lamp with a switch. `rooms` and `lamps` are two arrays of the same length: one entry per visitor.
 
-## Continuous scenes and recordings
+```kuda
+import (
+    std.http
+    std.text
+    shimu.web.turns
+)
 
-Build the native compiler with [Kuda PR 322](https://github.com/odvcencio/kuda/pull/322). The module uses its nonblocking TCP reads and seekable file responses.
+struct Lamp {
+    on: bool,
+}
 
-- Use `Accept` and `Read` with a bounded table of clients. Pass monotonic milliseconds to both. A positive result means the buffer holds a complete HTTP request. Zero means wait. A negative result means close the descriptor.
-- Give each `Stream` a dedicated output buffer. Call `Connect` to start a multipart image response, `Flush` to send the pending bytes, and `Publish` only when `Due` returns true. Keep a separate clock for simulation. While the network is slow, skip intermediate images. Reuse the PNG scratch buffer across streams. Call `Disconnect` to release the socket.
-- An image element can display this stream. Use `StreamForm` for controls that post to `/play/input` without navigating away from the image. Bind both endpoints to the room cookie and the current revision.
-- Serve a recording with `BeginMedia` on a path chosen by your application. Call `PumpMedia` while active. It takes responsibility for closing the socket and file on completion, failure or stalled playback.
-- `Embedded` allows same-origin framing so the parent page can keep an audio player running while the scene changes. `Send` keeps the default framing denial.
+// Answers GET and POST at /play. now is in seconds.
+func Play(req: &http.Request, mut rooms: []mut turns.Room, mut lamps: []mut Lamp, now: i64) -> bool uses /net:rw, /fs:ro {
+    let res = http.NewResponse(req.fd, req)
+    let move = turns.Begin(req, rooms, now, 600)
+    let i = move.index
+    if i == rooms.len {
+        if move.stale {
+            return res.Redirect(303, b"/play")
+        }
+        return res.Text(503, b"", b"Every room is taken. Try again soon.")
+    }
+    if move.fresh {
+        lamps[i].on = false
+    }
+    if move.action == 1 {
+        lamps[i].on = !lamps[i].on
+    }
+    var pixels: [64]u32
+    for p in 0..64 {
+        pixels[p] = if lamps[i].on {
+            0xffcc33
+        } else {
+            0x222233
+        }
+    }
+    var scratch: [505]u8
+    var page: [4096]u8
+    var html = text.NewStringBuilder(page[..])
+    html.Append("<!doctype html><title>Lamp</title><img alt=\"A lamp\" src=\"")
+    guard turns.Frame(&mut html, scratch[..], pixels[..], 8, 8) else {
+        return res.InternalError(b"The picture does not fit.")
+    }
+    html.Append("\">")
+    turns.Form(&mut html, &rooms[i])
+    turns.Button(&mut html, 1, "Switch", "s")
+    html.Append("</form>")
+    return turns.Send(req, &rooms[i], move.fresh, page[0..html.count])
+}
+```
 
-## Controller input
+Follow these rules when you build your own:
 
-Use one `LivePad` for each active stream. `StartPad(&mut pad, now, 20, 120)` sets a 20 ms simulation step and a 120 ms directional pulse. Render `PadControls` in the page. Validate each POST with `Current` and call `Press` only for the matching visit and revision. Advance the simulation once per successful `NextInput` call. Catch-up is limited to six ticks. Reset the pad when switching players or reconnecting.
+1. Serve `/play` over HTTPS. The cookie is called `shimu_play`, and browsers send it only over HTTPS, to `/play` and the addresses below it.
+2. Handle one request at a time, from `Begin` to `Send`. The arrays have no lock.
+3. Use one clock that never goes back. `now` and the timeout, 600 here, have the same unit.
+4. Reset the state of the room when `fresh` is true.
+5. Check that `action` is a move that the scene allows. It is 0 when there is no move, and also when the form is from an older page, so going back and pressing a button again changes nothing.
 
-The controller module uses Shimu's gamepad normalization. A native host can supply a standard snapshot to `controller.Sample` and call `controller.WriteWindow` for Kuda's seven controller fields. A browser without scripts can send the rendered controls through keyboard shortcuts. It has no direct access to analog sticks. Windows Chrome uses Alt with the number row. Use 8, 4, 2 and 6 for up, left, down and right. Use 1 and 3 for the two face buttons.
+An `index` equal to `rooms.len` means that there is no room. If `stale` is true, a visit ended while its page was still open. If not, all rooms are in use.
 
-## Live walking
+## Put a button on the picture
 
-Use a separate `Walk` for each active viewer. Call `StartWalk` when the stream connects. Render `WalkControls` outside other forms. Use `Current` to validate the room and turn before passing the input request and monotonic time in milliseconds to `WalkInput`. Call `NextWalk` until it returns false and advance the game by 20 ms for each successful call. Movement, looking and jumping can overlap. Stop clears the entire pad. Continuous travel expires after eight seconds.
+`Region` puts a transparent button over a part of the picture. Give it the position and size of that part, and the size of the whole picture. Put the picture and the form in one element that has `position: relative` and the size of the picture. Style hover and keyboard focus, so that people can find the button.
 
-To stream a scene with a stable palette, call `Prepare` once with representative 24-bit RGB samples and any colours that must appear exactly. Pass the palette to `PublishIndexed`. It uses the same frame and backpressure rules as `Publish`. For a width W and height H, allow N = (W + 1) × H scanline bytes. Scratch space needs N + ceil(9N / 8) + 860 bytes. The outgoing packet needs ceil(9N / 8) + 956 bytes.
+## Reserve enough memory
 
-Run `kuda test input/controller`, `kuda test web/turns` and `kuda test scene3d/softview` with the same bundled compiler.
+A picture is packed RGB, one `0xRRGGBB` number per pixel, with up to 4,096 pixels per side. Its uncompressed rows take N = (1 + 3 × width) × height bytes. `Frame` needs N + ceil(9 × N / 8) + 80 bytes of scratch memory, which gives the 505 above. It returns `false` when the scratch memory or the page is too small.
+
+## Stream a scene that moves
+
+An `<img>` element can show a stream of pictures. `Stream` sends them, and leaves out pictures when the connection is slow.
+
+1. Pass each connection to `Accept`, then call `Read` until its result is not 0. A positive number means that `buf` has a whole request. A negative number means that you must close the connection.
+2. Give each `Stream` an output buffer of its own. `Connect` starts the answer, and `Flush` sends what is waiting.
+3. Call `Publish` with a new picture when `Due` returns true. All streams can share one scratch buffer.
+4. Call `Disconnect` when you are done. A stream that cannot send for 5 seconds closes by itself.
+5. Use `StreamForm` for the buttons. It posts to `/play/input` in a hidden frame, so the picture stays on the page.
+
+These functions take milliseconds. Keep the clock of your simulation apart from the clock of the pictures.
+
+To play a recording, call `BeginMedia` with the path of a file, and `PumpMedia` while `active` is true. It closes the file and the connection at the end, after an error, and after 15 seconds without progress.
+
+`Send` forbids other pages to show yours in a frame. `Embedded` allows it for pages of your own site. That way, music in the outer page keeps playing while the scene changes.
+
+## Read a controller
+
+`LivePad` turns presses into steady steps for a simulation. Use one per stream.
+
+1. `StartPad(&mut pad, now, 20, 120)` sets steps of 20 ms, and makes each press of a direction last 120 ms. Call it again when the player changes.
+2. Put the buttons on the page with `PadControls`.
+3. When a `POST` arrives, call `Current`. It checks the cookie and the page. Call `Press` only if the index it returns is less than `rooms.len`.
+4. Run one step of your simulation each time `NextInput` returns true. It fills an array of 269 `i32` values, the input window of a Kuda game. After a pause it catches up by at most six steps.
+
+The buttons also work with the keyboard, through access keys. In Chrome on Windows, hold Alt and press 8 for up, 4 for left, 6 for right, 2 for down, and 1 or 3 for the two actions.
+
+A page without scripts cannot read the analog sticks of a gamepad. A native program can: pass a snapshot to `controller.Sample`, then call `controller.WriteWindow`.
+
+## Add walking controls
+
+1. Keep one `Walk` per viewer. Call `StartWalk(&mut walk, now)` when the stream connects. Use the same monotonic clock in milliseconds for each step.
+2. Put `WalkControls` outside other forms. Check each request with `Current` before passing it to `WalkInput`.
+3. While `NextWalk` returns true, advance the simulation by 20 ms per call. The player can move, look and jump together. Stop clears all input. Keep walking expires after eight seconds, even when the browser loses focus.
+
+## Send frames with a fixed palette
+
+Call `Prepare` once with representative RGB pixels and up to 256 colours to keep exact. Pass that palette to `PublishIndexed` when `Due` returns true. As with `Publish`, a frame stays in the output buffer until `Flush` finishes sending it.
+
+Each row uses one byte per pixel and one filter byte. For N = (width + 1) × height, allow N + ceil(9 × N / 8) + 860 bytes for scratch space and ceil(9 × N / 8) + 956 bytes for the output buffer.
+
+## Know the limits
+
+- The rooms are in the memory of one process. A restart ends every visit.
+- The package is for Linux servers.
+- Use a compiler with the [Kuda browser media changes](https://github.com/odvcencio/kuda/pull/322) from `feat/cicada-selfhost`. Kuda 0.18.0 and the 0.19.0 build from `main` lack `http.FileTransfer`.
+
+Run its tests from the Shimu folder:
+
+```sh
+kuda test web/turns
+kuda test input/controller
+kuda test scene3d/softview
+```

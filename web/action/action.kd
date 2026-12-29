@@ -4,7 +4,6 @@ import (
     std.json
     std.text
     x.web
-    shimu.web.auth
 )
 
 const BYTE_DQUOTE: u8 = 34u8
@@ -35,12 +34,6 @@ struct FieldError {
     message: []u8,
 }
 
-struct Result {
-    status: usize,
-    level: u8,
-    problem: FieldError,
-}
-
 func Resolve(path: []u8, handlers: []Handler) -> usize {
     let prefix = b"/__actions/"
     let end = web.Find(path, 0, BYTE_QUESTION)
@@ -55,12 +48,6 @@ func Resolve(path: []u8, handlers: []Handler) -> usize {
     return 0
 }
 
-func Registry(path: []u8) -> usize {
-    var entries: [1]Handler
-    entries[0] = Handler.{ name: b"settings", id: 1 }
-    return Resolve(path, entries[..])
-}
-
 func Encoding(contentType: []u8) -> usize {
     let mime = text.TrimAscii(contentType[0..web.Find(contentType, 0, BYTE_SEMI)])
     if text.EqIgnoreCaseASCII(mime, b"application/x-www-form-urlencoded") {
@@ -72,9 +59,29 @@ func Encoding(contentType: []u8) -> usize {
     return 0
 }
 
-// Action bodies are flat records. The scanner consumes the entire object,
-// rejecting trailing data and repeated requested fields.
+// Field keeps the original string-or-integer interface. Typed forms also
+// check the token kind so a quoted number cannot stand in for a JSON number.
 func Field(body: []u8, encoding: usize, name: []u8, mut out: []mut u8) -> usize {
+    return readField(body, encoding, name, out, .Any)
+}
+
+enum Kind {
+    Any,
+    String,
+    Integer,
+    Boolean,
+}
+
+func unescape(raw: []u8, mut out: []mut u8) -> usize {
+    return match json.UnescapeString(raw, out) {
+        Result.Ok(s) => s.len,
+        _ => text.Bad(),
+    }
+}
+
+// Scan through the closing brace even after a match. Compare decoded keys
+// so escaped spellings of the same field count as duplicates.
+func readField(body: []u8, encoding: usize, name: []u8, mut out: []mut u8, kind: Kind) -> usize {
     if encoding == 1 {
         return web.FormField(body, name, out)
     }
@@ -86,17 +93,17 @@ func Field(body: []u8, encoding: usize, name: []u8, mut out: []mut u8) -> usize 
         return text.Bad()
     }
     var n = text.Bad()
+    var keyBuf: [128]u8
     while p < body.len {
-        let keyOpt = json.ScanString(body, p + 1)
-        guard keyOpt.is_some() else {
+        let key = json.ReadString(body, p + 1)
+        guard key.err == 0 else {
             return text.Bad()
         }
-        let key = keyOpt.val
-        let k = body[key.start + 1..key.end - 1]
-        guard web.Find(k, 0, BYTE_BACKSLASH) == k.len else {
+        let k = unescape(body[key.val.start..key.val.end], keyBuf[..])
+        guard k <= keyBuf.len else {
             return text.Bad()
         }
-        let sep = json.SkipWs(body, key.end)
+        let sep = json.SkipWs(body, key.val.end)
         guard sep < body.len && body[sep] == BYTE_COLON else {
             return text.Bad()
         }
@@ -104,44 +111,40 @@ func Field(body: []u8, encoding: usize, name: []u8, mut out: []mut u8) -> usize 
         guard start < body.len else {
             return text.Bad()
         }
-        let matchKey = text.Equal(k, name)
-        guard !(matchKey && n != text.Bad()) else {
-            return text.Bad()
-        }
+        var actual = Kind.Integer
         if body[start] == BYTE_DQUOTE {
-            let vOpt = json.ScanString(body, start)
-            guard vOpt.is_some() else {
+            let v = json.ReadString(body, start)
+            guard v.err == 0 else {
                 return text.Bad()
             }
-            let v = vOpt.val
-            if matchKey {
-                n = 0
-                var i = start + 1
-                while i < v.end - 1 {
-                    if body[i] == BYTE_BACKSLASH {
-                        i = i + 1
-                        guard body[i] == BYTE_SLASH || body[i] == BYTE_DQUOTE || body[i] == BYTE_BACKSLASH else {
-                            return text.Bad()
-                        }
-                    }
-                    n = text.Byte(out, n, body[i])
-                    i = i + 1
-                }
+            p = v.val.end
+            actual = Kind.String
+        } else if body[start] == 116u8 || body[start] == 102u8 {
+            let v = json.ReadBool(body, start)
+            guard v.err == 0 else {
+                return text.Bad()
             }
-            p = v.end
+            p = v.val.end
+            actual = Kind.Boolean
         } else {
-            let numberOpt = json.ScanI64(body, start)
-            guard numberOpt.is_some() else {
+            let v = json.ReadI64(body, start)
+            guard v.err == 0 else {
                 return text.Bad()
             }
-            let number = numberOpt.val
-            p = number.end
-            if matchKey {
+            p = v.val.end
+        }
+        if text.Equal(keyBuf[0..k], name) {
+            guard n == text.Bad() && (kind == .Any || kind == actual) else {
+                return text.Bad()
+            }
+            if actual == .String {
+                n = unescape(body[start..p], out)
+            } else {
                 n = text.Put(out, 0, body[start..p])
             }
-        }
-        guard !(matchKey && n > out.len) else {
-            return text.Bad()
+            guard n <= out.len else {
+                return text.Bad()
+            }
         }
         p = json.SkipWs(body, p)
         guard p < body.len else {
@@ -155,65 +158,4 @@ func Field(body: []u8, encoding: usize, name: []u8, mut out: []mut u8) -> usize 
         }
     }
     return text.Bad()
-}
-
-func Back(body: []u8, encoding: usize, mut scratch: []mut u8) -> []u8 {
-    let n = Field(body, encoding, b"__shimu_return_to", scratch)
-    guard n <= scratch.len else {
-        return b"/settings"
-    }
-    return web.ReturnTarget(scratch[0..n])
-}
-
-func reject(status: usize, field: []u8, message: []u8) -> Result {
-    let problem = FieldError.{ field: field, message: message }
-    return Result.{ status: status, problem: problem }
-}
-
-func Submit(id: usize, keys: &auth.Keys, cookie: []u8, token: []u8, now: i64, body: []u8, encoding: usize) -> Result {
-    guard id == 1 else {
-        return reject(404, b"", b"Unknown action.")
-    }
-    guard encoding != 0 else {
-        return reject(415, b"", b"Use form data or JSON.")
-    }
-    var hidden: [76]u8
-    if token.len == 0 {
-        guard Field(body, encoding, b"_kd_csrf", hidden[..]) == 76 && keys.Guard(cookie, hidden[..], now) else {
-            return reject(403, b"", b"Reload to renew your session.")
-        }
-    } else {
-        guard keys.Guard(cookie, token, now) else {
-            return reject(403, b"", b"Reload to renew your session.")
-        }
-    }
-    var value: [8]u8
-    let n = Field(body, encoding, b"level", value[..])
-    guard n <= 8 else {
-        return reject(422, b"level", b"Enter a level.")
-    }
-    let level = web.Number(value[0..n], 10)
-    guard level >= 1 && level <= 10 else {
-        return reject(422, b"level", b"Choose a whole number from 1 to 10.")
-    }
-    return Result.{ status: 200, level: level as u8 }
-}
-
-func JSON(mut out: []mut u8, result: &Result, target: []u8) -> usize {
-    var writer = json.JsonInit(out.len)
-    json.ObjBegin(&mut writer, out)
-    if result.status != 200 {
-        json.Key(&mut writer, out, b"field")
-        json.StrVal(&mut writer, out, result.problem.field)
-        json.Key(&mut writer, out, b"error")
-        json.StrVal(&mut writer, out, result.problem.message)
-    } else {
-        json.Key(&mut writer, out, b"redirect")
-        json.StrVal(&mut writer, out, web.ReturnTarget(target))
-    }
-    json.ObjEnd(&mut writer, out)
-    guard !writer.overflow else {
-        return text.Bad()
-    }
-    return writer.pos
 }

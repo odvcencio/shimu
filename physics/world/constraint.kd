@@ -1,0 +1,370 @@
+// shimu.physics.world — Sequential-impulse joint constraint solver supporting
+// distance, ball-socket, and limited hinge joints with Baumgarte stabilization
+// and per-joint warm starting. Pure Kuda, zero-alloc, freestanding wasm32-safe.
+pkg shimu.physics.world
+
+const JOINT_DISTANCE: u8 = 0u8
+
+const JOINT_BALL_SOCKET: u8 = 1u8
+
+const JOINT_HINGE: u8 = 2u8
+
+const MAX_CONSTRAINTS: usize = 64
+
+// AngState holds optional rotational state paired 1:1 with Body slices for
+// ball-socket and hinge joints.
+struct AngState {
+    rot: Quat3,
+    ang_vel: Vec3,
+    inv_inertia: f64,
+}
+
+// Joint defines one two-body constraint with warm-started impulses.
+struct Joint {
+    active: bool,
+    kind: u8,
+    body_a: u32,
+    body_b: u32,
+    anchor_a: Vec3,
+    anchor_b: Vec3,
+    axis_a: Vec3,
+    axis_b: Vec3,
+    target_dist: f64,
+    limit_enabled: bool,
+    limit_min: f64,
+    limit_max: f64,
+    baumgarte: f64,
+    slop: f64,
+    impulse_lin: Vec3,
+    impulse_dist: f64,
+    impulse_ang: Vec3,
+    impulse_limit: f64,
+    ref_angle: f64,
+}
+
+func AngStateDefault(inv_inertia: f64) -> AngState {
+    return AngState.{ rot: qIdentity(), ang_vel: v3(0.0, 0.0, 0.0), inv_inertia: pwMax(0.0, inv_inertia) }
+}
+
+func JointDistance(body_a: u32, body_b: u32, anchor_a: Vec3, anchor_b: Vec3, dist: f64) -> Joint {
+    return Joint.{ active: true, kind: JOINT_DISTANCE, body_a: body_a, body_b: body_b, anchor_a: anchor_a, anchor_b: anchor_b, target_dist: pwMax(0.0, dist), baumgarte: 0.2, slop: 0.005 }
+}
+
+func JointBallSocket(body_a: u32, body_b: u32, anchor_a: Vec3, anchor_b: Vec3) -> Joint {
+    return Joint.{ active: true, kind: JOINT_BALL_SOCKET, body_a: body_a, body_b: body_b, anchor_a: anchor_a, anchor_b: anchor_b, baumgarte: 0.2, slop: 0.005 }
+}
+
+func JointHinge(body_a: u32, body_b: u32, anchor_a: Vec3, anchor_b: Vec3, axis_a: Vec3, axis_b: Vec3, limit_enabled: bool, limit_min: f64, limit_max: f64) -> Joint {
+    return Joint.{ active: true, kind: JOINT_HINGE, body_a: body_a, body_b: body_b, anchor_a: anchor_a, anchor_b: anchor_b, axis_a: v3Norm(axis_a), axis_b: v3Norm(axis_b), limit_enabled: limit_enabled, limit_min: limit_min, limit_max: limit_max, baumgarte: 0.2, slop: 0.005 }
+}
+
+func applyLinearAt(mut bodies: []mut Body, mut angs: []mut AngState, idx: usize, imp: Vec3, r: Vec3) {
+    let inv_m = bodies[idx].inv_mass
+    if inv_m <= 0.0 {
+        return
+    }
+    bodies[idx].vx += imp.x * inv_m
+    bodies[idx].vy += imp.y * inv_m
+    bodies[idx].vz += imp.z * inv_m
+    if idx < angs.len && angs[idx].inv_inertia > 0.0 {
+        let tau = v3Cross(r, imp)
+        angs[idx].ang_vel = v3Add(angs[idx].ang_vel, v3Scale(tau, angs[idx].inv_inertia))
+    }
+}
+
+func pointVelocity(b: Body, angs: []AngState, idx: usize, r: Vec3) -> Vec3 {
+    var vel = v3(b.vx, b.vy, b.vz)
+    if idx < angs.len {
+        vel = v3Add(vel, v3Cross(angs[idx].ang_vel, r))
+    }
+    return vel
+}
+
+func worldAnchor(b: Body, angs: []AngState, idx: usize, local: Vec3) -> Vec3 {
+    var off = local
+    if idx < angs.len {
+        off = qRotate(angs[idx].rot, local)
+    }
+    return v3(b.px + off.x, b.py + off.y, b.pz + off.z)
+}
+
+func worldAxis(angs: []AngState, idx: usize, local: Vec3) -> Vec3 {
+    if idx < angs.len {
+        return v3Norm(qRotate(angs[idx].rot, local))
+    }
+    return v3Norm(local)
+}
+
+func solveDistEffMass(inv_ma: f64, inv_mb: f64, inv_ia: f64, inv_ib: f64, ra: Vec3, rb: Vec3, n: Vec3) -> f64 {
+    let rn_a = v3Cross(ra, n)
+    let rn_b = v3Cross(rb, n)
+    return inv_ma + inv_mb + inv_ia * v3Len2(rn_a) + inv_ib * v3Len2(rn_b)
+}
+
+func hingeAngle(angs: []AngState, ia: usize, ib: usize, axis_a_local: Vec3) -> f64 {
+    if ia >= angs.len || ib >= angs.len {
+        return 0.0
+    }
+    let rel = qMul(qConj(angs[ia].rot), angs[ib].rot)
+    let proj = rel.x * axis_a_local.x + rel.y * axis_a_local.y + rel.z * axis_a_local.z
+    // Small-to-moderate angle approximation: 2 * atan(proj / w)
+    var w = rel.w
+    var p = proj
+    if w < 0.0 {
+        w = -w
+        p = -p
+    }
+    if w <= 1.0e-12 {
+        if p >= 0.0 {
+            return 3.141592653589793
+        }
+        return -3.141592653589793
+    }
+    let t = p / w
+    let at = pwAbs(t)
+    var ang = 0.0
+    if at <= 1.0 {
+        // Minimax atan(x) on [0, 1] accurate to < 1e-4 rad.
+        ang = at * (1.0 - 0.273 * (at * at - at) + 0.0)
+        // Refine with exact rational approximation x / (1 + 0.28125 x^2) + 2 Newton steps? Use Padé:
+        let z = at * at
+        ang = at * (0.999866 + z * (-0.3302995 + z * (0.180141 + z * (-0.085133 + z * 0.0208351))))
+    } else {
+        let u = 1.0 / at
+        let z = u * u
+        ang = 1.5707963267948966 - u * (0.999866 + z * (-0.3302995 + z * (0.180141 + z * (-0.085133 + z * 0.0208351))))
+    }
+    if t < 0.0 {
+        ang = -ang
+    }
+    return 2.0 * ang
+}
+
+// SolveConstraints runs warm-start, iterative sequential-impulse velocity solves,
+// and Baumgarte positional correction across all active joints.
+func SolveConstraints(mut bodies: []mut Body, mut angs: []mut AngState, mut joints: []mut Joint, dt: f64, iterations: u32) {
+    if dt <= 0.0 {
+        return
+    }
+    let inv_dt = 1.0 / dt
+    // 1. Warm start from previously accumulated impulses.
+    var j: usize = 0
+    while j < joints.len {
+        if joints[j].active {
+            let ia = joints[j].body_a as usize
+            let ib = joints[j].body_b as usize
+            if ia < bodies.len && ib < bodies.len && ia != ib {
+                let wa = worldAnchor(bodies[ia], angs, ia, joints[j].anchor_a)
+                let wb = worldAnchor(bodies[ib], angs, ib, joints[j].anchor_b)
+                let ra = v3Sub(wa, v3(bodies[ia].px, bodies[ia].py, bodies[ia].pz))
+                let rb = v3Sub(wb, v3(bodies[ib].px, bodies[ib].py, bodies[ib].pz))
+                if joints[j].kind == JOINT_DISTANCE {
+                    let dir = v3Norm(v3Sub(wb, wa))
+                    let imp = v3Scale(dir, joints[j].impulse_dist)
+                    applyLinearAt(bodies, angs, ia, v3Neg(imp), ra)
+                    applyLinearAt(bodies, angs, ib, imp, rb)
+                } else {
+                    let imp = joints[j].impulse_lin
+                    applyLinearAt(bodies, angs, ia, v3Neg(imp), ra)
+                    applyLinearAt(bodies, angs, ib, imp, rb)
+                    if joints[j].kind == JOINT_HINGE && ia < angs.len && ib < angs.len {
+                        angs[ia].ang_vel = v3Sub(angs[ia].ang_vel, v3Scale(joints[j].impulse_ang, angs[ia].inv_inertia))
+                        angs[ib].ang_vel = v3Add(angs[ib].ang_vel, v3Scale(joints[j].impulse_ang, angs[ib].inv_inertia))
+                        if joints[j].limit_enabled {
+                            let ang = hingeAngle(angs, ia, ib, joints[j].axis_a) - joints[j].ref_angle
+                            if ang < joints[j].limit_min || ang > joints[j].limit_max {
+                                let ax = worldAxis(angs, ia, joints[j].axis_a)
+                                let lim_imp = v3Scale(ax, joints[j].impulse_limit)
+                                angs[ia].ang_vel = v3Sub(angs[ia].ang_vel, v3Scale(lim_imp, angs[ia].inv_inertia))
+                                angs[ib].ang_vel = v3Add(angs[ib].ang_vel, v3Scale(lim_imp, angs[ib].inv_inertia))
+                            } else {
+                                joints[j].impulse_limit = 0.0
+                            }
+                        } else {
+                            joints[j].impulse_limit = 0.0
+                        }
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+    // 2. Iterative sequential-impulse velocity solve.
+    var iters = iterations
+    if iters == 0u32 {
+        iters = 1u32
+    }
+    var iter: u32 = 0u32
+    while iter < iters {
+        j = 0
+        while j < joints.len {
+            if joints[j].active {
+                let ia = joints[j].body_a as usize
+                let ib = joints[j].body_b as usize
+                if ia < bodies.len && ib < bodies.len && ia != ib {
+                    let inv_ma = bodies[ia].inv_mass
+                    let inv_mb = bodies[ib].inv_mass
+                    var inv_ia = 0.0
+                    var inv_ib = 0.0
+                    if ia < angs.len {
+                        inv_ia = angs[ia].inv_inertia
+                    }
+                    if ib < angs.len {
+                        inv_ib = angs[ib].inv_inertia
+                    }
+                    if inv_ma + inv_mb > 0.0 || inv_ia + inv_ib > 0.0 {
+                        let wa = worldAnchor(bodies[ia], angs, ia, joints[j].anchor_a)
+                        let wb = worldAnchor(bodies[ib], angs, ib, joints[j].anchor_b)
+                        let ra = v3Sub(wa, v3(bodies[ia].px, bodies[ia].py, bodies[ia].pz))
+                        let rb = v3Sub(wb, v3(bodies[ib].px, bodies[ib].py, bodies[ib].pz))
+                        let va = pointVelocity(bodies[ia], angs, ia, ra)
+                        let vb = pointVelocity(bodies[ib], angs, ib, rb)
+                        let rv = v3Sub(vb, va)
+                        if joints[j].kind == JOINT_DISTANCE {
+                            let dvec = v3Sub(wb, wa)
+                            let dist = v3Len(dvec)
+                            var n = v3(1.0, 0.0, 0.0)
+                            if dist > 1.0e-12 {
+                                n = v3Scale(dvec, 1.0 / dist)
+                            }
+                            let eff = solveDistEffMass(inv_ma, inv_mb, inv_ia, inv_ib, ra, rb, n)
+                            if eff > 1.0e-12 {
+                                let err = dist - joints[j].target_dist
+                                let bias = pwClamp(joints[j].baumgarte * inv_dt * err, -4.0, 4.0)
+                                let lam = -(v3Dot(rv, n) + bias) / eff
+                                joints[j].impulse_dist += lam
+                                let imp = v3Scale(n, lam)
+                                applyLinearAt(bodies, angs, ia, v3Neg(imp), ra)
+                                applyLinearAt(bodies, angs, ib, imp, rb)
+                            }
+                        } else {
+                            // Ball-socket / hinge point-to-point linear constraint (3 orthogonal axes).
+                            let err = v3Sub(wb, wa)
+                            var axis_idx: u32 = 0u32
+                            while axis_idx < 3u32 {
+                                var n = v3(1.0, 0.0, 0.0)
+                                var e = err.x
+                                if axis_idx == 1u32 {
+                                    n = v3(0.0, 1.0, 0.0)
+                                    e = err.y
+                                } else if axis_idx == 2u32 {
+                                    n = v3(0.0, 0.0, 1.0)
+                                    e = err.z
+                                }
+                                let eff = solveDistEffMass(inv_ma, inv_mb, inv_ia, inv_ib, ra, rb, n)
+                                if eff > 1.0e-12 {
+                                    let bias = pwClamp(joints[j].baumgarte * inv_dt * e, -4.0, 4.0)
+                                    let lam = -(v3Dot(v3Sub(pointVelocity(bodies[ib], angs, ib, rb), pointVelocity(bodies[ia], angs, ia, ra)), n) + bias) / eff
+                                    if axis_idx == 0u32 {
+                                        joints[j].impulse_lin.x += lam
+                                    } else if axis_idx == 1u32 {
+                                        joints[j].impulse_lin.y += lam
+                                    } else {
+                                        joints[j].impulse_lin.z += lam
+                                    }
+                                    let imp = v3Scale(n, lam)
+                                    applyLinearAt(bodies, angs, ia, v3Neg(imp), ra)
+                                    applyLinearAt(bodies, angs, ib, imp, rb)
+                                }
+                                axis_idx += 1u32
+                            }
+                            if joints[j].kind == JOINT_HINGE && ia < angs.len && ib < angs.len && (inv_ia + inv_ib) > 0.0 {
+                                // Align hinge axes (remove angular velocity perpendicular to axis_a).
+                                let ax_a = worldAxis(angs, ia, joints[j].axis_a)
+                                let ax_b = worldAxis(angs, ib, joints[j].axis_b)
+                                let t1 = v3Norm(anyPerp(ax_a))
+                                let t2 = v3Norm(v3Cross(ax_a, t1))
+                                let tilt = v3Cross(ax_b, ax_a)
+                                let eff_ang = inv_ia + inv_ib
+                                var k: u32 = 0u32
+                                while k < 2u32 {
+                                    var ax = t1
+                                    if k == 1u32 {
+                                        ax = t2
+                                    }
+                                    let rel_w = v3Dot(v3Sub(angs[ib].ang_vel, angs[ia].ang_vel), ax)
+                                    let bias_a = pwClamp(joints[j].baumgarte * inv_dt * v3Dot(tilt, ax), -4.0, 4.0)
+                                    let lam_a = -(rel_w - bias_a) / eff_ang
+                                    let aimp = v3Scale(ax, lam_a)
+                                    joints[j].impulse_ang = v3Add(joints[j].impulse_ang, aimp)
+                                    angs[ia].ang_vel = v3Sub(angs[ia].ang_vel, v3Scale(aimp, inv_ia))
+                                    angs[ib].ang_vel = v3Add(angs[ib].ang_vel, v3Scale(aimp, inv_ib))
+                                    k += 1u32
+                                }
+                                // Angular limit clamp around hinge axis.
+                                if joints[j].limit_enabled {
+                                    let ang = hingeAngle(angs, ia, ib, joints[j].axis_a) - joints[j].ref_angle
+                                    let rel_w = v3Dot(v3Sub(angs[ib].ang_vel, angs[ia].ang_vel), ax_a)
+                                    var lim_lam = 0.0
+                                    if ang < joints[j].limit_min {
+                                        let pen = joints[j].limit_min - ang
+                                        let bias_l = pwClamp(joints[j].baumgarte * inv_dt * pen, 0.0, 4.0)
+                                        lim_lam = (bias_l - rel_w) / eff_ang
+                                        if joints[j].impulse_limit + lim_lam < 0.0 {
+                                            lim_lam = -joints[j].impulse_limit
+                                        }
+                                        joints[j].impulse_limit += lim_lam
+                                    } else if ang > joints[j].limit_max {
+                                        let pen = ang - joints[j].limit_max
+                                        let bias_l = pwClamp(joints[j].baumgarte * inv_dt * pen, 0.0, 4.0)
+                                        lim_lam = (-bias_l - rel_w) / eff_ang
+                                        if joints[j].impulse_limit + lim_lam > 0.0 {
+                                            lim_lam = -joints[j].impulse_limit
+                                        }
+                                        joints[j].impulse_limit += lim_lam
+                                    } else {
+                                        joints[j].impulse_limit = 0.0
+                                    }
+                                    if lim_lam != 0.0 {
+                                        let limp = v3Scale(ax_a, lim_lam)
+                                        angs[ia].ang_vel = v3Sub(angs[ia].ang_vel, v3Scale(limp, inv_ia))
+                                        angs[ib].ang_vel = v3Add(angs[ib].ang_vel, v3Scale(limp, inv_ib))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+        iter += 1u32
+    }
+    // 3. Baumgarte positional projection (reduces drift without adding energy).
+    j = 0
+    while j < joints.len {
+        if joints[j].active {
+            let ia = joints[j].body_a as usize
+            let ib = joints[j].body_b as usize
+            if ia < bodies.len && ib < bodies.len && ia != ib {
+                let inv_ma = bodies[ia].inv_mass
+                let inv_mb = bodies[ib].inv_mass
+                let sum_m = inv_ma + inv_mb
+                if sum_m > 0.0 {
+                    let wa = worldAnchor(bodies[ia], angs, ia, joints[j].anchor_a)
+                    let wb = worldAnchor(bodies[ib], angs, ib, joints[j].anchor_b)
+                    let dvec = v3Sub(wb, wa)
+                    let dist = v3Len(dvec)
+                    var corr = v3(0.0, 0.0, 0.0)
+                    if joints[j].kind == JOINT_DISTANCE {
+                        let err = dist - joints[j].target_dist
+                        if pwAbs(err) > joints[j].slop && dist > 1.0e-12 {
+                            let mag = pwClamp(err * joints[j].baumgarte, -0.2, 0.2) / sum_m
+                            corr = v3Scale(dvec, mag / dist)
+                        }
+                    } else if dist > joints[j].slop {
+                        let mag = pwMin(dist * joints[j].baumgarte, 0.2) / sum_m
+                        corr = v3Scale(dvec, mag / dist)
+                    }
+                    bodies[ia].px += corr.x * inv_ma
+                    bodies[ia].py += corr.y * inv_ma
+                    bodies[ia].pz += corr.z * inv_ma
+                    bodies[ib].px -= corr.x * inv_mb
+                    bodies[ib].py -= corr.y * inv_mb
+                    bodies[ib].pz -= corr.z * inv_mb
+                }
+            }
+        }
+        j += 1
+    }
+}

@@ -1,5 +1,7 @@
 // Thin host bridge for freestanding /galaxy.wasm (pure Kuda via shimu.scene3d.galaxy).
 // Uses WebGPU when available and falls back cleanly to Canvas2D.
+import { engine } from "./engine.js";
+
 (async () => {
   let canvas = document.getElementById("galaxy-canvas");
   if (!canvas) return;
@@ -9,13 +11,20 @@
   const hudFps = document.getElementById("galaxy-fps");
   const pauseBtn = document.getElementById("galaxy-pause");
 
-  let paused = false;
-  if (pauseBtn) {
-    pauseBtn.addEventListener("click", () => {
-      paused = !paused;
-      pauseBtn.textContent = paused ? "Resume" : "Pause";
-    });
-  }
+  let clock;
+  const animate = (frame, dispose) => {
+    clock?.destroy();
+    clock = engine({ frame, dispose });
+    if (pauseBtn) {
+      let paused = false;
+      pauseBtn.textContent = "Pause";
+      pauseBtn.addEventListener("click", () => {
+        paused = !paused;
+        clock.pause(paused);
+        pauseBtn.textContent = paused ? "Resume" : "Pause";
+      }, { signal: clock.signal });
+    }
+  };
 
   let wasm;
   let importCount = 0;
@@ -68,14 +77,9 @@
     return { w, h };
   };
 
-  let simT = 0;
-  let lastTs = performance.now();
   let fpsFrames = 0;
   let fpsAccum = 0;
-  const tickHud = (now) => {
-    const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
-    lastTs = now;
-    if (!paused) simT += dt;
+  const tickHud = (dt) => {
     fpsFrames++;
     fpsAccum += dt;
     if (fpsAccum >= 0.4 && hudFps) {
@@ -89,8 +93,8 @@
     const ctx = el.getContext("2d");
     if (!ctx) return;
     if (hudRenderer) hudRenderer.textContent = "Canvas2D fallback";
-    const frame = (now) => {
-      tickHud(now);
+    const frame = (now, dt, simT) => {
+      tickHud(dt);
       const { w, h } = resize(el);
       wasm.galaxy_step(simT);
       const pts = readAll();
@@ -128,17 +132,24 @@
         ctx.arc(sx, sy, r, 0, Math.PI * 2);
         ctx.fill();
       }
-      requestAnimationFrame(frame);
     };
-    requestAnimationFrame(frame);
+    animate(frame);
   }
 
+  function fallback() {
+    const fresh = canvas.cloneNode(false);
+    canvas.replaceWith(fresh);
+    canvas = fresh;
+    run2DFallback(fresh);
+  }
+
+  let device;
   let useFallback = true;
   if (navigator.gpu) {
     try {
       const adapter = await navigator.gpu.requestAdapter();
       if (adapter) {
-        const device = await adapter.requestDevice();
+        device = await adapter.requestDevice();
         const gpuCtx = canvas.getContext("webgpu");
         if (gpuCtx) {
           const pref = navigator.gpu.getPreferredCanvasFormat();
@@ -202,12 +213,9 @@
               { binding: 2, resource: { buffer: cBuf } },
             ],
           });
-          let lost = false;
-          device.lost.then(() => { lost = true; });
           if (hudRenderer) hudRenderer.textContent = "WebGPU";
-          const frame = (now) => {
-            if (lost) return;
-            tickHud(now);
+          const frame = (now, dt, simT) => {
+            tickHud(dt);
             const { w, h } = resize(canvas);
             wasm.galaxy_step(simT);
             device.queue.writeBuffer(uBuf, 0, new Float32Array([w / h, 0, 0, 0]));
@@ -226,10 +234,17 @@
             pass.draw(6, count);
             pass.end();
             device.queue.submit([enc.finish()]);
-            requestAnimationFrame(frame);
           };
+          animate(frame, () => {
+            for (const buffer of [uBuf, pBuf, cBuf]) buffer.destroy();
+            gpuCtx.unconfigure();
+            device.destroy();
+          });
+          const gpuClock = clock;
+          device.lost.then(() => {
+            if (!gpuClock.signal.aborted) fallback();
+          });
           useFallback = false;
-          requestAnimationFrame(frame);
         }
       }
     } catch (e) {
@@ -239,9 +254,7 @@
   }
 
   if (useFallback) {
-    const fresh = canvas.cloneNode(false);
-    canvas.replaceWith(fresh);
-    canvas = fresh;
-    run2DFallback(fresh);
+    device?.destroy();
+    fallback();
   }
 })();

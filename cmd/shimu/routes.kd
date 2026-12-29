@@ -1,0 +1,499 @@
+pkg main
+
+import (
+    std.text
+    x.web
+    shimu.net.route as router
+    shimu.web.style
+    shimu.web.assetpipe
+)
+
+// Discovery only runs at build time. Requests never supply a filename.
+struct RouteFile {
+    path: [256]u8,
+    size: usize,
+    exported: bool,
+}
+
+struct Project {
+    files: [64]RouteFile,
+    count: usize,
+    source: [262144]u8,
+    pos: usize,
+    loaders: [32768]u8,
+    loaderLen: usize,
+    dispatch: [16384]u8,
+    dispatchLen: usize,
+    list: bool,
+    exportPages: bool,
+    checkExport: bool,
+}
+
+func before(a: []u8, b: []u8) -> bool {
+    for i in 0..a.len {
+        if i >= b.len {
+            return false
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+func ambiguous(a: []u8, b: []u8) -> bool {
+    var i: usize = 1
+    var j: usize = 1
+    while i < a.len && j < b.len {
+        let x = web.Find(a, i, BYTE_SLASH)
+        let y = web.Find(b, j, BYTE_SLASH)
+        if !text.Equal(a[i..x], b[j..y]) && !(router.Capture(a[i..x]) && router.Capture(b[j..y])) {
+            return false
+        }
+        i = x + 1
+        j = y + 1
+    }
+    return i >= a.len && j >= b.len
+}
+
+func (p: &mut Project) Register(path: []u8) -> !void uses /io/stdout:wo {
+    guard p.count < p.files.len && path.len <= 256 else {
+        fail ERR_NOSPC
+    }
+    var pos = p.count
+    for i in 0..p.count {
+        let prev = p.files[i].path[0..p.files[i].size]
+        if ambiguous(path, prev) {
+            println("Conflicting routes {} and {}", path.as_str(), prev.as_str())
+            fail ERR_EXIST
+        }
+        if pos == p.count && before(path, prev) {
+            pos = i
+        }
+    }
+    var j = p.count
+    while j > pos {
+        p.files[j] = p.files[j - 1]
+        j -= 1
+    }
+    p.files[pos].size = text.Put(p.files[pos].path[..], 0, path)
+    p.count += 1
+}
+
+// fs.list returns packed directory records. Bound each name by its record.
+struct DirectoryEntry {
+    kind: u8,
+    start: usize,
+    end: usize,
+    next: usize,
+}
+
+func dirEntry(buf: []u8, i: usize) -> !DirectoryEntry {
+    guard buf.len - i >= 20 else {
+        fail ERR_IO
+    }
+    let width = (buf[i + 16] as usize) + (buf[i + 17] as usize) * 256
+    guard width >= 20 && width <= buf.len - i else {
+        fail ERR_IO
+    }
+    let start = i + 19
+    let next = i + width
+    return DirectoryEntry.{ kind: buf[i + 18], start: start, end: web.Find(buf[0..next], start, 0), next: next }
+}
+
+func (p: &mut Project) Discover(dir: []u8, depth: usize) -> !void uses /fs:ro, /io/stdout:wo {
+    guard depth <= 12 && dir.len <= 259 else {
+        fail ERR_NAMETOOLONG
+    }
+    var buf: [16384]u8
+    let size = fs.list(dir.as_str(), buf)?
+    guard size < buf.len - 280 else {
+        fail ERR_NOSPC
+    }
+    var i: usize = 0
+    while i < size {
+        let entry = dirEntry(buf[0..size], i)?
+        i = entry.next
+        let name = buf[entry.start..entry.end]
+        if name.len == 0 || name[0] == 46 {
+            continue
+        }
+        if entry.kind == 8 && text.Equal(name, b"page.html") {
+            if depth == 0 {
+                p.Register(b"/")?
+            } else {
+                p.Register(dir[3..dir.len])?
+            }
+        } else if entry.kind == 4 {
+            if depth == 0 && text.Equal(name, b"ui") {
+                continue
+            }
+            guard router.Slug(name) || router.Capture(name) else {
+                println("Invalid route segment {}", name.as_str())
+                fail ERR_PROTO
+            }
+            var path: [512]u8
+            let n = join(path[..], dir, name)
+            guard n <= path.len else {
+                fail ERR_NAMETOOLONG
+            }
+            p.Discover(path[0..n], depth + 1)?
+        }
+    }
+}
+
+func sourceFile(dir: []u8, name: []u8, mut out: []mut u8) -> !usize uses /fs:ro {
+    var path: [512]u8
+    let n = join(path[..], dir, name)
+    guard n <= path.len else {
+        fail ERR_NAMETOOLONG
+    }
+    if !exists(path[0..n]) {
+        return 0
+    }
+    return read(path[0..n], out)?
+}
+
+func replaceSlot(src: []u8, slot: []u8, body: []u8, mut out: []mut u8) -> !usize {
+    let hit = text.Find(src, slot)
+    guard hit.is_some() else {
+        fail ERR_PROTO
+    }
+    let start = hit.val
+    let tail = src[start + slot.len..src.len]
+    guard text.Find(tail, slot).is_none() else {
+        fail ERR_PROTO
+    }
+    var n = text.Put(out, 0, src[0..start])
+    n = text.Put(out, n, body)
+    n = text.Put(out, n, tail)
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+// Files under the generated namespace are replaced atomically.
+func generated(dir: []u8, file: []u8, data: []u8) -> !void uses /fs:rw {
+    var path: [512]u8
+    let n = join(path[..], dir, file)
+    let end = text.Put(path[..], n, b".tmp")
+    guard end <= path.len else {
+        fail ERR_NAMETOOLONG
+    }
+    let written = fs.write_file(path[0..end].as_str(), data)?
+    guard written == data.len else {
+        fail ERR_IO
+    }
+    fs.rename(path[0..end].as_str(), path[0..n].as_str())?
+}
+
+func (p: &mut Project) Emit(s: []u8) -> !void {
+    p.pos = text.Put(p.source[..], p.pos, s)
+    guard p.pos <= p.source.len else {
+        fail ERR_NOSPC
+    }
+}
+
+func (p: &mut Project) Literal(s: []u8) -> !void {
+    p.Emit(b"b\"")?
+    for c in s {
+        if c == 10 {
+            p.Emit(b"\\n")?
+        } else if c == 13 {
+            p.Emit(b"\\r")?
+        } else {
+            if c == BYTE_QUOTE || c == BYTE_BACKSLASH {
+                p.Emit(b"\\")?
+            }
+            p.pos = text.Byte(p.source[..], p.pos, c)
+            guard p.pos <= p.source.len else {
+                fail ERR_NOSPC
+            }
+        }
+    }
+    p.Emit(b"\"")?
+}
+
+// Compile field reads into Kuda. Misspelled data fields are type errors.
+// UI fragments are source-owned and may contain the same bindings.
+func (p: &mut Project) View(src: []u8, partial: bool, origins: &TemplateMap) -> !void uses /fs:ro, /io/stdout:wo {
+    var at: usize = 0
+    while at < src.len {
+        let marker = text.Find(src[at..src.len], b"{{")
+        var stop = src.len
+        if marker.is_some() {
+            stop = at + marker.val
+        }
+        if stop > at {
+            p.Emit(b"        w.Markup(out, ")?
+            p.Literal(src[at..stop])?
+            p.Emit(b")\n")?
+        }
+        if stop == src.len {
+            break
+        }
+        var location: [320]u8
+        let loc = origins.Location(src, stop, location[..])
+        let label = location[0..loc].as_str()
+        at = stop + 2
+        let close = text.Find(src[at..src.len], b"}}")
+        guard close.is_some() && close.val > 0 else {
+            println("{label} Invalid or unclosed binding.")
+            fail ERR_PROTO
+        }
+        let field = text.TrimAscii(src[at..at + close.val])
+        guard field.len > 0 else {
+            println("{label} Empty binding.")
+            fail ERR_PROTO
+        }
+        if field[0] == 62 {
+            let name = field[1..field.len]
+            guard !partial && validName(name) else {
+                println("{label} Invalid or nested fragment.")
+                fail ERR_PROTO
+            }
+            var file: [40]u8
+            let n = text.Put(file[..], text.Put(file[..], 0, name), b".html")
+            var piece: [8192]u8
+            let size = sourceFile(b"app/ui", file[0..n], piece[..])?
+            guard size > 0 else {
+                println("{label} Missing app/ui/{}", file[0..n].as_str())
+                fail ERR_NOENT
+            }
+            var fragment: TemplateMap
+            fragment.Add(b"app/ui", file[0..n], 0, b"")?
+            p.View(piece[0..size], true, &fragment)?
+        } else {
+            guard validName(field) else {
+                println("{label} Invalid field {}", field.as_str())
+                fail ERR_PROTO
+            }
+            p.Emit(b"        w.Value(out, data.")?
+            p.Emit(field)?
+            p.Emit(b") // ")?
+            p.Emit(location[0..loc])?
+            p.Emit(b" {{")?
+            p.Emit(field)?
+            p.Emit(b"}}\n")?
+        }
+        at += close.val + 2
+    }
+}
+
+// A sidecar starts with "pkg pages" and one uniquely named loader.
+// Preserve its Kuda body verbatim. The generated call checks the signature.
+func (p: &mut Project) Loader(src: []u8, pattern: []u8) -> !void {
+    let header = b"pkg pages"
+    guard src.len > header.len && text.Equal(src[0..header.len], header) else {
+        fail ERR_PROTO
+    }
+    let code = text.TrimAscii(src[header.len..src.len])
+    let open = web.Find(code, 0, 40)
+    guard open > 5 && open < code.len && text.Equal(code[0..5], b"func ") else {
+        fail ERR_PROTO
+    }
+    let name = text.TrimAscii(code[5..open])
+    guard validName(name) else {
+        fail ERR_PROTO
+    }
+    var n = text.Put(p.loaders[..], p.loaderLen, b"\n")
+    n = text.Put(p.loaders[..], n, code)
+    p.loaderLen = text.Put(p.loaders[..], n, b"\n")
+    // Patterns contain only validated slugs, captures and slashes.
+    n = text.Put(p.dispatch[..], p.dispatchLen, b"    if text.Equal(pattern, b\"")
+    n = text.Put(p.dispatch[..], n, pattern)
+    n = text.Put(p.dispatch[..], n, b"\") { return ")
+    n = text.Put(p.dispatch[..], n, name)
+    p.dispatchLen = text.Put(p.dispatch[..], n, b"(data, pattern, path) }\n")
+    guard p.loaderLen <= p.loaders.len && p.dispatchLen <= p.dispatch.len else {
+        fail ERR_NOSPC
+    }
+}
+
+func hasScript(src: []u8) -> bool {
+    for i, c in src {
+        if c == 60 && src.len - i >= 7 && text.EqIgnoreCaseASCII(src[i..i + 7], b"<script") {
+            return true
+        }
+    }
+    return false
+}
+
+// The not-found page follows the discovered routes.
+func (p: &mut Project) Page(index: usize) -> !void uses /fs:rw, /io/stdout:wo {
+    let missing = index == p.count
+    var pattern = b""
+    if !missing {
+        pattern = p.files[index].path[0..p.files[index].size]
+    }
+    var dir: [280]u8
+    var d = text.Put(dir[..], 0, b"app")
+    if pattern.len > 1 {
+        d = text.Put(dir[..], d, pattern)
+    }
+    var markup: [32768]u8
+    var temp: [32768]u8
+    var layer: [16384]u8
+    var pageCSS: [16384]u8
+    var styles: [32768]u8
+    var name = b"page.html"
+    if missing {
+        name = b"not-found.html"
+    }
+    var origins: TemplateMap
+    origins.Add(dir[0..d], name, 0, b"")?
+    var n = sourceFile(dir[0..d], name, markup[..])?
+    guard n > 0 else {
+        fail ERR_NOENT
+    }
+    var css: usize = 0
+    var loader: usize = 0
+    if !missing {
+        css = sourceFile(dir[0..d], b"page.css", pageCSS[..])?
+        loader = sourceFile(dir[0..d], b"page.server.kd", temp[..])?
+        if loader > 0 {
+            p.Loader(temp[0..loader], pattern)?
+        }
+    }
+    var base: usize = 0
+    // Compose the page from the nearest layout outward. Prepend each parent
+    // sheet so child styles win at equal specificity.
+    while d >= 3 {
+        let l = sourceFile(dir[0..d], b"layout.html", temp[..])?
+        if l > 0 {
+            let size = replaceSlot(temp[0..l], b"<Slot />", markup[0..n], styles[..])?
+            origins.Add(dir[0..d], b"layout.html", text.Find(temp[0..l], b"<Slot />").val, markup[0..n])?
+            n = text.Put(markup[..], 0, styles[0..size])
+        }
+        let c = sourceFile(dir[0..d], b"layout.css", temp[..])?
+        if c > 0 {
+            let total = text.Put(temp[..], c, layer[0..base])
+            guard total <= layer.len else {
+                fail ERR_NOSPC
+            }
+            base = text.Put(layer[..], 0, temp[0..total])
+        }
+        if d == 3 {
+            break
+        }
+        while d > 3 && dir[d - 1] != BYTE_SLASH {
+            d -= 1
+        }
+        d -= 1
+    }
+    let bytes = style.Layers(styles[..], layer[0..base], pageCSS[0..css])
+    guard bytes <= styles.len else {
+        fail ERR_NOSPC
+    }
+    var link: [128]u8
+    var len = text.Put(link[..], 0, b"<link rel=\"stylesheet\" href=\"/_shimu/")
+    let start = len
+    let hashed = assetpipe.HashedPath(b"style.css", styles[0..bytes], link[len..link.len])
+    guard hashed <= link.len - len else {
+        fail ERR_NOSPC
+    }
+    len += hashed
+    let sheet = link[start..len]
+    len = text.Put(link[..], len, b"\">")
+    let size = replaceSlot(markup[0..n], b"<Styles />", link[0..len], temp[..])?
+    let src = temp[0..size]
+    let staticPage = !missing && loader == 0 && text.FindByte(pattern, 91).is_none() && text.Find(src, b"{{").is_none() && !hasScript(src)
+    var mode = "server"
+    if staticPage {
+        mode = "static"
+    }
+    if p.list || p.exportPages {
+        if missing {
+            println("404 server ({} B markup, {} B CSS)", size, bytes)
+        } else {
+            println("{} {} ({} B markup, {} B CSS)", pattern.as_str(), mode, size, bytes)
+        }
+    }
+    if staticPage && (p.exportPages || p.checkExport) {
+        var path: [280]u8
+        let end = text.Put(path[..], text.Put(path[..], 0, b"dist"), pattern)
+        if p.checkExport {
+            sameFile(path[0..end], b"index.html", src)?
+            sameFile(b"dist/_shimu", sheet, styles[0..bytes])?
+            p.files[index].exported = true
+        } else {
+            fs.mkdir_all(path[0..end].as_str())?
+            generated(b"dist/_shimu", sheet, styles[0..bytes])?
+            generated(path[0..end], b"index.html", src)?
+        }
+    }
+    if p.exportPages {
+        return
+    }
+    if !p.list {
+        generated(b"public/_shimu", sheet, styles[0..bytes])?
+    }
+    p.Emit(b"    if text.Equal(pattern, ")?
+    p.Literal(pattern)?
+    p.Emit(b") {\n")?
+    origins.styles = text.Find(markup[0..n], b"<Styles />").val
+    origins.link = len
+    p.View(src, false, &origins)?
+    p.Emit(b"        return w.Finish()\n    }\n")?
+}
+
+func generate(list: bool, exportPages: bool, checkExport: bool) -> !void uses /fs:rw, /io/stdout:wo {
+    var p: Project
+    p.checkExport = checkExport
+    p.list = list
+    p.exportPages = exportPages
+    p.Discover(b"app", 0)?
+    guard p.count > 0 else {
+        fail ERR_NOENT
+    }
+    if checkExport {
+        if !exists(b"dist/_shimu") {
+            println("Missing dist/_shimu. Run shimu export.")
+            fail ERR_NOENT
+        }
+    } else if exportPages {
+        fs.mkdir_all("dist/_shimu")?
+    }
+    if !exportPages && !list {
+        fs.mkdir_all("public/_shimu")?
+        fs.mkdir_all("pages")?
+    }
+    p.Emit(b"// Generated by shimu. Edit app/ instead.\npkg pages\n\nimport (\n    std.text\n    shimu.net.route as router\n    shimu.web.html\n)\n\nfunc Find(path: []u8) -> []u8 {\n    var matchPath = b\"\"\n    var rank: usize = 0\n    var score: usize = 0\n")?
+    for i in 0..p.count {
+        let path = p.files[i].path[0..p.files[i].size]
+        p.Emit(b"    score = router.Rank(")?
+        p.Literal(path)?
+        p.Emit(b", path)\n    if score > rank {\n        rank = score\n        matchPath = ")?
+        p.Literal(path)?
+        p.Emit(b"\n    }\n")?
+    }
+    p.Emit(b"    return matchPath\n}\n\nfunc Render(pattern: []u8, data: &Data, mut out: []mut u8) -> usize {\n    var w: html.Writer\n")?
+    for i in 0..p.count {
+        let path = p.files[i].path[0..p.files[i].size]
+        let result = p.Page(i)
+        if result.err != 0 {
+            if !checkExport {
+                println("Cannot compile app{} (check Slot, Styles, fields and size limits)", path.as_str())
+            }
+            fail result.err
+        }
+    }
+    p.Page(p.count)?
+    if checkExport {
+        var audit: Assets
+        audit.Walk(b"dist", 0, p.files[0..p.count])?
+        println("Static export matches current routes.")
+    }
+    if exportPages {
+        return
+    }
+    p.Emit(b"    return text.Bad()\n}\n")?
+    p.Emit(b"\nfunc Prepare(data: &mut Data, pattern: []u8, path: []u8) -> bool {\n")?
+    p.Emit(p.dispatch[0..p.dispatchLen])?
+    p.Emit(b"    return true\n}\n")?
+    p.Emit(p.loaders[0..p.loaderLen])?
+    if !list && !exportPages {
+        generated(b"pages", b"routes_gen.kd", p.source[0..p.pos])?
+    }
+}

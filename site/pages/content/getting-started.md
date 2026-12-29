@@ -1,89 +1,112 @@
 # Getting started
 
-Shimu is a pure-Kuda web, 3D, and data framework named after **zeta Andromedae** (*Tianshimu*, eye of the heavenly pig). It ships zero-alloc HTTP routing, chunked SSR, CSRF actions, freestanding WebAssembly islands, KDB v1 binary DOM patching, DeltaDB storage, and WebGPU Scene3D.
+In this chapter you start a small app, change a page, and add a page that loads its own data. You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda), and a checkout of [Shimu](https://github.com/odvcencio/shimu). The README of the checkout names the Kuda version.
 
-## Prerequisites
+## Start the app
 
-- **Kuda v0.14.0+** (`kuda` on `PATH` or via `KUDA_BIN`) — ships `std/http` in the standard library
-- **`ftlc`** native backend (or `clang` / `gcc` / `zig cc`)
-- Optional **`deltadbd`** when enabling `--with-cms` or RESP counters
-
-## Add Shimu as a dependency
-
-Reference Shimu directly in `kuda.toml` using a Go-style versioned dependency, with an optional `[replace]` block when hacking against a local checkout:
-
-```toml
-[package]
-module = "github.com/example/myapp"
-version = "0.1.0"
-edition = "2026"
-
-[dependencies]
-shimu = "github.com/odvcencio/shimu@v0.4.0"
-
-[replace]
-# Optional local override for development
-# "github.com/odvcencio/shimu" = { path = "../shimu" }
-
-[targets]
-enabled = ["bin", "wasm32"]
-
-[capabilities]
-allow = ["/net:rw", "/fs:ro", "/clock:ro", "/rand:ro"]
-```
-
-## Scaffold a new project
-
-Build the `shimu` CLI from a checkout, verify your toolchain with `doctor`, and scaffold a fullstack app or JSON API:
+Run this in the Shimu checkout. It fetches the one dependency, builds the `shimu` command and puts it on your path.
 
 ```sh
+kuda get
+mkdir -p dist
+kuda build -o dist/shimu cmd/shimu
 export SHIMU_PATH="$PWD"
-kuda build --no-cache -o dist/shimu ./cmd/shimu
-./dist/shimu doctor
-./dist/shimu new journal --name journal --with-cms --with-3d
-cd journal
-kuda check .
-kuda build -o app .
-./app
+export PATH="$SHIMU_PATH/dist:$PATH"
+shimu doctor
 ```
 
-For a minimal JSON service, pass `--template api`:
+`shimu doctor` reports `Missing deltadbd` when you have no database server. That is fine, because the app keeps its data in memory until you set one up.
+
+Now go to the folder where you keep projects and create Nightwatch, a log for people who look at stars.
 
 ```sh
-./dist/shimu new service --template api --name service
+shimu new nightwatch --template dashboard --name nightwatch
+cd nightwatch
+shimu test
+shimu dev
 ```
 
-## Modern Kuda 0.14.0 idioms (`std/http` + Shimu)
+Open http://127.0.0.1:8080/, choose a target and save an observation. The guide and the forms work without scripting. Only the chart loads a script, for the buttons that hide its layers.
 
-Kuda's `"std/http"` owns HTTP/1.1 protocol, `Request`, `Response`, `ChunkWriter`, `Listener`, and `ByteRange`. Shimu layers framework features (static dir serving, auth/CSRF, WebSockets, SSE, KDB, DeltaDB, Scene3D) cleanly on top — **Go : Kuda :: GoSX : Shimu**:
+## Know the folders
+
+| Folder | What is in it |
+| --- | --- |
+| `app/` | The pages. Each folder with a `page.html` is a URL. |
+| `pages/data.kd` | `Data`, the record that pages read their values from |
+| `server/` | The request handler, the form action and the JSON API, with a test |
+| `client/` | Kuda that runs in the browser. It becomes `public/client.wasm`. |
+| `public/` | Scripts and other files for the browser. `server/dashboard.kd` names each one that it serves. |
+| `main.kd` | Reads the environment and starts the server |
+
+Edit all of these freely. Shimu writes two things itself and replaces them on each build: `pages/routes_gen.kd` and `public/_shimu/`.
+
+## Add a page
+
+Stop the server with Ctrl+C and make a folder with one HTML file.
+
+```sh
+mkdir app/about
+echo '<h1>About this observatory</h1>' > app/about/page.html
+shimu dev
+```
+
+http://127.0.0.1:8080/about now shows your heading inside the layout of the app. The next chapters explain the parts: [pages and routing](/docs/routing-ssr) covers URLs, and [templates](/docs/kdm-components) covers layouts and styles.
+
+## Load data into a page
+
+A folder in square brackets matches any one segment, so this page answers `/planets/jupiter` and `/planets/pluto`. Create `app/planets/[slug]/page.html`. The names in braces are fields of `Data`.
+
+```html
+<h1>{{name}}</h1>
+<p>{{hint}}</p>
+```
+
+Next to it, `page.server.kd` fills those fields. Return `false` to answer with the 404 page.
 
 ```kuda
-import (
-    "std/http"
-    "std/text"
-    "github.com/odvcencio/shimu/net/static"
-)
+pkg pages
 
-func handle(res: &http.Response, req: &http.Request) uses /net:rw, /fs:ro {
-    if req.Is(.Get, b"/healthz") {
-        res.OK(b"ok\n")
-        return
+func LoadPlanet(data: &mut Data, pattern: []u8, path: []u8) -> bool {
+    guard text.Equal(router.Param(pattern, path, b"slug"), b"jupiter") else {
+        return false
     }
-    if static.Serve(res, req, b"public", b"public, max-age=300", true) {
-        return
-    }
-    res.NotFound(b"Not found\n")
+    data.name = b"Jupiter"
+    data.hint = b"Look for up to four moons in a line."
+    return true
 }
 ```
 
-Use grouped `import (...)` and `const (...)` blocks, `guard ... else { ... }` for preconditions, `??` with `?T` optionals, receiver methods `func (r: &mut ...)`, `for i, b in slice` loops, and Swift-style dedented `"""..."""` multiline strings (converted via `str.as_bytes(...)` when passing byte slices).
+Run `shimu routes`. The list now has these two entries. Then start the app again: Jupiter has a page, and Pluto gets a 404.
 
-## 3-tier JS budget
+```text
+/about static (1049 B markup, 3427 B CSS)
+/planets/[slug] server (1051 B markup, 3427 B CSS)
+```
 
-Every route ships only the client bytes it actually uses:
+If you misspell a field, the build stops and names the line in the HTML file:
 
-| Tier | Example routes | Client JS |
-| --- | --- | --- |
-| Static HTML | `/`, `/docs`, `/docs/<slug>` | `0 B` (zero `<script>` tags) |
-| KDB v1 Patch Studio | `/kdb` | `kdb-inspector.js` (`<2 KB`) + `kdb_demo.wasm` |
-| WebGPU Scene3D | `/scene3d` | `galaxy-host.js` + `galaxy.wasm` |
+```text
+app/planets/[slug]/page.html:1 {{nmae}}: KD2030 at byte 27808: struct has no field with this name
+```
+
+## Make a game
+
+The game template is a one-button flight. Hold Space or press the sky to climb, and collect 18 letters in 30 seconds.
+
+```sh
+shimu new airmail --template game --name airmail
+cd airmail
+shimu test
+shimu dev
+```
+
+Change the route in `client/route.kd` and the drawing in `public/flight.js`. The simulation runs 60 steps per second, and the tests fly the whole route with the same Kuda code that the browser loads.
+
+## Build something to ship
+
+- `shimu build` writes the server to `bin/app`. Run it from the project folder, because it serves `public/`.
+- `shimu export` writes the pages that need no server to `dist/`.
+- `shimu deploy check` builds the app and checks the files that a container needs.
+
+[Commands and templates](/docs/cli-templates) lists every option.

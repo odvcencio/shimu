@@ -1,0 +1,161 @@
+pkg shimu.web.action
+
+import (
+    std.http
+    std.json
+    std.text
+    shimu.web.auth
+)
+
+// Keep field values in caller-owned buffers so failed submissions can be
+// rendered in place. Validation may report several problems in one response.
+struct Form {
+    status: usize,
+    encoding: usize,
+    errors: [8]FieldError,
+    count: usize,
+}
+
+// Policy applies the caller's authorization decision and a wire byte limit
+// before decoding. Neither option bypasses the signed-session CSRF check.
+struct Policy {
+    allowed: bool,
+    maxBytes: usize,
+}
+
+func (f: &mut Form) Begin(req: &http.Request, keys: &auth.Keys, now: i64) -> bool {
+    return f.BeginWith(req, keys, now, Policy.{ allowed: true })
+}
+
+func (f: &mut Form) BeginWith(req: &http.Request, keys: &auth.Keys, now: i64, policy: Policy) -> bool {
+    f.count = 0
+    f.encoding = 0
+    f.status = 405
+    if !req.IsPost() {
+        return false
+    }
+    f.status = 411
+    if req.chunked {
+        return false
+    }
+    f.status = 413
+    if policy.maxBytes > 0 && req.body.len > policy.maxBytes {
+        return false
+    }
+    f.status = 415
+    f.encoding = Encoding(req.Header(b"Content-Type"))
+    if f.encoding == 0 {
+        return false
+    }
+    f.status = 403
+    if !policy.allowed {
+        return false
+    }
+    var token: [76]u8
+    let hdr = req.Header(b"X-CSRF-Token")
+    if hdr.len > 0 {
+        if !keys.Guard(req.Cookies(), hdr, now) {
+            return false
+        }
+    } else {
+        if Field(req.body, f.encoding, b"_kd_csrf", token[..]) != 76 || !keys.Guard(req.Cookies(), token[..], now) {
+            return false
+        }
+    }
+    f.status = 200
+    return true
+}
+
+func (f: &mut Form) Reject(field: []u8, message: []u8) {
+    f.status = 422
+    if f.count < f.errors.len {
+        f.errors[f.count] = FieldError.{ field: field, message: message }
+        f.count += 1
+    }
+}
+
+func (f: &Form) Error(field: []u8) -> []u8 {
+    for i in 0..f.count {
+        if text.Equal(f.errors[i].field, field) {
+            return f.errors[i].message
+        }
+    }
+    return b""
+}
+
+func (f: &mut Form) Required(body: []u8, name: []u8, mut out: []mut u8, message: []u8) -> usize {
+    return f.requiredText(body, name, out, message, .Any)
+}
+
+// String requires nonblank text. The caller owns out, including on failure.
+func (f: &mut Form) String(body: []u8, name: []u8, mut out: []mut u8, message: []u8) -> usize {
+    return f.requiredText(body, name, out, message, .String)
+}
+
+func (f: &mut Form) requiredText(body: []u8, name: []u8, mut out: []mut u8, message: []u8, kind: Kind) -> usize {
+    let n = readField(body, f.encoding, name, out, kind)
+    if n > out.len || !text.ValidUTF8(out[0..n]) {
+        f.Reject(name, message)
+        return 0
+    }
+    if text.TrimAscii(out[0..n]).len == 0 {
+        f.Reject(name, message)
+    }
+    return n
+}
+
+// Integer accepts a complete decimal value in the inclusive range.
+func (f: &mut Form) Integer(body: []u8, name: []u8, min: i64, max: i64, message: []u8) -> i64 {
+    var raw: [20]u8
+    let n = readField(body, f.encoding, name, raw[..], .Integer)
+    if n <= raw.len {
+        let parsed = text.ParseInt(raw[0..n])
+        if parsed.err == 0 && parsed.val >= min && parsed.val <= max {
+            return parsed.val
+        }
+    }
+    f.Reject(name, message)
+    return 0
+}
+
+// Boolean accepts JSON booleans and explicit true/false or 1/0 form values.
+func (f: &mut Form) Boolean(body: []u8, name: []u8, message: []u8) -> bool {
+    var raw: [5]u8
+    let n = readField(body, f.encoding, name, raw[..], .Boolean)
+    if n <= raw.len {
+        let v = raw[0..n]
+        if text.Equal(v, b"true") || text.Equal(v, b"1") {
+            return true
+        }
+        if text.Equal(v, b"false") || text.Equal(v, b"0") {
+            return false
+        }
+    }
+    f.Reject(name, message)
+    return false
+}
+
+// JSON renders the same field errors as the HTML form, without echoing
+// submitted values. A short destination returns text.Bad().
+func (f: &Form) JSON(mut out: []mut u8) -> usize {
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"ok")
+    json.BoolVal(&mut w, out, f.status >= 200 && f.status < 300 && f.count == 0)
+    json.Key(&mut w, out, b"errors")
+    json.ArrBegin(&mut w, out)
+    for i in 0..f.count {
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"field")
+        json.StrVal(&mut w, out, f.errors[i].field)
+        json.Key(&mut w, out, b"message")
+        json.StrVal(&mut w, out, f.errors[i].message)
+        json.ObjEnd(&mut w, out)
+    }
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    if w.overflow {
+        return text.Bad()
+    }
+    return w.pos
+}
