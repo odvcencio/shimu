@@ -21,6 +21,8 @@ import {
   KIND_BURST,
   KIND_DECAL,
   KIND_POSTFX,
+  KIND_MORPH,
+  MORPH_MAX_WEIGHTS,
   hashName,
   decodeStageFrame,
   parseKtx2Header,
@@ -1288,6 +1290,105 @@ test('Hardening round 2: KTX2 high-bit width & zero faces, uniform aliasing, sur
   assert.equal(log.textures.length, texCountBeforeDispose);
 });
 
+test('KIND_MORPH decodes 0..8 weights, rejects invalid payloads, and drives skinMeta.zw', async () => {
+  assert.equal(KIND_MORPH, 9);
+  assert.equal(MORPH_MAX_WEIGHTS, 8);
+  assert.ok(SHADERS.pbr.includes('morphDissolve'));
+  assert.ok(SHADERS.pbr.includes('morphPulse'));
+  assert.ok(SHADERS.pbr.includes('bitcast<f32>(uModel.skinMeta.z)'));
+  assert.ok(SHADERS.pbr.includes('bitcast<f32>(uModel.skinMeta.w)'));
+
+  const id = hashName('fighter-p1');
+  const mkMorph = (idHash, dissolve, weights) => ({
+    kind: KIND_MORPH,
+    payload: makePayload(12 + weights.length * 4, (dv) => {
+      dv.setUint32(0, idHash, true);
+      dv.setFloat32(4, dissolve, true);
+      dv.setUint32(8, weights.length, true);
+      weights.forEach((v, i) => dv.setFloat32(12 + i * 4, v, true));
+    }),
+  });
+
+  // Valid 0, 4, and 8 weights
+  const f = decodeStageFrame(buildKst1Frame(15, [
+    mkMorph(id, 0.0, []),
+    mkMorph(id + 1, 0.375, [0.1, 0.65, 0.2, 0.4]),
+    mkMorph(id + 2, 1.0, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]),
+  ]));
+  assert.equal(f.error, null);
+  assert.equal(f.morphs.length, 3);
+  assert.equal(f.morphs[0].weightCount, 0);
+  assert.equal(f.morphs[1].weightCount, 4);
+  assert.ok(Math.abs(f.morphs[1].dissolve - 0.375) < 1e-6);
+  assert.ok(Math.abs(f.morphs[1].weights[1] - 0.65) < 1e-6);
+  assert.equal(f.morphs[2].weightCount, 8);
+  assert.ok(Math.abs(f.morphs[2].weights[7] - 0.8) < 1e-6);
+
+  // Reject >8 weights, mismatched count, truncated payload, and non-finite floats
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [mkMorph(id, 0.5, new Array(9).fill(0.1))])).error);
+  const mismatched = buildKst1Frame(1, [mkMorph(id, 0.5, [0.1, 0.2])]);
+  new DataView(mismatched.buffer).setUint32(16 + 4 + 8, 3, true);
+  assert.ok(decodeStageFrame(mismatched).error);
+  const truncated = buildKst1Frame(1, [{ kind: KIND_MORPH, payload: makePayload(8, () => {}) }]);
+  assert.ok(decodeStageFrame(truncated).error);
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [mkMorph(id, NaN, [])])).error);
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [mkMorph(id, 0.2, [Infinity])])).error);
+
+  // Renderer applies KIND_MORPH into ModelUniforms.skinMeta.zw (float[50]/float[51], bytes 200/204)
+  const { device, context } = createMockGPU();
+  const captured = new Map();
+  const origWrite = device.queue.writeBuffer;
+  device.queue.writeBuffer = (buf, offset, data, dataOffset, size) => {
+    if (buf.label.endsWith('-u')) {
+      captured.set(buf.label, new Float32Array(data.slice(dataOffset, dataOffset + size)));
+    }
+    origWrite(buf, offset, data, dataOffset, size);
+  };
+  const win = {};
+  const mockCanvas = { width: 320, height: 180, dataset: {} };
+  const renderer = await createStageRenderer({
+    canvas: mockCanvas, device, context, format: 'bgra8unorm', width: 320, height: 180, targetWindow: win,
+  });
+  const meshId = renderer.registerMesh('fighter-p1', {
+    vertexCount: 3, indexCount: 3, skinned: true, castShadow: true,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+    joints: new Uint8Array(12),
+    jointsComponentType: 5121,
+    weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'pbr' },
+  });
+  const mkModel = {
+    kind: KIND_MODEL,
+    payload: makePayload(84, (dv) => {
+      dv.setUint32(0, meshId, true); dv.setUint32(4, 1, true);
+      dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true);
+      dv.setFloat32(44, 1, true);
+    }),
+  };
+
+  const d1 = renderer.render({
+    stageBytes: buildKst1Frame(1, [mkModel, mkMorph(meshId, 0.42, [0.15, 0.85, 0.3])]),
+  });
+  assert.equal(d1.activeMorphs, 1);
+  assert.equal(win.__shimuStage.activeMorphs, 1);
+  assert.equal(mockCanvas.dataset.shimuActiveMorphs, '1');
+  const u1 = captured.get(`mesh-${meshId}-0-u`);
+  assert.ok(u1);
+  assert.ok(Math.abs(u1[50] - 0.42) < 1e-5, 'skinMeta.z must hold morphDissolve');
+  assert.ok(Math.abs(u1[51] - 0.85) < 1e-5, 'skinMeta.w must hold max morph weight pulse');
+
+  // Next frame without KIND_MORPH resets activeMorphs and skinMeta.zw to 0.
+  const d2 = renderer.render({ stageBytes: buildKst1Frame(2, [mkModel]) });
+  assert.equal(d2.activeMorphs, 0);
+  assert.equal(mockCanvas.dataset.shimuActiveMorphs, '0');
+  const u2 = captured.get(`mesh-${meshId}-0-u`);
+  assert.equal(u2[50], 0);
+  assert.equal(u2[51], 0);
+});
+
 test('All 13 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shimu-naga-'));
   try {
@@ -1299,4 +1400,48 @@ test('All 13 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Selena shader parity tokens, PBR morph discard, SurgeVortex alpha clamp, and morph pool reuse', () => {
+  const checks = [
+    ['post', ['fs_post', 'agxTonemap', 'shockCenter', 'beastPulse', 'speedLines', 'impactFlash', 'heatTime']],
+    ['pbr', ['fs_main', 'morphDissolve', 'morphPulse', 'discard;']],
+    ['surgeVfx', ['fs_surge_vortex', 'fs_surge_ring', 'fs_furnace_shaft', '0.56']],
+    ['contactShadow', ['vs_contact_shadow', 'fs_contact_shadow']],
+    ['contactInk', ['vs_contact_ink', 'fs_contact_ink']],
+    ['emberCompute', ['simulateEmbers', '@workgroup_size(64)']],
+    ['emberRender', ['vs_ember', 'fs_ember']],
+  ];
+  for (const [key, tokens] of checks) {
+    assert.ok(SHADERS[key], `missing SHADERS.${key}`);
+    for (const t of tokens) {
+      assert.ok(SHADERS[key].includes(t), `SHADERS.${key} missing ${t}`);
+    }
+  }
+  const vfxSelPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../scene3d/shaders/vfx_selena.sel');
+  const vfxSel = fs.readFileSync(vfxSelPath, 'utf8');
+  assert.ok(vfxSel.includes('vFade * intensity, 0.0, 0.56)'), 'vfx_selena.sel SurgeVortex alpha clamp must match shaders.mjs (0.56)');
+
+  // Alternating morph weight counts 4/8/4/8/4 must reuse the backing Float32Array (grow-only pool).
+  const mkM = (idHash, dissolve, weights) => ({
+    kind: KIND_MORPH,
+    payload: makePayload(12 + weights.length * 4, (dv) => {
+      dv.setUint32(0, idHash, true);
+      dv.setFloat32(4, dissolve, true);
+      dv.setUint32(8, weights.length, true);
+      weights.forEach((w, i) => dv.setFloat32(12 + i * 4, w, true));
+    }),
+  });
+  let frame;
+  const refs = [];
+  for (const n of [4, 8, 4, 8, 4]) {
+    const bytes = buildKst1Frame(1, [mkM(1, 0.25, new Array(n).fill(0.5))]);
+    frame = decodeStageFrame(bytes, frame);
+    assert.equal(frame.error, null);
+    assert.equal(frame.morphs[0].weightCount, n);
+    refs.push(frame.morphs[0].weights);
+  }
+  assert.strictEqual(refs[1], refs[2]);
+  assert.strictEqual(refs[2], refs[3]);
+  assert.strictEqual(refs[3], refs[4]);
 });

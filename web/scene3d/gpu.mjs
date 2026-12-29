@@ -25,6 +25,8 @@ export const KIND_RIBBON = 5;
 export const KIND_BURST = 6;
 export const KIND_DECAL = 7;
 export const KIND_POSTFX = 8;
+export const KIND_MORPH = 9;
+export const MORPH_MAX_WEIGHTS = 8;
 
 export const COMMAND_PAYLOAD_SIZES = Object.freeze({
   [KIND_CAMERA]: 36,
@@ -35,6 +37,7 @@ export const COMMAND_PAYLOAD_SIZES = Object.freeze({
   [KIND_BURST]: 88,
   [KIND_DECAL]: 28,
   [KIND_POSTFX]: 24,
+  [KIND_MORPH]: 12, // base; + 4 * weight_count (<= 8)
 });
 
 // FNV-1a-32 byte hash matching shimu.scene3d.stage.HashName & shimu.web.kdb.HashID.
@@ -120,6 +123,7 @@ export function decodeStageFrame(input, out = null) {
     ribbons: [],
     bursts: [],
     decals: [],
+    morphs: [],
     postfx: null,
     error: null,
     _cam: { pos: [0, 0, 0], target: [0, 0, 0], fov: 45, near: 0.1, far: 100 },
@@ -130,6 +134,7 @@ export function decodeStageFrame(input, out = null) {
     _ribbonPool: [],
     _burstPool: [],
     _decalPool: [],
+    _morphPool: [],
   };
   frame.tick = 0;
   frame.opCount = 0;
@@ -140,6 +145,7 @@ export function decodeStageFrame(input, out = null) {
   frame.ribbons.length = 0;
   frame.bursts.length = 0;
   frame.decals.length = 0;
+  frame.morphs.length = 0;
   frame.postfx = null;
   frame.error = null;
 
@@ -412,6 +418,38 @@ export function decodeStageFrame(input, out = null) {
           return frame;
         }
         frame.postfx = fx;
+        break;
+      }
+      case KIND_MORPH: {
+        if (len < 12) { frame.error = `Invalid MORPH payload len=${len}`; return frame; }
+        const weightCount = dv.getUint32(p + 8, true);
+        if (weightCount > MORPH_MAX_WEIGHTS || len - 12 !== weightCount * 4) {
+          frame.error = `Invalid MORPH weightCount=${weightCount} len=${len}`;
+          return frame;
+        }
+        const dissolve = dv.getFloat32(p + 4, true);
+        if (!Number.isFinite(dissolve)) {
+          frame.error = 'Invalid non-finite MORPH dissolve field';
+          return frame;
+        }
+        const mpPool = frame._morphPool || (frame._morphPool = []);
+        const mpIdx = frame.morphs.length;
+        const mp = mpPool[mpIdx] || (mpPool[mpIdx] = {
+          idHash: 0, dissolve: 0, weightCount: 0, weights: new Float32Array(weightCount),
+        });
+        if (mp.weights.length < weightCount) mp.weights = new Float32Array(weightCount);
+        for (let j = 0; j < weightCount; j++) {
+          const val = dv.getFloat32(p + 12 + j * 4, true);
+          if (!Number.isFinite(val)) {
+            frame.error = `Invalid non-finite MORPH weight at index=${j}`;
+            return frame;
+          }
+          mp.weights[j] = val;
+        }
+        mp.idHash = dv.getUint32(p, true);
+        mp.dissolve = dissolve;
+        mp.weightCount = weightCount;
+        frame.morphs.push(mp);
         break;
       }
       default: {
@@ -728,6 +766,7 @@ function makeEmptyDiagnostics(width, height) {
     activeRibbonVerts: 0,
     activeDecals: 0,
     activeContactInks: 0,
+    activeMorphs: 0,
     computeEmbers: SHADER_STRIDES.EMBER_COUNT,
     width,
     height,
@@ -762,6 +801,7 @@ export async function createStageRenderer(options = {}) {
       canvas.dataset.shimuActiveLights = String(diag.activeLights);
       canvas.dataset.shimuActiveParticles = String(diag.activeParticles);
       canvas.dataset.shimuActiveContactInks = String(diag.activeContactInks);
+      canvas.dataset.shimuActiveMorphs = String(diag.activeMorphs);
       canvas.dataset.shimuComputeEmbers = String(diag.computeEmbers);
       canvas.dataset.shimuLastError = diag.lastError ? String(diag.lastError) : '';
     }
@@ -1504,6 +1544,8 @@ export async function createStageRenderer(options = {}) {
   const objectUniforms = new Map();
   // Hoisted per-frame containers & scratch vectors (zero-allocation render() hot loop).
   const jointOffsets = new Map();
+  const morphState = new Map();
+  const morphSlotPool = [];
   const visibleModels = [];
   const tmpPos = [0, 0, 0];
   const tmpZeroPos = [0, 0, 0];
@@ -2041,6 +2083,24 @@ export async function createStageRenderer(options = {}) {
         }
       }
 
+      // Gather per-model GPU morph-dissolve / mutation parameters (zero-alloc slot reuse).
+      morphState.clear();
+      for (let i = 0; i < decodedFrame.morphs.length; i++) {
+        const mp = decodedFrame.morphs[i];
+        let slot = morphSlotPool[i];
+        if (!slot) {
+          slot = { dissolve: 0, pulse: 0 };
+          morphSlotPool[i] = slot;
+        }
+        let pulse = 0;
+        for (let w = 0; w < mp.weightCount; w++) {
+          if (mp.weights[w] > pulse) pulse = mp.weights[w];
+        }
+        slot.dissolve = mp.dissolve;
+        slot.pulse = pulse;
+        morphState.set(mp.idHash, slot);
+      }
+
       // Upload flat WASM joint palettes (zero SLERP / zero hierarchy math!).
       jointOffsets.clear();
       if (input.jointPalettes) {
@@ -2263,8 +2323,11 @@ export async function createStageRenderer(options = {}) {
             modelUniformScratch[45] = mesh.mat.rimColor[1];
             modelUniformScratch[46] = mesh.mat.rimColor[2];
             modelUniformScratch[47] = mesh.mat.texFlags;
+            const mp = morphState.get(m.idHash);
             modelUniformU32[48] = jointOffsets.get(m.idHash) ?? 0;
             modelUniformU32[49] = mesh.skinned ? 1 : 0;
+            modelUniformScratch[50] = mp ? mp.dissolve : 0;
+            modelUniformScratch[51] = mp ? mp.pulse : 0;
             uploadBuf(mesh.uBuf, modelUniformScratch);
           }
         }
@@ -2531,6 +2594,7 @@ export async function createStageRenderer(options = {}) {
       diag.activeRibbonVerts = ribbonVertCount;
       diag.activeDecals = decalCount;
       diag.activeContactInks = contactInkCount;
+      diag.activeMorphs = morphState.size;
       diag.computeEmbers = SHADER_STRIDES.EMBER_COUNT;
       diag.lastError = null;
       publishDiag();
@@ -2563,6 +2627,7 @@ export async function createStageRenderer(options = {}) {
     textures.clear();
     objectUniforms.clear();
     jointOffsets.clear();
+    morphState.clear();
     visibleModels.length = 0;
     diag.ready = false;
     publishDiag();

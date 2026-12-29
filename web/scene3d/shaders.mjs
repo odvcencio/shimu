@@ -130,7 +130,7 @@ struct ModelUniforms {
   emissiveHit     : vec4<f32>,   // rgb = emissive, w = hitstop/hitFlash
   pbrParams       : vec4<f32>,   // x = metallic, y = roughness, z = opacity, w = rimGain
   rimColorFlags   : vec4<f32>,   // rgb = rimColor, w = texFlags (bit0 base, bit1 mr, bit2 normal, bit3 emissive)
-  skinMeta        : vec4<u32>,   // x = jointOffset, y = skinned, z = pad, w = pad
+  skinMeta        : vec4<u32>,   // x = jointOffset, y = skinned, z = morphDissolveBits (f32), w = morphPulseBits (f32)
 };
 
 @group(0) @binding(0) var<uniform> uFrame     : FrameUniforms;
@@ -359,7 +359,25 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
   let fogAmt = 1.0 - exp(-(camDist * fogDensity) * (camDist * fogDensity));
   color = mix(color, uFrame.fogParams.rgb, clamp(fogAmt, 0.0, 0.85));
 
-  return vec4<f32>(color, alpha);
+  // GPU morph-dissolve & molten-vein mutation (skinMeta.zw packed as f32 bits).
+  // Executes strictly in top-level uniform control flow after all samples/derivatives.
+  let morphDissolve = clamp(bitcast<f32>(uModel.skinMeta.z), 0.0, 1.0);
+  let morphPulse = clamp(bitcast<f32>(uModel.skinMeta.w), 0.0, 1.0);
+  let morphActive = step(0.001, max(morphDissolve, morphPulse));
+  let veinField = 0.5 + 0.5 * sin(in.worldPos.y * 14.0 + sin(in.worldPos.x * 19.0 + uFrame.cameraPos.w * 4.5) * 1.8);
+  let veinNoise = 0.5 + 0.5 * cos(in.worldPos.z * 16.0 - in.worldPos.y * 9.0 + uFrame.cameraPos.w * 2.8);
+  let veinVal = veinField * 0.55 + veinNoise * 0.45;
+  let veinMask = smoothstep(0.62, 0.94, veinVal);
+  let moltenVein = vec3<f32>(1.0, 0.36, 0.08) * (veinMask * (morphPulse * 1.35 + morphDissolve * 0.9));
+  let dissolveEdge = smoothstep(morphDissolve - 0.14, morphDissolve + 0.06, veinVal);
+  let dissolveRim = 1.0 - smoothstep(0.0, 0.10, abs(veinVal - morphDissolve));
+  color += (moltenVein + vec3<f32>(1.0, 0.72, 0.24) * (dissolveRim * morphDissolve * 1.8)) * morphActive;
+  if (morphDissolve > 0.001 && veinVal < morphDissolve) {
+    discard;
+  }
+  let outAlpha = alpha * mix(1.0, dissolveEdge, step(0.001, morphDissolve));
+
+  return vec4<f32>(color, outAlpha);
 }
 `;
 
