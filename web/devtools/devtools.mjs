@@ -62,11 +62,11 @@ export function formatKudaLookdevPreset(grade = {}, name = 'CUSTOM') {
     `    exposure: ${fmtF32(g.exposure)},`,
     `    contrast: ${fmtF32(g.contrast)},`,
     `    saturation: ${fmtF32(g.saturation)},`,
-    `    bloom_threshold: ${fmtF32(g.bloomThreshold)},`,
+    `    bloom_thresh: ${fmtF32(g.bloomThreshold)},`,
     `    bloom_strength: ${fmtF32(g.bloomStrength)},`,
     `    vignette: ${fmtF32(g.vignette)},`,
     `    fog_density: ${fmtF32(g.fogDensity)},`,
-    `    ambient_intensity: ${fmtF32(g.ambientIntensity)},`,
+    `    env_intensity: ${fmtF32(g.ambientIntensity)},`,
     `    rim_gain: ${fmtF32(g.rimGain)},`,
     '}',
   ].join('\n');
@@ -359,6 +359,7 @@ export function createDevTools(options = {}) {
 
   const dispose = () => {
     if (disposed) return;
+    if (open) canvas?.setAttribute?.('data-devtools-open', 'false');
     disposed = true;
     abort.abort();
     panel?.remove?.();

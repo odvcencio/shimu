@@ -129,6 +129,8 @@ test('?devtools=1 auto-opens, drives sliders, mood presets, copy preset, command
   const expected = formatKudaLookdevPreset(dt.getGrade(), 'Dusk');
   assert.ok(expected.includes('LookdevGrade.{'));
   assert.ok(expected.includes('exposure: 1.040f32,'));
+  assert.ok(expected.includes('bloom_thresh: '));
+  assert.ok(expected.includes('env_intensity: '));
   assert.equal(env.getCopied(), expected);
   assert.equal(cmds.at(-1).type, 'copy');
 
@@ -149,6 +151,8 @@ test('?devtools=1 auto-opens, drives sliders, mood presets, copy preset, command
   assert.ok(tel.fps > 80 && tel.fps < 85);
   assert.ok(panel.find((el) => el.getAttribute('data-devtools-telemetry') === 'true').textContent.includes('fps'));
 
+  assert.equal(env.canvas.getAttribute('data-devtools-open'), 'true');
   dt.dispose();
+  assert.equal(env.canvas.getAttribute('data-devtools-open'), 'false');
   assert.equal(dt.isOpen(), false);
 });
