@@ -25,10 +25,11 @@ test("the native KDB demo emits complete frames with the browser ABI", t => {
   const kdb = build(t, "kdb")
   assert.equal(kdb.kdb_hash() >>> 0, 3125508079) // FNV-1a of "status"
   for (const action of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0]) {
-    const size = kdb.kdb_emit(action)
+    const [offset, size] = kdb.kdb_packet(action)
     assert.equal(size, kdb.kdb_len())
     assert.ok(size > 8 && size <= 4096)
-    const frame = Buffer.from(Array.from({ length: size }, (_, i) => kdb.kdb_byte(i)))
+    const frame = Buffer.from(kdb.memory.buffer, offset, size)
+    assert.deepEqual(frame, Buffer.from(Array.from({ length: size }, (_, i) => kdb.kdb_byte(i))))
     assert.equal(frame.toString("ascii", 0, 4), "KDB1")
     assert.equal(frame[4], 1)
     const count = frame.readUInt16LE(6)

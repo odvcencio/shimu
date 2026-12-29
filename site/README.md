@@ -6,7 +6,7 @@ This folder is the source of [shimu.m31labs.dev](https://shimu.m31labs.dev): a l
 | --- | --- | --- |
 | `/` | Landing page | `pages/views.kdm`, `pages/render.kd` |
 | `/docs`, `/docs/<name>` | Nine chapters | `pages/content/*.md`, with the titles in `pages/docs.kd` |
-| `/kdb` | KDB studio | `pages/views.kdm`, `scene/kdb/`, `public/kdb-inspector.js` |
+| `/kdb` | KDB studio | `pages/views.kdm`, `scene/kdb/`, `browser/inspector.kd` |
 | `/kdb/islands` | Independent counters | `pages/views.kdm`, `client/islands.kd` |
 | `/scene3d` | Galaxy | `pages/views.kdm`, `scene/galaxy/`, `public/galaxy-host.js` |
 
