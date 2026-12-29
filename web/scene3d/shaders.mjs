@@ -119,7 +119,7 @@ struct FrameUniforms {
   cameraPos     : vec4<f32>, // xyz = pos, w = time
   ambientEnv    : vec4<f32>, // rgb = ambient, w = envIntensity
   fogParams     : vec4<f32>, // rgb = fogColor, w = fogDensity
-  lightCounts   : vec4<u32>, // x = count (<=8), y = shadowCount, z = shadowIdx0, w = shadowIdx1
+  lightCounts   : vec4<u32>, // x = count (<=8), y = shadowCount, z = flags, w = pad
   lights        : array<LightData, 8>,
 };
 
@@ -331,7 +331,7 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
     let spotAtt = smoothstep(cosCone - 0.15, cosCone + 0.05, cosTheta);
 
     let att = mix(mix(distAtt, distAtt * spotAtt, isSpot), 1.0, isDir);
-    let shadowVis = select(select(1.0, sh1, i == uFrame.lightCounts.w), sh0, i == uFrame.lightCounts.z);
+    let shadowVis = select(select(1.0, sh1, i == 1u), sh0, i == 0u);
 
     let ndl = max(dot(n, lDir), 0.0);
     let h = safeNormalize3(v + lDir);
@@ -472,7 +472,7 @@ fn fs_steel(in : VSOut) -> @location(0) vec4<f32> {
     let ld = normalize(mix(toL / d, -L.dirRange.xyz, isDir));
     let rf = clamp(1.0 - d / max(L.dirRange.w, 0.001), 0.0, 1.0);
     let att = mix(rf * rf, 1.0, isDir);
-    let sh = select(select(1.0, sh1, i == uFrame.lightCounts.w), sh0, i == uFrame.lightCounts.z);
+    let sh = select(select(1.0, sh1, i == 1u), sh0, i == 0u);
     lit += albedo * L.colorIntensity.rgb * (L.colorIntensity.w * max(dot(n, ld), 0.0) * att * sh * isActive);
   }
 
@@ -554,28 +554,27 @@ fn fresnelRim(n : vec3<f32>, v : vec3<f32>, power : f32, bias : f32) -> f32 {
 fn fs_surge_vortex(in : VSOut) -> @location(0) vec4<f32> {
   let phase = u.baseColor.w;
   let intensity = u.coreColor.w;
-  let rim = fresnelRim(in.worldNrm, u.cameraPos.xyz - in.worldPos, 3.6, 0.08);
+  let rim = fresnelRim(in.worldNrm, u.cameraPos.xyz - in.worldPos, 4.2, 0.04);
   let rimEdge = rim * rim;
 
-  let hARaw = energyPulse(in.uv.y * 1.65 + in.uv.x * 3.0, phase, 3.6, 0.19, 4.6);
-  let hBRaw = energyPulse(in.uv.y * 1.65 - in.uv.x * 3.0, phase, -3.1, 0.19, 4.6);
-  let helixA = hARaw * (0.65 + 0.35 * hARaw);
-  let helixB = hBRaw * (0.65 + 0.35 * hBRaw);
-  let crossArc = energyPulse(in.uv.y * 2.6 + in.uv.x * 6.0, phase, 4.8, 0.11, 5.4);
-  let hotCross = clamp(helixA * helixB * 2.4, 0.0, 1.0);
-  let bands = clamp(helixA * 0.78 + helixB * 0.76 + crossArc * 0.56, 0.0, 1.0);
+  let hARaw = energyPulse(in.uv.y * 1.85 + in.uv.x * 3.0, phase, 3.6, 0.22, 6.4);
+  let hBRaw = energyPulse(in.uv.y * 1.85 - in.uv.x * 3.0, phase, -3.1, 0.22, 6.4);
+  let helixA = hARaw * (0.55 + 0.45 * hARaw);
+  let helixB = hBRaw * (0.55 + 0.45 * hBRaw);
+  let crossArc = energyPulse(in.uv.y * 2.8 + in.uv.x * 6.0, phase, 4.8, 0.14, 7.2);
+  let hotCross = clamp(helixA * helixB * 2.0, 0.0, 1.0);
+  let bands = clamp(helixA * 0.62 + helixB * 0.58 + crossArc * 0.42, 0.0, 1.0);
 
-  let vFade = smoothstep(0.0, 0.12, in.uv.y) * (1.0 - smoothstep(0.76, 1.0, in.uv.y));
-  let spineCore = (1.0 - smoothstep(0.04, 0.54, in.uv.y)) * (0.66 + 0.34 * sin(phase * 16.0 + in.uv.x * 12.566));
-  let shell = clamp(rim * 0.68 + rimEdge * 0.66, 0.0, 1.0);
-  let heat = clamp(bands * 0.78 + shell * 0.46 + spineCore * 0.48 + hotCross * 0.35, 0.0, 1.0);
+  let vFade = smoothstep(0.0, 0.14, in.uv.y) * (1.0 - smoothstep(0.68, 1.0, in.uv.y));
+  let shell = clamp(rim * 0.26 + rimEdge * 0.30, 0.0, 0.45);
+  let heat = clamp(bands * 0.72 + shell * 0.24 + hotCross * 0.38, 0.0, 1.0);
 
-  let whiteGold = vec3<f32>(1.0, 0.97, 0.86);
-  let midTint = mix(u.baseColor.rgb, u.coreColor.rgb, smoothstep(0.28, 0.76, heat));
-  let coreFactor = smoothstep(0.62, 0.95, max(max(spineCore * 0.92, hotCross), crossArc * 0.85 + rimEdge * 0.38));
-  let tint = mix(midTint, whiteGold, coreFactor);
-  let alpha = clamp((bands * 0.72 + shell * 0.56 + spineCore * 0.32 + hotCross * 0.25) * vFade * intensity, 0.0, 1.0);
-  let gain = 2.05 + spineCore * 0.48 + hotCross * 0.35;
+  let whiteGold = vec3<f32>(1.0, 0.96, 0.80);
+  let midTint = mix(u.baseColor.rgb, u.coreColor.rgb, smoothstep(0.32, 0.82, heat));
+  let coreFactor = smoothstep(0.68, 0.96, max(hotCross * 0.95, crossArc * 0.65));
+  let tint = mix(midTint, whiteGold, coreFactor * 0.72);
+  let alpha = clamp((bands * 0.44 + shell * 0.20 + hotCross * 0.26) * vFade * intensity, 0.0, 0.56);
+  let gain = 0.68 + hotCross * 0.28;
   return vec4<f32>(tint * (alpha * gain), alpha);
 }
 
