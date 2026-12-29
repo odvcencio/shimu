@@ -2,6 +2,7 @@ import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
+import { runInNewContext } from "node:vm"
 import { gzipSync, brotliCompressSync } from "node:zlib"
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -56,6 +57,9 @@ test("API and journal build from the checkout, with distinct web assets", async 
     assert.deepEqual(await result.json(), [{ name: "sky" }])
   })
   const site = scaffold("fullstack", "--name", "journal", "--with-cms", "--with-3d")
+  const galaxy = new WebAssembly.Module(readFileSync(join(site, "public/galaxy.wasm")))
+  assert.deepEqual(WebAssembly.Module.imports(galaxy), [])
+  assert.equal(typeof new WebAssembly.Instance(galaxy).exports.galaxy_frame, "function")
   await serve(site, async get => {
     for (const path of ["/", "/blog", "/blog/first-light", "/about", "/feed.xml", "/sitemap.xml"]) {
       const response = await get(path)
@@ -315,6 +319,29 @@ test("watch keeps the current app through a failed build and recovers", { timeou
     const origin = /http:\/\/127\.0\.0\.1:\d+/.exec(log.toString())[0]
     const html = await (await fetch(origin, { signal })).text()
     assert.match(html, /\/_shimu\/dev\/client\.js/)
+    const overlay = await (await fetch(origin + "/_shimu/dev/client.js", { signal })).text()
+    let messages, box, reloads = 0
+    const links = [{ href: origin + "/app.css?v=1" }, { href: "https://example.org/style.css" }]
+    runInNewContext(overlay, {
+      URL,
+      EventSource: class { constructor(path) { assert.equal(path, "/_shimu/dev/events"); messages = this } },
+      location: { origin, reload() { reloads++ } },
+      document: {
+        querySelectorAll: () => links,
+        getElementById: () => box,
+        createElement: () => ({ style: {}, setAttribute(key, value) { this[key] = value } }),
+        body: { appendChild(node) { box = node } }
+      }
+    })
+    const send = (mode, message) => messages.onmessage({ data: JSON.stringify({ mode, message }) })
+    send("css")
+    assert.match(links[0].href, /app\.css\?v=1&_shimu=\d+/)
+    assert.equal(links[1].href, "https://example.org/style.css")
+    send("error", "<em>broken</em>")
+    assert.equal(box.role, "alert")
+    assert.equal(box.textContent, "<em>broken</em>")
+    send("reload")
+    assert.equal(reloads, 1)
     const stream = await fetch(origin + "/_shimu/dev/events", { signal: AbortSignal.any([signal, abort.signal]) })
     const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader()
     let rest = ""

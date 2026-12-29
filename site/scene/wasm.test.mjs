@@ -55,6 +55,28 @@ test("the native galaxy exports 640 deterministic instance records", t => {
   assert.equal(galaxy.galaxy_step(0), 640)
   assert.deepEqual(snapshot(), a)
   assert.equal(galaxy.galaxy_read(a.length), 0)
+
+  const base = galaxy.memory.grow(1) * 65536
+  const points = new Float32Array(galaxy.memory.buffer, base, 640 * 4)
+  const colors = new Float32Array(galaxy.memory.buffer, base + points.byteLength, points.length)
+  points.fill(-1)
+  colors.fill(-1)
+  assert.equal(galaxy.galaxy_colors(colors.byteOffset, colors.length - 1), 0)
+  assert.equal(galaxy.galaxy_frame(1, base, points.length - 1), 0)
+  assert.ok(points.every(v => v === -1) && colors.every(v => v === -1))
+  assert.deepEqual(snapshot(), a)
+  assert.equal(galaxy.galaxy_colors(colors.byteOffset, colors.length), 640)
+  for (const time of [0, 1, 7.5]) {
+    galaxy.galaxy_step(time)
+    const expected = snapshot()
+    assert.equal(galaxy.galaxy_frame(time, base, points.length), 640)
+    for (let i = 0; i < 640; i++) {
+      for (let j = 0; j < 4; j++) {
+        assert.equal(points[i * 4 + j], expected[i * 20 + [12, 13, 14, 0][j]])
+        assert.equal(colors[i * 4 + j], a[i * 20 + 16 + j])
+      }
+    }
+  }
 })
 
 const chapters = ["getting-started", "routing-ssr", "kdm-components", "kdb-wire",
@@ -119,7 +141,10 @@ test("the native site serves all chapters and fresh browser modules from dist", 
   for (const file of ["client", "kdb_demo", "galaxy"]) {
     const res = await get("/" + file + ".wasm")
     assert.match(res.headers.get("content-type"), /application\/wasm/)
-    const mod = await WebAssembly.compile(await res.arrayBuffer())
+    const data = await res.arrayBuffer()
+    const budget = { client: 4096, kdb_demo: 6144, galaxy: 32768 }
+    assert.ok(data.byteLength <= budget[file], file)
+    const mod = await WebAssembly.compile(data)
     assert.deepEqual(WebAssembly.Module.imports(mod), [])
   }
 })

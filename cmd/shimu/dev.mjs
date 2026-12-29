@@ -1,7 +1,7 @@
 // Optional local development tools. No Node process ships with the app.
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { copyFileSync, rmSync, watch } from "node:fs"
+import { copyFileSync, readFileSync, rmSync, watch } from "node:fs"
 import { createServer, request } from "node:http"
 import { randomBytes } from "node:crypto"
 
@@ -77,30 +77,7 @@ function retire(app) {
   else setTimeout(() => { if (app.child.exitCode === null && !app.child.signalCode) app.child.kill() }, 5000).unref()
 }
 
-const client = `
-const events = new EventSource("/_shimu/dev/events")
-events.onmessage = event => {
-  const { mode, message } = JSON.parse(event.data)
-  if (mode === "css") {
-    for (const link of document.querySelectorAll("link[rel=stylesheet]")) {
-      const url = new URL(link.href)
-      if (url.origin === location.origin) {
-        url.searchParams.set("_shimu", Date.now())
-        link.href = url.href
-      }
-    }
-  }
-  if (mode === "reload") location.reload()
-  if (mode === "error") {
-    const box = document.getElementById("shimu-dev-error") || document.createElement("pre")
-    box.id = "shimu-dev-error"
-    box.setAttribute("role", "alert")
-    box.style.cssText = "position:fixed;inset:2rem;z-index:2147483647;padding:2rem;white-space:pre-wrap;background:#291d26;color:#fff;overflow:auto"
-    box.textContent = message
-    document.body.appendChild(box)
-  }
-}
-`
+const client = command === "watch" ? readFileSync("./bin/shimu-overlay.js") : null
 const script = '<script defer src="/_shimu/dev/client.js"></script>'
 const streams = new Set()
 let failure = "", current, running = false, dirty = false
@@ -181,7 +158,7 @@ async function develop() {
   await rebuild()
   if (closing) return
   watcher = watch(".", { recursive: true }, (_, file) => {
-    if (!file || /^(?:bin|dist|\.git|\.kuda|node_modules|public\/_shimu)\//.test(file) || file === "pages/routes_gen.kd" || file === "public/client.wasm") return
+    if (!file || /^(?:bin|dist|\.git|\.kuda|node_modules|public\/_shimu)\//.test(file) || file === "pages/routes_gen.kd" || file === "public/client.wasm" || file === "public/galaxy.wasm") return
     if (file.startsWith("public/")) return publish(file.endsWith(".css") ? "css" : "reload")
     if (!/\.(kd|kdm|toml|html|md|css|js|svg)$/.test(file)) return
     clearTimeout(timer)

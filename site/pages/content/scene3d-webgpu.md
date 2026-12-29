@@ -80,4 +80,4 @@ If you only need a frame loop, `web/runtime/engine.js` runs one that stops while
 
 ## Know the limits on WebAssembly
 
-The native Kuda compiler builds most of `scene3d` for the browser, but not all of it. `galaxy`, `kgpu`, `sync`, `stage`, `streamdraw` and `destruct` do not build with `--target=wasm32` yet. Use those on a server, or send their bytes to the page. The galaxy on this site was built with the Go-based compiler, the retired predecessor.
+The site builds `scene/galaxy` with native Kuda. `galaxy_frame` writes all 640 positions and sizes to a shared buffer in one call. The host uses that buffer for WebGPU or Canvas 2D. The full `scene3d/stage` package still imports `std.core`, which the WebAssembly linker cannot load.
