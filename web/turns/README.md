@@ -116,6 +116,15 @@ Call `Prepare` once with representative RGB pixels and up to 256 colours to keep
 
 Each row uses one byte per pixel and one filter byte. For N = (width + 1) × height, allow N + ceil(9 × N / 8) + 860 bytes for scratch space and ceil(9 × N / 8) + 956 bytes for the output buffer.
 
+## Change the controls over a live picture
+
+Call `Surface` in a page served by `Embedded`. Give `.screen` relative positioning and size its image to fit. The picture comes from `/play/frames`. A transparent frame loads its own buttons from `/play/tools`. Both requests carry the same turn number.
+
+1. Check the visitor and turn with `Current` on both routes. Serve the controls with `Embedded`, or use `SoundLayer` when the controls need same-origin audio.
+2. Use `ToolForm` with a positive layout number inside the frame. Increment the number when button meanings change. Use layout zero for fixed controls outside the frame.
+3. Check `Command` against the current layout for picture buttons. For fixed controls accept only known actions. Send HTTP 204 for stale clicks to keep the current buttons in place.
+4. Call `Wake` after input. Once the picture settles, `Repeat` can resend a complete frame at a longer interval. Keep calling `Flush` and advancing the simulation.
+
 ## Know the limits
 
 - The rooms are in the memory of one process. A restart ends every visit.
