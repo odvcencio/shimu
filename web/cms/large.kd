@@ -1,0 +1,280 @@
+// shimu.web.cms — lifted multi-KiB chunked body storage compatible with
+// DeltaDB v0.3's 8-cell × 64-byte row layout.
+//
+// Each chunk row holds up to 384 bytes (6 × 64B cells b0..b5) keyed by
+// (slug, idx) where idx is a zero-padded 4-digit chunk index so SQL ORDER BY idx
+// returns chunks in exact ascending order. Callers supply the large body buffer.
+pkg shimu.web.cms
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+)
+
+const (
+    LARGE_CELL_BYTES: usize = 64
+    LARGE_CELLS_PER_CHUNK: usize = 6
+    LARGE_CHUNK_BYTES: usize = 384
+    LARGE_MAX_CHUNKS: usize = 64
+    LARGE_MAX_BODY_BYTES: usize = 24576 // 64 × 384B = 24 KiB
+)
+
+struct ChunkRow {
+    slug: [64]u8,
+    slugLen: usize,
+    chunkIndex: usize,
+    data: [384]u8,
+    dataLen: usize,
+}
+
+func (c: &ChunkRow) Slug() -> []u8 {
+    return c.slug[0..c.slugLen]
+}
+
+func (c: &ChunkRow) Data() -> []u8 {
+    return c.data[0..c.dataLen]
+}
+
+func chunkTable(mut sql: []mut u8, verb: []u8, prefix: []u8) -> usize {
+    guard ValidPrefix(prefix) else {
+        return text.Bad()
+    }
+    var n = text.Put(sql, 0, verb)
+    n = text.Put(sql, n, prefix)
+    return text.Put(sql, n, b"post_chunks")
+}
+
+// ChunkCount returns the number of 384-byte chunk rows required for bodyLen.
+// An empty body still emits 1 empty chunk row so existence is unambiguous.
+func ChunkCount(bodyLen: usize) -> usize {
+    if bodyLen == 0 {
+        return 1
+    }
+    return (bodyLen + LARGE_CHUNK_BYTES - 1) / LARGE_CHUNK_BYTES
+}
+
+func fmtChunkIdx(idx: usize, mut out: []mut u8) -> usize {
+    guard out.len >= 4 && idx < 10000 else {
+        return text.Bad()
+    }
+    out[0] = BYTE_ZERO + (((idx / 1000) % 10) as u8)
+    out[1] = BYTE_ZERO + (((idx / 100) % 10) as u8)
+    out[2] = BYTE_ZERO + (((idx / 10) % 10) as u8)
+    out[3] = BYTE_ZERO + ((idx % 10) as u8)
+    return 4
+}
+
+func parseChunkIdx(s: []u8) -> ?usize {
+    guard s.len == 4 else {
+        return none
+    }
+    var v: usize = 0
+    for b in s {
+        guard b >= BYTE_ZERO && b <= BYTE_NINE else {
+            return none
+        }
+        v = v * 10 + ((b - BYTE_ZERO) as usize)
+    }
+    return some(v)
+}
+
+// SplitBodyToChunks splits a multi-KiB body into fixed 384B ChunkRow entries
+// stored in caller-owned outChunks. Returns chunk count, or text.Bad() on
+// invalid slug, oversized body, or insufficient outChunks capacity.
+func SplitBodyToChunks(slug: []u8, body: []u8, mut outChunks: []mut ChunkRow) -> usize {
+    guard validSlug(slug) && body.len <= LARGE_MAX_BODY_BYTES else {
+        return text.Bad()
+    }
+    let count = ChunkCount(body.len)
+    guard count <= LARGE_MAX_CHUNKS && count <= outChunks.len else {
+        return text.Bad()
+    }
+    var off: usize = 0
+    for i in 0..count {
+        var end = off + LARGE_CHUNK_BYTES
+        if end > body.len {
+            end = body.len
+        }
+        outChunks[i].slugLen = text.Put(outChunks[i].slug[..], 0, slug)
+        outChunks[i].chunkIndex = i
+        outChunks[i].dataLen = text.Put(outChunks[i].data[..], 0, body[off..end])
+        off = end
+    }
+    return count
+}
+
+// AssembleChunks validates contiguous chunk indices 0..count-1 belonging to
+// slug and copies all chunk payloads into caller-owned out.
+// Returns total decoded body length, or text.Bad() on gap, mismatch, or overflow.
+func AssembleChunks(slug: []u8, chunks: []ChunkRow, mut out: []mut u8) -> usize {
+    guard validSlug(slug) && chunks.len > 0 && chunks.len <= LARGE_MAX_CHUNKS else {
+        return text.Bad()
+    }
+    var n: usize = 0
+    for i in 0..chunks.len {
+        let c = &chunks[i]
+        guard c.chunkIndex == i else {
+            return text.Bad()
+        }
+        guard text.Equal(c.Slug(), slug) else {
+            return text.Bad()
+        }
+        guard c.dataLen <= LARGE_CHUNK_BYTES else {
+            return text.Bad()
+        }
+        guard n + c.dataLen <= out.len else {
+            return text.Bad()
+        }
+        n = text.Put(out, n, c.Data())
+    }
+    return n
+}
+
+func WriteChunkCreateSQL(mut sql: []mut u8, prefix: []u8) -> usize {
+    var n = chunkTable(sql, b"CREATE TABLE ", prefix)
+    return text.Put(sql, n, b" (slug TEXT,idx TEXT,b0 TEXT,b1 TEXT,b2 TEXT,b3 TEXT,b4 TEXT,b5 TEXT)")
+}
+
+func WriteChunkInsertSQL(mut sql: []mut u8, prefix: []u8, chunk: &ChunkRow) -> usize {
+    guard validSlug(chunk.Slug()) && chunk.dataLen <= LARGE_CHUNK_BYTES && chunk.chunkIndex < LARGE_MAX_CHUNKS else {
+        return text.Bad()
+    }
+    var idxBuf: [4]u8
+    guard fmtChunkIdx(chunk.chunkIndex, idxBuf[..]) == 4 else {
+        return text.Bad()
+    }
+    var n = chunkTable(sql, b"INSERT INTO ", prefix)
+    n = text.Put(sql, n, b" VALUES (")
+    n = literal(sql, n, chunk.Slug())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, idxBuf[..])
+    let payload = chunk.Data()
+    var start: usize = 0
+    for _ in 0..LARGE_CELLS_PER_CHUNK {
+        var end = start + LARGE_CELL_BYTES
+        if end > payload.len {
+            end = payload.len
+        }
+        n = text.Byte(sql, n, BYTE_COMMA)
+        n = literal(sql, n, payload[start..end])
+        start = end
+    }
+    return text.Byte(sql, n, BYTE_RPAREN)
+}
+
+func WriteChunkSelectSQL(mut sql: []mut u8, prefix: []u8, slug: []u8) -> usize {
+    guard validSlug(slug) else {
+        return text.Bad()
+    }
+    var n = chunkTable(sql, b"SELECT slug,idx,b0,b1,b2,b3,b4,b5 FROM ", prefix)
+    n = text.Put(sql, n, b" WHERE slug=")
+    n = literal(sql, n, slug)
+    return text.Put(sql, n, b" ORDER BY idx")
+}
+
+func WriteChunkDeleteSQL(mut sql: []mut u8, prefix: []u8, slug: []u8) -> usize {
+    guard validSlug(slug) else {
+        return text.Bad()
+    }
+    var n = chunkTable(sql, b"DELETE FROM ", prefix)
+    n = text.Put(sql, n, b" WHERE slug=")
+    return literal(sql, n, slug)
+}
+
+func readChunkRow(rows: []u8, pos: usize, out: &mut ChunkRow) -> !usize {
+    var r: deltadb.PgRow
+    guard deltadb.PgIterRows(rows, pos, &mut r) && r.count == 8 else {
+        fail 71
+    }
+    out.dataLen = 0
+    for i in 0..8 {
+        guard !r.isNull[i] && r.end[i] - r.start[i] <= LARGE_CELL_BYTES else {
+            fail 71
+        }
+        let cell = rows[r.start[i]..r.end[i]]
+        if i == 0 {
+            out.slugLen = text.Put(out.slug[..], 0, cell)
+        } else if i == 1 {
+            let idxOpt = parseChunkIdx(cell)
+            guard idxOpt.is_some() else {
+                fail 71
+            }
+            out.chunkIndex = idxOpt.val
+        } else {
+            out.dataLen = text.Put(out.data[..], out.dataLen, cell)
+        }
+    }
+    return r.next
+}
+
+// SaveLargeBody replaces all stored chunks for slug with the chunked contents
+// of body (up to LARGE_MAX_BODY_BYTES = 24 KiB).
+func (cfg: &Config) SaveLargeBody(slug: []u8, body: []u8, mut chunkScratch: []mut ChunkRow) -> !usize uses /net:rw, /clock:ro {
+    guard cfg.addr.len != 0 else {
+        fail 107
+    }
+    let count = SplitBodyToChunks(slug, body, chunkScratch)
+    guard count != text.Bad() else {
+        fail 22
+    }
+    let conn = db(cfg)
+    var delSQL: [256]u8
+    let dn = WriteChunkDeleteSQL(delSQL[..], cfg.tablePrefix, slug)
+    guard dn <= delSQL.len else {
+        fail 22
+    }
+    let delRes = conn.Exec(delSQL[0..dn])
+    guard delRes.err == 0 else {
+        fail 71
+    }
+    var insSQL: [1280]u8
+    for i in 0..count {
+        let n = WriteChunkInsertSQL(insSQL[..], cfg.tablePrefix, &chunkScratch[i])
+        guard n <= insSQL.len else {
+            fail 22
+        }
+        let res = conn.Exec(insSQL[0..n])
+        guard res.err == 0 else {
+            fail 71
+        }
+    }
+    return count
+}
+
+// LoadLargeBody fetches and reassembles all chunks for slug into caller-owned out.
+func (cfg: &Config) LoadLargeBody(slug: []u8, mut rowBuf: []mut u8, mut chunkScratch: []mut ChunkRow, mut out: []mut u8) -> !usize uses /net:rw, /clock:ro {
+    guard cfg.addr.len != 0 else {
+        fail 107
+    }
+    guard validSlug(slug) else {
+        fail 22
+    }
+    let conn = db(cfg)
+    var sql: [256]u8
+    let n = WriteChunkSelectSQL(sql[..], cfg.tablePrefix, slug)
+    guard n <= sql.len else {
+        fail 22
+    }
+    let q = conn.Query(sql[0..n], rowBuf)
+    guard q.err == 0 else {
+        fail 71
+    }
+    let used = q.val
+    guard used > 0 else {
+        return 0
+    }
+    var p: usize = 0
+    var count: usize = 0
+    while p < used {
+        guard count < chunkScratch.len && count < LARGE_MAX_CHUNKS else {
+            fail 71
+        }
+        p = readChunkRow(rowBuf[0..used], p, &mut chunkScratch[count])?
+        count += 1
+    }
+    let bodyLen = AssembleChunks(slug, chunkScratch[0..count], out)
+    guard bodyLen != text.Bad() else {
+        fail 71
+    }
+    return bodyLen
+}

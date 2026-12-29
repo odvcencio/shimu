@@ -1,0 +1,446 @@
+// shimu.web.canvasboard — zero-alloc declarative 2D pan/zoom board IR.
+//
+// Provides viewport screen<->world transforms, clamped & cursor-anchored zoom,
+// pan, layered/z-ordered nodes, selection, connector edges, top-most hit-test,
+// and marquee box queries.
+pkg shimu.web.canvasboard
+
+const (
+    MAX_BOARD_NODES: usize = 64
+    MAX_BOARD_EDGES: usize = 64
+    MAX_NODE_LABEL: usize = 64
+    DEFAULT_MIN_ZOOM: f64 = 0.1
+    DEFAULT_MAX_ZOOM: f64 = 8.0
+)
+
+func finiteF64(x: f64) -> bool {
+    return x == x && (x - x) == 0.0
+}
+
+func clampF64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !finiteF64(x) {
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+struct Rect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+func NormalizeRect(r: Rect) -> Rect {
+    var out = r
+    if out.w < 0.0 {
+        out.x += out.w
+        out.w = -out.w
+    }
+    if out.h < 0.0 {
+        out.y += out.h
+        out.h = -out.h
+    }
+    return out
+}
+
+func (self: &Rect) Contains(px: f64, py: f64) -> bool {
+    return px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+}
+
+func (self: &Rect) Intersects(other: &Rect) -> bool {
+    let a = NormalizeRect(*self)
+    let b = NormalizeRect(*other)
+    return a.x <= b.x + b.w && a.x + a.w >= b.x && a.y <= b.y + b.h && a.y + a.h >= b.y
+}
+
+struct Viewport {
+    panX: f64,
+    panY: f64,
+    zoom: f64,
+    minZoom: f64,
+    maxZoom: f64,
+    width: f64,
+    height: f64,
+}
+
+func DefaultViewport(width: f64, height: f64) -> Viewport {
+    var w = width
+    var h = height
+    if !finiteF64(w) || w <= 0.0 {
+        w = 1280.0
+    }
+    if !finiteF64(h) || h <= 0.0 {
+        h = 720.0
+    }
+    return Viewport.{
+        panX: 0.0,
+        panY: 0.0,
+        zoom: 1.0,
+        minZoom: DEFAULT_MIN_ZOOM,
+        maxZoom: DEFAULT_MAX_ZOOM,
+        width: w,
+        height: h,
+    }
+}
+
+func (self: &mut Viewport) SetZoom(z: f64) {
+    if !finiteF64(z) {
+        return
+    }
+    self.zoom = clampF64(z, self.minZoom, self.maxZoom)
+}
+
+func (self: &Viewport) ScreenToWorld(sx: f64, sy: f64) -> Vec2 {
+    let z = if self.zoom > 0.0 { self.zoom } else { 1.0 }
+    let wx = (sx - self.width * 0.5) / z + self.panX
+    let wy = (sy - self.height * 0.5) / z + self.panY
+    return Vec2.{ x: wx, y: wy }
+}
+
+func (self: &Viewport) WorldToScreen(wx: f64, wy: f64) -> Vec2 {
+    let z = if self.zoom > 0.0 { self.zoom } else { 1.0 }
+    let sx = (wx - self.panX) * z + self.width * 0.5
+    let sy = (wy - self.panY) * z + self.height * 0.5
+    return Vec2.{ x: sx, y: sy }
+}
+
+// ZoomAt multiplies zoom by factor while keeping the world point beneath
+// screen coordinates (sx, sy) anchored at the same screen pixel.
+func (self: &mut Viewport) ZoomAt(sx: f64, sy: f64, factor: f64) {
+    guard finiteF64(factor) && factor > 0.0 else {
+        return
+    }
+    let before = self.ScreenToWorld(sx, sy)
+    self.SetZoom(self.zoom * factor)
+    let after = self.ScreenToWorld(sx, sy)
+    self.panX += before.x - after.x
+    self.panY += before.y - after.y
+}
+
+// PanBy translates the viewport by screen-pixel deltas.
+func (self: &mut Viewport) PanBy(dxScreen: f64, dyScreen: f64) {
+    guard finiteF64(dxScreen) && finiteF64(dyScreen) && self.zoom > 0.0 else {
+        return
+    }
+    self.panX -= dxScreen / self.zoom
+    self.panY -= dyScreen / self.zoom
+}
+
+func (self: &Viewport) VisibleWorldRect() -> Rect {
+    let tl = self.ScreenToWorld(0.0, 0.0)
+    let br = self.ScreenToWorld(self.width, self.height)
+    return Rect.{ x: tl.x, y: tl.y, w: br.x - tl.x, h: br.y - tl.y }
+}
+
+enum NodeKind {
+    Box,
+    Text,
+    Image,
+    Frame,
+    Html,
+}
+
+struct BoardNode {
+    id: u32,
+    kind: NodeKind,
+    rect: Rect,
+    layer: i32,
+    z: i32,
+    label: [64]u8,
+    labelLen: usize,
+    selected: bool,
+    locked: bool,
+    visible: bool,
+    color: u32,
+}
+
+func (self: &BoardNode) Label() -> []u8 {
+    return self.label[0..self.labelLen]
+}
+
+func NewNode(id: u32, kind: NodeKind, rect: Rect, layer: i32, z: i32, label: []u8, color: u32) -> BoardNode {
+    var node: BoardNode
+    node.id = id
+    node.kind = kind
+    node.rect = NormalizeRect(rect)
+    node.layer = layer
+    node.z = z
+    var n = label.len
+    if n > MAX_NODE_LABEL {
+        n = MAX_NODE_LABEL
+    }
+    for i in 0..n {
+        node.label[i] = label[i]
+    }
+    node.labelLen = n
+    node.selected = false
+    node.locked = false
+    node.visible = true
+    node.color = color
+    return node
+}
+
+enum EdgeKind {
+    Straight,
+    Orthogonal,
+    Bezier,
+}
+
+struct BoardEdge {
+    id: u32,
+    fromId: u32,
+    toId: u32,
+    kind: EdgeKind,
+    color: u32,
+    dashed: bool,
+}
+
+struct Board {
+    nodes: [64]BoardNode,
+    nodeLen: usize,
+    edges: [64]BoardEdge,
+    edgeLen: usize,
+    viewport: Viewport,
+}
+
+func NewBoard(width: f64, height: f64) -> Board {
+    var b: Board
+    b.nodeLen = 0
+    b.edgeLen = 0
+    b.viewport = DefaultViewport(width, height)
+    return b
+}
+
+func (self: &Board) findNodeIndex(id: u32) -> ?usize {
+    for i in 0..self.nodeLen {
+        if self.nodes[i].id == id {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (self: &mut Board) AddNode(node: BoardNode) -> bool {
+    guard self.findNodeIndex(node.id).is_none() else {
+        return false
+    }
+    guard self.nodeLen < MAX_BOARD_NODES else {
+        return false
+    }
+    self.nodes[self.nodeLen] = node
+    self.nodeLen += 1
+    return true
+}
+
+func (self: &mut Board) RemoveNode(id: u32) -> bool {
+    let idxOpt = self.findNodeIndex(id)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    let idx = idxOpt.val
+    for i in idx..(self.nodeLen - 1) {
+        self.nodes[i] = self.nodes[i + 1]
+    }
+    self.nodeLen -= 1
+    // Prune incident edges.
+    var w: usize = 0
+    for i in 0..self.edgeLen {
+        let e = self.edges[i]
+        if e.fromId != id && e.toId != id {
+            self.edges[w] = e
+            w += 1
+        }
+    }
+    self.edgeLen = w
+    return true
+}
+
+func (self: &mut Board) AddEdge(edge: BoardEdge) -> bool {
+    guard self.edgeLen < MAX_BOARD_EDGES else {
+        return false
+    }
+    guard self.findNodeIndex(edge.fromId).is_some() && self.findNodeIndex(edge.toId).is_some() else {
+        return false
+    }
+    for i in 0..self.edgeLen {
+        if self.edges[i].id == edge.id {
+            return false
+        }
+    }
+    self.edges[self.edgeLen] = edge
+    self.edgeLen += 1
+    return true
+}
+
+func (self: &mut Board) RemoveEdge(id: u32) -> bool {
+    for i in 0..self.edgeLen {
+        if self.edges[i].id == id {
+            for j in i..(self.edgeLen - 1) {
+                self.edges[j] = self.edges[j + 1]
+            }
+            self.edgeLen -= 1
+            return true
+        }
+    }
+    return false
+}
+
+func (self: &mut Board) BringToFront(id: u32) -> bool {
+    let idxOpt = self.findNodeIndex(id)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    let idx = idxOpt.val
+    let layer = self.nodes[idx].layer
+    var maxZ = self.nodes[idx].z
+    for i in 0..self.nodeLen {
+        if self.nodes[i].layer == layer && self.nodes[i].z > maxZ {
+            maxZ = self.nodes[i].z
+        }
+    }
+    self.nodes[idx].z = maxZ + 1
+    return true
+}
+
+func (self: &mut Board) SendToBack(id: u32) -> bool {
+    let idxOpt = self.findNodeIndex(id)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    let idx = idxOpt.val
+    let layer = self.nodes[idx].layer
+    var minZ = self.nodes[idx].z
+    for i in 0..self.nodeLen {
+        if self.nodes[i].layer == layer && self.nodes[i].z < minZ {
+            minZ = self.nodes[i].z
+        }
+    }
+    self.nodes[idx].z = minZ - 1
+    return true
+}
+
+func (self: &mut Board) ClearSelection() {
+    for i in 0..self.nodeLen {
+        self.nodes[i].selected = false
+    }
+}
+
+func (self: &mut Board) Select(id: u32, additive: bool) -> bool {
+    let idxOpt = self.findNodeIndex(id)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    if !additive {
+        self.ClearSelection()
+    }
+    self.nodes[idxOpt.val].selected = true
+    return true
+}
+
+func (self: &mut Board) ToggleSelect(id: u32) -> bool {
+    let idxOpt = self.findNodeIndex(id)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    let idx = idxOpt.val
+    self.nodes[idx].selected = !self.nodes[idx].selected
+    return true
+}
+
+func (self: &Board) SelectedCount() -> usize {
+    var count: usize = 0
+    for i in 0..self.nodeLen {
+        if self.nodes[i].selected {
+            count += 1
+        }
+    }
+    return count
+}
+
+func (mut self: &mut Board) MoveSelected(dx: f64, dy: f64) -> usize {
+    guard finiteF64(dx) && finiteF64(dy) else {
+        return 0
+    }
+    var moved: usize = 0
+    for i in 0..self.nodeLen {
+        if self.nodes[i].selected && !self.nodes[i].locked {
+            self.nodes[i].rect.x += dx
+            self.nodes[i].rect.y += dy
+            moved += 1
+        }
+    }
+    return moved
+}
+
+func nodeAbove(a: &BoardNode, aIdx: usize, b: &BoardNode, bIdx: usize) -> bool {
+    if a.layer != b.layer {
+        return a.layer > b.layer
+    }
+    if a.z != b.z {
+        return a.z > b.z
+    }
+    return aIdx > bIdx
+}
+
+// HitTest returns the ID of the top-most visible node containing world point (wx, wy).
+func (self: &Board) HitTest(wx: f64, wy: f64) -> ?u32 {
+    guard finiteF64(wx) && finiteF64(wy) else {
+        return none
+    }
+    var found = false
+    var bestIdx: usize = 0
+    for i in 0..self.nodeLen {
+        let n = &self.nodes[i]
+        if !n.visible {
+            continue
+        }
+        if n.rect.Contains(wx, wy) {
+            if !found || nodeAbove(n, i, &self.nodes[bestIdx], bestIdx) {
+                found = true
+                bestIdx = i
+            }
+        }
+    }
+    if !found {
+        return none
+    }
+    return some(self.nodes[bestIdx].id)
+}
+
+func (self: &Board) HitTestScreen(sx: f64, sy: f64) -> ?u32 {
+    let w = self.viewport.ScreenToWorld(sx, sy)
+    return self.HitTest(w.x, w.y)
+}
+
+// QueryMarquee writes IDs of all visible nodes intersecting box (in world coords)
+// into outIds and returns the number of matches written (capped at outIds.len).
+func (self: &Board) QueryMarquee(box: Rect, mut outIds: []mut u32) -> usize {
+    let target = NormalizeRect(box)
+    var count: usize = 0
+    for i in 0..self.nodeLen {
+        let n = &self.nodes[i]
+        if !n.visible {
+            continue
+        }
+        if n.rect.Intersects(&target) {
+            guard count < outIds.len else {
+                break
+            }
+            outIds[count] = n.id
+            count += 1
+        }
+    }
+    return count
+}

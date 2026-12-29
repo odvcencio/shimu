@@ -1,0 +1,321 @@
+// shimu.net.ws — configurable large-frame decoder (>4 KiB), RFC 6455
+// fragmented message reassembly, and ping/pong heartbeat helpers.
+//
+// Preserves all existing Room, Hub, MatchQueue, and FrameBuf APIs.
+pkg shimu.net.ws
+
+const (
+    WS_OP_CONT: u8 = 0u8
+    WS_OP_TEXT: u8 = 1u8
+    WS_OP_BIN: u8 = 2u8
+    WS_OP_CLOSE: u8 = 8u8
+    WS_OP_PING: u8 = 9u8
+    WS_OP_PONG: u8 = 10u8
+)
+
+const (
+    WS_MSG_NEED_MORE: i32 = 0
+    WS_MSG_INVALID: i32 = -1
+    WS_MSG_COMPLETE: i32 = 1
+    WS_MSG_CONTROL: i32 = 2
+)
+
+// EncodeFrame writes an RFC 6455 WebSocket frame of arbitrary size (including
+// 16-bit and 64-bit extended lengths) into out. Optional 4-byte mask.
+// Returns total wire bytes written or 0 if out is too small.
+func EncodeFrame(mut out: []mut u8, fin: bool, op: u8, payload: []u8, mask: []u8) -> usize {
+    guard op <= 15u8 && (mask.len == 0 || mask.len == 4) else {
+        return 0
+    }
+    var head: usize = 2
+    if payload.len >= 126 && payload.len <= 65535 {
+        head += 2
+    } else if payload.len > 65535 {
+        head += 8
+    }
+    if mask.len == 4 {
+        head += 4
+    }
+    guard head + payload.len <= out.len else {
+        return 0
+    }
+    var b0 = op
+    if fin {
+        b0 |= 0x80u8
+    }
+    out[0] = b0
+    var mask_bit: u8 = 0u8
+    if mask.len == 4 {
+        mask_bit = 0x80u8
+    }
+    var pos: usize = 2
+    if payload.len < 126 {
+        out[1] = mask_bit | (payload.len as u8)
+    } else if payload.len <= 65535 {
+        out[1] = mask_bit | 126u8
+        out[2] = ((payload.len >> 8) & 0xff) as u8
+        out[3] = (payload.len & 0xff) as u8
+        pos = 4
+    } else {
+        out[1] = mask_bit | 127u8
+        let plen = payload.len as u64
+        for i in 0..8 {
+            out[2 + i] = ((plen >> ((56 - i * 8) as u64)) & 0xffu64) as u8
+        }
+        pos = 10
+    }
+    if mask.len == 4 {
+        for i in 0..4 {
+            out[pos + i] = mask[i]
+        }
+        pos += 4
+        for i in 0..payload.len {
+            out[pos + i] = payload[i] ^ mask[i & 3]
+        }
+    } else {
+        for i in 0..payload.len {
+            out[pos + i] = payload[i]
+        }
+    }
+    return pos + payload.len
+}
+
+// DecodedFrame represents one parsed RFC 6455 frame header + payload slice.
+struct DecodedFrame {
+    state: i32,
+    fin: bool,
+    op: u8,
+    used: usize,
+    payload_len: usize,
+}
+
+func isValidOpcode(op: u8) -> bool {
+    return op == WS_OP_CONT || op == WS_OP_TEXT || op == WS_OP_BIN || op == WS_OP_CLOSE || op == WS_OP_PING || op == WS_OP_PONG
+}
+
+func isControlOpcode(op: u8) -> bool {
+    return (op & 0x08u8) != 0u8
+}
+
+// DecodeFrame decodes a single RFC 6455 frame of configurable size (supports
+// 7-bit, 16-bit, and 64-bit lengths up to payload_out.len). Rejects RSV bits,
+// non-minimal length encodings, fragmented control frames, and bad masking.
+func DecodeFrame(wire: []u8, require_mask: bool, mut payload_out: []mut u8) -> DecodedFrame {
+    if wire.len < 2 {
+        return DecodedFrame.{ state: WS_MSG_NEED_MORE, fin: false, op: 0u8, used: 0, payload_len: 0 }
+    }
+    let b0 = wire[0]
+    let b1 = wire[1]
+    if (b0 & 0x70u8) != 0u8 {
+        return DecodedFrame.{ state: WS_MSG_INVALID, fin: false, op: 0u8, used: 0, payload_len: 0 }
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let op = b0 & 0x0fu8
+    if !isValidOpcode(op) {
+        return DecodedFrame.{ state: WS_MSG_INVALID, fin: false, op: 0u8, used: 0, payload_len: 0 }
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    if require_mask && !masked {
+        return DecodedFrame.{ state: WS_MSG_INVALID, fin: false, op: 0u8, used: 0, payload_len: 0 }
+    }
+    let len_code = (b1 & 0x7fu8) as usize
+    var pos: usize = 2
+    var plen: usize = len_code
+    if len_code == 126 {
+        if wire.len < 4 {
+            return DecodedFrame.{ state: WS_MSG_NEED_MORE, fin: false, op: 0u8, used: 0, payload_len: 0 }
+        }
+        plen = ((wire[2] as usize) << 8) | (wire[3] as usize)
+        if plen < 126 {
+            return DecodedFrame.{ state: WS_MSG_INVALID, fin: false, op: 0u8, used: 0, payload_len: 0 }
+        }
+        pos = 4
+    } else if len_code == 127 {
+        if wire.len < 10 {
+            return DecodedFrame.{ state: WS_MSG_NEED_MORE, fin: false, op: 0u8, used: 0, payload_len: 0 }
+        }
+        if (wire[2] & 0x80u8) != 0u8 {
+            return DecodedFrame.{ state: WS_MSG_INVALID, fin: false, op: 0u8, used: 0, payload_len: 0 }
+        }
+        var p64: u64 = 0u64
+        for i in 0..8 {
+            p64 = (p64 << 8u64) | (wire[2 + i] as u64)
+        }
+        if p64 <= 65535u64 || p64 > (payload_out.len as u64) {
+            return DecodedFrame.{ state: WS_MSG_INVALID, fin: false, op: 0u8, used: 0, payload_len: 0 }
+        }
+        plen = p64 as usize
+        pos = 10
+    }
+    if isControlOpcode(op) && (!fin || plen > 125) {
+        return DecodedFrame.{ state: WS_MSG_INVALID, fin: false, op: 0u8, used: 0, payload_len: 0 }
+    }
+    if plen > payload_out.len {
+        return DecodedFrame.{ state: WS_MSG_INVALID, fin: false, op: 0u8, used: 0, payload_len: 0 }
+    }
+    var mask_off: usize = 0
+    if masked {
+        mask_off = pos
+        pos += 4
+    }
+    if wire.len < pos + plen {
+        return DecodedFrame.{ state: WS_MSG_NEED_MORE, fin: false, op: 0u8, used: 0, payload_len: 0 }
+    }
+    if masked {
+        for i in 0..plen {
+            payload_out[i] = wire[pos + i] ^ wire[mask_off + (i & 3)]
+        }
+    } else {
+        for i in 0..plen {
+            payload_out[i] = wire[pos + i]
+        }
+    }
+    return DecodedFrame.{ state: WS_MSG_COMPLETE, fin: fin, op: op, used: pos + plen, payload_len: plen }
+}
+
+// FragmentAssembler reassembles fragmented RFC 6455 text/binary messages
+// into a caller-owned buffer (supporting sizes > 4 KiB) while allowing
+// unfragmented control frames (ping/pong/close) to interleave safely.
+struct FragmentAssembler {
+    active: bool,
+    op: u8,
+    len: usize,
+    max_msg_len: usize,
+}
+
+struct MessageResult {
+    state: i32,
+    op: u8,
+    used: usize,
+    length: usize,
+}
+
+func NewFragmentAssembler(max_msg_len: usize) -> FragmentAssembler {
+    return FragmentAssembler.{ active: false, op: 0u8, len: 0, max_msg_len: max_msg_len }
+}
+
+func (fa: &mut FragmentAssembler) Reset() {
+    fa.active = false
+    fa.op = 0u8
+    fa.len = 0
+}
+
+// Consume parses one frame from wire.
+// - WS_MSG_CONTROL: unfragmented ping/pong/close written into ctrl_out.
+// - WS_MSG_COMPLETE: complete message (single-frame or reassembled) in msg_out[0..length].
+// - WS_MSG_NEED_MORE: either incomplete wire frame or non-final fragment buffered.
+// - WS_MSG_INVALID: protocol violation or message exceeded max_msg_len / msg_out.len.
+func (fa: &mut FragmentAssembler) Consume(wire: []u8, require_mask: bool, mut msg_out: []mut u8, mut ctrl_out: []mut u8) -> MessageResult {
+    if wire.len < 2 {
+        return MessageResult.{ state: WS_MSG_NEED_MORE, op: 0u8, used: 0, length: 0 }
+    }
+    let peek_op = wire[0] & 0x0fu8
+    if isControlOpcode(peek_op) {
+        let cf = DecodeFrame(wire, require_mask, ctrl_out)
+        if cf.state == WS_MSG_NEED_MORE {
+            return MessageResult.{ state: WS_MSG_NEED_MORE, op: 0u8, used: 0, length: 0 }
+        }
+        if cf.state == WS_MSG_INVALID {
+            return MessageResult.{ state: WS_MSG_INVALID, op: 0u8, used: 0, length: 0 }
+        }
+        return MessageResult.{ state: WS_MSG_CONTROL, op: cf.op, used: cf.used, length: cf.payload_len }
+    }
+    var cap = msg_out.len
+    if fa.max_msg_len > 0 && fa.max_msg_len < cap {
+        cap = fa.max_msg_len
+    }
+    if fa.len > cap {
+        fa.Reset()
+        return MessageResult.{ state: WS_MSG_INVALID, op: 0u8, used: 0, length: 0 }
+    }
+    let df = DecodeFrame(wire, require_mask, msg_out[fa.len..cap])
+    if df.state == WS_MSG_NEED_MORE {
+        return MessageResult.{ state: WS_MSG_NEED_MORE, op: 0u8, used: 0, length: 0 }
+    }
+    if df.state == WS_MSG_INVALID {
+        fa.Reset()
+        return MessageResult.{ state: WS_MSG_INVALID, op: 0u8, used: 0, length: 0 }
+    }
+    if !fa.active {
+        if df.op == WS_OP_CONT {
+            return MessageResult.{ state: WS_MSG_INVALID, op: 0u8, used: 0, length: 0 }
+        }
+        if df.fin {
+            return MessageResult.{ state: WS_MSG_COMPLETE, op: df.op, used: df.used, length: df.payload_len }
+        }
+        fa.active = true
+        fa.op = df.op
+        fa.len = df.payload_len
+        return MessageResult.{ state: WS_MSG_NEED_MORE, op: fa.op, used: df.used, length: fa.len }
+    }
+    if df.op != WS_OP_CONT {
+        fa.Reset()
+        return MessageResult.{ state: WS_MSG_INVALID, op: 0u8, used: 0, length: 0 }
+    }
+    fa.len += df.payload_len
+    if df.fin {
+        let final_op = fa.op
+        let final_len = fa.len
+        fa.Reset()
+        return MessageResult.{ state: WS_MSG_COMPLETE, op: final_op, used: df.used, length: final_len }
+    }
+    return MessageResult.{ state: WS_MSG_NEED_MORE, op: fa.op, used: df.used, length: fa.len }
+}
+
+// Heartbeat tracks RFC 6455 ping/pong liveness timeouts using caller-supplied
+// monotonic millisecond timestamps.
+struct Heartbeat {
+    interval_ms: u64,
+    timeout_ms: u64,
+    last_ping_ms: u64,
+    last_pong_ms: u64,
+    awaiting_pong: bool,
+}
+
+func NewHeartbeat(now_ms: u64, interval_ms: u64, timeout_ms: u64) -> Heartbeat {
+    return Heartbeat.{
+        interval_ms: interval_ms,
+        timeout_ms: timeout_ms,
+        last_ping_ms: now_ms,
+        last_pong_ms: now_ms,
+        awaiting_pong: false,
+    }
+}
+
+func (hb: &Heartbeat) NeedsPing(now_ms: u64) -> bool {
+    guard !hb.awaiting_pong && hb.interval_ms > 0u64 else {
+        return false
+    }
+    return now_ms >= hb.last_ping_ms && (now_ms - hb.last_ping_ms) >= hb.interval_ms
+}
+
+func (hb: &mut Heartbeat) MarkPingSent(now_ms: u64) {
+    hb.last_ping_ms = now_ms
+    hb.awaiting_pong = true
+}
+
+func (hb: &mut Heartbeat) OnPong(now_ms: u64) {
+    hb.last_pong_ms = now_ms
+    hb.awaiting_pong = false
+}
+
+func (hb: &Heartbeat) TimedOut(now_ms: u64) -> bool {
+    guard hb.awaiting_pong && hb.timeout_ms > 0u64 else {
+        return false
+    }
+    return now_ms >= hb.last_ping_ms && (now_ms - hb.last_ping_ms) >= hb.timeout_ms
+}
+
+func EncodePing(mut out: []mut u8, payload: []u8) -> usize {
+    guard payload.len <= 125 else {
+        return 0
+    }
+    return EncodeFrame(out, true, WS_OP_PING, payload, b"")
+}
+
+func EncodePong(mut out: []mut u8, payload: []u8) -> usize {
+    guard payload.len <= 125 else {
+        return 0
+    }
+    return EncodeFrame(out, true, WS_OP_PONG, payload, b"")
+}

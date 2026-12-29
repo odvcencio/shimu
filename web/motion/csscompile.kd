@@ -1,0 +1,458 @@
+// shimu.web.motion — zero-alloc CSS Scroll-Driven Animations compiler.
+//
+// Compiles scroll/view timeline keyframe specs to progressive CSS wrapped in
+// @supports (animation-timeline: scroll()) with @property registrations for
+// custom properties, @keyframes, animation-timeline, animation-range, and a
+// @media (prefers-reduced-motion: reduce) guard.
+pkg shimu.web.motion
+
+import std.text
+
+const MAX_CSS_STOPS: usize = 16
+
+enum ScrollTimelineKind {
+    Scroll,
+    View,
+}
+
+enum ScrollAxis {
+    Block,
+    Inline,
+    X,
+    Y,
+}
+
+// CssStop is one normalized keyframe stop with offset in [0.0, 1.0].
+struct CssStop {
+    offset: f64,
+    value: f64,
+}
+
+// CssKeyframeSpec defines a single scroll-driven CSS keyframe binding.
+struct CssKeyframeSpec {
+    name: []u8,
+    selector: []u8,
+    property: []u8,
+    unit: []u8,
+    syntax: []u8,
+    timelineKind: ScrollTimelineKind,
+    axis: ScrollAxis,
+    rangeStart: []u8,
+    rangeEnd: []u8,
+    stops: [16]CssStop,
+    stopLen: usize,
+    inherits: bool,
+    hasCubicEase: bool,
+    easeX1: f64,
+    easeY1: f64,
+    easeX2: f64,
+    easeY2: f64,
+}
+
+func NewCssKeyframeSpec(name: []u8, selector: []u8, property: []u8, unit: []u8) -> CssKeyframeSpec {
+    var spec: CssKeyframeSpec
+    spec.name = name
+    spec.selector = selector
+    spec.property = property
+    spec.unit = unit
+    spec.syntax = b""
+    spec.timelineKind = ScrollTimelineKind.Scroll
+    spec.axis = ScrollAxis.Block
+    spec.rangeStart = b""
+    spec.rangeEnd = b""
+    spec.stopLen = 0
+    spec.inherits = true
+    spec.hasCubicEase = false
+    return spec
+}
+
+func (mut self: &mut CssKeyframeSpec) AddStop(offset: f64, value: f64) -> bool {
+    guard self.stopLen < MAX_CSS_STOPS else {
+        return false
+    }
+    guard isFiniteCSS(offset) && isFiniteCSS(value) else {
+        return false
+    }
+    guard offset >= 0.0 && offset <= 1.0 else {
+        return false
+    }
+    // Insert sorted by offset; replace duplicate offsets.
+    for i in 0..self.stopLen {
+        if self.stops[i].offset == offset {
+            self.stops[i].value = value
+            return true
+        }
+    }
+    var idx = self.stopLen
+    while idx > 0 && self.stops[idx - 1].offset > offset {
+        self.stops[idx] = self.stops[idx - 1]
+        idx -= 1
+    }
+    self.stops[idx] = CssStop.{ offset: offset, value: value }
+    self.stopLen += 1
+    return true
+}
+
+func (mut self: &mut CssKeyframeSpec) SetCubicBezier(x1: f64, y1: f64, x2: f64, y2: f64) {
+    self.hasCubicEase = isFiniteCSS(x1) && isFiniteCSS(y1) && isFiniteCSS(x2) && isFiniteCSS(y2)
+    self.easeX1 = x1
+    self.easeY1 = y1
+    self.easeX2 = x2
+    self.easeY2 = y2
+}
+
+func isFiniteCSS(x: f64) -> bool {
+    return x == x && (x - x) == 0.0
+}
+
+func isIdentStart(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+}
+
+func isIdentChar(b: u8) -> bool {
+    return isIdentStart(b) || (b >= 48u8 && b <= 57u8)
+}
+
+func validCssIdent(s: []u8) -> bool {
+    guard s.len > 0 && isIdentStart(s[0]) else {
+        return false
+    }
+    for b in s {
+        guard isIdentChar(b) else {
+            return false
+        }
+    }
+    return true
+}
+
+func validCssScope(s: []u8) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    for b in s {
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 39u8 || b == 92u8 || b == 123u8 || b == 125u8 || b == 59u8 || b == 93u8 || b == 91u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func validCssSelector(s: []u8) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    for b in s {
+        // Reject CSS rule delimiters, quotes, control chars, @, backslashes, and comments markers.
+        if b < 32u8 || b == 127u8 || b == 123u8 || b == 125u8 || b == 59u8 || b == 64u8 || b == 92u8 || b == 47u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func validCssUnit(u: []u8) -> bool {
+    if u.len == 0 {
+        return true
+    }
+    if u.len == 1 && u[0] == 37u8 { // %
+        return true
+    }
+    for b in u {
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)) {
+            return false
+        }
+    }
+    return true
+}
+
+func validCssRangeToken(s: []u8) -> bool {
+    if s.len == 0 {
+        return true
+    }
+    for b in s {
+        if b < 32u8 || b == 127u8 || b == 59u8 || b == 123u8 || b == 125u8 || b == 64u8 || b == 92u8 || b == 34u8 || b == 39u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func isCustomProperty(prop: []u8) -> bool {
+    return prop.len >= 3 && prop[0] == 45u8 && prop[1] == 45u8 && validCssIdent(prop)
+}
+
+func inferPropertySyntax(unit: []u8) -> []u8 {
+    if unit.len == 0 {
+        return b"<number>"
+    }
+    if text.Equal(unit, b"%") {
+        return b"<percentage>"
+    }
+    if text.Equal(unit, b"px") || text.Equal(unit, b"rem") || text.Equal(unit, b"em") || text.Equal(unit, b"vw") || text.Equal(unit, b"vh") || text.Equal(unit, b"vmin") || text.Equal(unit, b"vmax") || text.Equal(unit, b"ch") {
+        return b"<length>"
+    }
+    if text.Equal(unit, b"deg") || text.Equal(unit, b"rad") || text.Equal(unit, b"grad") || text.Equal(unit, b"turn") {
+        return b"<angle>"
+    }
+    if text.Equal(unit, b"s") || text.Equal(unit, b"ms") {
+        return b"<time>"
+    }
+    return b""
+}
+
+func axisName(axis: ScrollAxis) -> []u8 {
+    if axis == ScrollAxis.Inline {
+        return b"inline"
+    }
+    if axis == ScrollAxis.X {
+        return b"x"
+    }
+    if axis == ScrollAxis.Y {
+        return b"y"
+    }
+    return b"block"
+}
+
+func putNum(mut out: []mut u8, at: usize, value: f64) -> usize {
+    if at > out.len || !isFiniteCSS(value) {
+        return text.Bad()
+    }
+    var tmp: [32]u8
+    let rawOpt = text.FormatF64(value, 4, false, 0, 0u8, tmp[..])
+    guard rawOpt.is_some() else {
+        return text.Bad()
+    }
+    let rawLen = rawOpt.val.len
+    // Trim trailing fractional zeros and trailing decimal point for clean CSS.
+    var end = rawLen
+    var hasDot = false
+    for i in 0..rawLen {
+        if tmp[i] == 46u8 {
+            hasDot = true
+            break
+        }
+    }
+    if hasDot {
+        while end > 0 && tmp[end - 1] == 48u8 {
+            end -= 1
+        }
+        if end > 0 && tmp[end - 1] == 46u8 {
+            end -= 1
+        }
+    }
+    if end == 2 && tmp[0] == 45u8 && tmp[1] == 48u8 {
+        return text.Byte(out, at, 48u8)
+    }
+    return text.Put(out, at, tmp[0..end])
+}
+
+func specValid(spec: &CssKeyframeSpec) -> bool {
+    guard validCssIdent(spec.name) else {
+        return false
+    }
+    guard validCssSelector(spec.selector) else {
+        return false
+    }
+    guard validCssIdent(spec.property) else {
+        return false
+    }
+    guard validCssUnit(spec.unit) else {
+        return false
+    }
+    guard validCssRangeToken(spec.rangeStart) && validCssRangeToken(spec.rangeEnd) else {
+        return false
+    }
+    guard spec.stopLen >= 2 && spec.stopLen <= MAX_CSS_STOPS else {
+        return false
+    }
+    if isCustomProperty(spec.property) {
+        let syn = if spec.syntax.len > 0 { spec.syntax } else { inferPropertySyntax(spec.unit) }
+        guard syn.len > 0 else {
+            return false
+        }
+    }
+    for i in 0..spec.stopLen {
+        if !isFiniteCSS(spec.stops[i].offset) || !isFiniteCSS(spec.stops[i].value) {
+            return false
+        }
+        if spec.stops[i].offset < 0.0 || spec.stops[i].offset > 1.0 {
+            return false
+        }
+    }
+    return true
+}
+
+func alreadyRegistered(specs: []CssKeyframeSpec, idx: usize, prop: []u8) -> bool {
+    for j in 0..idx {
+        if isCustomProperty(specs[j].property) && text.Equal(specs[j].property, prop) {
+            return true
+        }
+    }
+    return false
+}
+
+// CompileCSS compiles scroll-driven CSS keyframe specs into out.
+// Emits @supports (animation-timeline: scroll()) with @property, @keyframes,
+// animation-timeline, animation-range, and a reduced-motion guard.
+// Returns bytes written, or text.Bad() on invalid input or buffer overflow.
+func CompileCSS(scopeId: []u8, specs: []CssKeyframeSpec, mut out: []mut u8) -> usize {
+    guard validCssScope(scopeId) else {
+        return text.Bad()
+    }
+    if specs.len == 0 {
+        return 0
+    }
+    for i in 0..specs.len {
+        guard specValid(&specs[i]) else {
+            return text.Bad()
+        }
+    }
+    var n: usize = 0
+    // Register custom properties so scroll interpolation runs smoothly instead of flipping discretely.
+    var anyProp = false
+    for i in 0..specs.len {
+        if isCustomProperty(specs[i].property) && !alreadyRegistered(specs, i, specs[i].property) {
+            anyProp = true
+            let syn = if specs[i].syntax.len > 0 { specs[i].syntax } else { inferPropertySyntax(specs[i].unit) }
+            n = text.Put(out, n, b"@property ")
+            n = text.Put(out, n, specs[i].property)
+            n = text.Put(out, n, b" {\n  syntax: '")
+            n = text.Put(out, n, syn)
+            n = text.Put(out, n, b"';\n  inherits: ")
+            if specs[i].inherits {
+                n = text.Put(out, n, b"true")
+            } else {
+                n = text.Put(out, n, b"false")
+            }
+            n = text.Put(out, n, b";\n  initial-value: ")
+            n = putNum(out, n, specs[i].stops[0].value)
+            n = text.Put(out, n, specs[i].unit)
+            n = text.Put(out, n, b";\n}\n")
+            guard n <= out.len else {
+                return text.Bad()
+            }
+        }
+    }
+    if anyProp {
+        n = text.Put(out, n, b"\n")
+    }
+    n = text.Put(out, n, b"@supports (animation-timeline: scroll()) {\n")
+    for i in 0..specs.len {
+        let s = &specs[i]
+        n = text.Put(out, n, b"  @keyframes ")
+        n = text.Put(out, n, s.name)
+        n = text.Put(out, n, b" {\n")
+        for k in 0..s.stopLen {
+            let st = s.stops[k]
+            n = text.Put(out, n, b"    ")
+            n = putNum(out, n, st.offset * 100.0)
+            n = text.Put(out, n, b"% { ")
+            n = text.Put(out, n, s.property)
+            n = text.Put(out, n, b": ")
+            n = putNum(out, n, st.value)
+            n = text.Put(out, n, s.unit)
+            n = text.Put(out, n, b"; }\n")
+            guard n <= out.len else {
+                return text.Bad()
+            }
+        }
+        n = text.Put(out, n, b"  }\n")
+        n = text.Put(out, n, b"  [data-shimu-motion-scope=\"")
+        n = text.Put(out, n, scopeId)
+        n = text.Put(out, n, b"\"] ")
+        n = text.Put(out, n, s.selector)
+        n = text.Put(out, n, b" {\n")
+        n = text.Put(out, n, b"    animation-name: ")
+        n = text.Put(out, n, s.name)
+        n = text.Put(out, n, b";\n    animation-duration: 1ms;\n    animation-fill-mode: both;\n    animation-timing-function: ")
+        if s.hasCubicEase {
+            n = text.Put(out, n, b"cubic-bezier(")
+            n = putNum(out, n, s.easeX1)
+            n = text.Put(out, n, b", ")
+            n = putNum(out, n, s.easeY1)
+            n = text.Put(out, n, b", ")
+            n = putNum(out, n, s.easeX2)
+            n = text.Put(out, n, b", ")
+            n = putNum(out, n, s.easeY2)
+            n = text.Put(out, n, b")")
+        } else {
+            n = text.Put(out, n, b"linear")
+        }
+        n = text.Put(out, n, b";\n    animation-timeline: ")
+        if s.timelineKind == ScrollTimelineKind.View {
+            n = text.Put(out, n, b"view(")
+        } else {
+            n = text.Put(out, n, b"scroll(")
+        }
+        n = text.Put(out, n, axisName(s.axis))
+        n = text.Put(out, n, b");\n")
+        if s.rangeStart.len > 0 || s.rangeEnd.len > 0 {
+            n = text.Put(out, n, b"    animation-range: ")
+            if s.rangeStart.len > 0 {
+                n = text.Put(out, n, s.rangeStart)
+            } else {
+                n = text.Put(out, n, b"normal")
+            }
+            if s.rangeEnd.len > 0 {
+                n = text.Put(out, n, b" ")
+                n = text.Put(out, n, s.rangeEnd)
+            }
+            n = text.Put(out, n, b";\n")
+        }
+        n = text.Put(out, n, b"  }\n")
+        guard n <= out.len else {
+            return text.Bad()
+        }
+    }
+    n = text.Put(out, n, b"}\n")
+    // Reduced-motion guard settles compiled scroll animations cleanly.
+    n = text.Put(out, n, b"@media (prefers-reduced-motion: reduce) {\n")
+    for i in 0..specs.len {
+        let s = &specs[i]
+        n = text.Put(out, n, b"  [data-shimu-motion-scope=\"")
+        n = text.Put(out, n, scopeId)
+        n = text.Put(out, n, b"\"] ")
+        n = text.Put(out, n, s.selector)
+        n = text.Put(out, n, b" { animation: none; }\n")
+        guard n <= out.len else {
+            return text.Bad()
+        }
+    }
+    n = text.Put(out, n, b"}\n")
+    guard n <= out.len else {
+        return text.Bad()
+    }
+    return n
+}
+
+// CompileTimelineCSS samples a Timeline into evenly spaced CSS stops and
+// compiles it as a scroll-driven CSS rule block.
+func CompileTimelineCSS(scopeId: []u8, name: []u8, selector: []u8, property: []u8, unit: []u8, tl: &Timeline, steps: usize, mut out: []mut u8) -> usize {
+    guard tl.len >= 2 else {
+        return text.Bad()
+    }
+    var count = steps
+    if count < 2 {
+        count = 2
+    }
+    if count > MAX_CSS_STOPS {
+        count = MAX_CSS_STOPS
+    }
+    let t0 = tl.frames[0].time
+    let t1 = tl.frames[tl.len - 1].time
+    guard t1 > t0 else {
+        return text.Bad()
+    }
+    var spec = NewCssKeyframeSpec(name, selector, property, unit)
+    for i in 0..count {
+        let u = (i as f64) / ((count - 1) as f64)
+        let t = t0 + (t1 - t0) * u
+        let v = tl.Eval(t)
+        if !spec.AddStop(u, v) {
+            return text.Bad()
+        }
+    }
+    var arr: [1]CssKeyframeSpec
+    arr[0] = spec
+    return CompileCSS(scopeId, arr[..], out)
+}

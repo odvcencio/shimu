@@ -1,0 +1,270 @@
+// Domain-separated HKDF-SHA256 key derivation and AEAD session cookie store.
+//
+// NOTE: Kuda's std.aead implements AEAD_CHACHA20_POLY1305 (RFC 8439: 32-byte
+// key, 12-byte nonce, 16-byte tag), NOT AES-256-GCM. Keys are split with
+// std.tls.HkdfExtract / std.tls.HkdfExpand (SHA-256) into independent
+// encryption and HMAC-SHA256 signing keys.
+pkg shimu.web.auth
+
+import (
+    std.aead
+    std.base64
+    std.crypto
+    std.text
+    std.tls
+)
+
+const DERIVED_KEY_LEN: usize = 32
+
+const AEAD_NONCE_LEN: usize = 12
+
+const AEAD_TAG_LEN: usize = 16
+
+const ENC_COOKIE_MAX_PLAIN: usize = 512
+
+const ENC_COOKIE_MAX_SEALED: usize = AEAD_NONCE_LEN + ENC_COOKIE_MAX_PLAIN + AEAD_TAG_LEN
+
+// DerivedKeys holds independent 32-byte keys derived via HKDF-SHA256 from a
+// single >= 32-byte master secret.
+struct DerivedKeys {
+    enc_key: [32]u8,
+    mac_key: [32]u8,
+    valid: bool,
+}
+
+// DeriveKeys splits master using HKDF-SHA256 (std.tls) into domain-separated
+// ChaCha20-Poly1305 encryption and HMAC-SHA256 signing keys.
+// Fails closed if master is shorter than 32 bytes.
+func DeriveKeys(master: []u8, salt: []u8) -> DerivedKeys {
+    var dk: DerivedKeys
+    guard master.len >= DERIVED_KEY_LEN else {
+        return dk
+    }
+    var prk: [32]u8
+    let use_salt = if salt.len > 0 { salt } else { b"shimu-auth-hkdf-salt-v1" }
+    guard tls.HkdfExtract(use_salt, master, prk[..]) else {
+        return dk
+    }
+    let ok_enc = tls.HkdfExpand(prk[..], b"shimu/auth/chacha20poly1305/enc-key/v1", dk.enc_key[..])
+    let ok_mac = tls.HkdfExpand(prk[..], b"shimu/auth/hmac-sha256/mac-key/v1", dk.mac_key[..])
+    for i in 0..32 {
+        prk[i] = 0u8
+    }
+    guard ok_enc && ok_mac else {
+        dk.Clear()
+        return dk
+    }
+    dk.valid = true
+    return dk
+}
+
+func (dk: &mut DerivedKeys) Clear() {
+    for i in 0..32 {
+        dk.enc_key[i] = 0u8
+        dk.mac_key[i] = 0u8
+    }
+    dk.valid = false
+}
+
+// SignTag computes an HMAC-SHA256 tag over data using the domain-separated mac_key.
+func (dk: &DerivedKeys) SignTag(data: []u8, mut out: []mut u8) -> bool {
+    guard dk.valid && out.len == 32 else {
+        return false
+    }
+    return crypto.HmacSha256Into(dk.mac_key[..], data, out)
+}
+
+// VerifyTag checks an HMAC-SHA256 tag in constant time.
+func (dk: &DerivedKeys) VerifyTag(data: []u8, tag: []u8) -> bool {
+    guard dk.valid && tag.len == 32 else {
+        return false
+    }
+    var expected: [32]u8
+    guard crypto.HmacSha256Into(dk.mac_key[..], data, expected[..]) else {
+        return false
+    }
+    return crypto.ConstTimeEq(expected[..], tag)
+}
+
+// EncCookieStore seals and opens AEAD_CHACHA20_POLY1305 session cookies while
+// tracking whether the request actually touched session state. Routes whose
+// store.Accessed() stays false may safely emit Cache-Control: public, immutable.
+struct EncCookieStore {
+    name: []u8,
+    keys: DerivedKeys,
+    secure: bool,
+    accessed: bool,
+}
+
+func NewEncCookieStore(name: []u8, master: []u8, salt: []u8, secure: bool) -> EncCookieStore {
+    let use_name = if name.len > 0 { name } else { SessionName(secure) }
+    return EncCookieStore.{ name: use_name, keys: DeriveKeys(master, salt), secure: secure, accessed: false }
+}
+
+func (s: &EncCookieStore) Accessed() -> bool {
+    return s.accessed
+}
+
+func (s: &mut EncCookieStore) ResetAccessed() {
+    s.accessed = false
+}
+
+// CacheControl returns a safe Cache-Control header value based on whether this
+// request read or wrote session state.
+func (s: &EncCookieStore) CacheControl() -> []u8 {
+    if s.accessed {
+        return b"private, no-store"
+    }
+    return b"public, immutable"
+}
+
+// SealValue encrypts plaintext with AEAD_CHACHA20_POLY1305 using the provided
+// 12-byte nonce and cookie name as AAD, encoding (nonce || ciphertext || tag)
+// as unpadded base64url.
+func (s: &mut EncCookieStore) SealValue(plaintext: []u8, nonce: []u8, mut out: []mut u8) -> usize {
+    guard s.keys.valid && nonce.len == AEAD_NONCE_LEN && plaintext.len <= ENC_COOKIE_MAX_PLAIN else {
+        return 0
+    }
+    s.accessed = true
+    var raw: [540]u8
+    for i in 0..AEAD_NONCE_LEN {
+        raw[i] = nonce[i]
+    }
+    for i in 0..plaintext.len {
+        raw[AEAD_NONCE_LEN + i] = plaintext[i]
+    }
+    let sealed_len = plaintext.len + AEAD_TAG_LEN
+    guard aead.Seal(s.keys.enc_key[..], nonce, s.name, raw[AEAD_NONCE_LEN..AEAD_NONCE_LEN + sealed_len]) else {
+        return 0
+    }
+    let total = AEAD_NONCE_LEN + sealed_len
+    return match base64.EncodeURLRaw(raw[0..total], out) {
+        Result.Ok(n) => n,
+        _ => 0,
+    }
+}
+
+// SetCookie writes a Set-Cookie header containing an encrypted cookie value
+// sealed with a fresh CSPRNG nonce.
+func (s: &mut EncCookieStore) SetCookie(plaintext: []u8, max_age: i64, mut out: []mut u8, at: usize) -> usize uses /rand:ro {
+    var nonce: [12]u8
+    let r = os.random(nonce[..])
+    guard r.err == 0 else {
+        return text.Bad()
+    }
+    var token: [724]u8
+    let tlen = s.SealValue(plaintext, nonce[..], token[..])
+    guard tlen > 0 else {
+        return text.Bad()
+    }
+    var n = text.Put(out, at, b"Set-Cookie: ")
+    n = text.Put(out, n, s.name)
+    n = text.Put(out, n, b"=")
+    n = text.Put(out, n, token[0..tlen])
+    if max_age > 0 {
+        var age_buf: [24]u8
+        let alen = writeI64(age_buf[..], max_age)
+        n = text.Put(out, n, b"; Max-Age=")
+        n = text.Put(out, n, age_buf[0..alen])
+    }
+    if s.secure {
+        n = text.Put(out, n, b"; Secure")
+    }
+    n = text.Put(out, n, b"; Path=/; HttpOnly; SameSite=Strict\r\n")
+    guard n <= out.len else {
+        return text.Bad()
+    }
+    return n
+}
+
+// OpenCookie extracts, base64url-decodes, verifies the Poly1305 tag against
+// cookie name AAD, and decrypts into out. Marks accessed = true even on miss
+// when a cookie header is consulted.
+func (s: &mut EncCookieStore) OpenCookie(cookie_header: []u8, mut out: []mut u8) -> ?[]u8 {
+    guard s.keys.valid else {
+        return none
+    }
+    s.accessed = true
+    let tokOpt = CookieOpt(cookie_header, s.name)
+    guard tokOpt.is_some() else {
+        return none
+    }
+    let tok = tokOpt.val
+    guard tok.len > 0 else {
+        return none
+    }
+    var raw: [540]u8
+    let decoded = match base64.DecodeURL(tok, raw[..]) {
+        Result.Ok(n) => n,
+        _ => {
+            return none
+        },
+    }
+    guard decoded >= AEAD_NONCE_LEN + AEAD_TAG_LEN && decoded <= ENC_COOKIE_MAX_SEALED else {
+        return none
+    }
+    let plain_len = decoded - AEAD_NONCE_LEN - AEAD_TAG_LEN
+    guard plain_len <= out.len else {
+        return none
+    }
+    var nonce: [12]u8
+    for i in 0..AEAD_NONCE_LEN {
+        nonce[i] = raw[i]
+    }
+    guard aead.Open(s.keys.enc_key[..], nonce[..], s.name, raw[AEAD_NONCE_LEN..decoded]) else {
+        return none
+    }
+    for i in 0..plain_len {
+        out[i] = raw[AEAD_NONCE_LEN + i]
+    }
+    return some(out[0..plain_len])
+}
+
+// Clear writes an expiring Set-Cookie header for this store's cookie name.
+func (s: &mut EncCookieStore) Clear(mut out: []mut u8, at: usize) -> usize {
+    s.accessed = true
+    var n = text.Put(out, at, b"Set-Cookie: ")
+    n = text.Put(out, n, s.name)
+    n = text.Put(out, n, b"=; Max-Age=0")
+    if s.secure {
+        n = text.Put(out, n, b"; Secure")
+    }
+    n = text.Put(out, n, b"; Path=/; HttpOnly; SameSite=Strict\r\n")
+    guard n <= out.len else {
+        return text.Bad()
+    }
+    return n
+}
+
+func writeI64(mut out: []mut u8, v: i64) -> usize {
+    if v == 0 {
+        out[0] = 48u8
+        return 1
+    }
+    var neg = false
+    var u: u64 = 0u64
+    if v < 0 {
+        neg = true
+        u = (-(v + 1)) as u64 + 1u64
+    } else {
+        u = v as u64
+    }
+    var tmp: [24]u8
+    var k: usize = 0
+    while u > 0u64 {
+        tmp[k] = (48u64 + (u % 10u64)) as u8
+        u = u / 10u64
+        k += 1
+    }
+    var pos: usize = 0
+    if neg {
+        out[pos] = 45u8
+        pos += 1
+    }
+    while k > 0 {
+        k -= 1
+        out[pos] = tmp[k]
+        pos += 1
+    }
+    return pos
+}

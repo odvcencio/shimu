@@ -1,0 +1,240 @@
+// shimu.web.cms — revision, draft/preview/publish/archive lifecycle, and
+// preview token helpers. Pure zero-alloc Kuda.
+pkg shimu.web.cms
+
+import std.text
+
+const (
+    FNV64_OFFSET: u64 = 14695981039346656037u64
+    FNV64_PRIME: u64 = 1099511628211u64
+    PREVIEW_TOKEN_HEX_LEN: usize = 32
+)
+
+enum PostStatus {
+    Draft,
+    Preview,
+    Published,
+    Archived,
+}
+
+func StatusName(s: PostStatus) -> []u8 {
+    if s == PostStatus.Draft {
+        return b"draft"
+    }
+    if s == PostStatus.Preview {
+        return b"preview"
+    }
+    if s == PostStatus.Published {
+        return b"published"
+    }
+    return b"archived"
+}
+
+func ParseStatus(name: []u8) -> ?PostStatus {
+    if text.EqIgnoreCaseASCII(name, b"draft") {
+        return some(PostStatus.Draft)
+    }
+    if text.EqIgnoreCaseASCII(name, b"preview") {
+        return some(PostStatus.Preview)
+    }
+    if text.EqIgnoreCaseASCII(name, b"published") {
+        return some(PostStatus.Published)
+    }
+    if text.EqIgnoreCaseASCII(name, b"archived") {
+        return some(PostStatus.Archived)
+    }
+    return none
+}
+
+// CanTransition enforces valid editorial lifecycle transitions:
+//   Draft     -> Preview, Published, Archived
+//   Preview   -> Draft, Published, Archived
+//   Published -> Draft, Preview, Archived
+//   Archived  -> Draft  (never directly Archived -> Published or Preview)
+func CanTransition(from: PostStatus, to: PostStatus) -> bool {
+    if from == to {
+        return false
+    }
+    if from == PostStatus.Archived {
+        return to == PostStatus.Draft
+    }
+    return true
+}
+
+struct PreviewToken {
+    hex: [32]u8,
+    len: usize,
+    expiresAt: u64,
+    rev: u32,
+}
+
+func (t: &PreviewToken) Bytes() -> []u8 {
+    return t.hex[0..t.len]
+}
+
+struct PostRevision {
+    slug: [64]u8,
+    slugLen: usize,
+    status: PostStatus,
+    rev: u32,
+    updatedAt: u64,
+    publishedAt: u64,
+    bodyLen: usize,
+    bodyHash: u64,
+    preview: PreviewToken,
+    hasPreview: bool,
+}
+
+func (r: &PostRevision) Slug() -> []u8 {
+    return r.slug[0..r.slugLen]
+}
+
+func hashBody(data: []u8) -> u64 {
+    var h = FNV64_OFFSET
+    for b in data {
+        h = (h ^ (b as u64)) * FNV64_PRIME
+    }
+    return h
+}
+
+func mixU64(h: u64, v: u64) -> u64 {
+    var out = h
+    var s: u64 = 0u64
+    while s < 8u64 {
+        let bv = (v >> (s * 8u64)) & 255u64
+        out = (out ^ bv) * FNV64_PRIME
+        s += 1u64
+    }
+    return out
+}
+
+func writeHex64(val: u64, mut out: []mut u8, off: usize) {
+    let digits = b"0123456789abcdef"
+    for i in 0..16 {
+        let shift = ((15 - i) * 4) as u64
+        let nib = ((val >> shift) & 15u64) as usize
+        out[off + i] = digits[nib]
+    }
+}
+
+func ctEqual(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    var diff: u8 = 0u8
+    for i in 0..a.len {
+        diff |= a[i] ^ b[i]
+    }
+    return diff == 0u8
+}
+
+func NewRevision(slug: []u8, now: u64) -> ?PostRevision {
+    guard validSlug(slug) else {
+        return none
+    }
+    var r: PostRevision
+    r.slugLen = text.Put(r.slug[..], 0, slug)
+    r.status = PostStatus.Draft
+    r.rev = 0u32
+    r.updatedAt = now
+    r.publishedAt = 0u64
+    r.bodyLen = 0
+    r.bodyHash = FNV64_OFFSET
+    r.hasPreview = false
+    return some(r)
+}
+
+// RecordEdit bumps the monotonic revision number, updates body hash/length,
+// and invalidates any previously minted preview token.
+func (mut r: &mut PostRevision) RecordEdit(now: u64, body: []u8) -> bool {
+    guard r.status != PostStatus.Archived else {
+        return false
+    }
+    guard body.len <= LARGE_MAX_BODY_BYTES else {
+        return false
+    }
+    r.rev += 1u32
+    r.updatedAt = now
+    r.bodyLen = body.len
+    r.bodyHash = hashBody(body)
+    // Stale preview token must be re-minted after an edit.
+    r.hasPreview = false
+    return true
+}
+
+// CanPublish reports whether the revision is eligible to transition to Published.
+func (r: &PostRevision) CanPublish() -> bool {
+    if r.status != PostStatus.Draft && r.status != PostStatus.Preview {
+        return false
+    }
+    return r.slugLen > 0 && r.rev > 0u32 && r.bodyLen > 0
+}
+
+// TransitionTo applies a guarded lifecycle state change.
+// Publishing requires CanPublish() to hold and revokes active preview tokens.
+func (mut r: &mut PostRevision) TransitionTo(next: PostStatus, now: u64) -> bool {
+    guard CanTransition(r.status, next) else {
+        return false
+    }
+    if next == PostStatus.Published {
+        guard r.CanPublish() else {
+            return false
+        }
+        r.publishedAt = now
+        r.hasPreview = false
+    } else if next == PostStatus.Archived {
+        r.hasPreview = false
+    }
+    r.status = next
+    r.updatedAt = now
+    return true
+}
+
+// MintPreviewToken derives a deterministic 32-hex-char keyed preview token
+// scoped to slug, revision, body hash, and expiry timestamp.
+func (mut r: &mut PostRevision) MintPreviewToken(secret: []u8, now: u64, ttl: u64) -> bool {
+    guard secret.len >= 8 && ttl > 0u64 else {
+        return false
+    }
+    guard r.status == PostStatus.Draft || r.status == PostStatus.Preview else {
+        return false
+    }
+    let exp = now + ttl
+    var h1 = FNV64_OFFSET
+    var h2 = FNV64_OFFSET ^ 0x9e3779b97f4a7c15u64
+    for b in secret {
+        h1 = (h1 ^ (b as u64)) * FNV64_PRIME
+        h2 = (h2 ^ ((b as u64) + 17u64)) * FNV64_PRIME
+    }
+    h1 = mixU64(h1, r.rev as u64)
+    h1 = mixU64(h1, r.bodyHash)
+    h1 = mixU64(h1, exp)
+    h2 = mixU64(h2, exp)
+    h2 = mixU64(h2, r.bodyLen as u64)
+    for b in r.Slug() {
+        h1 = (h1 ^ (b as u64)) * FNV64_PRIME
+        h2 = (h2 ^ (b as u64)) * FNV64_PRIME
+    }
+    writeHex64(h1, r.preview.hex[..], 0)
+    writeHex64(h2, r.preview.hex[..], 16)
+    r.preview.len = PREVIEW_TOKEN_HEX_LEN
+    r.preview.expiresAt = exp
+    r.preview.rev = r.rev
+    r.hasPreview = true
+    return true
+}
+
+// VerifyPreviewToken validates candidate in constant time against the active
+// preview token, enforcing status, revision match, and expiration.
+func (r: &PostRevision) VerifyPreviewToken(candidate: []u8, now: u64) -> bool {
+    guard r.hasPreview else {
+        return false
+    }
+    guard r.status == PostStatus.Draft || r.status == PostStatus.Preview else {
+        return false
+    }
+    guard r.preview.rev == r.rev && now <= r.preview.expiresAt else {
+        return false
+    }
+    return ctEqual(r.preview.Bytes(), candidate)
+}

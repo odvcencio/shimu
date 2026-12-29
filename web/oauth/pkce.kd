@@ -1,0 +1,317 @@
+// PKCE (RFC 7636 S256) and outbound HTTPS token/userinfo helpers backed by
+// Kuda's std.https client (mandatory system TLS certificate verification).
+pkg shimu.web.oauth
+
+import (
+    std.base64
+    std.crypto
+    std.https
+    std.json
+    std.text
+)
+
+const (
+    PKCE_VERIFIER_MIN: usize = 43
+    PKCE_VERIFIER_MAX: usize = 128
+    OAUTH_MAX_BODY: usize = 16384
+)
+
+enum OAuthErr {
+    InvalidURL,
+    NotConfigured,
+    InvalidVerifier,
+    InvalidToken,
+    BadRequest,
+    HttpFailed,
+    BadStatus,
+    BodyTooLarge,
+    ProviderError,
+    MissingToken,
+}
+
+func isPkceUnreserved(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+}
+
+// ValidPKCEVerifier checks RFC 7636 length (43..128) and unreserved charset.
+func ValidPKCEVerifier(v: []u8) -> bool {
+    guard v.len >= PKCE_VERIFIER_MIN && v.len <= PKCE_VERIFIER_MAX else {
+        return false
+    }
+    for b in v {
+        if !isPkceUnreserved(b) {
+            return false
+        }
+    }
+    return true
+}
+
+// GeneratePKCEVerifier generates 32 random bytes encoded as 43-char base64url.
+func GeneratePKCEVerifier(mut out: []mut u8) -> ?[]u8 uses /rand:ro {
+    guard out.len >= PKCE_VERIFIER_MIN else {
+        return none
+    }
+    var rnd: [32]u8
+    let r = os.random(rnd[..])
+    guard r.err == 0 else {
+        return none
+    }
+    return match base64.EncodeURLRaw(rnd[..], out) {
+        Result.Ok(n) => some(out[0..n]),
+        _ => none,
+    }
+}
+
+// ComputePKCEChallengeS256 computes BASE64URL_NO_PAD(SHA-256(verifier)).
+func ComputePKCEChallengeS256(verifier: []u8, mut out: []mut u8) -> ?[]u8 {
+    guard ValidPKCEVerifier(verifier) && out.len >= 43 else {
+        return none
+    }
+    var digest: [32]u8
+    guard crypto.Sha256Into(verifier, digest[..]) else {
+        return none
+    }
+    return match base64.EncodeURLRaw(digest[..], out) {
+        Result.Ok(n) => some(out[0..n]),
+        _ => none,
+    }
+}
+
+// IsHTTPSUrl strictly requires https:// with no control chars, spaces, userinfo,
+// or backslashes.
+func IsHTTPSUrl(url: []u8) -> bool {
+    guard url.len > 8 && text.EqIgnoreAsciiCase(url[0..8], b"https://") else {
+        return false
+    }
+    var i: usize = 8
+    while i < url.len {
+        let b = url[i]
+        if b <= 32u8 || b == 127u8 || b == 92u8 {
+            return false
+        }
+        i += 1
+    }
+    var j: usize = 8
+    while j < url.len && url[j] != 47u8 && url[j] != 63u8 && url[j] != 35u8 {
+        if url[j] == 64u8 {
+            return false
+        }
+        j += 1
+    }
+    return j > 8 && url[8] != 58u8
+}
+
+// AuthorizeURLWithPKCE builds an authorization URL with code_challenge and
+// code_challenge_method=S256.
+func (p: &Provider) AuthorizeURLWithPKCE(mut out: []mut u8, state: []u8, code_challenge: []u8) -> usize {
+    guard p.Configured() && state.len > 0 && code_challenge.len >= 43 && code_challenge.len <= 128 else {
+        return text.Bad()
+    }
+    var n = p.AuthorizeURL(out, state)
+    guard n <= out.len else {
+        return text.Bad()
+    }
+    n = param(out, n, b"&code_challenge=", code_challenge)
+    return param(out, n, b"&code_challenge_method=", b"S256")
+}
+
+// TokenFormWithPKCE builds an authorization_code token request body including
+// code_verifier. Secret may be empty for public PKCE clients.
+func (p: &Provider) TokenFormWithPKCE(mut out: []mut u8, secret: []u8, code: []u8, code_verifier: []u8) -> usize {
+    guard p.Configured() && code.len > 0 && ValidPKCEVerifier(code_verifier) else {
+        return text.Bad()
+    }
+    var n = text.Put(out, 0, b"grant_type=authorization_code")
+    n = param(out, n, b"&client_id=", p.client_id)
+    if secret.len > 0 {
+        n = param(out, n, b"&client_secret=", secret)
+    }
+    n = param(out, n, b"&code=", code)
+    n = param(out, n, b"&redirect_uri=", p.redirect_uri)
+    return param(out, n, b"&code_verifier=", code_verifier)
+}
+
+func readAllBody(c: &mut https.Client, mut out: []mut u8, too_large: &mut bool) -> usize ! OAuthErr uses /net:rw, /clock:ro {
+    *too_large = false
+    var total: usize = 0
+    while true {
+        if total >= out.len {
+            // Probe for one more byte to detect overflow.
+            var probe: [1]u8
+            let extra = match https.Read(c, probe[..]) {
+                Result.Ok(k) => k,
+                _ => {
+                    fail OAuthErr.HttpFailed
+                },
+            }
+            if extra == 0 {
+                return total
+            }
+            *too_large = true
+            fail OAuthErr.BodyTooLarge
+        }
+        let n = match https.Read(c, out[total..out.len]) {
+            Result.Ok(k) => k,
+            _ => {
+                fail OAuthErr.HttpFailed
+            },
+        }
+        if n == 0 {
+            return total
+        }
+        total += n
+    }
+    return total
+}
+
+func hasSafeHeaderToken(tok: []u8) -> bool {
+    guard tok.len > 0 else {
+        return false
+    }
+    for b in tok {
+        if b <= 32u8 || b >= 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func isJsonErrorBody(body: []u8) -> bool {
+    let trimmed = text.TrimAscii(body)
+    if trimmed.len == 0 || trimmed[0] != 123u8 {
+        return false
+    }
+    return match json.Field(trimmed, b"error") {
+        Result.Ok(_) => true,
+        _ => false,
+    }
+}
+
+// ExchangeCodeHTTPS performs an outbound HTTPS POST token exchange with PKCE
+// using std.https.Do. Fails closed on non-HTTPS, non-200 status, JSON error,
+// or missing/malformed access_token.
+func ExchangeCodeHTTPS(p: &Provider, secret: []u8, code: []u8, code_verifier: []u8, mut tok_out: []mut u8) -> usize ! OAuthErr uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    return ExchangeCodeHTTPSFrom(p, secret, code, code_verifier, b"", "", tok_out)
+}
+
+// ExchangeCodeHTTPSFrom is like ExchangeCodeHTTPS with explicit CA roots and
+// dial address (passed through to std.https.DoFrom when non-empty).
+func ExchangeCodeHTTPSFrom(p: &Provider, secret: []u8, code: []u8, code_verifier: []u8, roots: []u8, address: str, mut tok_out: []mut u8) -> usize ! OAuthErr uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    guard p.Configured() else {
+        fail OAuthErr.NotConfigured
+    }
+    guard IsHTTPSUrl(p.token) else {
+        fail OAuthErr.InvalidURL
+    }
+    guard ValidPKCEVerifier(code_verifier) else {
+        fail OAuthErr.InvalidVerifier
+    }
+    var form: [2048]u8
+    let flen = p.TokenFormWithPKCE(form[..], secret, code, code_verifier)
+    guard flen <= form.len else {
+        fail OAuthErr.BadRequest
+    }
+    let headers = b"Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n"
+    var client: https.Client
+    let status = if roots.len > 0 || address.len > 0 {
+        match https.DoFrom(&mut client, b"POST", p.token, headers, form[0..flen], roots, address) {
+            Result.Ok(s) => s,
+            _ => {
+                https.Close(&mut client)
+                fail OAuthErr.HttpFailed
+            },
+        }
+    } else {
+        match https.Do(&mut client, b"POST", p.token, headers, form[0..flen]) {
+            Result.Ok(s) => s,
+            _ => {
+                https.Close(&mut client)
+                fail OAuthErr.HttpFailed
+            },
+        }
+    }
+    if status != 200u16 {
+        https.Close(&mut client)
+        fail OAuthErr.BadStatus
+    }
+    var body: [4096]u8
+    var too_large = false
+    let bres = readAllBody(&mut client, body[..], &mut too_large)
+    https.Close(&mut client)
+    if bres.err != 0 {
+        if too_large {
+            fail OAuthErr.BodyTooLarge
+        }
+        fail OAuthErr.HttpFailed
+    }
+    let blen = bres.val
+    if isJsonErrorBody(body[0..blen]) {
+        fail OAuthErr.ProviderError
+    }
+    let tlen = ParseAccessToken(body[0..blen], tok_out)
+    guard tlen > 0 else {
+        fail OAuthErr.MissingToken
+    }
+    return tlen
+}
+
+// FetchUserInfoHTTPS performs an outbound HTTPS GET to an OAuth/OIDC userinfo
+// endpoint with Authorization: Bearer <access_token>. Fails closed on non-HTTPS,
+// unsafe token bytes, non-200 status, or JSON error body.
+func FetchUserInfoHTTPS(userinfo_url: []u8, access_token: []u8, mut out: []mut u8) -> usize ! OAuthErr uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    return FetchUserInfoHTTPSFrom(userinfo_url, access_token, b"", "", out)
+}
+
+// FetchUserInfoHTTPSFrom is like FetchUserInfoHTTPS with explicit CA roots and
+// dial address for std.https.DoFrom.
+func FetchUserInfoHTTPSFrom(userinfo_url: []u8, access_token: []u8, roots: []u8, address: str, mut out: []mut u8) -> usize ! OAuthErr uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    guard IsHTTPSUrl(userinfo_url) else {
+        fail OAuthErr.InvalidURL
+    }
+    guard hasSafeHeaderToken(access_token) else {
+        fail OAuthErr.InvalidToken
+    }
+    var headers: [1024]u8
+    var hn = text.Put(headers[..], 0, b"Authorization: Bearer ")
+    hn = text.Put(headers[..], hn, access_token)
+    hn = text.Put(headers[..], hn, b"\r\nAccept: application/json\r\n")
+    guard hn <= headers.len else {
+        fail OAuthErr.InvalidToken
+    }
+    var client: https.Client
+    let status = if roots.len > 0 || address.len > 0 {
+        match https.DoFrom(&mut client, b"GET", userinfo_url, headers[0..hn], b"", roots, address) {
+            Result.Ok(s) => s,
+            _ => {
+                https.Close(&mut client)
+                fail OAuthErr.HttpFailed
+            },
+        }
+    } else {
+        match https.Do(&mut client, b"GET", userinfo_url, headers[0..hn], b"") {
+            Result.Ok(s) => s,
+            _ => {
+                https.Close(&mut client)
+                fail OAuthErr.HttpFailed
+            },
+        }
+    }
+    if status != 200u16 {
+        https.Close(&mut client)
+        fail OAuthErr.BadStatus
+    }
+    var too_large = false
+    let rres = readAllBody(&mut client, out, &mut too_large)
+    https.Close(&mut client)
+    if rres.err != 0 {
+        if too_large {
+            fail OAuthErr.BodyTooLarge
+        }
+        fail OAuthErr.HttpFailed
+    }
+    let n = rres.val
+    if isJsonErrorBody(out[0..n]) {
+        fail OAuthErr.ProviderError
+    }
+    return n
+}

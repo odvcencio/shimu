@@ -1,0 +1,398 @@
+// shimu.scene3d.preview — deterministic headless CPU PNG renderer built on
+// shimu.scene3d.softview and std.wire.
+//
+// Zero-alloc: caller owns pixel framebuffer (0x00RRGGBB u32), reciprocal-depth
+// buffer (f64), projected vertex array, PNG scratch buffer, and output buffer.
+pkg shimu.scene3d.preview
+
+import (
+    std.wire
+    shimu.scene3d.softview
+)
+
+const (
+    PREVIEW_FNV_OFFSET: u64 = 14695981039346656037u64
+    PREVIEW_FNV_PRIME: u64 = 1099511628211u64
+    MAX_PREVIEW_DIM: usize = 2048
+)
+
+struct FrameStats {
+    width: u32,
+    height: u32,
+    triangles: u32,
+    litPixels: u32,
+    hash: u64,
+}
+
+struct PreviewResult {
+    stats: FrameStats,
+    pngLen: usize,
+    ok: bool,
+}
+
+// DefaultCamera builds a deterministic perspective camera looking along -Z.
+func DefaultCamera(width: u32, height: u32) -> softview.Camera {
+    let hw = (width as f64) * 0.5
+    let hh = (height as f64) * 0.5
+    var lens = hh * 1.4
+    if lens <= 0.0 {
+        lens = 64.0
+    }
+    return softview.Camera.{
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        sy: 0.0,
+        cy: 1.0,
+        sp: 0.0,
+        cp: 1.0,
+        distance: 4.0,
+        lens: lens,
+        fog: 50.0,
+        halfWidth: hw,
+        halfHeight: hh,
+        red: 16.0,
+        green: 20.0,
+        blue: 32.0,
+    }
+}
+
+func ClearFrame(clearColor: u32, mut pixels: []mut u32, mut depths: []mut f64) {
+    let n = if pixels.len < depths.len { pixels.len } else { depths.len }
+    for i in 0..n {
+        pixels[i] = clearColor
+        depths[i] = 0.0
+    }
+}
+
+// HashPixels returns a deterministic FNV-1a-64 hash over the packed RGB bytes
+// of the framebuffer.
+func HashPixels(pixels: []u32) -> u64 {
+    var h = PREVIEW_FNV_OFFSET
+    for px in pixels {
+        let r = ((px >> 16) & 255u32) as u64
+        let g = ((px >> 8) & 255u32) as u64
+        let b = (px & 255u32) as u64
+        h = (h ^ r) * PREVIEW_FNV_PRIME
+        h = (h ^ g) * PREVIEW_FNV_PRIME
+        h = (h ^ b) * PREVIEW_FNV_PRIME
+    }
+    return h
+}
+
+func countLitPixels(pixels: []u32, clearColor: u32) -> u32 {
+    var lit: u32 = 0u32
+    for px in pixels {
+        if px != clearColor {
+            lit += 1u32
+        }
+    }
+    return lit
+}
+
+// PixelsToRGBA expands packed 0x00RRGGBB pixels into tightly packed RGBA8 bytes.
+func PixelsToRGBA(pixels: []u32, mut rgba: []mut u8) -> usize {
+    if rgba.len < pixels.len * 4 {
+        return 0
+    }
+    for i, px in pixels {
+        let off = i * 4
+        rgba[off] = ((px >> 16) & 255u32) as u8
+        rgba[off + 1] = ((px >> 8) & 255u32) as u8
+        rgba[off + 2] = (px & 255u32) as u8
+        rgba[off + 3] = 255u8
+    }
+    return pixels.len * 4
+}
+
+func RenderMeshFlat(cam: &softview.Camera, verts: []softview.Vertex, indices: []u16, faceColors: []u32, clearColor: u32, mut proj: []mut softview.Point, mut pixels: []mut u32, mut depths: []mut f64, width: i32, height: i32) -> FrameStats {
+    if width <= 0 || height <= 0 {
+        return FrameStats.{ width: 0u32, height: 0u32, triangles: 0u32, litPixels: 0u32, hash: PREVIEW_FNV_OFFSET }
+    }
+    let count = (width as usize) * (height as usize)
+    if count > pixels.len || count > depths.len {
+        return FrameStats.{ width: 0u32, height: 0u32, triangles: 0u32, litPixels: 0u32, hash: PREVIEW_FNV_OFFSET }
+    }
+    ClearFrame(clearColor, pixels[0..count], depths[0..count])
+    var tris: u32 = 0u32
+    if softview.ProjectFlat(cam, verts, proj) {
+        var i: usize = 0
+        var faceIdx: usize = 0
+        while i + 2 < indices.len {
+            let a = indices[i] as usize
+            let b = indices[i + 1] as usize
+            let c = indices[i + 2] as usize
+            if a < verts.len && b < verts.len && c < verts.len {
+                var ink = 0xffffffu32
+                if faceIdx < faceColors.len {
+                    ink = faceColors[faceIdx]
+                }
+                softview.Flat(&proj[a], &proj[b], &proj[c], ink, pixels[0..count], depths[0..count], width, height)
+                tris += 1u32
+            }
+            i += 3
+            faceIdx += 1
+        }
+    }
+    return FrameStats.{
+        width: width as u32,
+        height: height as u32,
+        triangles: tris,
+        litPixels: countLitPixels(pixels[0..count], clearColor),
+        hash: HashPixels(pixels[0..count]),
+    }
+}
+
+func RenderMeshGouraud(cam: &softview.Camera, verts: []softview.Vertex, indices: []u16, clearColor: u32, mut proj: []mut softview.Point, mut pixels: []mut u32, mut depths: []mut f64, width: i32, height: i32) -> FrameStats {
+    if width <= 0 || height <= 0 {
+        return FrameStats.{ width: 0u32, height: 0u32, triangles: 0u32, litPixels: 0u32, hash: PREVIEW_FNV_OFFSET }
+    }
+    let count = (width as usize) * (height as usize)
+    if count > pixels.len || count > depths.len {
+        return FrameStats.{ width: 0u32, height: 0u32, triangles: 0u32, litPixels: 0u32, hash: PREVIEW_FNV_OFFSET }
+    }
+    ClearFrame(clearColor, pixels[0..count], depths[0..count])
+    var tris: u32 = 0u32
+    if softview.Project(cam, verts, proj) {
+        var i: usize = 0
+        while i + 2 < indices.len {
+            let a = indices[i] as usize
+            let b = indices[i + 1] as usize
+            let c = indices[i + 2] as usize
+            if a < verts.len && b < verts.len && c < verts.len {
+                softview.Gouraud(&proj[a], &proj[b], &proj[c], pixels[0..count], depths[0..count], width, height)
+                tris += 1u32
+            }
+            i += 3
+        }
+    }
+    return FrameStats.{
+        width: width as u32,
+        height: height as u32,
+        triangles: tris,
+        litPixels: countLitPixels(pixels[0..count], clearColor),
+        hash: HashPixels(pixels[0..count]),
+    }
+}
+
+// ── Pure-Kuda PNG encoder (matching web/turns/png.kd layout) ─────────────────
+
+struct pngBits {
+    word: u32,
+    count: u32,
+}
+
+func emitBits(w: &mut wire.ByteWriter, b: &mut pngBits, value: u32, width: u32) -> bool {
+    b.word |= value << b.count
+    b.count += width
+    while b.count >= 8u32 {
+        if w.pos >= w.data.len {
+            return false
+        }
+        w.data[w.pos] = b.word as u8
+        w.pos += 1
+        b.word >>= 8u32
+        b.count -= 8u32
+    }
+    return true
+}
+
+func emitCode(w: &mut wire.ByteWriter, b: &mut pngBits, v: u32, width: u32) -> bool {
+    var r = 0u32
+    var x = v
+    for _ in 0..(width as usize) {
+        r = (r << 1u32) | (x & 1u32)
+        x >>= 1u32
+    }
+    return emitBits(w, b, r, width)
+}
+
+func emitRun(w: &mut wire.ByteWriter, b: &mut pngBits, n: usize, gap: usize) -> bool {
+    var index = 0u32
+    var extra = 0u32
+    var low: usize = 3
+    if n == 258 {
+        index = 28u32
+    } else {
+        while n >= low + (1usize << extra) {
+            low += 1usize << extra
+            index += 1u32
+            if index >= 8u32 {
+                extra = index / 4u32 - 1u32
+            }
+        }
+    }
+    let okLen = if index < 23u32 {
+        emitCode(w, b, index + 1u32, 7u32)
+    } else {
+        emitCode(w, b, index + 169u32, 8u32)
+    }
+    if !okLen {
+        return false
+    }
+    if extra > 0u32 && !emitBits(w, b, (n - low) as u32, extra) {
+        return false
+    }
+    low = 1
+    index = 0u32
+    extra = 0u32
+    while gap >= low + (1usize << extra) {
+        low += 1usize << extra
+        index += 1u32
+        if index >= 4u32 {
+            extra = index / 2u32 - 1u32
+        }
+    }
+    if !emitCode(w, b, index, 5u32) {
+        return false
+    }
+    if extra > 0u32 && !emitBits(w, b, (gap - low) as u32, extra) {
+        return false
+    }
+    return true
+}
+
+func compressFixed(w: &mut wire.ByteWriter, src: []u8) -> bool {
+    var table: [4096]u32
+    var b: pngBits
+    if !wire.WriteU16BE(w, 0x7801u16) {
+        return false
+    }
+    if !emitBits(w, &mut b, 3u32, 3u32) {
+        return false
+    }
+    var at: usize = 0
+    while at < src.len {
+        let c = src[at] as u32
+        if at + 4 <= src.len {
+            let id = (((c * 251u32 + (src[at + 1] as u32)) * 251u32 + (src[at + 2] as u32)) & 4095u32) as usize
+            let matchAt = table[id] as usize
+            table[id] = (at + 1) as u32
+            if matchAt > 0 && at + 1 - matchAt <= 32768 {
+                var n: usize = 0
+                while n < 258 && at + n < src.len && src[matchAt - 1 + n] == src[at + n] {
+                    n += 1
+                }
+                if n >= 4 {
+                    if !emitRun(w, &mut b, n, at + 1 - matchAt) {
+                        return false
+                    }
+                    at += n
+                    continue
+                }
+            }
+        }
+        let ok = if c < 144u32 {
+            emitCode(w, &mut b, c + 48u32, 8u32)
+        } else {
+            emitCode(w, &mut b, c + 256u32, 9u32)
+        }
+        if !ok {
+            return false
+        }
+        at += 1
+    }
+    if !emitBits(w, &mut b, 0u32, 7u32) {
+        return false
+    }
+    if b.count > 0u32 && !emitBits(w, &mut b, 0u32, 8u32 - b.count) {
+        return false
+    }
+    return true
+}
+
+func adler32(data: []u8) -> u32 {
+    var a: u32 = 1u32
+    var b: u32 = 0u32
+    var first: usize = 0
+    while first < data.len {
+        var end = first + 5552
+        if end > data.len {
+            end = data.len
+        }
+        for i in first..end {
+            a += data[i] as u32
+            b += a
+        }
+        a %= 65521u32
+        b %= 65521u32
+        first = end
+    }
+    return (b << 16u32) | a
+}
+
+// EncodePreviewPNG encodes packed 0x00RRGGBB pixels as an RGB8 PNG (color type 2,
+// bit depth 8) into out, using scratch for filtered scanlines.
+// Returns total PNG byte length, or 0 on invalid dimensions or overflow.
+func EncodePreviewPNG(pixels: []u32, width: usize, height: usize, mut scratch: []mut u8, mut out: []mut u8) -> usize {
+    if width == 0 || height == 0 || width > MAX_PREVIEW_DIM || height > MAX_PREVIEW_DIM {
+        return 0
+    }
+    if pixels.len != width * height {
+        return 0
+    }
+    let rawLen = (1 + 3 * width) * height
+    if scratch.len < rawLen || out.len < 64 {
+        return 0
+    }
+    var at: usize = 0
+    for y in 0..height {
+        scratch[at] = 0u8 // Filter: None
+        at += 1
+        for x in 0..width {
+            let px = pixels[y * width + x]
+            scratch[at] = ((px >> 16) & 255u32) as u8
+            scratch[at + 1] = ((px >> 8) & 255u32) as u8
+            scratch[at + 2] = (px & 255u32) as u8
+            at += 3
+        }
+    }
+    let sum = adler32(scratch[0..rawLen])
+    var w = wire.NewByteWriter(out)
+    // Signature
+    wire.WriteU32BE(&mut w, 0x89504e47u32)
+    wire.WriteU32BE(&mut w, 0x0d0a1a0au32)
+    // IHDR
+    wire.WriteU32BE(&mut w, 13u32)
+    wire.WriteU32BE(&mut w, 0x49484452u32)
+    wire.WriteU32BE(&mut w, width as u32)
+    wire.WriteU32BE(&mut w, height as u32)
+    wire.WriteU32BE(&mut w, 0x08020000u32) // 8-bit RGB
+    wire.WriteU8(&mut w, 0u8)
+    wire.WriteU32BE(&mut w, wire.Crc32Ieee(out[12..29]))
+    // IDAT (placeholder length at offset 33)
+    wire.WriteU32BE(&mut w, 0u32)
+    wire.WriteU32BE(&mut w, 0x49444154u32)
+    if !compressFixed(&mut w, scratch[0..rawLen]) {
+        return 0
+    }
+    if !wire.WriteU32BE(&mut w, sum) {
+        return 0
+    }
+    let end = w.pos
+    if end < 41 || end + 16 > out.len {
+        return 0
+    }
+    let idatLen = (end - 41) as u32
+    w.pos = 33
+    wire.WriteU32BE(&mut w, idatLen)
+    w.pos = end
+    wire.WriteU32BE(&mut w, wire.Crc32Ieee(out[37..end]))
+    // IEND
+    wire.WriteU32BE(&mut w, 0u32)
+    wire.WriteU32BE(&mut w, 0x49454e44u32)
+    wire.WriteU32BE(&mut w, 0xae426082u32)
+    return w.pos
+}
+
+// RenderPreviewPNG renders a Gouraud-shaded mesh to the framebuffer and encodes
+// the result as a deterministic PNG in one call.
+func RenderPreviewPNG(cam: &softview.Camera, verts: []softview.Vertex, indices: []u16, clearColor: u32, mut proj: []mut softview.Point, mut pixels: []mut u32, mut depths: []mut f64, width: i32, height: i32, mut scratch: []mut u8, mut pngOut: []mut u8) -> PreviewResult {
+    let stats = RenderMeshGouraud(cam, verts, indices, clearColor, proj, pixels, depths, width, height)
+    if stats.width == 0u32 || stats.height == 0u32 {
+        return PreviewResult.{ stats: stats, pngLen: 0, ok: false }
+    }
+    let count = (width as usize) * (height as usize)
+    let n = EncodePreviewPNG(pixels[0..count], width as usize, height as usize, scratch, pngOut)
+    return PreviewResult.{ stats: stats, pngLen: n, ok: n > 0 }
+}

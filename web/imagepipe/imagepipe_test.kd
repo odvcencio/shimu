@@ -1,0 +1,183 @@
+pkg shimu.web.imagepipe
+
+import (
+    std.flate
+    std.text
+    std.wire
+)
+
+var testFlateReader: flate.Reader
+
+// Helper to build a valid PNG chunk (length + type + data + CRC32) for tests.
+func appendPngChunk(mut out: []mut u8, at: usize, chunkType: []u8, payload: []u8) -> usize {
+    var bw = wire.NewByteWriter(out[at..])
+    wire.WriteU32BE(&mut bw, payload.len as u32)
+    for b in chunkType {
+        wire.WriteU8(&mut bw, b)
+    }
+    for b in payload {
+        wire.WriteU8(&mut bw, b)
+    }
+    let crc = wire.Crc32Ieee(out[(at + 4)..(at + 8 + payload.len)])
+    wire.WriteU32BE(&mut bw, crc)
+    return at + bw.pos
+}
+
+// Helper to wrap raw scanlines in a stored zlib stream (CMF/FLG + stored DEFLATE + Adler-32).
+func buildStoredZlib(raw: []u8, mut out: []mut u8) -> usize {
+    var bw = wire.NewByteWriter(out)
+    wire.WriteU8(&mut bw, 0x78u8)
+    wire.WriteU8(&mut bw, 0x01u8)
+    // Single final stored block (BFINAL=1, BTYPE=00 -> 0x01).
+    wire.WriteU8(&mut bw, 0x01u8)
+    let ln = raw.len as u16
+    wire.WriteU16LE(&mut bw, ln)
+    wire.WriteU16LE(&mut bw, ln ^ 0xffffu16)
+    for b in raw {
+        wire.WriteU8(&mut bw, b)
+    }
+    wire.WriteU32BE(&mut bw, pngAdler32(raw))
+    return bw.pos
+}
+
+func buildTestPngFiltered(width: u32, height: u32, colorType: u8, rawScanlines: []u8, palette: []u8, mut out: []mut u8) -> usize {
+    var bw = wire.NewByteWriter(out)
+    wire.WriteU32BE(&mut bw, 0x89504e47u32)
+    wire.WriteU32BE(&mut bw, 0x0d0a1a0au32)
+    var pos = bw.pos
+    var ihdr: [13]u8
+    var iw = wire.NewByteWriter(ihdr[..])
+    wire.WriteU32BE(&mut iw, width)
+    wire.WriteU32BE(&mut iw, height)
+    wire.WriteU8(&mut iw, 8u8)
+    wire.WriteU8(&mut iw, colorType)
+    wire.WriteU8(&mut iw, 0u8)
+    wire.WriteU8(&mut iw, 0u8)
+    wire.WriteU8(&mut iw, 0u8)
+    pos = appendPngChunk(out, pos, b"IHDR", ihdr[..])
+    if palette.len > 0 {
+        pos = appendPngChunk(out, pos, b"PLTE", palette)
+    }
+    var zlib: [512]u8
+    let zLen = buildStoredZlib(rawScanlines, zlib[..])
+    pos = appendPngChunk(out, pos, b"IDAT", zlib[0..zLen])
+    pos = appendPngChunk(out, pos, b"IEND", b"")
+    return pos
+}
+
+test "Probe, Ladder, and WriteSrcSet remain intact" {
+    let cands: [4]u32 = [320u32, 640u32, 1280u32, 1920u32]
+    var ladder: [8]u32
+    let n = Ladder(800u32, cands[..], ladder[..])
+    assert(n == 3)
+    assert(ladder[0] == 320u32 && ladder[1] == 640u32 && ladder[2] == 800u32)
+
+    var srcset: [128]u8
+    let sn = WriteSrcSet(b"/img/hero.png", ladder[0..n], srcset[..])
+    assert(sn != text.Bad())
+    assert(text.Equal(srcset[0..sn], b"/img/hero-320w.png 320w, /img/hero-640w.png 640w, /img/hero-800w.png 800w"))
+}
+
+test "EncodePNG and DecodePNG round-trip RGBA8 losslessly and pass Probe" {
+    let w: u32 = 4u32
+    let h: u32 = 4u32
+    var src: [64]u8
+    for y in 0..4 {
+        for x in 0..4 {
+            let off = (y * 4 + x) * 4
+            src[off] = (x * 60) as u8
+            src[off + 1] = (y * 60) as u8
+            src[off + 2] = ((x + y) * 30) as u8
+            src[off + 3] = 255u8
+        }
+    }
+    var scratch: [1024]u8
+    var pngBuf: [2048]u8
+    let pLen = EncodePNG(src[..], w, h, scratch[..], pngBuf[..])
+    assert(pLen > 0)
+
+    let info = Probe(pngBuf[0..pLen])
+    assert(info.is_some())
+    assert(info.val.format == Format.PNG && info.val.width == w && info.val.height == h)
+
+    var idatBuf: [2048]u8
+    var rawBuf: [1024]u8
+    var dec: [64]u8
+    let res = DecodePNG(pngBuf[0..pLen], DefaultLimits(), &mut testFlateReader, idatBuf[..], rawBuf[..], dec[..])
+    assert(res.err == 0)
+    assert(res.val.width == w && res.val.height == h)
+    for i in 0..64 {
+        assert(dec[i] == src[i])
+    }
+}
+
+test "DecodePNG unfilters Sub, Up, Average, and Paeth scanlines and rejects bad CRC" {
+    // 2x2 RGBA image:
+    // row 0: (10,20,30,255), (30,50,70,255) -> Sub: (10,20,30,255), (20,30,40,0)
+    // row 1: (10,20,30,255), (40,70,100,255) -> Up: (0,0,0,0), (10,20,30,0)
+    var raw: [18]u8
+    raw[0] = 1u8 // Sub
+    raw[1] = 10u8; raw[2] = 20u8; raw[3] = 30u8; raw[4] = 255u8
+    raw[5] = 20u8; raw[6] = 30u8; raw[7] = 40u8; raw[8] = 0u8
+    raw[9] = 2u8 // Up
+    raw[10] = 0u8; raw[11] = 0u8; raw[12] = 0u8; raw[13] = 0u8
+    raw[14] = 10u8; raw[15] = 20u8; raw[16] = 30u8; raw[17] = 0u8
+
+    var pngBuf: [1024]u8
+    let pLen = buildTestPngFiltered(2u32, 2u32, 6u8, raw[..], b"", pngBuf[..])
+    var idatBuf: [1024]u8
+    var rawBuf: [128]u8
+    var dec: [64]u8
+    let r = DecodePNG(pngBuf[0..pLen], DefaultLimits(), &mut testFlateReader, idatBuf[..], rawBuf[..], dec[..])
+    assert(r.err == 0)
+    assert(dec[0] == 10u8 && dec[4] == 30u8 && dec[5] == 50u8 && dec[7] == 255u8)
+    assert(dec[8] == 10u8 && dec[12] == 40u8 && dec[13] == 70u8 && dec[15] == 255u8)
+
+    // Average + Paeth check on 2x2 grayscale (colorType 0)
+    // row 0: [100, 120] -> Average: [100, 120 - 50 = 70]
+    // row 1: [110, 130] -> Paeth: a=0,b=100,c=0 => pr=100 -> 10; a=110,b=120,c=100 => p=130 -> pr=120 -> 10
+    var grayRaw: [6]u8
+    grayRaw[0] = 3u8; grayRaw[1] = 100u8; grayRaw[2] = 70u8
+    grayRaw[3] = 4u8; grayRaw[4] = 10u8; grayRaw[5] = 10u8
+    let gLen = buildTestPngFiltered(2u32, 2u32, 0u8, grayRaw[..], b"", pngBuf[..])
+    let gr = DecodePNG(pngBuf[0..gLen], DefaultLimits(), &mut testFlateReader, idatBuf[..], rawBuf[..], dec[..])
+    assert(gr.err == 0)
+    assert(dec[0] == 100u8 && dec[4] == 120u8 && dec[8] == 110u8 && dec[12] == 130u8 && dec[3] == 255u8)
+
+    // Flip one byte inside IDAT -> CRC error must fail closed.
+    pngBuf[gLen - 18] ^= 0xffu8
+    let bad = DecodePNG(pngBuf[0..gLen], DefaultLimits(), &mut testFlateReader, idatBuf[..], rawBuf[..], dec[..])
+    assert(bad.err != 0)
+}
+
+test "ResizeRGBA refuses upscaling, preserves solid colors, and GenerateVariants uses Ladder" {
+    var src: [256]u8 // 8x8 RGBA
+    for i in 0..64 {
+        src[i * 4] = 42u8
+        src[i * 4 + 1] = 128u8
+        src[i * 4 + 2] = 200u8
+        src[i * 4 + 3] = 255u8
+    }
+    var dst: [256]u8
+    let up = ResizeRGBA(src[..], 8u32, 8u32, 16u32, dst[..])
+    assert(up.err != 0)
+
+    let dn = ResizeRGBA(src[..], 8u32, 8u32, 4u32, dst[..])
+    assert(dn.err == 0 && dn.val.width == 4u32 && dn.val.height == 4u32)
+    for i in 0..16 {
+        assert(dst[i * 4] == 42u8 && dst[i * 4 + 1] == 128u8 && dst[i * 4 + 2] == 200u8 && dst[i * 4 + 3] == 255u8)
+    }
+
+    let cands: [3]u32 = [2u32, 4u32, 16u32]
+    var pixScratch: [512]u8
+    var pngScratch: [1024]u8
+    var outBuf: [4096]u8
+    var vars: [4]Variant
+    let produced = GenerateVariants(src[..], 8u32, 8u32, cands[..], pixScratch[..], pngScratch[..], outBuf[..], vars[..])
+    assert(produced == 3) // 2, 4, and intrinsic 8 (16 dropped)
+    assert(vars[0].ok && vars[0].width == 2u32)
+    assert(vars[1].ok && vars[1].width == 4u32)
+    assert(vars[2].ok && vars[2].width == 8u32)
+    let p = Probe(outBuf[vars[1].offset..(vars[1].offset + vars[1].length)])
+    assert(p.is_some() && p.val.width == 4u32 && p.val.height == 4u32)
+}

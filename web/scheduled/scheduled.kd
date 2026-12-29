@@ -1,0 +1,396 @@
+// Zero-alloc interval & 5-field cron scheduler with exponential backoff retries,
+// deterministic jitter hook, and progress-stall watchdog. Testable with a fake clock.
+pkg shimu.web.scheduled
+
+import (
+    std.text
+    std.time
+)
+
+const MAX_JOBS: usize = 16
+
+enum ScheduleKind {
+    Interval,
+    Cron,
+}
+
+enum WatchdogVerdict {
+    Ok,
+    Stall,
+    Timeout,
+}
+
+enum JobStatus {
+    Idle,
+    Running,
+    Succeeded,
+    Retrying,
+    Failed,
+    Stalled,
+    TimedOut,
+}
+
+struct CronExpr {
+    // Bitmasks for each cron field (UTC).
+    minutes: u64,
+    // bits 0..59
+    hours: u32,
+    // bits 0..23
+    dom: u32,
+    // bits 1..31
+    months: u16,
+    // bits 1..12
+    dow: u8,
+    // bits 0..6 (0=Sunday)
+    valid: bool,
+}
+
+func parseCronNum(s: []u8, min: u32, max: u32) -> ?u32 {
+    guard s.len > 0 else {
+        return none
+    }
+    var val: u32 = 0u32
+    for b in s {
+        guard b >= 48u8 && b <= 57u8 else {
+            return none
+        }
+        val = val * 10u32 + (b - 48u8) as u32
+    }
+    guard val >= min && val <= max else {
+        return none
+    }
+    return some(val)
+}
+
+func parseCronField(field: []u8, min: u32, max: u32, allow_seven_as_zero: bool) -> ?u64 {
+    let f = text.TrimAscii(field)
+    guard f.len > 0 else {
+        return none
+    }
+    var mask: u64 = 0u64
+    var rest = f
+    while rest.len > 0 {
+        let comma = text.IndexOfByte(rest, 44u8)
+        var part = rest
+        if comma >= 0 {
+            part = rest[0..comma as usize]
+            rest = rest[(comma as usize) + 1..rest.len]
+        } else {
+            rest = rest[rest.len..rest.len]
+        }
+        guard part.len > 0 else {
+            return none
+        }
+        let slash = text.IndexOfByte(part, 47u8)
+        var range_part = part
+        var step: u32 = 1u32
+        if slash >= 0 {
+            range_part = part[0..slash as usize]
+            let sOpt = parseCronNum(part[(slash as usize) + 1..part.len], 1u32, 60u32)
+            guard sOpt.is_some() else {
+                return none
+            }
+            step = sOpt.val
+        }
+        var lo: u32 = min
+        var hi: u32 = max
+        let hi_lim = if allow_seven_as_zero { 7u32 } else { max }
+        if text.Equal(range_part, b"*") {
+            lo = min
+            hi = max
+        } else {
+            let dash = text.IndexOfByte(range_part, 45u8)
+            if dash >= 0 {
+                let a = parseCronNum(range_part[0..dash as usize], min, hi_lim)
+                let b = parseCronNum(range_part[(dash as usize) + 1..range_part.len], min, hi_lim)
+                guard a.is_some() && b.is_some() && a.val <= b.val else {
+                    return none
+                }
+                lo = a.val
+                hi = b.val
+            } else {
+                let v = parseCronNum(range_part, min, hi_lim)
+                guard v.is_some() else {
+                    return none
+                }
+                lo = v.val
+                hi = if slash >= 0 { max } else { v.val }
+            }
+        }
+        var cur = lo
+        while cur <= hi {
+            let bit = if allow_seven_as_zero && cur == 7u32 { 0u32 } else { cur }
+            mask = mask | (1u64 << bit)
+            cur += step
+        }
+    }
+    guard mask != 0u64 else {
+        return none
+    }
+    return some(mask)
+}
+
+// ParseCron parses a standard 5-field cron expression: minute hour dom month dow.
+func ParseCron(expr: []u8) -> ?CronExpr {
+    var fields: [5][]u8
+    var count: usize = 0
+    var i: usize = 0
+    while i < expr.len {
+        while i < expr.len && (expr[i] == 32u8 || expr[i] == 9u8) {
+            i += 1
+        }
+        if i >= expr.len {
+            break
+        }
+        let start = i
+        while i < expr.len && expr[i] != 32u8 && expr[i] != 9u8 {
+            i += 1
+        }
+        guard count < 5 else {
+            return none
+        }
+        fields[count] = expr[start..i]
+        count += 1
+    }
+    guard count == 5 else {
+        return none
+    }
+    let m = parseCronField(fields[0], 0u32, 59u32, false)
+    let h = parseCronField(fields[1], 0u32, 23u32, false)
+    let d = parseCronField(fields[2], 1u32, 31u32, false)
+    let mo = parseCronField(fields[3], 1u32, 12u32, false)
+    let w = parseCronField(fields[4], 0u32, 6u32, true)
+    guard m.is_some() && h.is_some() && d.is_some() && mo.is_some() && w.is_some() else {
+        return none
+    }
+    return some(CronExpr.{ minutes: m.val, hours: h.val as u32, dom: d.val as u32, months: mo.val as u16, dow: w.val as u8, valid: true })
+}
+
+// Matches reports whether unix_sec (UTC) matches this cron expression.
+func (c: &CronExpr) Matches(unix_sec: i64) -> bool {
+    guard c.valid && unix_sec >= 0 else {
+        return false
+    }
+    let days = unix_sec / 86400i64
+    let sod = unix_sec % 86400i64
+    let hour = (sod / 3600i64) as u32
+    let minute = ((sod % 3600i64) / 60i64) as u32
+    // 1970-01-01 was Thursday (4).
+    let dow = ((days + 4i64) % 7i64) as u32
+    let civil = time.CivilFromDays(days)
+    let month = civil.month as u32
+    let dom = civil.day as u32
+    return ((c.minutes & (1u64 << minute)) != 0u64) && ((c.hours & (1u32 << hour)) != 0u32) && ((c.dom & (1u32 << dom)) != 0u32) && (((c.months as u32) & (1u32 << month)) != 0u32) && (((c.dow as u32) & (1u32 << dow)) != 0u32)
+}
+
+// BackoffConfig configures exponential backoff with bounded jitter.
+struct BackoffConfig {
+    base_ms: i64,
+    factor: u32,
+    max_ms: i64,
+    max_attempts: u32,
+    jitter_pct: u32,
+    // 0..100 percent of computed delay
+}
+
+// NextDelay computes base_ms * factor^(attempt-1), capped at max_ms, plus
+// optional deterministic jitter in [0, delay * jitter_pct / 100].
+func NextDelay(cfg: &BackoffConfig, attempt: u32, jitter_sample: u64) -> i64 {
+    guard cfg.base_ms > 0 else {
+        return 0
+    }
+    let f = if cfg.factor > 0u32 { cfg.factor as i64 } else { 1i64 }
+    var delay = cfg.base_ms
+    let steps = if attempt > 1u32 { attempt - 1u32 } else { 0u32 }
+    var i: u32 = 0u32
+    while i < steps {
+        if cfg.max_ms > 0 && delay >= cfg.max_ms {
+            delay = cfg.max_ms
+            break
+        }
+        if delay > 9223372036854775807i64 / f {
+            delay = if cfg.max_ms > 0 { cfg.max_ms } else { 9223372036854775807i64 }
+            break
+        }
+        delay = delay * f
+        i += 1u32
+    }
+    if cfg.max_ms > 0 && delay > cfg.max_ms {
+        delay = cfg.max_ms
+    }
+    if cfg.jitter_pct > 0u32 && delay > 0 {
+        let pct = if cfg.jitter_pct <= 100u32 { cfg.jitter_pct as u64 } else { 100u64 }
+        let span = ((delay as u64) / 100u64) * pct
+        if span > 0u64 {
+            let j = (jitter_sample % (span + 1u64)) as i64
+            if delay <= 9223372036854775807i64 - j {
+                delay += j
+            }
+        }
+    }
+    return delay
+}
+
+// EvaluateWatchdog checks hard timeout before progress stall (hard timeout wins).
+func EvaluateWatchdog(now_ms: i64, started_ms: i64, last_progress_ms: i64, timeout_ms: i64, progress_timeout_ms: i64) -> WatchdogVerdict {
+    if timeout_ms > 0 && (now_ms - started_ms) >= timeout_ms {
+        return WatchdogVerdict.Timeout
+    }
+    if progress_timeout_ms > 0 && (now_ms - last_progress_ms) >= progress_timeout_ms {
+        return WatchdogVerdict.Stall
+    }
+    return WatchdogVerdict.Ok
+}
+
+struct JobState {
+    name: []u8,
+    kind: ScheduleKind,
+    interval_ms: i64,
+    cron: CronExpr,
+    backoff: BackoffConfig,
+    timeout_ms: i64,
+    progress_timeout_ms: i64,
+    next_run_ms: i64,
+    last_cron_minute: i64,
+    started_ms: i64,
+    last_progress_ms: i64,
+    attempts: u32,
+    running: bool,
+    status: JobStatus,
+    verdict: WatchdogVerdict,
+    active: bool,
+}
+
+struct JobOutcome {
+    status: JobStatus,
+    retry_delay_ms: i64,
+    next_run_ms: i64,
+}
+
+struct Scheduler {
+    jobs: [16]JobState,
+    count: usize,
+}
+
+func (s: &mut Scheduler) AddInterval(name: []u8, interval_ms: i64, start_ms: i64, backoff: BackoffConfig, timeout_ms: i64, progress_timeout_ms: i64) -> ?usize {
+    guard s.count < MAX_JOBS && interval_ms > 0 else {
+        return none
+    }
+    let idx = s.count
+    var empty_cron: CronExpr
+    s.jobs[idx] = JobState.{ name: name, kind: ScheduleKind.Interval, interval_ms: interval_ms, cron: empty_cron, backoff: backoff, timeout_ms: timeout_ms, progress_timeout_ms: progress_timeout_ms, next_run_ms: start_ms, last_cron_minute: -1i64, started_ms: 0, last_progress_ms: 0, attempts: 0u32, running: false, status: JobStatus.Idle, verdict: WatchdogVerdict.Ok, active: true }
+    s.count += 1
+    return some(idx)
+}
+
+func (s: &mut Scheduler) AddCron(name: []u8, cron_expr: []u8, backoff: BackoffConfig, timeout_ms: i64, progress_timeout_ms: i64) -> ?usize {
+    guard s.count < MAX_JOBS else {
+        return none
+    }
+    let parsed = ParseCron(cron_expr)
+    guard parsed.is_some() else {
+        return none
+    }
+    let idx = s.count
+    s.jobs[idx] = JobState.{ name: name, kind: ScheduleKind.Cron, interval_ms: 0, cron: parsed.val, backoff: backoff, timeout_ms: timeout_ms, progress_timeout_ms: progress_timeout_ms, next_run_ms: 0, last_cron_minute: -1i64, started_ms: 0, last_progress_ms: 0, attempts: 0u32, running: false, status: JobStatus.Idle, verdict: WatchdogVerdict.Ok, active: true }
+    s.count += 1
+    return some(idx)
+}
+
+// Due writes indices of jobs ready to execute at now_ms into out_indices.
+func (s: &Scheduler) Due(now_ms: i64, mut out_indices: []mut usize) -> usize {
+    var n: usize = 0
+    for i in 0..s.count {
+        let j = &s.jobs[i]
+        if !j.active || j.running {
+            continue
+        }
+        var due = false
+        if j.kind == ScheduleKind.Interval {
+            due = now_ms >= j.next_run_ms
+        } else {
+            let cur_min = now_ms / 60000i64
+            if j.status == JobStatus.Retrying {
+                due = now_ms >= j.next_run_ms
+            } else if cur_min != j.last_cron_minute && j.cron.Matches(now_ms / 1000i64) {
+                due = true
+            }
+        }
+        if due && n < out_indices.len {
+            out_indices[n] = i
+            n += 1
+        }
+    }
+    return n
+}
+
+func (s: &mut Scheduler) Start(idx: usize, now_ms: i64) -> bool {
+    guard idx < s.count && s.jobs[idx].active && !s.jobs[idx].running else {
+        return false
+    }
+    s.jobs[idx].running = true
+    s.jobs[idx].started_ms = now_ms
+    s.jobs[idx].last_progress_ms = now_ms
+    s.jobs[idx].attempts += 1u32
+    s.jobs[idx].status = JobStatus.Running
+    s.jobs[idx].verdict = WatchdogVerdict.Ok
+    if s.jobs[idx].kind == ScheduleKind.Cron {
+        s.jobs[idx].last_cron_minute = now_ms / 60000i64
+    }
+    return true
+}
+
+func (s: &mut Scheduler) Progress(idx: usize, now_ms: i64) -> bool {
+    guard idx < s.count && s.jobs[idx].active && s.jobs[idx].running else {
+        return false
+    }
+    s.jobs[idx].last_progress_ms = now_ms
+    return true
+}
+
+// CheckWatchdog evaluates timeout/stall thresholds for a running job and marks
+// its status accordingly when tripped.
+func (s: &mut Scheduler) CheckWatchdog(idx: usize, now_ms: i64) -> WatchdogVerdict {
+    guard idx < s.count && s.jobs[idx].active && s.jobs[idx].running else {
+        return WatchdogVerdict.Ok
+    }
+    let j = &s.jobs[idx]
+    let v = EvaluateWatchdog(now_ms, j.started_ms, j.last_progress_ms, j.timeout_ms, j.progress_timeout_ms)
+    if v != WatchdogVerdict.Ok {
+        s.jobs[idx].running = false
+        s.jobs[idx].verdict = v
+        s.jobs[idx].status = if v == WatchdogVerdict.Timeout { JobStatus.TimedOut } else { JobStatus.Stalled }
+    }
+    return v
+}
+
+// Complete finalizes an attempt, scheduling either the next regular run (on
+// success) or an exponential backoff retry (up to max_attempts).
+func (s: &mut Scheduler) Complete(idx: usize, ok: bool, now_ms: i64, jitter_sample: u64) -> JobOutcome {
+    guard idx < s.count && s.jobs[idx].active else {
+        return JobOutcome.{ status: JobStatus.Failed, retry_delay_ms: 0, next_run_ms: 0 }
+    }
+    s.jobs[idx].running = false
+    if ok {
+        s.jobs[idx].attempts = 0u32
+        s.jobs[idx].status = JobStatus.Succeeded
+        s.jobs[idx].verdict = WatchdogVerdict.Ok
+        if s.jobs[idx].kind == ScheduleKind.Interval {
+            s.jobs[idx].next_run_ms = now_ms + s.jobs[idx].interval_ms
+        }
+        return JobOutcome.{ status: JobStatus.Succeeded, retry_delay_ms: 0, next_run_ms: s.jobs[idx].next_run_ms }
+    }
+    let max_a = s.jobs[idx].backoff.max_attempts
+    if max_a == 0u32 || s.jobs[idx].attempts < max_a {
+        let delay = NextDelay(&s.jobs[idx].backoff, s.jobs[idx].attempts, jitter_sample)
+        s.jobs[idx].next_run_ms = now_ms + delay
+        s.jobs[idx].status = JobStatus.Retrying
+        return JobOutcome.{ status: JobStatus.Retrying, retry_delay_ms: delay, next_run_ms: s.jobs[idx].next_run_ms }
+    }
+    s.jobs[idx].status = JobStatus.Failed
+    s.jobs[idx].attempts = 0u32
+    if s.jobs[idx].kind == ScheduleKind.Interval {
+        s.jobs[idx].next_run_ms = now_ms + s.jobs[idx].interval_ms
+    }
+    return JobOutcome.{ status: JobStatus.Failed, retry_delay_ms: 0, next_run_ms: s.jobs[idx].next_run_ms }
+}

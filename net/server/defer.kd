@@ -1,0 +1,138 @@
+// shimu.net.server — Defer / Suspense out-of-order streaming helpers.
+//
+// Complements Boundary (in-order streaming) with placeholder slot IDs and
+// CSP-nonce-gated `<template>` swap scripts for deferred sections.
+pkg shimu.net.server
+
+import (
+    std.http
+    std.text
+)
+
+const MAX_SUSPENSE_SLOTS: usize = 32
+
+struct SuspenseSlot {
+    id: u32,
+    opened: bool,
+    resolved: bool,
+}
+
+// SuspenseStream tracks deferred HTML slots streamed over a single ChunkWriter.
+struct SuspenseStream {
+    slots: [MAX_SUSPENSE_SLOTS]SuspenseSlot,
+    count: usize,
+    next_id: u32,
+}
+
+func NewSuspenseStream() -> SuspenseStream {
+    var s: SuspenseStream
+    s.next_id = 1u32
+    return s
+}
+
+func (s: &mut SuspenseStream) findSlot(id: u32) -> ?usize {
+    for i in 0..s.count {
+        if s.slots[i].id == id {
+            return some(i)
+        }
+    }
+    return none
+}
+
+// BeginPlaceholder writes a fallback placeholder div with a unique id and
+// flushes it immediately. Returns the slot ID (0 on overflow/write failure).
+func (s: &mut SuspenseStream) BeginPlaceholder(w: &mut http.ChunkWriter, fallback_text: []u8) -> u32 uses /net:rw {
+    guard s.count < MAX_SUSPENSE_SLOTS && !w.failed else {
+        return 0u32
+    }
+    let id = s.next_id
+    s.next_id += 1u32
+    var digits: [16]u8
+    let dlen = text.FmtU64(id as u64, digits[..])
+    w.Write(b"<div id=\"shimu-s-")
+    w.Write(digits[0..dlen])
+    w.Write(b"\" data-shimu-suspense=\"pending\"><span data-shimu-pending role=\"status\">")
+    w.WriteEsc(fallback_text)
+    w.Write(b"</span></div>")
+    guard w.Flush() else {
+        return 0u32
+    }
+    s.slots[s.count] = SuspenseSlot.{ id: id, opened: true, resolved: false }
+    s.count += 1
+    return id
+}
+
+func writeSwapScript(w: &mut http.ChunkWriter, id: u32, nonce: []u8) {
+    var digits: [16]u8
+    let dlen = text.FmtU64(id as u64, digits[..])
+    w.Write(b"<script")
+    if nonce.len > 0 {
+        w.Write(b" nonce=\"")
+        w.WriteEsc(nonce)
+        w.Write(b"\"")
+    }
+    w.Write(b">(function(){var t=document.getElementById('shimu-t-")
+    w.Write(digits[0..dlen])
+    w.Write(b"'),p=document.getElementById('shimu-s-")
+    w.Write(digits[0..dlen])
+    w.Write(b"');if(t&&p){p.replaceWith(t.content);t.remove();}})();</script>")
+}
+
+// ResolveHTML emits a hidden `<template>` holding resolved safe HTML followed
+// by a minimal nonce-gated swap script that replaces placeholder `id`.
+func (s: &mut SuspenseStream) ResolveHTML(w: &mut http.ChunkWriter, id: u32, nonce: []u8, html: []u8) -> bool uses /net:rw {
+    let idx = s.findSlot(id)
+    guard idx.is_some() && !s.slots[idx.val].resolved && !w.failed else {
+        return false
+    }
+    var digits: [16]u8
+    let dlen = text.FmtU64(id as u64, digits[..])
+    w.Write(b"<template id=\"shimu-t-")
+    w.Write(digits[0..dlen])
+    w.Write(b"\">")
+    w.Write(html)
+    w.Write(b"</template>")
+    writeSwapScript(w, id, nonce)
+    guard w.Flush() else {
+        return false
+    }
+    s.slots[idx.val].resolved = true
+    return true
+}
+
+// RejectSlot replaces a pending placeholder with an HTML-escaped error banner.
+func (s: &mut SuspenseStream) RejectSlot(w: &mut http.ChunkWriter, id: u32, nonce: []u8, message: []u8) -> bool uses /net:rw {
+    let idx = s.findSlot(id)
+    guard idx.is_some() && !s.slots[idx.val].resolved && !w.failed else {
+        return false
+    }
+    var digits: [16]u8
+    let dlen = text.FmtU64(id as u64, digits[..])
+    w.Write(b"<template id=\"shimu-t-")
+    w.Write(digits[0..dlen])
+    w.Write(b"\"><div data-shimu-error role=\"alert\">")
+    w.WriteEsc(message)
+    w.Write(b"</div></template>")
+    writeSwapScript(w, id, nonce)
+    guard w.Flush() else {
+        return false
+    }
+    s.slots[idx.val].resolved = true
+    return true
+}
+
+// PendingCount returns how many deferred slots have not yet resolved or rejected.
+func (s: &SuspenseStream) PendingCount() -> usize {
+    var pending: usize = 0
+    for i in 0..s.count {
+        if s.slots[i].opened && !s.slots[i].resolved {
+            pending += 1
+        }
+    }
+    return pending
+}
+
+// BeginDefer is a convenience wrapper opening a streaming in-order Boundary.
+func BeginDefer(b: &mut Boundary, w: &mut http.ChunkWriter, label: []u8) -> bool uses /net:rw {
+    return b.Begin(w, label)
+}
