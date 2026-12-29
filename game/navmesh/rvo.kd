@@ -1,0 +1,495 @@
+// Zero-alloc deterministic ORCA/RVO2 crowd steering solver (up to 32 agents,
+// 64 static wall segments). Freestanding wasm32-safe (0 imports, no std.math).
+pkg shimu.game.navmesh
+
+const MAX_CROWD_AGENTS: usize = 32
+
+const MAX_CROWD_OBSTACLES: usize = 64
+
+const MAX_ORCA_LINES: usize = 96
+
+func rvoAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+func rvoSqrt(x: f64) -> f64 {
+    if x <= 0.0 || x != x {
+        return 0.0
+    }
+    var g = x
+    if g < 1.0 {
+        g = 1.0
+    }
+    var i: i32 = 0
+    while i < 24 {
+        g = 0.5 * (g + x / g)
+        i += 1
+    }
+    return g
+}
+
+func rvoDet(ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+    return ax * bz - az * bx
+}
+
+struct CrowdState {
+    agent_count: u32,
+    obst_count: u32,
+    pos_x: [32]f64,
+    pos_z: [32]f64,
+    vel_x: [32]f64,
+    vel_z: [32]f64,
+    pref_x: [32]f64,
+    pref_z: [32]f64,
+    new_vx: [32]f64,
+    new_vz: [32]f64,
+    radius: [32]f64,
+    max_speed: [32]f64,
+    time_horizon: [32]f64,
+    time_horizon_obst: [32]f64,
+    obst_ax: [64]f64,
+    obst_az: [64]f64,
+    obst_bx: [64]f64,
+    obst_bz: [64]f64,
+}
+
+struct CrowdScratch {
+    line_px: [96]f64,
+    line_pz: [96]f64,
+    line_dx: [96]f64,
+    line_dz: [96]f64,
+    proj_px: [96]f64,
+    proj_pz: [96]f64,
+    proj_dx: [96]f64,
+    proj_dz: [96]f64,
+    res_x: f64,
+    res_z: f64,
+}
+
+func CrowdInit(mut c: []mut CrowdState) {
+    guard c.len >= 1 else {
+        return
+    }
+    c[0].agent_count = 0u32
+    c[0].obst_count = 0u32
+    var i: usize = 0
+    while i < MAX_CROWD_AGENTS {
+        c[0].pos_x[i] = 0.0
+        c[0].pos_z[i] = 0.0
+        c[0].vel_x[i] = 0.0
+        c[0].vel_z[i] = 0.0
+        c[0].pref_x[i] = 0.0
+        c[0].pref_z[i] = 0.0
+        c[0].new_vx[i] = 0.0
+        c[0].new_vz[i] = 0.0
+        c[0].radius[i] = 0.5
+        c[0].max_speed[i] = 2.0
+        c[0].time_horizon[i] = 2.0
+        c[0].time_horizon_obst[i] = 1.5
+        i += 1
+    }
+}
+
+func CrowdAddAgent(mut c: []mut CrowdState, x: f64, z: f64, radius: f64, max_speed: f64, time_horizon: f64) -> i32 {
+    guard c.len >= 1 && (c[0].agent_count as usize) < MAX_CROWD_AGENTS else {
+        return -1
+    }
+    let idx = c[0].agent_count as usize
+    c[0].pos_x[idx] = x
+    c[0].pos_z[idx] = z
+    c[0].vel_x[idx] = 0.0
+    c[0].vel_z[idx] = 0.0
+    c[0].pref_x[idx] = 0.0
+    c[0].pref_z[idx] = 0.0
+    var r = radius
+    if r <= 0.0 {
+        r = 0.5
+    }
+    var ms = max_speed
+    if ms < 0.0 {
+        ms = 0.0
+    }
+    var th = time_horizon
+    if th <= 0.0 {
+        th = 2.0
+    }
+    c[0].radius[idx] = r
+    c[0].max_speed[idx] = ms
+    c[0].time_horizon[idx] = th
+    c[0].time_horizon_obst[idx] = th * 0.75
+    c[0].agent_count += 1u32
+    return idx as i32
+}
+
+func CrowdAddObstacle(mut c: []mut CrowdState, ax: f64, az: f64, bx: f64, bz: f64) -> i32 {
+    guard c.len >= 1 && (c[0].obst_count as usize) < MAX_CROWD_OBSTACLES else {
+        return -1
+    }
+    let idx = c[0].obst_count as usize
+    c[0].obst_ax[idx] = ax
+    c[0].obst_az[idx] = az
+    c[0].obst_bx[idx] = bx
+    c[0].obst_bz[idx] = bz
+    c[0].obst_count += 1u32
+    return idx as i32
+}
+
+func CrowdSetPrefVelocity(mut c: []mut CrowdState, idx: usize, vx: f64, vz: f64) {
+    guard c.len >= 1 && idx < (c[0].agent_count as usize) else {
+        return
+    }
+    c[0].pref_x[idx] = vx
+    c[0].pref_z[idx] = vz
+}
+
+// 1D linear program along constraint line `line_idx` inside circle of radius `max_speed`.
+func lp1(mut sc: []mut CrowdScratch, use_proj: bool, line_idx: usize, max_speed: f64, opt_x: f64, opt_z: f64, dir_opt: bool) -> bool {
+    var px = sc[0].line_px[line_idx]
+    var pz = sc[0].line_pz[line_idx]
+    var dx = sc[0].line_dx[line_idx]
+    var dz = sc[0].line_dz[line_idx]
+    if use_proj {
+        px = sc[0].proj_px[line_idx]
+        pz = sc[0].proj_pz[line_idx]
+        dx = sc[0].proj_dx[line_idx]
+        dz = sc[0].proj_dz[line_idx]
+    }
+    let dot_prod = px * dx + pz * dz
+    let disc = dot_prod * dot_prod + max_speed * max_speed - (px * px + pz * pz)
+    if disc < 0.0 {
+        return false
+    }
+    let sq = rvoSqrt(disc)
+    var t_left = -dot_prod - sq
+    var t_right = -dot_prod + sq
+    var i: usize = 0
+    while i < line_idx {
+        var ipx = sc[0].line_px[i]
+        var ipz = sc[0].line_pz[i]
+        var idx = sc[0].line_dx[i]
+        var idz = sc[0].line_dz[i]
+        if use_proj {
+            ipx = sc[0].proj_px[i]
+            ipz = sc[0].proj_pz[i]
+            idx = sc[0].proj_dx[i]
+            idz = sc[0].proj_dz[i]
+        }
+        let denom = rvoDet(dx, dz, idx, idz)
+        let num = rvoDet(idx, idz, px - ipx, pz - ipz)
+        if rvoAbs(denom) <= 1.0e-6 {
+            if num < 0.0 {
+                return false
+            }
+            i += 1
+            continue
+        }
+        let t = num / denom
+        if denom >= 0.0 {
+            if t < t_right {
+                t_right = t
+            }
+        } else {
+            if t > t_left {
+                t_left = t
+            }
+        }
+        if t_left > t_right {
+            return false
+        }
+        i += 1
+    }
+    var t_opt = 0.0
+    if dir_opt {
+        if opt_x * dx + opt_z * dz > 0.0 {
+            t_opt = t_right
+        } else {
+            t_opt = t_left
+        }
+    } else {
+        t_opt = dx * (opt_x - px) + dz * (opt_z - pz)
+        if t_opt < t_left {
+            t_opt = t_left
+        } else if t_opt > t_right {
+            t_opt = t_right
+        }
+    }
+    sc[0].res_x = px + t_opt * dx
+    sc[0].res_z = pz + t_opt * dz
+    return true
+}
+
+// 2D linear program over the first `line_count` half-plane constraints.
+// Returns the first failing constraint index, or `line_count` if fully feasible.
+func lp2(mut sc: []mut CrowdScratch, use_proj: bool, line_count: usize, max_speed: f64, opt_x: f64, opt_z: f64, dir_opt: bool) -> usize {
+    if dir_opt {
+        sc[0].res_x = opt_x * max_speed
+        sc[0].res_z = opt_z * max_speed
+    } else {
+        let len2 = opt_x * opt_x + opt_z * opt_z
+        if len2 > max_speed * max_speed {
+            let l = rvoSqrt(len2)
+            if l > 1.0e-6 {
+                sc[0].res_x = opt_x * (max_speed / l)
+                sc[0].res_z = opt_z * (max_speed / l)
+            } else {
+                sc[0].res_x = 0.0
+                sc[0].res_z = 0.0
+            }
+        } else {
+            sc[0].res_x = opt_x
+            sc[0].res_z = opt_z
+        }
+    }
+    var i: usize = 0
+    while i < line_count {
+        var px = sc[0].line_px[i]
+        var pz = sc[0].line_pz[i]
+        var dx = sc[0].line_dx[i]
+        var dz = sc[0].line_dz[i]
+        if use_proj {
+            px = sc[0].proj_px[i]
+            pz = sc[0].proj_pz[i]
+            dx = sc[0].proj_dx[i]
+            dz = sc[0].proj_dz[i]
+        }
+        if rvoDet(dx, dz, px - sc[0].res_x, pz - sc[0].res_z) > 0.0 {
+            let tx = sc[0].res_x
+            let tz = sc[0].res_z
+            if !lp1(sc, use_proj, i, max_speed, opt_x, opt_z, dir_opt) {
+                sc[0].res_x = tx
+                sc[0].res_z = tz
+                return i
+            }
+        }
+        i += 1
+    }
+    return line_count
+}
+
+// 3D fallback linear program minimizing maximum constraint violation when infeasible.
+func lp3(mut sc: []mut CrowdScratch, num_obst: usize, line_count: usize, begin_line: usize, max_speed: f64) {
+    var distance = 0.0
+    var i = begin_line
+    while i < line_count {
+        let ipx = sc[0].line_px[i]
+        let ipz = sc[0].line_pz[i]
+        let idx = sc[0].line_dx[i]
+        let idz = sc[0].line_dz[i]
+        if rvoDet(idx, idz, ipx - sc[0].res_x, ipz - sc[0].res_z) > distance {
+            var pcount: usize = 0
+            var k: usize = 0
+            while k < num_obst && pcount < MAX_ORCA_LINES {
+                sc[0].proj_px[pcount] = sc[0].line_px[k]
+                sc[0].proj_pz[pcount] = sc[0].line_pz[k]
+                sc[0].proj_dx[pcount] = sc[0].line_dx[k]
+                sc[0].proj_dz[pcount] = sc[0].line_dz[k]
+                pcount += 1
+                k += 1
+            }
+            var j = num_obst
+            while j < i && pcount < MAX_ORCA_LINES {
+                let jpx = sc[0].line_px[j]
+                let jpz = sc[0].line_pz[j]
+                let jdx = sc[0].line_dx[j]
+                let jdz = sc[0].line_dz[j]
+                let det = rvoDet(idx, idz, jdx, jdz)
+                var lpx = 0.0
+                var lpz = 0.0
+                if rvoAbs(det) <= 1.0e-6 {
+                    if idx * jdx + idz * jdz > 0.0 {
+                        j += 1
+                        continue
+                    }
+                    lpx = 0.5 * (ipx + jpx)
+                    lpz = 0.5 * (ipz + jpz)
+                } else {
+                    let num = rvoDet(jdx, jdz, ipx - jpx, ipz - jpz)
+                    lpx = ipx + idx * (num / det)
+                    lpz = ipz + idz * (num / det)
+                }
+                let vx = jdx - idx
+                let vz = jdz - idz
+                let vl = rvoSqrt(vx * vx + vz * vz)
+                sc[0].proj_px[pcount] = lpx
+                sc[0].proj_pz[pcount] = lpz
+                if vl > 1.0e-6 {
+                    sc[0].proj_dx[pcount] = vx / vl
+                    sc[0].proj_dz[pcount] = vz / vl
+                } else {
+                    sc[0].proj_dx[pcount] = 1.0
+                    sc[0].proj_dz[pcount] = 0.0
+                }
+                pcount += 1
+                j += 1
+            }
+            let tx = sc[0].res_x
+            let tz = sc[0].res_z
+            if lp2(sc, true, pcount, max_speed, -idz, idx, true) < pcount {
+                sc[0].res_x = tx
+                sc[0].res_z = tz
+            }
+            distance = rvoDet(idx, idz, ipx - sc[0].res_x, ipz - sc[0].res_z)
+        }
+        i += 1
+    }
+}
+
+func CrowdStep(mut c: []mut CrowdState, mut sc: []mut CrowdScratch, dt: f64) {
+    guard c.len >= 1 && sc.len >= 1 && dt > 0.0 && dt == dt else {
+        return
+    }
+    let na = c[0].agent_count as usize
+    let no = c[0].obst_count as usize
+    let inv_dt = 1.0 / dt
+    var i: usize = 0
+    while i < na {
+        let px = c[0].pos_x[i]
+        let pz = c[0].pos_z[i]
+        let vx = c[0].vel_x[i]
+        let vz = c[0].vel_z[i]
+        let r = c[0].radius[i]
+        let inv_th = 1.0 / c[0].time_horizon[i]
+        let inv_tho = 1.0 / c[0].time_horizon_obst[i]
+        var lcount: usize = 0
+        // Static wall segment half-plane constraints (closest-point barrier).
+        var oi: usize = 0
+        while oi < no && lcount < MAX_ORCA_LINES {
+            let ax = c[0].obst_ax[oi]
+            let az = c[0].obst_az[oi]
+            let sx = c[0].obst_bx[oi] - ax
+            let sz = c[0].obst_bz[oi] - az
+            let seg_len2 = sx * sx + sz * sz
+            var t = 0.0
+            if seg_len2 > 1.0e-8 {
+                t = ((px - ax) * sx + (pz - az) * sz) / seg_len2
+                if t < 0.0 {
+                    t = 0.0
+                } else if t > 1.0 {
+                    t = 1.0
+                }
+            }
+            let cx = ax + sx * t
+            let cz = az + sz * t
+            let rx = px - cx
+            let rz = pz - cz
+            let dist2 = rx * rx + rz * rz
+            let max_d = r + c[0].max_speed[i] * c[0].time_horizon_obst[i] + 0.25
+            if dist2 < max_d * max_d {
+                let dist = rvoSqrt(dist2)
+                var nx = 0.0
+                var nz = 1.0
+                if dist > 1.0e-6 {
+                    nx = rx / dist
+                    nz = rz / dist
+                } else if seg_len2 > 1.0e-8 {
+                    let sl = rvoSqrt(seg_len2)
+                    nx = -sz / sl
+                    nz = sx / sl
+                }
+                // Tangent points so allowed half-plane (det(dir, p - v) <= 0) sits on +n side (v·n >= vn).
+                let min_vn = (r - dist) * inv_tho
+                var vn = min_vn
+                if dist < r {
+                    vn = (r - dist) * inv_dt
+                }
+                sc[0].line_px[lcount] = nx * vn
+                sc[0].line_pz[lcount] = nz * vn
+                sc[0].line_dx[lcount] = nz
+                sc[0].line_dz[lcount] = -nx
+                lcount += 1
+            }
+            oi += 1
+        }
+        let num_obst = lcount
+        // Reciprocal agent-agent ORCA half-planes.
+        var j: usize = 0
+        while j < na && lcount < MAX_ORCA_LINES {
+            if j != i {
+                let rel_px = c[0].pos_x[j] - px
+                let rel_pz = c[0].pos_z[j] - pz
+                let rel_vx = vx - c[0].vel_x[j]
+                let rel_vz = vz - c[0].vel_z[j]
+                let dist2 = rel_px * rel_px + rel_pz * rel_pz
+                let comb_r = r + c[0].radius[j]
+                let comb_r2 = comb_r * comb_r
+                var ux = 0.0
+                var uz = 0.0
+                var dir_x = 1.0
+                var dir_z = 0.0
+                if dist2 > comb_r2 {
+                    let wx = rel_vx - inv_th * rel_px
+                    let wz = rel_vz - inv_th * rel_pz
+                    let w_len2 = wx * wx + wz * wz
+                    let dot_w = wx * rel_px + wz * rel_pz
+                    if dot_w < 0.0 && dot_w * dot_w > comb_r2 * w_len2 {
+                        let w_len = rvoSqrt(w_len2)
+                        var unx = 1.0
+                        var unz = 0.0
+                        if w_len > 1.0e-6 {
+                            unx = wx / w_len
+                            unz = wz / w_len
+                        }
+                        dir_x = unz
+                        dir_z = -unx
+                        let scale = comb_r * inv_th - w_len
+                        ux = unx * scale
+                        uz = unz * scale
+                    } else {
+                        let leg = rvoSqrt(dist2 - comb_r2)
+                        if rvoDet(rel_px, rel_pz, wx, wz) > 0.0 {
+                            dir_x = (rel_px * leg - rel_pz * comb_r) / dist2
+                            dir_z = (rel_px * comb_r + rel_pz * leg) / dist2
+                        } else {
+                            dir_x = -(rel_px * leg + rel_pz * comb_r) / dist2
+                            dir_z = -(-rel_px * comb_r + rel_pz * leg) / dist2
+                        }
+                        let dot_d = rel_vx * dir_x + rel_vz * dir_z
+                        ux = dot_d * dir_x - rel_vx
+                        uz = dot_d * dir_z - rel_vz
+                    }
+                } else {
+                    // Already overlapping: resolve separation within one tick.
+                    let wx = rel_vx - inv_dt * rel_px
+                    let wz = rel_vz - inv_dt * rel_pz
+                    let w_len = rvoSqrt(wx * wx + wz * wz)
+                    var unx = 1.0
+                    var unz = 0.0
+                    if w_len > 1.0e-6 {
+                        unx = wx / w_len
+                        unz = wz / w_len
+                    }
+                    dir_x = unz
+                    dir_z = -unx
+                    let scale = comb_r * inv_dt - w_len
+                    ux = unx * scale
+                    uz = unz * scale
+                }
+                sc[0].line_px[lcount] = vx + 0.5 * ux
+                sc[0].line_pz[lcount] = vz + 0.5 * uz
+                sc[0].line_dx[lcount] = dir_x
+                sc[0].line_dz[lcount] = dir_z
+                lcount += 1
+            }
+            j += 1
+        }
+        let fail = lp2(sc, false, lcount, c[0].max_speed[i], c[0].pref_x[i], c[0].pref_z[i], false)
+        if fail < lcount {
+            lp3(sc, num_obst, lcount, fail, c[0].max_speed[i])
+        }
+        c[0].new_vx[i] = sc[0].res_x
+        c[0].new_vz[i] = sc[0].res_z
+        i += 1
+    }
+    // Synchronous commit so agent ordering never introduces bias.
+    i = 0
+    while i < na {
+        c[0].vel_x[i] = c[0].new_vx[i]
+        c[0].vel_z[i] = c[0].new_vz[i]
+        c[0].pos_x[i] += c[0].vel_x[i] * dt
+        c[0].pos_z[i] += c[0].vel_z[i] * dt
+        i += 1
+    }
+}
