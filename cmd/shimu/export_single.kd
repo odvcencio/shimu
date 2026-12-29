@@ -1,0 +1,182 @@
+pkg main
+
+import (
+    std.text
+    x.web
+)
+
+// Resolve a referenced asset path safely within public/ or dist/.
+// Rejects path traversal, backslashes, scheme-relative URLs, and external URLs.
+func readLocalExportAsset(href: []u8, mut out: []mut u8) -> usize uses /fs:ro {
+    let q = web.Find(href, 0, 63)
+    let h = web.Find(href, 0, 35)
+    var end = q
+    if h < end {
+        end = h
+    }
+    let clean = href[0..end]
+    guard clean.len > 0 && clean[0] == BYTE_SLASH && (clean.len == 1 || clean[1] != BYTE_SLASH) else {
+        return 0
+    }
+    if text.Find(clean, b"..").is_some() || text.FindByte(clean, BYTE_BACKSLASH).is_some() {
+        return 0
+    }
+    var path: [1024]u8
+    let rel = clean[1..clean.len]
+    var n = join(path[..], b"dist", rel)
+    if n <= path.len && exists(path[0..n]) {
+        let sz = read(path[0..n], out)
+        if sz.err == 0 {
+            return sz.val
+        }
+    }
+    n = join(path[..], b"public", rel)
+    if n <= path.len && exists(path[0..n]) {
+        let sz = read(path[0..n], out)
+        if sz.err == 0 {
+            return sz.val
+        }
+    }
+    return 0
+}
+
+// Escape literal "</script" sequences when inlining JS into an HTML <script> tag.
+func appendScriptSafe(mut out: []mut u8, mut pos: usize, js: []u8) -> !usize {
+    var i: usize = 0
+    while i < js.len {
+        if js.len - i >= 8 && text.EqIgnoreCaseASCII(js[i..i + 8], b"</script") {
+            pos = text.Put(out, pos, b"<\\/script")
+            i += 8
+        } else {
+            pos = text.Byte(out, pos, js[i])
+            i += 1
+        }
+        guard pos <= out.len else {
+            fail ERR_NOSPC
+        }
+    }
+    return pos
+}
+
+func findAttrValue(tag: []u8, attr: []u8) -> []u8 {
+    let hit = text.Find(tag, attr)
+    guard hit.is_some() else {
+        return b""
+    }
+    let start = hit.val + attr.len
+    guard start < tag.len else {
+        return b""
+    }
+    let q = tag[start]
+    if q == BYTE_QUOTE || q == 39 {
+        let close = web.Find(tag, start + 1, q)
+        if close < tag.len {
+            return tag[start + 1..close]
+        }
+    }
+    return b""
+}
+
+// Inline local stylesheet <link> and <script src="..."> tags so the resulting
+// dist/index.html runs self-contained over file:// with zero local HTTP server.
+func inlineSingleFileHTML(html: []u8, mut out: []mut u8) -> !usize uses /fs:ro {
+    var pos: usize = 0
+    var at: usize = 0
+    var asset: [65536]u8
+    while at < html.len {
+        let lt = web.Find(html, at, 60)
+        if lt > at {
+            pos = text.Put(out, pos, html[at..lt])
+            guard pos <= out.len else {
+                fail ERR_NOSPC
+            }
+        }
+        if lt >= html.len {
+            break
+        }
+        let gt = web.Find(html, lt, 62)
+        if gt >= html.len {
+            pos = text.Put(out, pos, html[lt..html.len])
+            guard pos <= out.len else {
+                fail ERR_NOSPC
+            }
+            break
+        }
+        let tag = html[lt..gt + 1]
+        if tag.len >= 5 && text.EqIgnoreCaseASCII(tag[0..5], b"<link") && text.Find(tag, b"stylesheet").is_some() {
+            let href = findAttrValue(tag, b"href=")
+            let sz = readLocalExportAsset(href, asset[..])
+            if sz > 0 {
+                pos = text.Put(out, pos, b"<style>")
+                pos = text.Put(out, pos, asset[0..sz])
+                pos = text.Put(out, pos, b"</style>")
+                guard pos <= out.len else {
+                    fail ERR_NOSPC
+                }
+                at = gt + 1
+                continue
+            }
+        }
+        if tag.len >= 7 && text.EqIgnoreCaseASCII(tag[0..7], b"<script") && text.Find(tag, b"src=").is_some() {
+            let src = findAttrValue(tag, b"src=")
+            let sz = readLocalExportAsset(src, asset[..])
+            if sz > 0 {
+                // Skip matching </script> tag right after self/empty script element.
+                let closeTag = text.Find(html[gt + 1..html.len], b"</script>")
+                if text.Find(tag, b"type=\"module\"").is_some() {
+                    pos = text.Put(out, pos, b"<script type=\"module\">")
+                } else {
+                    pos = text.Put(out, pos, b"<script>")
+                }
+                guard pos <= out.len else {
+                    fail ERR_NOSPC
+                }
+                pos = appendScriptSafe(out, pos, asset[0..sz])?
+                pos = text.Put(out, pos, b"</script>")
+                guard pos <= out.len else {
+                    fail ERR_NOSPC
+                }
+                if closeTag.is_some() {
+                    at = gt + 1 + closeTag.val + 9
+                } else {
+                    at = gt + 1
+                }
+                continue
+            }
+        }
+        pos = text.Put(out, pos, tag)
+        guard pos <= out.len else {
+            fail ERR_NOSPC
+        }
+        at = gt + 1
+    }
+    return pos
+}
+
+func exportSingleFile() -> !void uses /env:ro, /fs:rw, /io/stdout:wo {
+    var src: [131072]u8
+    var out: [262144]u8
+    var n: usize = 0
+    if exists(b"dist/index.html") {
+        n = read(b"dist/index.html", src[..])?
+    } else if exists(b"public/index.html") {
+        n = read(b"public/index.html", src[..])?
+    } else if exists(b"app/page.html") {
+        // Run regular static export first to materialize dist/index.html.
+        generate(false, true, false)?
+        guard exists(b"dist/index.html") else {
+            println("Root route is not static; cannot emit single-file index.html without dist/index.html or public/index.html.")
+            fail ERR_NOENT
+        }
+        n = read(b"dist/index.html", src[..])?
+    } else if exists(b"app/page.kdm") {
+        n = read(b"app/page.kdm", src[..])?
+    } else {
+        println("No index.html or static root route found for --single-file export.")
+        fail ERR_NOENT
+    }
+    fs.mkdir_all("dist")?
+    let written = inlineSingleFileHTML(src[0..n], out[..])?
+    generated(b"dist", b"index.html", out[0..written])?
+    println("Wrote self-contained dist/index.html ({} B)", written)
+}
