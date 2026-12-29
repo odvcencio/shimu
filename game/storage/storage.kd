@@ -1,0 +1,308 @@
+// shimu.game.storage — Versioned binary save envelope ("SHSV") and 16-slot directory.
+// Pure Kuda with zero std.math / OS / DOM deps; direct freestanding wasm32 (0 imports).
+//
+// Envelope format (little-endian):
+//   0..4    magic "SHSV" (83, 72, 83, 86)
+//   4..6    schema_ver: u16le
+//   6..8    flags: u16le
+//   8..12   slot_id: u32le
+//   12..20  timestamp_s: u64le
+//   20..24  payload_len: u32le
+//   24..32  reserved: u64le = 0
+//   32..N   payload bytes (payload_len)
+//   N..N+8  FNV-1a 64 checksum over bytes 0..N
+pkg shimu.game.storage
+
+const SAVE_HEADER_LEN: usize = 32
+
+const SAVE_TRAILER_LEN: usize = 8
+
+const MAX_SAVE_SLOTS: usize = 16
+
+const ERR_OK: i32 = 0i32
+
+const ERR_BAD_MAGIC: i32 = 1i32
+
+const ERR_TRUNCATED: i32 = 2i32
+
+const ERR_CHECKSUM: i32 = 3i32
+
+const ERR_TOO_NEW: i32 = 4i32
+
+const ERR_SLOT_OUT_OF_RANGE: i32 = 5i32
+
+const ERR_EMPTY: i32 = 6i32
+
+const ERR_BUF_TOO_SMALL: i32 = 7i32
+
+struct SaveHeader {
+    err: i32,
+    schema_ver: u16,
+    flags: u16,
+    slot_id: u32,
+    timestamp_s: u64,
+    payload_len: u32,
+    checksum: u64,
+}
+
+struct SlotMeta {
+    occupied: bool,
+    dirty: bool,
+    schema_ver: u16,
+    flags: u16,
+    slot_id: u32,
+    timestamp_s: u64,
+    blob_len: u32,
+    checksum: u64,
+}
+
+// SlotDirectory stores metadata for up to 16 save slots.
+// Caller owns flat `blobs: []mut u8` of length >= 16 * slot_stride.
+struct SlotDirectory {
+    slot_stride: usize,
+    slots: [16]SlotMeta,
+}
+
+func stPutU16LE(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 0xffu16) as u8
+    dst[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func stPutU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func stPutU64LE(mut dst: []mut u8, off: usize, v: u64) {
+    stPutU32LE(dst, off, (v & 0xffffffffu64) as u32)
+    stPutU32LE(dst, off + 4, (v >> 32u64) as u32)
+}
+
+func stGetU16LE(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func stGetU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func stGetU64LE(src: []u8, off: usize) -> u64 {
+    return (stGetU32LE(src, off) as u64) | ((stGetU32LE(src, off + 4) as u64) << 32u64)
+}
+
+func stChecksum(data: []u8, n: usize) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    var i: usize = 0
+    while i < n && i < data.len {
+        h = (h ^ (data[i] as u64)) * 1099511628211u64
+        i += 1
+    }
+    return h
+}
+
+// EncodeSave writes a complete SHSV envelope into dst and returns total bytes written (0 on error).
+func EncodeSave(schema_ver: u16, flags: u16, slot_id: u32, timestamp_s: u64, payload: []u8, payload_len: usize, mut dst: []mut u8) -> i32 {
+    if payload_len > payload.len {
+        return 0i32
+    }
+    let total = SAVE_HEADER_LEN + payload_len + SAVE_TRAILER_LEN
+    if dst.len < total {
+        return 0i32
+    }
+    dst[0] = 83u8 // S
+    dst[1] = 72u8 // H
+    dst[2] = 83u8 // S
+    dst[3] = 86u8 // V
+    stPutU16LE(dst, 4, schema_ver)
+    stPutU16LE(dst, 6, flags)
+    stPutU32LE(dst, 8, slot_id)
+    stPutU64LE(dst, 12, timestamp_s)
+    stPutU32LE(dst, 20, payload_len as u32)
+    stPutU64LE(dst, 24, 0u64)
+    var i: usize = 0
+    while i < payload_len {
+        dst[SAVE_HEADER_LEN + i] = payload[i]
+        i += 1
+    }
+    let body_end = SAVE_HEADER_LEN + payload_len
+    let sum = stChecksum(dst, body_end)
+    stPutU64LE(dst, body_end, sum)
+    return total as i32
+}
+
+// VerifySave validates magic, bounds, schema version <= current_ver, and FNV-1a 64 checksum.
+func VerifySave(src: []u8, src_len: usize, current_ver: u16) -> SaveHeader {
+    if src_len < SAVE_HEADER_LEN + SAVE_TRAILER_LEN || src.len < src_len {
+        return SaveHeader.{ err: ERR_TRUNCATED }
+    }
+    if src[0] != 83u8 || src[1] != 72u8 || src[2] != 83u8 || src[3] != 86u8 {
+        return SaveHeader.{ err: ERR_BAD_MAGIC }
+    }
+    let schema_ver = stGetU16LE(src, 4)
+    let flags = stGetU16LE(src, 6)
+    let slot_id = stGetU32LE(src, 8)
+    let timestamp_s = stGetU64LE(src, 12)
+    let payload_len = stGetU32LE(src, 20) as usize
+    if schema_ver > current_ver {
+        return SaveHeader.{ err: ERR_TOO_NEW, schema_ver: schema_ver, flags: flags, slot_id: slot_id, timestamp_s: timestamp_s, payload_len: payload_len as u32 }
+    }
+    if src_len != SAVE_HEADER_LEN + payload_len + SAVE_TRAILER_LEN {
+        return SaveHeader.{ err: ERR_TRUNCATED, schema_ver: schema_ver, flags: flags, slot_id: slot_id }
+    }
+    let body_end = SAVE_HEADER_LEN + payload_len
+    let want = stGetU64LE(src, body_end)
+    let got = stChecksum(src, body_end)
+    if got != want {
+        return SaveHeader.{ err: ERR_CHECKSUM, schema_ver: schema_ver, flags: flags, slot_id: slot_id, timestamp_s: timestamp_s, payload_len: payload_len as u32, checksum: want }
+    }
+    return SaveHeader.{ err: ERR_OK, schema_ver: schema_ver, flags: flags, slot_id: slot_id, timestamp_s: timestamp_s, payload_len: payload_len as u32, checksum: want }
+}
+
+// DecodeSave verifies src and copies its payload into out_payload.
+func DecodeSave(src: []u8, src_len: usize, current_ver: u16, mut out_payload: []mut u8) -> SaveHeader {
+    var hdr = VerifySave(src, src_len, current_ver)
+    if hdr.err != ERR_OK {
+        return hdr
+    }
+    let n = hdr.payload_len as usize
+    if out_payload.len < n {
+        hdr.err = ERR_BUF_TOO_SMALL
+        return hdr
+    }
+    var i: usize = 0
+    while i < n {
+        out_payload[i] = src[SAVE_HEADER_LEN + i]
+        i += 1
+    }
+    return hdr
+}
+
+func DirInit(mut dir: []mut SlotDirectory, slot_stride: usize) {
+    if dir.len == 0 {
+        return
+    }
+    dir[0].slot_stride = slot_stride
+    var i: usize = 0
+    while i < MAX_SAVE_SLOTS {
+        dir[0].slots[i] = SlotMeta.{  }
+        i += 1
+    }
+}
+
+func SaveSlot(mut dir: []mut SlotDirectory, mut blobs: []mut u8, slot_id: u32, schema_ver: u16, flags: u16, timestamp_s: u64, payload: []u8, payload_len: usize) -> i32 {
+    if dir.len == 0 || (slot_id as usize) >= MAX_SAVE_SLOTS {
+        return ERR_SLOT_OUT_OF_RANGE
+    }
+    let stride = dir[0].slot_stride
+    let total = SAVE_HEADER_LEN + payload_len + SAVE_TRAILER_LEN
+    if stride == 0 || total > stride || payload_len > payload.len {
+        return ERR_BUF_TOO_SMALL
+    }
+    let base = (slot_id as usize) * stride
+    if blobs.len < base + total {
+        return ERR_BUF_TOO_SMALL
+    }
+    blobs[base + 0] = 83u8
+    blobs[base + 1] = 72u8
+    blobs[base + 2] = 83u8
+    blobs[base + 3] = 86u8
+    stPutU16LE(blobs, base + 4, schema_ver)
+    stPutU16LE(blobs, base + 6, flags)
+    stPutU32LE(blobs, base + 8, slot_id)
+    stPutU64LE(blobs, base + 12, timestamp_s)
+    stPutU32LE(blobs, base + 20, payload_len as u32)
+    stPutU64LE(blobs, base + 24, 0u64)
+    var i: usize = 0
+    while i < payload_len {
+        blobs[base + SAVE_HEADER_LEN + i] = payload[i]
+        i += 1
+    }
+    let body_len = SAVE_HEADER_LEN + payload_len
+    var h: u64 = 14695981039346656037u64
+    i = 0
+    while i < body_len {
+        h = (h ^ (blobs[base + i] as u64)) * 1099511628211u64
+        i += 1
+    }
+    stPutU64LE(blobs, base + body_len, h)
+    dir[0].slots[slot_id as usize] = SlotMeta.{ occupied: true, dirty: true, schema_ver: schema_ver, flags: flags, slot_id: slot_id, timestamp_s: timestamp_s, blob_len: total as u32, checksum: h }
+    return ERR_OK
+}
+
+func VerifySlot(dir: []SlotDirectory, blobs: []u8, slot_id: u32, current_ver: u16) -> SaveHeader {
+    if dir.len == 0 || (slot_id as usize) >= MAX_SAVE_SLOTS {
+        return SaveHeader.{ err: ERR_SLOT_OUT_OF_RANGE }
+    }
+    let meta = dir[0].slots[slot_id as usize]
+    if !meta.occupied {
+        return SaveHeader.{ err: ERR_EMPTY }
+    }
+    let stride = dir[0].slot_stride
+    let base = (slot_id as usize) * stride
+    let total = meta.blob_len as usize
+    if total < SAVE_HEADER_LEN + SAVE_TRAILER_LEN || total > stride || blobs.len < base + total {
+        return SaveHeader.{ err: ERR_TRUNCATED }
+    }
+    if blobs[base + 0] != 83u8 || blobs[base + 1] != 72u8 || blobs[base + 2] != 83u8 || blobs[base + 3] != 86u8 {
+        return SaveHeader.{ err: ERR_BAD_MAGIC }
+    }
+    let schema_ver = stGetU16LE(blobs, base + 4)
+    let flags = stGetU16LE(blobs, base + 6)
+    let sid = stGetU32LE(blobs, base + 8)
+    let ts = stGetU64LE(blobs, base + 12)
+    let plen = stGetU32LE(blobs, base + 20) as usize
+    if schema_ver > current_ver {
+        return SaveHeader.{ err: ERR_TOO_NEW, schema_ver: schema_ver, flags: flags, slot_id: sid, timestamp_s: ts, payload_len: plen as u32 }
+    }
+    if total != SAVE_HEADER_LEN + plen + SAVE_TRAILER_LEN {
+        return SaveHeader.{ err: ERR_TRUNCATED, schema_ver: schema_ver, slot_id: sid }
+    }
+    let body_len = SAVE_HEADER_LEN + plen
+    var h: u64 = 14695981039346656037u64
+    var i: usize = 0
+    while i < body_len {
+        h = (h ^ (blobs[base + i] as u64)) * 1099511628211u64
+        i += 1
+    }
+    let want = stGetU64LE(blobs, base + body_len)
+    if h != want {
+        return SaveHeader.{ err: ERR_CHECKSUM, schema_ver: schema_ver, slot_id: sid, payload_len: plen as u32, checksum: want }
+    }
+    return SaveHeader.{ err: ERR_OK, schema_ver: schema_ver, flags: flags, slot_id: sid, timestamp_s: ts, payload_len: plen as u32, checksum: want }
+}
+
+func LoadSlot(dir: []SlotDirectory, blobs: []u8, slot_id: u32, current_ver: u16, mut out_payload: []mut u8) -> SaveHeader {
+    var hdr = VerifySlot(dir, blobs, slot_id, current_ver)
+    if hdr.err != ERR_OK {
+        return hdr
+    }
+    let n = hdr.payload_len as usize
+    if out_payload.len < n {
+        hdr.err = ERR_BUF_TOO_SMALL
+        return hdr
+    }
+    let base = (slot_id as usize) * dir[0].slot_stride + SAVE_HEADER_LEN
+    var i: usize = 0
+    while i < n {
+        out_payload[i] = blobs[base + i]
+        i += 1
+    }
+    return hdr
+}
+
+func DeleteSlot(mut dir: []mut SlotDirectory, slot_id: u32) -> i32 {
+    if dir.len == 0 || (slot_id as usize) >= MAX_SAVE_SLOTS {
+        return ERR_SLOT_OUT_OF_RANGE
+    }
+    dir[0].slots[slot_id as usize] = SlotMeta.{  }
+    return ERR_OK
+}
+
+func ClearDirty(mut dir: []mut SlotDirectory, slot_id: u32) {
+    if dir.len == 0 || (slot_id as usize) >= MAX_SAVE_SLOTS {
+        return
+    }
+    dir[0].slots[slot_id as usize].dirty = false
+}
