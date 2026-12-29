@@ -1,0 +1,591 @@
+// Forward kinematics, quaternion/matrix math, and skinning matrix packing
+// (0-import, freestanding wasm32-safe, zero top-level consts, zero heap allocs).
+pkg shimu.animation.graph
+
+func agCross3(a: [3]f64, b: [3]f64) -> [3]f64 {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+func agLerp3(a: [3]f64, b: [3]f64, t: f64) -> [3]f64 {
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+// Pure-Kuda atan on [0, 1] via 11th-order minimax/Taylor series with argument reduction.
+func agAtanSmall(x: f64) -> f64 {
+    // Reduce to |x| <= tan(pi/12) ~= 0.2679491924311227
+    let k = 0.2679491924311227
+    let s3 = 1.7320508075688772
+    let pi6 = 0.5235987755982988
+    var a = x
+    var shifted = false
+    if a > k {
+        a = (s3 * a - 1.0) / (s3 + a)
+        shifted = true
+    }
+    let a2 = a * a
+    let r = a * (1.0 - a2 * (0.3333333333333333 - a2 * (0.2 - a2 * (0.14285714285714285 - a2 * (0.1111111111111111 - a2 * (0.09090909090909091 - a2 * 0.07692307692307693))))))
+    if shifted {
+        return pi6 + r
+    }
+    return r
+}
+
+func agAtan(x: f64) -> f64 {
+    if !agFinite(x) {
+        return 0.0
+    }
+    let half_pi = 1.57079632679489661923
+    var a = x
+    var neg = false
+    if a < 0.0 {
+        neg = true
+        a = -a
+    }
+    var res = 0.0
+    if a > 1.0 {
+        res = half_pi - agAtanSmall(1.0 / a)
+    } else {
+        res = agAtanSmall(a)
+    }
+    if neg {
+        return -res
+    }
+    return res
+}
+
+func agAtan2(y: f64, x: f64) -> f64 {
+    let pi = 3.14159265358979323846
+    let half_pi = 1.57079632679489661923
+    if x > 0.0 {
+        return agAtan(y / x)
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return agAtan(y / x) + pi
+        }
+        return agAtan(y / x) - pi
+    }
+    if y > 0.0 {
+        return half_pi
+    }
+    if y < 0.0 {
+        return -half_pi
+    }
+    return 0.0
+}
+
+func agAcos(x: f64) -> f64 {
+    let v = agClamp(x, -1.0, 1.0)
+    return agAtan2(agSqrt(agMax(0.0, 1.0 - v * v)), v)
+}
+
+func agQuatIdentity() -> [4]f64 {
+    return [0.0, 0.0, 0.0, 1.0]
+}
+
+func agQuatMul(a: [4]f64, b: [4]f64) -> [4]f64 {
+    return [a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0], a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]]
+}
+
+func agQuatConj(q: [4]f64) -> [4]f64 {
+    return [-q[0], -q[1], -q[2], q[3]]
+}
+
+func agQuatNormalize(q: [4]f64) -> [4]f64 {
+    let n = agSqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if n < 0.000000000001 {
+        return agQuatIdentity()
+    }
+    let inv = 1.0 / n
+    return [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+func agQuatRotate(q: [4]f64, v: [3]f64) -> [3]f64 {
+    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1])
+    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2])
+    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0])
+    return [v[0] + q[3] * tx + (q[1] * tz - q[2] * ty), v[1] + q[3] * ty + (q[2] * tx - q[0] * tz), v[2] + q[3] * tz + (q[0] * ty - q[1] * tx)]
+}
+
+func agQuatAxisAngle(axis: [3]f64, angle: f64) -> [4]f64 {
+    let h = angle * 0.5
+    let s = agSin(h)
+    let c = agCos(h)
+    return [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+func agQuatAngle(q: [4]f64) -> f64 {
+    let v = agSqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2])
+    return 2.0 * agAtan2(v, agAbs(q[3]))
+}
+
+func agQuatScaleAngle(q: [4]f64, angle: f64) -> [4]f64 {
+    let n = agSqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2])
+    if n < 0.000000000001 {
+        return agQuatIdentity()
+    }
+    var sign = 1.0
+    if q[3] < 0.0 {
+        sign = -1.0
+    }
+    let h = angle * 0.5
+    let k = sign * agSin(h) / n
+    return [q[0] * k, q[1] * k, q[2] * k, agCos(h)]
+}
+
+func agQuatFromTo(a: [3]f64, b: [3]f64, weight: f64) -> [4]f64 {
+    let la = agLen3(a)
+    let lb = agLen3(b)
+    if la < 0.000001 || lb < 0.000001 || weight <= 0.0 {
+        return agQuatIdentity()
+    }
+    let ax = a[0] / la
+    let ay = a[1] / la
+    let az = a[2] / la
+    let bx = b[0] / lb
+    let by = b[1] / lb
+    let bz = b[2] / lb
+    var x = ay * bz - az * by
+    var y = az * bx - ax * bz
+    var z = ax * by - ay * bx
+    let d = ax * bx + ay * by + az * bz
+    let cross = agSqrt(x * x + y * y + z * z)
+    var s = cross
+    if s < 0.000000001 {
+        if d > 0.0 {
+            return agQuatIdentity()
+        }
+        x = 0.0
+        y = -az
+        z = ay
+        if agSqrt(y * y + z * z) < 0.000001 {
+            x = az
+            y = 0.0
+            z = -ax
+        }
+        s = agSqrt(x * x + y * y + z * z)
+    }
+    let half = 0.5 * weight * agAtan2(cross, d)
+    let k = agSin(half) / s
+    return [x * k, y * k, z * k, agCos(half)]
+}
+
+func agQuatSlerp(a_in: [4]f64, b_in: [4]f64, t: f64) -> [4]f64 {
+    let a = agQuatNormalize(a_in)
+    var b = agQuatNormalize(b_in)
+    var dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    if dot < 0.0 {
+        dot = -dot
+        b[0] = -b[0]
+        b[1] = -b[1]
+        b[2] = -b[2]
+        b[3] = -b[3]
+    }
+    if dot > 1.0 {
+        dot = 1.0
+    }
+    var w0 = 1.0 - t
+    var w1 = t
+    if dot < 0.95 {
+        let theta = agAcos(dot)
+        let s = agSin(theta)
+        if s > 0.000000001 {
+            w0 = agSin((1.0 - t) * theta) / s
+            w1 = agSin(t * theta) / s
+        }
+    }
+    return agQuatNormalize([a[0] * w0 + b[0] * w1, a[1] * w0 + b[1] * w1, a[2] * w0 + b[2] * w1, a[3] * w0 + b[3] * w1])
+}
+
+struct SwingTwist {
+    swing: [4]f64,
+    twist: f64,
+}
+
+func agQuatSplitSwingTwist(q_in: [4]f64, axis: [3]f64) -> SwingTwist {
+    var q = agQuatNormalize(q_in)
+    if q[3] < 0.0 {
+        q[0] = -q[0]
+        q[1] = -q[1]
+        q[2] = -q[2]
+        q[3] = -q[3]
+    }
+    let s = q[0] * axis[0] + q[1] * axis[1] + q[2] * axis[2]
+    let twist = 2.0 * agAtan2(s, q[3])
+    let tq = agQuatAxisAngle(axis, twist)
+    var swing = agQuatMul(agQuatConj(tq), q)
+    if swing[3] < 0.0 {
+        swing[0] = -swing[0]
+        swing[1] = -swing[1]
+        swing[2] = -swing[2]
+        swing[3] = -swing[3]
+    }
+    return SwingTwist.{ swing: swing, twist: twist }
+}
+
+func agMat4Identity() -> [16]f64 {
+    return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+func agMat4Mul(a: [16]f64, b: [16]f64) -> [16]f64 {
+    var out: [16]f64
+    var col: usize = 0
+    while col < 4 {
+        let cb = col * 4
+        var row: usize = 0
+        while row < 4 {
+            out[cb + row] = a[0 + row] * b[cb + 0] + a[4 + row] * b[cb + 1] + a[8 + row] * b[cb + 2] + a[12 + row] * b[cb + 3]
+            row += 1
+        }
+        col += 1
+    }
+    return out
+}
+
+func agTrsToMat4(t: [3]f64, r_in: [4]f64, s: [3]f64) -> [16]f64 {
+    let r = agQuatNormalize(r_in)
+    let x = r[0]
+    let y = r[1]
+    let z = r[2]
+    let w = r[3]
+    let x2 = x + x
+    let y2 = y + y
+    let z2 = z + z
+    let xx = x * x2
+    let xy = x * y2
+    let xz = x * z2
+    let yy = y * y2
+    let yz = y * z2
+    let zz = z * z2
+    let wx = w * x2
+    let wy = w * y2
+    let wz = w * z2
+    let sx = s[0]
+    let sy = s[1]
+    let sz = s[2]
+    var out: [16]f64
+    out[0] = (1.0 - (yy + zz)) * sx
+    out[1] = (xy + wz) * sx
+    out[2] = (xz - wy) * sx
+    out[3] = 0.0
+    out[4] = (xy - wz) * sy
+    out[5] = (1.0 - (xx + zz)) * sy
+    out[6] = (yz + wx) * sy
+    out[7] = 0.0
+    out[8] = (xz + wy) * sz
+    out[9] = (yz - wx) * sz
+    out[10] = (1.0 - (xx + yy)) * sz
+    out[11] = 0.0
+    out[12] = t[0]
+    out[13] = t[1]
+    out[14] = t[2]
+    out[15] = 1.0
+    return out
+}
+
+func agMat4AffineInv(m: [16]f64) -> [16]f64 {
+    let a00 = m[0]
+    let a01 = m[4]
+    let a02 = m[8]
+    let a10 = m[1]
+    let a11 = m[5]
+    let a12 = m[9]
+    let a20 = m[2]
+    let a21 = m[6]
+    let a22 = m[10]
+    let c00 = a11 * a22 - a12 * a21
+    let c01 = a12 * a20 - a10 * a22
+    let c02 = a10 * a21 - a11 * a20
+    let det = a00 * c00 + a01 * c01 + a02 * c02
+    if agAbs(det) < 0.000000000001 {
+        return agMat4Identity()
+    }
+    let id = 1.0 / det
+    var out = agMat4Identity()
+    out[0] = c00 * id
+    out[4] = (a02 * a21 - a01 * a22) * id
+    out[8] = (a01 * a12 - a02 * a11) * id
+    out[1] = c01 * id
+    out[5] = (a00 * a22 - a02 * a20) * id
+    out[9] = (a02 * a10 - a00 * a12) * id
+    out[2] = c02 * id
+    out[6] = (a01 * a20 - a00 * a21) * id
+    out[10] = (a00 * a11 - a01 * a10) * id
+    let tx = m[12]
+    let ty = m[13]
+    let tz = m[14]
+    out[12] = -(out[0] * tx + out[4] * ty + out[8] * tz)
+    out[13] = -(out[1] * tx + out[5] * ty + out[9] * tz)
+    out[14] = -(out[2] * tx + out[6] * ty + out[10] * tz)
+    return out
+}
+
+func agMat4Pos(m: [16]f64) -> [3]f64 {
+    return [m[12], m[13], m[14]]
+}
+
+struct SkeletonDesc {
+    count: u32,
+    parent: [64]i32,
+    bind_t: [64][3]f64,
+    bind_r: [64][4]f64,
+    bind_s: [64][3]f64,
+    inv_bind: [64][16]f64,
+}
+
+struct JointPose {
+    count: u32,
+    pos: [64][3]f64,
+    rot: [64][4]f64,
+    scale: [64][3]f64,
+}
+
+struct FKState {
+    count: u32,
+    world_mat: [64][16]f64,
+    world_pos: [64][3]f64,
+    world_rot: [64][4]f64,
+    skin_mat: [64][16]f64,
+}
+
+func SkeletonInit(mut sk: []mut SkeletonDesc) {
+    guard sk.len >= 1 else {
+        return
+    }
+    sk[0].count = 0u32
+    var i: usize = 0
+    while i < 64 {
+        sk[0].parent[i] = -1
+        sk[0].bind_t[i] = [0.0, 0.0, 0.0]
+        sk[0].bind_r[i] = agQuatIdentity()
+        sk[0].bind_s[i] = [1.0, 1.0, 1.0]
+        sk[0].inv_bind[i] = agMat4Identity()
+        i += 1
+    }
+}
+
+func SkeletonSetJoint(mut sk: []mut SkeletonDesc, idx: u32, parent: i32, bind_t: [3]f64, bind_r: [4]f64, bind_s: [3]f64, inv_bind: [16]f64) -> bool {
+    guard sk.len >= 1 && idx < 64u32 else {
+        return false
+    }
+    if parent < -1 || parent >= 64 || parent == (idx as i32) {
+        return false
+    }
+    let j = idx as usize
+    sk[0].parent[j] = parent
+    sk[0].bind_t[j] = bind_t
+    if bind_r[0] == 0.0 && bind_r[1] == 0.0 && bind_r[2] == 0.0 && bind_r[3] == 0.0 {
+        sk[0].bind_r[j] = agQuatIdentity()
+    } else {
+        sk[0].bind_r[j] = agQuatNormalize(bind_r)
+    }
+    if bind_s[0] == 0.0 && bind_s[1] == 0.0 && bind_s[2] == 0.0 {
+        sk[0].bind_s[j] = [1.0, 1.0, 1.0]
+    } else {
+        sk[0].bind_s[j] = bind_s
+    }
+    sk[0].inv_bind[j] = inv_bind
+    if idx + 1u32 > sk[0].count {
+        sk[0].count = idx + 1u32
+    }
+    return true
+}
+
+func SkeletonComputeInvBind(mut sk: []mut SkeletonDesc) {
+    guard sk.len >= 1 else {
+        return
+    }
+    var n = sk[0].count
+    if n > 64u32 {
+        n = 64u32
+    }
+    var world: [64][16]f64
+    var done: [64]bool
+    var pass: u32 = 0u32
+    while pass < n {
+        var progressed = false
+        var i: u32 = 0u32
+        while i < n {
+            let j = i as usize
+            if !done[j] {
+                let p = sk[0].parent[j]
+                if p < 0 || (p as u32) >= n || done[p as usize] {
+                    let loc = agTrsToMat4(sk[0].bind_t[j], sk[0].bind_r[j], sk[0].bind_s[j])
+                    if p >= 0 && (p as u32) < n {
+                        world[j] = agMat4Mul(world[p as usize], loc)
+                    } else {
+                        world[j] = loc
+                    }
+                    sk[0].inv_bind[j] = agMat4AffineInv(world[j])
+                    done[j] = true
+                    progressed = true
+                }
+            }
+            i += 1u32
+        }
+        if !progressed {
+            break
+        }
+        pass += 1u32
+    }
+}
+
+func JointPoseResetToBind(sk: []SkeletonDesc, mut pose: []mut JointPose) {
+    guard sk.len >= 1 && pose.len >= 1 else {
+        return
+    }
+    var n = sk[0].count
+    if n > 64u32 {
+        n = 64u32
+    }
+    pose[0].count = n
+    var i: u32 = 0u32
+    while i < n {
+        let j = i as usize
+        pose[0].pos[j] = sk[0].bind_t[j]
+        pose[0].rot[j] = sk[0].bind_r[j]
+        pose[0].scale[j] = sk[0].bind_s[j]
+        i += 1u32
+    }
+}
+
+func fkUpdateJoint(sk: []SkeletonDesc, pose: []JointPose, mut out: []mut FKState, j: usize, n: u32) {
+    let p = sk[0].parent[j]
+    let loc = agTrsToMat4(pose[0].pos[j], pose[0].rot[j], pose[0].scale[j])
+    let r = agQuatNormalize(pose[0].rot[j])
+    if p >= 0 && (p as u32) < n {
+        let pj = p as usize
+        out[0].world_mat[j] = agMat4Mul(out[0].world_mat[pj], loc)
+        out[0].world_rot[j] = agQuatNormalize(agQuatMul(out[0].world_rot[pj], r))
+    } else {
+        out[0].world_mat[j] = loc
+        out[0].world_rot[j] = r
+    }
+    out[0].world_pos[j] = agMat4Pos(out[0].world_mat[j])
+    out[0].skin_mat[j] = agMat4Mul(out[0].world_mat[j], sk[0].inv_bind[j])
+}
+
+func EvalFK(sk: []SkeletonDesc, pose: []JointPose, mut out: []mut FKState) -> bool {
+    guard sk.len >= 1 && pose.len >= 1 && out.len >= 1 else {
+        return false
+    }
+    var n = sk[0].count
+    if n > 64u32 {
+        n = 64u32
+    }
+    out[0].count = n
+    var done: [64]bool
+    var done_count: u32 = 0u32
+    var pass: u32 = 0u32
+    while pass < n && done_count < n {
+        var progressed = false
+        var i: u32 = 0u32
+        while i < n {
+            let j = i as usize
+            if !done[j] {
+                let p = sk[0].parent[j]
+                if p < 0 || (p as u32) >= n || done[p as usize] {
+                    fkUpdateJoint(sk, pose, out, j, n)
+                    done[j] = true
+                    done_count += 1u32
+                    progressed = true
+                }
+            }
+            i += 1u32
+        }
+        if !progressed {
+            break
+        }
+        pass += 1u32
+    }
+    return done_count == n
+}
+
+func fkIsDescendant(sk: []SkeletonDesc, node: usize, root: usize, n: u32) -> bool {
+    var cur: i32 = node as i32
+    var steps: u32 = 0u32
+    while cur >= 0 && (cur as u32) < n && steps < n {
+        if (cur as usize) == root {
+            return true
+        }
+        cur = sk[0].parent[cur as usize]
+        steps += 1u32
+    }
+    return false
+}
+
+func EvalFKSubtree(sk: []SkeletonDesc, pose: []JointPose, root_idx: u32, mut out: []mut FKState) {
+    guard sk.len >= 1 && pose.len >= 1 && out.len >= 1 else {
+        return
+    }
+    var n = sk[0].count
+    if n > 64u32 {
+        n = 64u32
+    }
+    guard root_idx < n else {
+        return
+    }
+    let root = root_idx as usize
+    var dirty: [64]bool
+    var dirty_count: u32 = 0u32
+    var i: u32 = 0u32
+    while i < n {
+        let j = i as usize
+        if fkIsDescendant(sk, j, root, n) {
+            dirty[j] = true
+            dirty_count += 1u32
+        }
+        i += 1u32
+    }
+    var pass: u32 = 0u32
+    while pass < n && dirty_count > 0u32 {
+        var progressed = false
+        i = 0u32
+        while i < n {
+            let j = i as usize
+            if dirty[j] {
+                let p = sk[0].parent[j]
+                if j == root || p < 0 || (p as u32) >= n || !dirty[p as usize] {
+                    fkUpdateJoint(sk, pose, out, j, n)
+                    dirty[j] = false
+                    dirty_count -= 1u32
+                    progressed = true
+                }
+            }
+            i += 1u32
+        }
+        if !progressed {
+            break
+        }
+        pass += 1u32
+    }
+}
+
+func PackSkinMatricesF32(fk: []FKState, mut dst: []mut f32, max_joints: u32) -> u32 {
+    guard fk.len >= 1 else {
+        return 0u32
+    }
+    var n = fk[0].count
+    if n > max_joints {
+        n = max_joints
+    }
+    if n > 64u32 {
+        n = 64u32
+    }
+    var cap_j = (dst.len / 16) as u32
+    if n > cap_j {
+        n = cap_j
+    }
+    var i: u32 = 0u32
+    while i < n {
+        let j = i as usize
+        let off = j * 16
+        var k: usize = 0
+        while k < 16 {
+            dst[off + k] = fk[0].skin_mat[j][k] as f32
+            k += 1
+        }
+        i += 1u32
+    }
+    return n
+}

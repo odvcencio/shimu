@@ -1,0 +1,279 @@
+// Analytic 2-bone IK, iterative FABRIK chain IK, and paired throw/clinch anchors
+// (0-import, freestanding wasm32-safe, zero top-level consts, zero heap allocs).
+pkg shimu.animation.graph
+
+struct TwoBoneIKSpec {
+    root_idx: u32,
+    mid_idx: u32,
+    end_idx: u32,
+    target: [3]f64,
+    pole: [3]f64,
+    has_pole: bool,
+    weight: f64,
+    soften: f64,
+    target_rot: [4]f64,
+    has_target_rot: bool,
+}
+
+func ikParentWorldRot(sk: []SkeletonDesc, fk: []FKState, idx: usize, n: u32) -> [4]f64 {
+    let p = sk[0].parent[idx]
+    if p >= 0 && (p as u32) < n {
+        return fk[0].world_rot[p as usize]
+    }
+    return agQuatIdentity()
+}
+
+func SolveTwoBoneIK(sk: []SkeletonDesc, mut pose: []mut JointPose, mut fk: []mut FKState, spec: TwoBoneIKSpec) -> bool {
+    guard sk.len >= 1 && pose.len >= 1 && fk.len >= 1 else {
+        return false
+    }
+    var n = sk[0].count
+    if n > 64u32 {
+        n = 64u32
+    }
+    let w = agClamp(spec.weight, 0.0, 1.0)
+    if w <= 0.0 {
+        return true
+    }
+    guard spec.root_idx < n && spec.mid_idx < n && spec.end_idx < n else {
+        return false
+    }
+    let r_i = spec.root_idx as usize
+    let m_i = spec.mid_idx as usize
+    let e_i = spec.end_idx as usize
+    let p_a = fk[0].world_pos[r_i]
+    let p_b = fk[0].world_pos[m_i]
+    let p_c = fk[0].world_pos[e_i]
+    let ab = agSub3(p_b, p_a)
+    let bc = agSub3(p_c, p_b)
+    let len1 = agLen3(ab)
+    let len2 = agLen3(bc)
+    if len1 < 0.000001 || len2 < 0.000001 {
+        return false
+    }
+    let to_target = agSub3(spec.target, p_a)
+    let raw_dist = agLen3(to_target)
+    if raw_dist < 0.000001 {
+        return false
+    }
+    let min_dist = agAbs(len1 - len2) + 0.0001
+    let max_dist = (len1 + len2) - 0.0001
+    if max_dist <= min_dist {
+        return false
+    }
+    var dist = raw_dist
+    if spec.soften > 0.0 {
+        let soft = agClamp(spec.soften, 0.0, 1.0)
+        let soft_start = max_dist * (1.0 - 0.15 * soft)
+        if dist > soft_start {
+            let over = dist - soft_start
+            let span = max_dist - soft_start
+            if span > 0.000001 {
+                dist = soft_start + span * (1.0 - agExp(-over / span))
+            }
+        }
+    }
+    dist = agClamp(dist, min_dist, max_dist)
+    let target_dir = agScale3(to_target, 1.0 / raw_dist)
+    var pole_vec = ab
+    if spec.has_pole {
+        pole_vec = agSub3(spec.pole, p_a)
+    }
+    var pole_proj = agSub3(pole_vec, agScale3(target_dir, agDot3(pole_vec, target_dir)))
+    if agLen3(pole_proj) < 0.000001 {
+        pole_proj = agCross3(target_dir, [0.0, 1.0, 0.0])
+        if agLen3(pole_proj) < 0.000001 {
+            pole_proj = agCross3(target_dir, [1.0, 0.0, 0.0])
+        }
+    }
+    let bend_plane = agNorm3(pole_proj)
+    let cos_a = agClamp((len1 * len1 + dist * dist - len2 * len2) / (2.0 * len1 * dist), -1.0, 1.0)
+    let ang_a = agAcos(cos_a)
+    let dir_ab_new = agAdd3(agScale3(target_dir, agCos(ang_a)), agScale3(bend_plane, agSin(ang_a)))
+    let p_b_new = agAdd3(p_a, agScale3(dir_ab_new, len1))
+    let p_c_new = agAdd3(p_a, agScale3(target_dir, dist))
+    let dir_bc_new = agNorm3(agSub3(p_c_new, p_b_new))
+    let orig_root = pose[0].rot[r_i]
+    let orig_mid = pose[0].rot[m_i]
+    let p_root_rot = ikParentWorldRot(sk, fk, r_i, n)
+    let delta_root_w = agQuatFromTo(agNorm3(ab), agNorm3(dir_ab_new), 1.0)
+    let new_root_w = agQuatNormalize(agQuatMul(delta_root_w, fk[0].world_rot[r_i]))
+    let solved_root = agQuatNormalize(agQuatMul(agQuatConj(p_root_rot), new_root_w))
+    pose[0].rot[r_i] = agQuatSlerp(orig_root, solved_root, w)
+    EvalFKSubtree(sk, pose, spec.root_idx, fk)
+    let bc_upd = agSub3(fk[0].world_pos[e_i], fk[0].world_pos[m_i])
+    if agLen3(bc_upd) >= 0.000001 {
+        let delta_mid_w = agQuatFromTo(agNorm3(bc_upd), dir_bc_new, 1.0)
+        let new_mid_w = agQuatNormalize(agQuatMul(delta_mid_w, fk[0].world_rot[m_i]))
+        let p_mid_rot = ikParentWorldRot(sk, fk, m_i, n)
+        let solved_mid = agQuatNormalize(agQuatMul(agQuatConj(p_mid_rot), new_mid_w))
+        pose[0].rot[m_i] = agQuatSlerp(orig_mid, solved_mid, w)
+        EvalFKSubtree(sk, pose, spec.mid_idx, fk)
+    }
+    if spec.has_target_rot {
+        let p_end_rot = ikParentWorldRot(sk, fk, e_i, n)
+        let solved_end = agQuatNormalize(agQuatMul(agQuatConj(p_end_rot), agQuatNormalize(spec.target_rot)))
+        pose[0].rot[e_i] = agQuatSlerp(pose[0].rot[e_i], solved_end, w)
+        EvalFKSubtree(sk, pose, spec.end_idx, fk)
+    }
+    return true
+}
+
+struct ChainIKSpec {
+    count: u32,
+    joints: [16]u32,
+    target: [3]f64,
+    weight: f64,
+    max_iter: u32,
+    tolerance: f64,
+    pin_root: bool,
+}
+
+struct ChainIKResult {
+    iterations: u32,
+    err: f64,
+    converged: bool,
+}
+
+func SolveChainIK(sk: []SkeletonDesc, mut pose: []mut JointPose, mut fk: []mut FKState, spec: ChainIKSpec) -> ChainIKResult {
+    var res = ChainIKResult.{ iterations: 0u32, err: 0.0, converged: false }
+    guard sk.len >= 1 && pose.len >= 1 && fk.len >= 1 else {
+        return res
+    }
+    var n = sk[0].count
+    if n > 64u32 {
+        n = 64u32
+    }
+    var cnt = spec.count
+    if cnt > 16u32 {
+        cnt = 16u32
+    }
+    if cnt < 2u32 {
+        res.converged = true
+        return res
+    }
+    var w = agClamp(spec.weight, 0.0, 1.0)
+    if w <= 0.0 {
+        res.converged = true
+        return res
+    }
+    var max_iter = spec.max_iter
+    if max_iter == 0u32 {
+        max_iter = 16u32
+    } else if max_iter > 1024u32 {
+        max_iter = 1024u32
+    }
+    var tol = spec.tolerance
+    if tol <= 0.0 {
+        tol = 0.0001
+    }
+    var pos: [16][3]f64
+    var seg_len: [16]f64
+    var i: u32 = 0u32
+    while i < cnt {
+        let j = spec.joints[i as usize]
+        guard j < n else {
+            return res
+        }
+        pos[i as usize] = fk[0].world_pos[j as usize]
+        i += 1u32
+    }
+    let root_origin = pos[0]
+    let end_idx = (cnt - 1u32) as usize
+    let goal = agLerp3(pos[end_idx], spec.target, w)
+    i = 0u32
+    while i + 1u32 < cnt {
+        seg_len[i as usize] = agLen3(agSub3(pos[(i + 1u32) as usize], pos[i as usize]))
+        i += 1u32
+    }
+    var iter: u32 = 0u32
+    while iter < max_iter {
+        // Backward pass: leaf -> root.
+        pos[end_idx] = goal
+        var k: u32 = end_idx as u32
+        while k > 0u32 {
+            let ku = k as usize
+            let prev = (k - 1u32) as usize
+            let l = seg_len[prev]
+            if l > 0.000000001 {
+                let d = agNorm3(agSub3(pos[prev], pos[ku]))
+                pos[prev] = agAdd3(pos[ku], agScale3(d, l))
+            }
+            k -= 1u32
+        }
+        // Forward pass: root -> leaf.
+        if spec.pin_root {
+            pos[0] = root_origin
+        }
+        k = 0u32
+        while k + 1u32 < cnt {
+            let ku = k as usize
+            let nxt = (k + 1u32) as usize
+            let l = seg_len[ku]
+            if l > 0.000000001 {
+                let d = agNorm3(agSub3(pos[nxt], pos[ku]))
+                pos[nxt] = agAdd3(pos[ku], agScale3(d, l))
+            }
+            k += 1u32
+        }
+        let err = agLen3(agSub3(goal, pos[end_idx]))
+        res.iterations = iter + 1u32
+        res.err = err
+        if err <= tol {
+            res.converged = true
+            break
+        }
+        iter += 1u32
+    }
+    // Apply unpinned root translation before reconstructing rotations.
+    if !spec.pin_root {
+        let root_j = spec.joints[0] as usize
+        let delta_world = agSub3(pos[0], root_origin)
+        if agLen3(delta_world) > 0.000000001 {
+            let p_rot = ikParentWorldRot(sk, fk, root_j, n)
+            let delta_local = agQuatRotate(agQuatConj(p_rot), delta_world)
+            pose[0].pos[root_j] = agAdd3(pose[0].pos[root_j], delta_local)
+            EvalFKSubtree(sk, pose, spec.joints[0], fk)
+        }
+    }
+    // Reconstruct local rotations from solved joint positions.
+    i = 0u32
+    while i + 1u32 < cnt {
+        let j = spec.joints[i as usize] as usize
+        let jc = spec.joints[(i + 1u32) as usize] as usize
+        let cur_p = fk[0].world_pos[j]
+        let cur_c = fk[0].world_pos[jc]
+        let old_d = agNorm3(agSub3(cur_c, cur_p))
+        let new_d = agNorm3(agSub3(pos[(i + 1u32) as usize], cur_p))
+        if agLen3(old_d) > 0.000001 && agLen3(new_d) > 0.000001 {
+            let delta_w = agQuatFromTo(old_d, new_d, 1.0)
+            let new_w = agQuatNormalize(agQuatMul(delta_w, fk[0].world_rot[j]))
+            let p_rot = ikParentWorldRot(sk, fk, j, n)
+            pose[0].rot[j] = agQuatNormalize(agQuatMul(agQuatConj(p_rot), new_w))
+            EvalFKSubtree(sk, pose, spec.joints[i as usize], fk)
+        }
+        i += 1u32
+    }
+    res.err = agLen3(agSub3(spec.target, fk[0].world_pos[spec.joints[end_idx] as usize]))
+    res.converged = res.err <= tol
+    return res
+}
+
+struct PairedAnchorSpec {
+    attacker_root: u32,
+    attacker_mid: u32,
+    attacker_end: u32,
+    defender_bone_pos: [3]f64,
+    defender_bone_rot: [4]f64,
+    local_offset: [3]f64,
+    weight: f64,
+    has_pole: bool,
+    pole: [3]f64,
+}
+
+func SolvePairedAnchor(sk: []SkeletonDesc, mut pose: []mut JointPose, mut fk: []mut FKState, spec: PairedAnchorSpec) -> bool {
+    let q = agQuatNormalize(spec.defender_bone_rot)
+    let world_target = agAdd3(spec.defender_bone_pos, agQuatRotate(q, spec.local_offset))
+    var ik = TwoBoneIKSpec.{ root_idx: spec.attacker_root, mid_idx: spec.attacker_mid, end_idx: spec.attacker_end, target: world_target, pole: spec.pole, has_pole: spec.has_pole, weight: spec.weight, soften: 0.0, target_rot: agQuatIdentity(), has_target_rot: false }
+    return SolveTwoBoneIK(sk, pose, fk, ik)
+}
