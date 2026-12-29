@@ -1,0 +1,257 @@
+// Zero-allocation, freestanding wasm32-safe 3D TRS scene-graph transform
+// hierarchy using column-major 4x4 matrices (zero std.math or OS deps).
+pkg shimu.scene3d.transform
+
+const TF_MAX_TRACKED_NODES: usize = 1024usize
+
+struct TransformNode {
+    translation: [3]f32,
+    rotation: [4]f32,
+    scale: [3]f32,
+    parent: i32,
+}
+
+func tfFinite(x: f32) -> bool {
+    return (x - x) == 0.0f32
+}
+
+func tfFinite3(v: [3]f32) -> bool {
+    return tfFinite(v[0]) && tfFinite(v[1]) && tfFinite(v[2])
+}
+
+func tfFinite4(v: [4]f32) -> bool {
+    return tfFinite(v[0]) && tfFinite(v[1]) && tfFinite(v[2]) && tfFinite(v[3])
+}
+
+func tfSqrt(x: f32) -> f32 {
+    if !tfFinite(x) || x <= 0.0f32 {
+        return 0.0f32
+    }
+    return math.sqrt(x)
+}
+
+func IdentityNode() -> TransformNode {
+    return TransformNode.{ translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32], parent: -1 }
+}
+
+func tfWriteIdentity(mut out: []mut f32, off: usize) {
+    var i: usize = 0
+    while i < 16 {
+        out[off + i] = 0.0f32
+        i += 1
+    }
+    out[off] = 1.0f32
+    out[off + 5] = 1.0f32
+    out[off + 10] = 1.0f32
+    out[off + 15] = 1.0f32
+}
+
+// Compose a column-major 4x4 matrix from node's translation, quaternion
+// rotation [x, y, z, w], and scale into out[0..16]. Degenerate near-zero
+// quaternions fall back to the identity rotation. Returns false on short
+// output buffer or non-finite inputs.
+func ComposeTRS(node: &TransformNode, mut out: []mut f32) -> bool {
+    if out.len < 16 || !tfFinite3(node.translation) || !tfFinite4(node.rotation) || !tfFinite3(node.scale) {
+        return false
+    }
+    var qx = node.rotation[0]
+    var qy = node.rotation[1]
+    var qz = node.rotation[2]
+    var qw = node.rotation[3]
+    let len2 = qx * qx + qy * qy + qz * qz + qw * qw
+    if !tfFinite(len2) || len2 <= 1.0e-12f32 {
+        qx = 0.0f32
+        qy = 0.0f32
+        qz = 0.0f32
+        qw = 1.0f32
+    } else {
+        let inv = 1.0f32 / tfSqrt(len2)
+        qx *= inv
+        qy *= inv
+        qz *= inv
+        qw *= inv
+    }
+    let xx = qx * qx
+    let yy = qy * qy
+    let zz = qz * qz
+    let xy = qx * qy
+    let xz = qx * qz
+    let yz = qy * qz
+    let wx = qw * qx
+    let wy = qw * qy
+    let wz = qw * qz
+    let sx = node.scale[0]
+    let sy = node.scale[1]
+    let sz = node.scale[2]
+    out[0] = (1.0f32 - 2.0f32 * (yy + zz)) * sx
+    out[1] = (2.0f32 * (xy + wz)) * sx
+    out[2] = (2.0f32 * (xz - wy)) * sx
+    out[3] = 0.0f32
+    out[4] = (2.0f32 * (xy - wz)) * sy
+    out[5] = (1.0f32 - 2.0f32 * (xx + zz)) * sy
+    out[6] = (2.0f32 * (yz + wx)) * sy
+    out[7] = 0.0f32
+    out[8] = (2.0f32 * (xz + wy)) * sz
+    out[9] = (2.0f32 * (yz - wx)) * sz
+    out[10] = (1.0f32 - 2.0f32 * (xx + yy)) * sz
+    out[11] = 0.0f32
+    out[12] = node.translation[0]
+    out[13] = node.translation[1]
+    out[14] = node.translation[2]
+    out[15] = 1.0f32
+    return true
+}
+
+func tfMulMat4Off(a: []f32, a_off: usize, b: []f32, mut out: []mut f32) {
+    var col: usize = 0
+    while col < 4 {
+        let c = col * 4
+        let b0 = b[c]
+        let b1 = b[c + 1]
+        let b2 = b[c + 2]
+        let b3 = b[c + 3]
+        out[c] = a[a_off] * b0 + a[a_off + 4] * b1 + a[a_off + 8] * b2 + a[a_off + 12] * b3
+        out[c + 1] = a[a_off + 1] * b0 + a[a_off + 5] * b1 + a[a_off + 9] * b2 + a[a_off + 13] * b3
+        out[c + 2] = a[a_off + 2] * b0 + a[a_off + 6] * b1 + a[a_off + 10] * b2 + a[a_off + 14] * b3
+        out[c + 3] = a[a_off + 3] * b0 + a[a_off + 7] * b1 + a[a_off + 11] * b2 + a[a_off + 15] * b3
+        col += 1
+    }
+}
+
+// Evaluate column-major world matrices for every node into world[0..count*16].
+// Supports both parent-before-child and arbitrary acyclic order (up to
+// TF_MAX_TRACKED_NODES; larger arrays require parent-before-child order).
+// Returns the number of evaluated nodes on success, or a negative error code:
+//   -1: world buffer too small
+//   -2: out-of-range parent index
+//   -3: cycle detected
+//   -4: non-finite TRS component
+//   -5: out-of-order parent past TF_MAX_TRACKED_NODES
+func UpdateWorldMatrices(nodes: []TransformNode, mut world: []mut f32) -> i32 {
+    let count = nodes.len
+    if world.len < count * 16 {
+        return -1
+    }
+    var local: [16]f32
+    var i: usize = 0
+    while i < count {
+        let p = nodes[i].parent
+        if p < -1 || p >= count as i32 {
+            return -2
+        }
+        var n = nodes[i]
+        if !ComposeTRS(&n, local[..]) {
+            return -4
+        }
+        i += 1
+    }
+    if count > TF_MAX_TRACKED_NODES {
+        i = 0
+        while i < count {
+            let p = nodes[i].parent
+            if p >= i as i32 {
+                return -5
+            }
+            var n = nodes[i]
+            let _ = ComposeTRS(&n, local[..])
+            let off = i * 16
+            if p < 0 {
+                var k: usize = 0
+                while k < 16 {
+                    world[off + k] = local[k]
+                    k += 1
+                }
+            } else {
+                var prod: [16]f32
+                tfMulMat4Off(world[..], (p as usize) * 16, local[..], prod[..])
+                var k: usize = 0
+                while k < 16 {
+                    world[off + k] = prod[k]
+                    k += 1
+                }
+            }
+            i += 1
+        }
+        return count as i32
+    }
+    var done: [TF_MAX_TRACKED_NODES]u8
+    var resolved: usize = 0
+    while resolved < count {
+        var progressed = false
+        i = 0
+        while i < count {
+            if done[i] == 0u8 {
+                let p = nodes[i].parent
+                if p < 0 || done[p as usize] != 0u8 {
+                    var n = nodes[i]
+                    let _ = ComposeTRS(&n, local[..])
+                    let off = i * 16
+                    if p < 0 {
+                        var k: usize = 0
+                        while k < 16 {
+                            world[off + k] = local[k]
+                            k += 1
+                        }
+                    } else {
+                        var prod: [16]f32
+                        tfMulMat4Off(world[..], (p as usize) * 16, local[..], prod[..])
+                        var k: usize = 0
+                        while k < 16 {
+                            world[off + k] = prod[k]
+                            k += 1
+                        }
+                    }
+                    done[i] = 1u8
+                    resolved += 1
+                    progressed = true
+                }
+            }
+            i += 1
+        }
+        if !progressed {
+            return -3
+        }
+    }
+    return count as i32
+}
+
+// Transform a 3D point by column-major 4x4 matrix m[0..16].
+func TransformPoint(m: []f32, p: [3]f32) -> [3]f32 {
+    if m.len < 16 || !tfFinite3(p) {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    return [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]]
+}
+
+// Transform a 3D direction vector by the upper-left 3x3 of m[0..16].
+func TransformDirection(m: []f32, d: [3]f32) -> [3]f32 {
+    if m.len < 16 || !tfFinite3(d) {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    return [m[0] * d[0] + m[4] * d[1] + m[8] * d[2], m[1] * d[0] + m[5] * d[1] + m[9] * d[2], m[2] * d[0] + m[6] * d[1] + m[10] * d[2]]
+}
+
+// Extract the translation column [m[12], m[13], m[14]] of m[0..16].
+func ExtractWorldPosition(m: []f32) -> [3]f32 {
+    if m.len < 16 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    return [m[12], m[13], m[14]]
+}
+
+// Convenience scalar helper returning the world X of a composed identity-scaled
+// child offset, useful for freestanding wasm32 smoke verification.
+func TransformEvalChainX(root_x: f32, child_x: f32, root_scale_x: f32) -> f32 {
+    var nodes: [2]TransformNode
+    nodes[0] = IdentityNode()
+    nodes[0].translation = [root_x, 0.0f32, 0.0f32]
+    nodes[0].scale = [root_scale_x, 1.0f32, 1.0f32]
+    nodes[1] = IdentityNode()
+    nodes[1].translation = [child_x, 0.0f32, 0.0f32]
+    nodes[1].parent = 0
+    var world: [32]f32
+    if UpdateWorldMatrices(nodes[..], world[..]) != 2 {
+        return 0.0f32
+    }
+    return ExtractWorldPosition(world[16..32])[0]
+}
