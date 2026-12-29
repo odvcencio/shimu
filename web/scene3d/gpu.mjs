@@ -1,2647 +1,1671 @@
-// Minimal WebGPU FFI executor for Shimu's pure-Kuda 3D engine.
-//
-// Strict boundary:
-// - ZERO GLB JSON parsing (accepts flat vertex/index BIN slices from Kuda WASM)
-// - ZERO SLERP / skeletal hierarchy math (consumes flat joint mat4 palettes)
-// - ZERO particle / ribbon / decal physics (consumes flat packed f32 buffers)
-
-import { SHADERS, SHADER_STRIDES } from './shaders.mjs';
-import { parseHeader, decode, vkFormatToWebGPU } from './texture.mjs';
-import { mat4Identity, mat4Mul, packModelTRS, packLookAt, packPerspectiveZO, packOrthoZO } from './transforms.mjs';
-import { generateProceduralBrdfLut, generateProceduralFoundryCubeMip } from './environment.mjs';
-
-export { SHADERS, SHADER_STRIDES, vkFormatToWebGPU, packModelTRS, packLookAt, generateProceduralBrdfLut, generateProceduralFoundryCubeMip };
-
-// ---------------------------------------------------------------------------
-// KST1 wire format constants (must match shimu/scene3d/stage/stage.kd)
-// ---------------------------------------------------------------------------
-export const STAGE_MAGIC = 0x3154534b; // "KST1" little-endian
-export const STAGE_VERSION = 1;
-export const STAGE_HEADER_SIZE = 16;
-export const COMMAND_HEADER_SIZE = 4;
-
-export const KIND_CAMERA = 1;
-export const KIND_MODEL = 2;
-export const KIND_LIGHT = 3;
-export const KIND_UNIFORMS = 4;
-export const KIND_RIBBON = 5;
-export const KIND_BURST = 6;
-export const KIND_DECAL = 7;
-export const KIND_POSTFX = 8;
-export const KIND_MORPH = 9;
-export const MORPH_MAX_WEIGHTS = 8;
-export const KIND_ATMOSPHERE = 10;
-export const ATMOSPHERE_SIZE = 40;
-
-export const COMMAND_PAYLOAD_SIZES = Object.freeze({
-  [KIND_CAMERA]: 36,
-  [KIND_MODEL]: 84,
-  [KIND_LIGHT]: 56,
-  [KIND_UNIFORMS]: 8, // base; + 4 * n
-  [KIND_RIBBON]: 28, // base; + 12 * pt_count
-  [KIND_BURST]: 88,
-  [KIND_DECAL]: 28,
-  [KIND_POSTFX]: 24,
-  [KIND_MORPH]: 12, // base; + 4 * weight_count (<= 8)
-  [KIND_ATMOSPHERE]: 40,
-});
-
-// FNV-1a-32 byte hash matching shimu.scene3d.stage.HashName & shimu.web.kdb.HashID.
-const _utf8 = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
-export function hashName(input) {
-  if (typeof input === 'number') return input >>> 0;
-  const bytes = input instanceof Uint8Array
-    ? input
-    : (_utf8 ? _utf8.encode(String(input)) : Uint8Array.from(String(input), (c) => c.charCodeAt(0) & 0xff));
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < bytes.length; i++) {
-    h ^= bytes[i];
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h >>> 0;
+// Compiled from web/scene3d/browser/gpu.kd. Rebuild with kuda run cmd/browser.
+import * as kd_frames from "./frame.mjs";
+import * as kd_shadersApi from "./shaders.mjs";
+import * as kd_textureApi from "./texture.mjs";
+import * as kd_transformsApi from "./transforms.mjs";
+import * as kd_environmentApi from "./environment.mjs";
+export {kd_SHADERS as SHADERS};
+export {kd_SHADER_STRIDES as SHADER_STRIDES};
+export {kd_VkFormatToWebGPU as vkFormatToWebGPU};
+export {kd_PackModelTRS as packModelTRS};
+export {kd_PackLookAt as packLookAt};
+export {kd_GenerateProceduralBrdfLut as generateProceduralBrdfLut};
+export {kd_GenerateProceduralFoundryCubeMip as generateProceduralFoundryCubeMip};
+export {kd_STAGE_MAGIC as STAGE_MAGIC};
+export {kd_STAGE_VERSION as STAGE_VERSION};
+export {kd_STAGE_HEADER_SIZE as STAGE_HEADER_SIZE};
+export {kd_COMMAND_HEADER_SIZE as COMMAND_HEADER_SIZE};
+export {kd_KIND_CAMERA as KIND_CAMERA};
+export {kd_KIND_MODEL as KIND_MODEL};
+export {kd_KIND_LIGHT as KIND_LIGHT};
+export {kd_KIND_UNIFORMS as KIND_UNIFORMS};
+export {kd_KIND_RIBBON as KIND_RIBBON};
+export {kd_KIND_BURST as KIND_BURST};
+export {kd_KIND_DECAL as KIND_DECAL};
+export {kd_KIND_POSTFX as KIND_POSTFX};
+export {kd_KIND_MORPH as KIND_MORPH};
+export {kd_MORPH_MAX_WEIGHTS as MORPH_MAX_WEIGHTS};
+export {kd_KIND_ATMOSPHERE as KIND_ATMOSPHERE};
+export {kd_ATMOSPHERE_SIZE as ATMOSPHERE_SIZE};
+export {kd_COMMAND_PAYLOAD_SIZES as COMMAND_PAYLOAD_SIZES};
+export {kd_HashName as hashName};
+export {kd_DecodeStageFrame as decodeStageFrame};
+export {kd_ParseKtx2Header as parseKtx2Header};
+export {kd_DecodeKtx2 as decodeKtx2};
+export {kd_CreateStageRenderer as createStageRenderer};
+const kd_SHADERS=kd_shadersApi.SHADERS;
+const kd_SHADER_STRIDES=kd_shadersApi.SHADER_STRIDES;
+const kd_VkFormatToWebGPU=kd_textureApi.vkFormatToWebGPU;
+const kd_PackModelTRS=kd_transformsApi.packModelTRS;
+const kd_PackLookAt=kd_transformsApi.packLookAt;
+const kd_GenerateProceduralBrdfLut=kd_environmentApi.generateProceduralBrdfLut;
+const kd_GenerateProceduralFoundryCubeMip=kd_environmentApi.generateProceduralFoundryCubeMip;
+const kd_STAGE_MAGIC=kd_frames.STAGE_MAGIC;
+const kd_STAGE_VERSION=kd_frames.STAGE_VERSION;
+const kd_STAGE_HEADER_SIZE=kd_frames.STAGE_HEADER_SIZE;
+const kd_COMMAND_HEADER_SIZE=kd_frames.COMMAND_HEADER_SIZE;
+const kd_KIND_CAMERA=kd_frames.KIND_CAMERA;
+const kd_KIND_MODEL=kd_frames.KIND_MODEL;
+const kd_KIND_LIGHT=kd_frames.KIND_LIGHT;
+const kd_KIND_UNIFORMS=kd_frames.KIND_UNIFORMS;
+const kd_KIND_RIBBON=kd_frames.KIND_RIBBON;
+const kd_KIND_BURST=kd_frames.KIND_BURST;
+const kd_KIND_DECAL=kd_frames.KIND_DECAL;
+const kd_KIND_POSTFX=kd_frames.KIND_POSTFX;
+const kd_KIND_MORPH=kd_frames.KIND_MORPH;
+const kd_MORPH_MAX_WEIGHTS=kd_frames.MORPH_MAX_WEIGHTS;
+const kd_KIND_ATMOSPHERE=kd_frames.KIND_ATMOSPHERE;
+const kd_ATMOSPHERE_SIZE=kd_frames.ATMOSPHERE_SIZE;
+const kd_COMMAND_PAYLOAD_SIZES=kd_frames.COMMAND_PAYLOAD_SIZES;
+const kd_HashName=kd_frames.hashName;
+const kd_DecodeStageFrame=kd_frames.decodeStageFrame;
+const kd_NO_SHADOW_INDEX=0xffffffff;
+const kd_MAX_OBJECT_UNIFORMS=128;
+const kd_BUF_USAGE=({VERTEX:((globalThis.GPUBufferUsage?.["VERTEX"])??0x20),INDEX:((globalThis.GPUBufferUsage?.["INDEX"])??0x10),UNIFORM:((globalThis.GPUBufferUsage?.["UNIFORM"])??0x40),STORAGE:((globalThis.GPUBufferUsage?.["STORAGE"])??0x80),COPY_DST:((globalThis.GPUBufferUsage?.["COPY_DST"])??0x08),});
+const kd_TEX_USAGE=({COPY_DST:((globalThis.GPUTextureUsage?.["COPY_DST"])??0x02),TEXTURE_BINDING:((globalThis.GPUTextureUsage?.["TEXTURE_BINDING"])??0x04),RENDER_ATTACHMENT:((globalThis.GPUTextureUsage?.["RENDER_ATTACHMENT"])??0x10),});
+const kd_SHADER_STAGE=({VERTEX:((globalThis.GPUShaderStage?.["VERTEX"])??0x1),FRAGMENT:((globalThis.GPUShaderStage?.["FRAGMENT"])??0x2),COMPUTE:((globalThis.GPUShaderStage?.["COMPUTE"])??0x4),});
+function kd_toF32Slice(kd_arr,kd_count,kd_staging){
+const kd_env=globalThis;
+if((kd_arr instanceof kd_env.Float32Array)){
+return kd_arr.subarray(0,kd_count);
 }
-
-function toIdHash(key) {
-  if (typeof key === 'number') return key >>> 0;
-  if (typeof key === 'string' && /^\d+$/.test(key)) return Number(key) >>> 0;
-  return hashName(key);
+if((kd_staging&&(kd_count<=kd_staging.length))){
+{const $start=0,$end=kd_count;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+kd_staging[kd_i]=kd_env.Math.fround(kd_arr[kd_i]);
 }
-
-function toBytesView(src) {
-  if (src instanceof Uint8Array) return src;
-  if (ArrayBuffer.isView(src)) return new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
-  if (src instanceof ArrayBuffer) return new Uint8Array(src);
-  throw new TypeError('Expected Uint8Array, TypedArray, or ArrayBuffer');
 }
-
-const MAX_OBJECT_UNIFORMS = 128;
-const MAX_FILM_UNIFORMS = 12;
-const NO_SHADOW_INDEX = 0xffffffff;
-
-function allFinite(arr) {
-  for (let i = 0; i < arr.length; i++) {
-    if (!Number.isFinite(arr[i])) return false;
-  }
-  return true;
+return kd_staging.subarray(0,kd_count);
 }
-
-function allFiniteF32(arr, count = arr.length) {
-  for (let i = 0; i < count; i++) {
-    const v = Math.fround(arr[i]);
-    if (!Number.isFinite(v)) return false;
-  }
-  return true;
+const kd_out=new (kd_env.Float32Array)(kd_count);
+{const $start=0,$end=kd_count;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+kd_out[kd_i]=kd_env.Math.fround(kd_arr[kd_i]);
 }
-
-function toF32Slice(arr, count, staging) {
-  if (arr instanceof Float32Array) return arr.subarray(0, count);
-  if (staging && count <= staging.length) {
-    for (let i = 0; i < count; i++) staging[i] = Math.fround(arr[i]);
-    return staging.subarray(0, count);
-  }
-  const out = new Float32Array(count);
-  for (let i = 0; i < count; i++) out[i] = Math.fround(arr[i]);
-  return out;
 }
-
-function clampRowCount(arr, floatsPerRow, requested, capacity) {
-  if (!arr || !arr.length) return 0;
-  const available = Math.floor(arr.length / floatsPerRow);
-  const maxRows = Math.min(available, capacity);
-  if (requested === undefined || requested === null) return maxRows;
-  if (!Number.isFinite(requested) || requested <= 0) return 0;
-  return Math.min(Math.floor(requested), maxRows);
+return kd_out;
 }
-
-// Decodes one KST1 binary frame produced by shimu.scene3d.stage.
-// Pure little-endian DataView decode — reuses slot objects when `out` is supplied.
-export function decodeStageFrame(input, out = null) {
-  const bytes = toBytesView(input);
-  const frame = out || {
-    tick: 0,
-    opCount: 0,
-    camera: null,
-    models: [],
-    lights: [],
-    uniforms: [],
-    ribbons: [],
-    bursts: [],
-    decals: [],
-    morphs: [],
-    postfx: null,
-    atmosphere: null,
-    error: null,
-    _cam: { pos: [0, 0, 0], target: [0, 0, 0], fov: 45, near: 0.1, far: 100 },
-    _postfx: { bloomThresh: 0, bloomStrength: 0, exposure: 1, contrast: 1, saturation: 1, vignette: 0 },
-    _atmosphere: {
-      ambientRgb: [0.14, 0.17, 0.24], envIntensity: 0.78,
-      fogRgb: [0.027, 0.047, 0.086], fogDensity: 0.038,
-      fogHeightFalloff: 0, fogStart: 0,
-    },
-    _modelPool: [],
-    _lightPool: [],
-    _uniformPool: [],
-    _ribbonPool: [],
-    _burstPool: [],
-    _decalPool: [],
-    _morphPool: [],
-  };
-  frame.tick = 0;
-  frame.opCount = 0;
-  frame.camera = null;
-  frame.models.length = 0;
-  frame.lights.length = 0;
-  frame.uniforms.length = 0;
-  frame.ribbons.length = 0;
-  frame.bursts.length = 0;
-  frame.decals.length = 0;
-  frame.morphs.length = 0;
-  frame.postfx = null;
-  frame.atmosphere = null;
-  frame.error = null;
-
-  if (bytes.byteLength < STAGE_HEADER_SIZE) {
-    frame.error = 'KST1 frame shorter than 16-byte header';
-    return frame;
-  }
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const magic = dv.getUint32(0, true);
-  const version = dv.getUint16(4, true);
-  const flags = dv.getUint16(6, true);
-  const tick = dv.getUint32(8, true);
-  const opCount = dv.getUint16(12, true);
-  const reserved = dv.getUint16(14, true);
-
-  if (magic !== STAGE_MAGIC) {
-    frame.error = `Invalid KST1 magic: 0x${magic.toString(16)}`;
-    return frame;
-  }
-  if (version !== STAGE_VERSION || flags !== 0 || reserved !== 0) {
-    frame.error = `Unsupported KST1 header version=${version} flags=${flags} reserved=${reserved}`;
-    return frame;
-  }
-  if (opCount === 0 && bytes.byteLength !== STAGE_HEADER_SIZE) {
-    frame.error = 'KST1 trailing bytes after zero-op frame';
-    return frame;
-  }
-
-  frame.tick = tick;
-  frame.opCount = opCount;
-  let off = STAGE_HEADER_SIZE;
-
-  for (let i = 0; i < opCount; i++) {
-    if (bytes.byteLength - off < COMMAND_HEADER_SIZE) {
-      frame.error = `KST1 truncated command header at op ${i}`;
-      return frame;
-    }
-    const kind = dv.getUint8(off);
-    const len = dv.getUint16(off + 2, true);
-    const p = off + COMMAND_HEADER_SIZE;
-    if (bytes.byteLength - p < len) {
-      frame.error = `KST1 truncated payload for kind=${kind} at op ${i}`;
-      return frame;
-    }
-    if ((len & 3) !== 0) {
-      frame.error = `KST1 unaligned payload length=${len} at op ${i}`;
-      return frame;
-    }
-
-    switch (kind) {
-      case KIND_CAMERA: {
-        if (len !== 36) { frame.error = `Invalid CAMERA payload len=${len}`; return frame; }
-        const cam = frame._cam || (frame._cam = { pos: [0, 0, 0], target: [0, 0, 0], fov: 45, near: 0.1, far: 100 });
-        cam.pos[0] = dv.getFloat32(p, true); cam.pos[1] = dv.getFloat32(p + 4, true); cam.pos[2] = dv.getFloat32(p + 8, true);
-        cam.target[0] = dv.getFloat32(p + 12, true); cam.target[1] = dv.getFloat32(p + 16, true); cam.target[2] = dv.getFloat32(p + 20, true);
-        cam.fov = dv.getFloat32(p + 24, true);
-        cam.near = dv.getFloat32(p + 28, true);
-        cam.far = dv.getFloat32(p + 32, true);
-        const nf = 1 / (cam.near - cam.far);
-        if (
-          !allFiniteF32(cam.pos) || !allFiniteF32(cam.target) ||
-          !Number.isFinite(cam.fov) || cam.fov < 1 || cam.fov >= 179 ||
-          !Number.isFinite(cam.near) || !Number.isFinite(cam.far) ||
-          cam.near < 1e-4 || cam.far <= cam.near ||
-          !Number.isFinite(Math.fround(1 / Math.tan((cam.fov * Math.PI) / 360))) ||
-          !Number.isFinite(Math.fround(nf)) ||
-          !Number.isFinite(Math.fround(cam.far * nf)) ||
-          !Number.isFinite(Math.fround(cam.far * cam.near * nf)) ||
-          Math.hypot(cam.target[0] - cam.pos[0], cam.target[1] - cam.pos[1], cam.target[2] - cam.pos[2]) <= 1e-6
-        ) {
-          frame.error = 'Invalid CAMERA parameters';
-          return frame;
-        }
-        frame.camera = cam;
-        break;
-      }
-      case KIND_MODEL: {
-        if (len !== 84 || dv.getUint32(p + 80, true) !== 0) {
-          frame.error = `Invalid MODEL payload len=${len}`;
-          return frame;
-        }
-        const visible = dv.getUint32(p + 4, true);
-        const loopA = dv.getUint32(p + 56, true);
-        const loopB = dv.getUint32(p + 68, true);
-        if (visible > 1 || loopA > 1 || loopB > 1) {
-          frame.error = 'Invalid MODEL bool field';
-          return frame;
-        }
-        const mPool = frame._modelPool || (frame._modelPool = []);
-        const mIdx = frame.models.length;
-        const m = mPool[mIdx] || (mPool[mIdx] = {
-          idHash: 0, visible: false, pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1],
-          opacity: 1, clipA: 0, timeA: 0, loopA: false, clipB: 0, timeB: 0, loopB: false, blend: 0, hitstopX: 0,
-        });
-        m.idHash = dv.getUint32(p, true);
-        m.visible = visible === 1;
-        m.pos[0] = dv.getFloat32(p + 8, true); m.pos[1] = dv.getFloat32(p + 12, true); m.pos[2] = dv.getFloat32(p + 16, true);
-        m.rot[0] = dv.getFloat32(p + 20, true); m.rot[1] = dv.getFloat32(p + 24, true); m.rot[2] = dv.getFloat32(p + 28, true);
-        m.scale[0] = dv.getFloat32(p + 32, true); m.scale[1] = dv.getFloat32(p + 36, true); m.scale[2] = dv.getFloat32(p + 40, true);
-        m.opacity = dv.getFloat32(p + 44, true);
-        m.clipA = dv.getUint32(p + 48, true);
-        m.timeA = dv.getFloat32(p + 52, true);
-        m.loopA = loopA === 1;
-        m.clipB = dv.getUint32(p + 60, true);
-        m.timeB = dv.getFloat32(p + 64, true);
-        m.loopB = loopB === 1;
-        m.blend = dv.getFloat32(p + 72, true);
-        m.hitstopX = dv.getFloat32(p + 76, true);
-        if (
-          !allFinite(m.pos) || !allFinite(m.rot) || !allFinite(m.scale) ||
-          !Number.isFinite(m.opacity) || !Number.isFinite(m.timeA) ||
-          !Number.isFinite(m.timeB) || !Number.isFinite(m.blend) || !Number.isFinite(m.hitstopX)
-        ) {
-          frame.error = 'Invalid non-finite MODEL float field';
-          return frame;
-        }
-        frame.models.push(m);
-        break;
-      }
-      case KIND_LIGHT: {
-        if (len !== 56) { frame.error = `Invalid LIGHT payload len=${len}`; return frame; }
-        const lightKind = dv.getUint32(p + 4, true);
-        if (lightKind > 2) { frame.error = `Invalid LIGHT kind=${lightKind}`; return frame; }
-        const lPool = frame._lightPool || (frame._lightPool = []);
-        const lIdx = frame.lights.length;
-        const l = lPool[lIdx] || (lPool[lIdx] = {
-          idHash: 0, kind: 0, pos: [0, 0, 0], dir: [0, 0, 0], rgb: [0, 0, 0], intensity: 0, range: 0, cone: 0,
-        });
-        l.idHash = dv.getUint32(p, true);
-        l.kind = lightKind;
-        l.pos[0] = dv.getFloat32(p + 8, true); l.pos[1] = dv.getFloat32(p + 12, true); l.pos[2] = dv.getFloat32(p + 16, true);
-        l.dir[0] = dv.getFloat32(p + 20, true); l.dir[1] = dv.getFloat32(p + 24, true); l.dir[2] = dv.getFloat32(p + 28, true);
-        l.rgb[0] = dv.getFloat32(p + 32, true); l.rgb[1] = dv.getFloat32(p + 36, true); l.rgb[2] = dv.getFloat32(p + 40, true);
-        l.intensity = dv.getFloat32(p + 44, true);
-        l.range = dv.getFloat32(p + 48, true);
-        l.cone = dv.getFloat32(p + 52, true);
-        if (
-          !allFinite(l.pos) || !allFinite(l.dir) || !allFinite(l.rgb) ||
-          !Number.isFinite(l.intensity) || !Number.isFinite(l.range) || !Number.isFinite(l.cone)
-        ) {
-          frame.error = 'Invalid non-finite LIGHT float field';
-          return frame;
-        }
-        frame.lights.push(l);
-        break;
-      }
-      case KIND_UNIFORMS: {
-        if (len < 12) { frame.error = `Invalid UNIFORMS payload len=${len}`; return frame; }
-        const targetKind = dv.getUint32(p, true);
-        if (targetKind > 1) { frame.error = `Invalid UNIFORMS targetKind=${targetKind}`; return frame; }
-        const n = (len - 8) >>> 2;
-        if (n === 0 || (targetKind === 1 && n > MAX_FILM_UNIFORMS)) {
-          frame.error = `Invalid UNIFORMS count=${n} targetKind=${targetKind}`;
-          return frame;
-        }
-        const uPool = frame._uniformPool || (frame._uniformPool = []);
-        const uIdx = frame.uniforms.length;
-        const uRec = uPool[uIdx] || (uPool[uIdx] = { targetKind: 0, idHash: 0, values: new Float32Array(n) });
-        if (uRec.values.length !== n) uRec.values = new Float32Array(n);
-        for (let j = 0; j < n; j++) {
-          const val = dv.getFloat32(p + 8 + j * 4, true);
-          if (!Number.isFinite(val)) {
-            frame.error = `Invalid non-finite UNIFORMS value at index=${j}`;
-            return frame;
-          }
-          uRec.values[j] = val;
-        }
-        uRec.targetKind = targetKind;
-        uRec.idHash = dv.getUint32(p + 4, true);
-        frame.uniforms.push(uRec);
-        break;
-      }
-      case KIND_RIBBON: {
-        if (len < 28) { frame.error = `Invalid RIBBON payload len=${len}`; return frame; }
-        const ptCount = dv.getUint32(p + 24, true);
-        if (len - 28 !== ptCount * 12) {
-          frame.error = `Invalid RIBBON ptCount=${ptCount} len=${len}`;
-          return frame;
-        }
-        const rPool = frame._ribbonPool || (frame._ribbonPool = []);
-        const rIdx = frame.ribbons.length;
-        const r = rPool[rIdx] || (rPool[rIdx] = { idHash: 0, width: 0, rgba: [0, 0, 0, 0], ptCount: 0, pts: new Float32Array(0) });
-        if (r.pts.length !== ptCount * 3) r.pts = new Float32Array(ptCount * 3);
-        for (let j = 0; j < r.pts.length; j++) {
-          const val = dv.getFloat32(p + 28 + j * 4, true);
-          if (!Number.isFinite(val)) { frame.error = 'Invalid non-finite RIBBON point'; return frame; }
-          r.pts[j] = val;
-        }
-        r.idHash = dv.getUint32(p, true);
-        r.width = dv.getFloat32(p + 4, true);
-        r.rgba[0] = dv.getFloat32(p + 8, true); r.rgba[1] = dv.getFloat32(p + 12, true);
-        r.rgba[2] = dv.getFloat32(p + 16, true); r.rgba[3] = dv.getFloat32(p + 20, true);
-        r.ptCount = ptCount;
-        if (!Number.isFinite(r.width) || !allFinite(r.rgba)) {
-          frame.error = 'Invalid non-finite RIBBON field';
-          return frame;
-        }
-        frame.ribbons.push(r);
-        break;
-      }
-      case KIND_BURST: {
-        if (len !== 88) { frame.error = `Invalid BURST payload len=${len}`; return frame; }
-        const burstKind = dv.getUint32(p, true);
-        if (burstKind > 3) { frame.error = `Invalid BURST kind=${burstKind}`; return frame; }
-        const bPool = frame._burstPool || (frame._burstPool = []);
-        const bIdx = frame.bursts.length;
-        const b = bPool[bIdx] || (bPool[bIdx] = {
-          kind: 0, count: 0, additive: false, pos: [0, 0, 0], radius: 0, life: 0,
-          scatter: 0, wind: [0, 0, 0], gravity: 0, orbit: 0, size0: 0, size1: 0, col0: [0, 0, 0], col1: [0, 0, 0],
-        });
-        b.kind = burstKind;
-        b.count = dv.getUint32(p + 4, true);
-        b.additive = dv.getUint32(p + 8, true) !== 0;
-        b.pos[0] = dv.getFloat32(p + 12, true); b.pos[1] = dv.getFloat32(p + 16, true); b.pos[2] = dv.getFloat32(p + 20, true);
-        b.radius = dv.getFloat32(p + 24, true);
-        b.life = dv.getFloat32(p + 28, true);
-        b.scatter = dv.getFloat32(p + 32, true);
-        b.wind[0] = dv.getFloat32(p + 36, true); b.wind[1] = dv.getFloat32(p + 40, true); b.wind[2] = dv.getFloat32(p + 44, true);
-        b.gravity = dv.getFloat32(p + 48, true);
-        b.orbit = dv.getFloat32(p + 52, true);
-        b.size0 = dv.getFloat32(p + 56, true);
-        b.size1 = dv.getFloat32(p + 60, true);
-        b.col0[0] = dv.getFloat32(p + 64, true); b.col0[1] = dv.getFloat32(p + 68, true); b.col0[2] = dv.getFloat32(p + 72, true);
-        b.col1[0] = dv.getFloat32(p + 76, true); b.col1[1] = dv.getFloat32(p + 80, true); b.col1[2] = dv.getFloat32(p + 84, true);
-        if (
-          !allFinite(b.pos) || !allFinite(b.wind) || !allFinite(b.col0) || !allFinite(b.col1) ||
-          !Number.isFinite(b.radius) || !Number.isFinite(b.life) || !Number.isFinite(b.scatter) ||
-          !Number.isFinite(b.gravity) || !Number.isFinite(b.orbit) || !Number.isFinite(b.size0) || !Number.isFinite(b.size1)
-        ) {
-          frame.error = 'Invalid non-finite BURST field';
-          return frame;
-        }
-        frame.bursts.push(b);
-        break;
-      }
-      case KIND_DECAL: {
-        if (len !== 28) { frame.error = `Invalid DECAL payload len=${len}`; return frame; }
-        const dPool = frame._decalPool || (frame._decalPool = []);
-        const dIdx = frame.decals.length;
-        const d = dPool[dIdx] || (dPool[dIdx] = { frame: 0, x: 0, y: 0, z: 0, size: 0, rot: 0, opacity: 0 });
-        d.frame = dv.getUint32(p, true);
-        d.x = dv.getFloat32(p + 4, true);
-        d.y = dv.getFloat32(p + 8, true);
-        d.z = dv.getFloat32(p + 12, true);
-        d.size = dv.getFloat32(p + 16, true);
-        d.rot = dv.getFloat32(p + 20, true);
-        d.opacity = dv.getFloat32(p + 24, true);
-        if (!Number.isFinite(d.x) || !Number.isFinite(d.y) || !Number.isFinite(d.z) || !Number.isFinite(d.size) || !Number.isFinite(d.rot) || !Number.isFinite(d.opacity)) {
-          frame.error = 'Invalid non-finite DECAL field';
-          return frame;
-        }
-        frame.decals.push(d);
-        break;
-      }
-      case KIND_POSTFX: {
-        if (len !== 24) { frame.error = `Invalid POSTFX payload len=${len}`; return frame; }
-        const fx = frame._postfx || (frame._postfx = { bloomThresh: 0, bloomStrength: 0, exposure: 1, contrast: 1, saturation: 1, vignette: 0 });
-        fx.bloomThresh = dv.getFloat32(p, true);
-        fx.bloomStrength = dv.getFloat32(p + 4, true);
-        fx.exposure = dv.getFloat32(p + 8, true);
-        fx.contrast = dv.getFloat32(p + 12, true);
-        fx.saturation = dv.getFloat32(p + 16, true);
-        fx.vignette = dv.getFloat32(p + 20, true);
-        if (
-          !Number.isFinite(fx.bloomThresh) || !Number.isFinite(fx.bloomStrength) ||
-          !Number.isFinite(fx.exposure) || !Number.isFinite(fx.contrast) ||
-          !Number.isFinite(fx.saturation) || !Number.isFinite(fx.vignette)
-        ) {
-          frame.error = 'Invalid non-finite POSTFX field';
-          return frame;
-        }
-        frame.postfx = fx;
-        break;
-      }
-      case KIND_MORPH: {
-        if (len < 12) { frame.error = `Invalid MORPH payload len=${len}`; return frame; }
-        const weightCount = dv.getUint32(p + 8, true);
-        if (weightCount > MORPH_MAX_WEIGHTS || len - 12 !== weightCount * 4) {
-          frame.error = `Invalid MORPH weightCount=${weightCount} len=${len}`;
-          return frame;
-        }
-        const dissolve = dv.getFloat32(p + 4, true);
-        if (!Number.isFinite(dissolve)) {
-          frame.error = 'Invalid non-finite MORPH dissolve field';
-          return frame;
-        }
-        const mpPool = frame._morphPool || (frame._morphPool = []);
-        const mpIdx = frame.morphs.length;
-        const mp = mpPool[mpIdx] || (mpPool[mpIdx] = {
-          idHash: 0, dissolve: 0, weightCount: 0, weights: new Float32Array(weightCount),
-        });
-        if (mp.weights.length < weightCount) mp.weights = new Float32Array(weightCount);
-        for (let j = 0; j < weightCount; j++) {
-          const val = dv.getFloat32(p + 12 + j * 4, true);
-          if (!Number.isFinite(val)) {
-            frame.error = `Invalid non-finite MORPH weight at index=${j}`;
-            return frame;
-          }
-          mp.weights[j] = val;
-        }
-        mp.idHash = dv.getUint32(p, true);
-        mp.dissolve = dissolve;
-        mp.weightCount = weightCount;
-        frame.morphs.push(mp);
-        break;
-      }
-      case KIND_ATMOSPHERE: {
-        if (len !== ATMOSPHERE_SIZE) { frame.error = `Invalid ATMOSPHERE payload len=${len}`; return frame; }
-        const atm = frame._atmosphere || (frame._atmosphere = {
-          ambientRgb: [0.14, 0.17, 0.24], envIntensity: 0.78,
-          fogRgb: [0.027, 0.047, 0.086], fogDensity: 0.038,
-          fogHeightFalloff: 0, fogStart: 0,
-        });
-        atm.ambientRgb[0] = dv.getFloat32(p, true);
-        atm.ambientRgb[1] = dv.getFloat32(p + 4, true);
-        atm.ambientRgb[2] = dv.getFloat32(p + 8, true);
-        atm.envIntensity = dv.getFloat32(p + 12, true);
-        atm.fogRgb[0] = dv.getFloat32(p + 16, true);
-        atm.fogRgb[1] = dv.getFloat32(p + 20, true);
-        atm.fogRgb[2] = dv.getFloat32(p + 24, true);
-        atm.fogDensity = dv.getFloat32(p + 28, true);
-        atm.fogHeightFalloff = dv.getFloat32(p + 32, true);
-        atm.fogStart = dv.getFloat32(p + 36, true);
-        if (
-          !allFinite(atm.ambientRgb) || !allFinite(atm.fogRgb) ||
-          !Number.isFinite(atm.envIntensity) || atm.envIntensity < 0 ||
-          !Number.isFinite(atm.fogDensity) || atm.fogDensity < 0 ||
-          !Number.isFinite(atm.fogHeightFalloff) || atm.fogHeightFalloff < 0 ||
-          !Number.isFinite(atm.fogStart) || atm.fogStart < 0
-        ) {
-          frame.error = 'Invalid ATMOSPHERE parameters';
-          return frame;
-        }
-        frame.atmosphere = atm;
-        break;
-      }
-      default: {
-        frame.error = `Unknown KST1 command kind=${kind} at op ${i}`;
-        return frame;
-      }
-    }
-    off = p + len;
-  }
-
-  if (off !== bytes.byteLength) {
-    frame.error = `KST1 length mismatch parsed=${off} total=${bytes.byteLength}`;
-  }
-  return frame;
+function kd_clampRowCount(kd_arr,kd_floatsPerRow,kd_requested,kd_capacity){
+const kd_env=globalThis;
+if(((!kd_arr)||(!kd_arr.length))){
+return 0;
 }
-
-// ---------------------------------------------------------------------------
-// KTX2 header parser + ZLIB supercompression (scheme 3) decoder
-// ---------------------------------------------------------------------------
-export function parseKtx2Header(input) {
-  return parseHeader(toBytesView(input));
+const kd_available=kd_env.Math.floor((kd_arr.length/kd_floatsPerRow));
+const kd_maxRows=kd_env.Math.min(kd_available,kd_capacity);
+if(((kd_requested===(void 0))||(kd_requested===null))){
+return kd_maxRows;
 }
-
-export async function decodeKtx2(input) {
-  return decode(toBytesView(input));
+if(((!kd_env.Number.isFinite(kd_requested))||(kd_requested<=0))){
+return 0;
 }
-
-// ---------------------------------------------------------------------------
-// Bitflag constants matching WebGPU globals (fallback for Node mock tests)
-// ---------------------------------------------------------------------------
-const BUF_USAGE = {
-  VERTEX: globalThis.GPUBufferUsage?.VERTEX ?? 0x20,
-  INDEX: globalThis.GPUBufferUsage?.INDEX ?? 0x10,
-  UNIFORM: globalThis.GPUBufferUsage?.UNIFORM ?? 0x40,
-  STORAGE: globalThis.GPUBufferUsage?.STORAGE ?? 0x80,
-  COPY_DST: globalThis.GPUBufferUsage?.COPY_DST ?? 0x08,
-};
-const TEX_USAGE = {
-  COPY_DST: globalThis.GPUTextureUsage?.COPY_DST ?? 0x02,
-  TEXTURE_BINDING: globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04,
-  RENDER_ATTACHMENT: globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10,
-};
-const SHADER_STAGE = {
-  VERTEX: globalThis.GPUShaderStage?.VERTEX ?? 0x1,
-  FRAGMENT: globalThis.GPUShaderStage?.FRAGMENT ?? 0x2,
-  COMPUTE: globalThis.GPUShaderStage?.COMPUTE ?? 0x4,
-};
-
-function makeEmptyDiagnostics(width, height) {
-  return {
-    ready: false,
-    frameCount: 0,
-    tick: 0,
-    drawCalls: 0,
-    activeModels: 0,
-    activeLights: 0,
-    activeParticles: 0,
-    activeRibbonVerts: 0,
-    activeDecals: 0,
-    activeContactInks: 0,
-    activeMorphs: 0,
-    fxaaEnabled: true,
-    computeEmbers: SHADER_STRIDES.EMBER_COUNT,
-    width,
-    height,
-    lastError: null,
-  };
+return kd_env.Math.min(kd_env.Math.floor(kd_requested),kd_maxRows);
 }
-
-// ---------------------------------------------------------------------------
-// WebGPU Stage Renderer Factory
-// ---------------------------------------------------------------------------
-export async function createStageRenderer(options = {}) {
-  const {
-    canvas = null,
-    targetWindow = globalThis.window ?? null,
-    shadowSize = 1024,
-    maxJoints = SHADER_STRIDES.MAX_JOINTS,
-    maxParticles = SHADER_STRIDES.MAX_PARTICLES,
-    maxRibbonVerts = SHADER_STRIDES.MAX_RIBBON_VERTS,
-    maxDecals = SHADER_STRIDES.MAX_DECALS,
-  } = options;
-
-  let width = Math.max(1, options.width ?? canvas?.width ?? 1280);
-  let height = Math.max(1, options.height ?? canvas?.height ?? 720);
-  let fxaaEnabled = options.fxaa ?? true;
-  const diag = makeEmptyDiagnostics(width, height);
-  diag.fxaaEnabled = Boolean(fxaaEnabled);
-  const publishDiag = () => {
-    if (targetWindow) targetWindow.__shimuStage = { ...diag };
-    if (canvas?.dataset) {
-      canvas.dataset.shimuReady = String(Boolean(diag.ready));
-      canvas.dataset.shimuFrameCount = String(diag.frameCount);
-      canvas.dataset.shimuDrawCalls = String(diag.drawCalls);
-      canvas.dataset.shimuActiveModels = String(diag.activeModels);
-      canvas.dataset.shimuActiveLights = String(diag.activeLights);
-      canvas.dataset.shimuActiveParticles = String(diag.activeParticles);
-      canvas.dataset.shimuActiveContactInks = String(diag.activeContactInks);
-      canvas.dataset.shimuActiveMorphs = String(diag.activeMorphs);
-      canvas.dataset.shimuFxaa = String(Boolean(diag.fxaaEnabled));
-      canvas.dataset.shimuComputeEmbers = String(diag.computeEmbers);
-      canvas.dataset.shimuLastError = diag.lastError ? String(diag.lastError) : '';
-    }
-  };
-  publishDiag();
-
-  let adapter = options.adapter ?? null;
-  let device = options.device ?? null;
-  let context = options.context ?? null;
-  let format = options.format ?? null;
-
-  if (!device) {
-    if (!globalThis.navigator?.gpu) {
-      diag.lastError = 'WebGPU is not supported in this browser';
-      publishDiag();
-      throw new Error(diag.lastError);
-    }
-    adapter = adapter || await globalThis.navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) {
-      diag.lastError = 'Failed to acquire WebGPU adapter';
-      publishDiag();
-      throw new Error(diag.lastError);
-    }
-    device = await adapter.requestDevice();
-  }
-  if (!context && canvas) {
-    context = canvas.getContext('webgpu');
-  }
-  if (!format) {
-    format = globalThis.navigator?.gpu?.getPreferredCanvasFormat?.() || 'bgra8unorm';
-  }
-  if (context?.configure) {
-    context.configure({ device, format, alphaMode: 'opaque' });
-  }
-
-  // Handle uncaptured GPU validation errors without crashing the loop.
-  const onUncapturedError = (ev) => {
-    diag.lastError = ev?.error?.message || String(ev?.error || 'WebGPU uncaptured error');
-    console.error('[shimu-gpu]', diag.lastError);
-    publishDiag();
-  };
-  if (typeof device.addEventListener === 'function') {
-    device.addEventListener('uncapturederror', onUncapturedError);
-  }
-
-  // Track resources for clean destroy/dispose.
-  let disposed = false;
-  const meshes = new Map();
-  const textures = new Map();
-  const dynamicBuffers = new Set();
-  const ownedTextures = new Set();
-  const fallbackTextures = new Set();
-
-  const createBuf = (size, usage, label) => {
-    const aligned = Math.max(16, Math.ceil(size / 4) * 4);
-    const buf = device.createBuffer({ label, size: aligned, usage });
-    dynamicBuffers.add(buf);
-    return buf;
-  };
-
-  const destroyBuf = (buf) => {
-    if (!buf) return;
-    if (dynamicBuffers.delete(buf)) buf.destroy?.();
-  };
-
-  const trackTex = (tex, isFallback = false) => {
-    if (!tex) return tex;
-    ownedTextures.add(tex);
-    if (isFallback) fallbackTextures.add(tex);
-    return tex;
-  };
-
-  const destroyTex = (tex) => {
-    if (!tex || fallbackTextures.has(tex)) return;
-    if (ownedTextures.delete(tex)) tex.destroy?.();
-  };
-
-  const destroyMeshEntry = (entry) => {
-    if (!entry) return;
-    destroyBuf(entry.posBuf);
-    destroyBuf(entry.nrmBuf);
-    destroyBuf(entry.uvBuf);
-    destroyBuf(entry.jointAttrBuf);
-    destroyBuf(entry.weightAttrBuf);
-    destroyBuf(entry.idxBuf);
-    destroyBuf(entry.uBuf);
-  };
-
-  const uploadBuf = (buf, data, offset = 0) => {
-    const byteLength = data.byteLength;
-    const aligned = (byteLength & 3) === 0 ? byteLength : Math.ceil(byteLength / 4) * 4;
-    if (offset < 0 || aligned > buf.size - offset) {
-      throw new RangeError(`GPU buffer write overflow label=${buf.label} offset=${offset} size=${aligned} cap=${buf.size}`);
-    }
-    if ((byteLength & 3) === 0) {
-      device.queue.writeBuffer(buf, offset, data.buffer || data, data.byteOffset || 0, byteLength);
-      return;
-    }
-    const padded = new Uint8Array(aligned);
-    padded.set(new Uint8Array(data.buffer || data, data.byteOffset || 0, byteLength));
-    device.queue.writeBuffer(buf, offset, padded.buffer, 0, aligned);
-  };
-
-  // Fallback 1x1 textures + built-in procedural split-sum Foundry IBL (cleanly overridden by uploadKtx2 / setIBL).
-  const createSolidTex = (rgba, texFormat = 'rgba8unorm', label = 'fallback') => {
-    const tex = trackTex(device.createTexture({
-      label,
-      size: [1, 1, 1],
-      format: texFormat,
-      usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-    }), true);
-    device.queue.writeTexture(
-      { texture: tex },
-      rgba,
-      { bytesPerRow: rgba.byteLength, rowsPerImage: 1 },
-      [1, 1, 1],
-    );
-    return { tex, view: tex.createView() };
-  };
-
-  const createProceduralBrdf = () => {
-    const sz = 32;
-    const bytes = generateProceduralBrdfLut(sz);
-    const tex = trackTex(device.createTexture({
-      label: 'brdf-procedural',
-      size: [sz, sz, 1],
-      format: 'rg16float',
-      usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-    }), true);
-    device.queue.writeTexture(
-      { texture: tex },
-      bytes,
-      { bytesPerRow: sz * 4, rowsPerImage: sz },
-      [sz, sz, 1],
-    );
-    return { tex, view: tex.createView() };
-  };
-
-  const createProceduralCube = (label, baseSize, mipCount) => {
-    const tex = trackTex(device.createTexture({
-      label,
-      size: [baseSize, baseSize, 6],
-      mipLevelCount: mipCount,
-      format: 'rgba16float',
-      usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-    }), true);
-    for (let lv = 0; lv < mipCount; lv++) {
-      const sz = Math.max(1, baseSize >> lv);
-      const blur = mipCount > 1 ? lv / (mipCount - 1) : 1.0;
-      const bytes = generateProceduralFoundryCubeMip(sz, blur);
-      device.queue.writeTexture(
-        { texture: tex, mipLevel: lv },
-        bytes,
-        { bytesPerRow: sz * 8, rowsPerImage: sz },
-        [sz, sz, 6],
-      );
-    }
-    return { tex, view: tex.createView({ dimension: 'cube' }) };
-  };
-
-  const fallbackWhite = createSolidTex(new Uint8Array([255, 255, 255, 255]), 'rgba8unorm', 'white');
-  const fallbackBlack = createSolidTex(new Uint8Array([0, 0, 0, 255]), 'rgba8unorm', 'black');
-  const fallbackNormal = createSolidTex(new Uint8Array([128, 128, 255, 255]), 'rgba8unorm', 'flat-normal');
-  const fallbackClear = createSolidTex(new Uint8Array([0, 0, 0, 0]), 'rgba8unorm', 'clear');
-  const fallbackBrdf = createProceduralBrdf();
-  const fallbackIrr = createProceduralCube('irr-procedural', 16, 1);
-  const fallbackRad = createProceduralCube('rad-procedural', 16, 5);
-
-  let iblBrdf = fallbackBrdf;
-  let iblIrr = fallbackIrr;
-  let iblRad = fallbackRad;
-  let decalAlbedo = fallbackClear;
-  let decalEmissive = fallbackBlack;
-
-  // Samplers
-  const linearSampler = device.createSampler({
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'linear',
-    addressModeU: 'repeat',
-    addressModeV: 'repeat',
-  });
-  const clampSampler = device.createSampler({
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'linear',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-  });
-  const shadowSampler = device.createSampler({
-    compare: 'less-equal',
-    magFilter: 'linear',
-    minFilter: 'linear',
-  });
-
-  // Shadow depth targets (slot 0 directional key, slot 1 spot fill)
-  const makeShadowTarget = (label) => {
-    const tex = device.createTexture({
-      label,
-      size: [shadowSize, shadowSize, 1],
-      format: 'depth32float',
-      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
-    });
-    return { tex, view: tex.createView() };
-  };
-  const shadow0 = makeShadowTarget('shadow-map-0');
-  const shadow1 = makeShadowTarget('shadow-map-1');
-
-  // Resizable HDR + depth + bloom + LDR (FXAA input) targets
-  let hdrTarget = null;
-  let depthTarget = null;
-  let bloomA = null;
-  let bloomB = null;
-  let ldrTarget = null;
-  let bloomW = 1;
-  let bloomH = 1;
-
-  const createRenderTargets = (w, h) => {
-    hdrTarget?.tex?.destroy?.();
-    depthTarget?.tex?.destroy?.();
-    bloomA?.tex?.destroy?.();
-    bloomB?.tex?.destroy?.();
-    ldrTarget?.tex?.destroy?.();
-
-    const hdrTex = device.createTexture({
-      label: 'hdr-color',
-      size: [w, h, 1],
-      format: 'rgba16float',
-      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
-    });
-    hdrTarget = { tex: hdrTex, view: hdrTex.createView() };
-
-    const dTex = device.createTexture({
-      label: 'main-depth',
-      size: [w, h, 1],
-      format: 'depth24plus',
-      usage: TEX_USAGE.RENDER_ATTACHMENT,
-    });
-    depthTarget = { tex: dTex, view: dTex.createView() };
-
-    bloomW = Math.max(1, Math.floor(w / 2));
-    bloomH = Math.max(1, Math.floor(h / 2));
-    const bATex = device.createTexture({
-      label: 'bloom-a',
-      size: [bloomW, bloomH, 1],
-      format: 'rgba16float',
-      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
-    });
-    const bBTex = device.createTexture({
-      label: 'bloom-b',
-      size: [bloomW, bloomH, 1],
-      format: 'rgba16float',
-      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
-    });
-    bloomA = { tex: bATex, view: bATex.createView() };
-    bloomB = { tex: bBTex, view: bBTex.createView() };
-
-    const ldrTex = device.createTexture({
-      label: 'ldr-color',
-      size: [w, h, 1],
-      format: 'rgba8unorm',
-      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
-    });
-    ldrTarget = { tex: ldrTex, view: ldrTex.createView() };
-  };
-  createRenderTargets(width, height);
-
-  // Compile shader modules and log any WGSL compilation messages loudly.
-  const compileMod = (label, code) => {
-    const mod = device.createShaderModule({ label, code });
-    if (typeof mod.getCompilationInfo === 'function') {
-      mod.getCompilationInfo().then((info) => {
-        for (const msg of info?.messages || []) {
-          if (msg.type === 'error') {
-            diag.lastError = `WGSL ${label}:${msg.lineNum}:${msg.linePos}: ${msg.message}`;
-            console.error('[shimu-gpu]', diag.lastError);
-            publishDiag();
-          } else if (msg.type === 'warning') {
-            console.warn('[shimu-gpu]', `WGSL ${label}:${msg.lineNum}: ${msg.message}`);
-          }
-        }
-      }).catch(() => {});
-    }
-    return mod;
-  };
-  const modShadow = compileMod('shimu-shadow', SHADERS.shadow);
-  const modPbr = compileMod('shimu-pbr', SHADERS.pbr);
-  const modSteel = compileMod('shimu-steel', SHADERS.foundrySteel);
-  const modArenaFloor = compileMod('shimu-arena-floor', SHADERS.arenaFloor);
-  const modSurge = compileMod('shimu-surge', SHADERS.surgeVfx);
-  const modContactShadow = compileMod('shimu-contact-shadow', SHADERS.contactShadow);
-  const modContactInk = compileMod('shimu-contact-ink', SHADERS.contactInk);
-  const modEmberCompute = typeof device.createComputePipeline === 'function'
-    ? compileMod('shimu-ember-compute', SHADERS.emberCompute)
-    : null;
-  const modEmberRender = compileMod('shimu-ember-render', SHADERS.emberRender);
-  const modRibbon = compileMod('shimu-ribbon', SHADERS.ribbon);
-  const modParticle = compileMod('shimu-particle', SHADERS.particle);
-  const modDecal = compileMod('shimu-decal', SHADERS.decal);
-  const modBloom = compileMod('shimu-bloom', SHADERS.bloom);
-  const modPost = compileMod('shimu-post', SHADERS.post);
-  const modFxaa = compileMod('shimu-fxaa', SHADERS.fxaaPost);
-
-  // Pipelines
-  const addBlend = {
-    color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-    alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-  };
-  const alphaBlend = {
-    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-  };
-
-  const staticAttrs = [
-    { shaderLocation: 0, offset: 0, format: 'float32x3' }, // pos
-  ];
-  const pbrStaticBuffers = [
-    { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
-    { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }] },
-    { arrayStride: 8, attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x2' }] },
-  ];
-  const pbrSkinnedU16Buffers = [
-    ...pbrStaticBuffers,
-    { arrayStride: 8, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint16x4' }] },
-    { arrayStride: 16, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }] },
-  ];
-  const pbrSkinnedU8Buffers = [
-    ...pbrStaticBuffers,
-    { arrayStride: 4, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint8x4' }] },
-    { arrayStride: 16, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }] },
-  ];
-
-  // Explicit shared bind-group & pipeline layouts (eliminates all `layout: 'auto'` mismatches).
-  const bglShadowFrame = device.createBindGroupLayout({
-    label: 'bgl-shadow-frame',
-    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
-  });
-  const bglShadowModelStatic = device.createBindGroupLayout({
-    label: 'bgl-shadow-model-static',
-    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
-  });
-  const bglShadowModelSkinned = device.createBindGroupLayout({
-    label: 'bgl-shadow-model-skinned',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'read-only-storage' } },
-    ],
-  });
-  const bglPbrFrame = device.createBindGroupLayout({
-    label: 'bgl-pbr-frame',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'comparison' } },
-      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d' } },
-      { binding: 4, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d' } },
-      { binding: 5, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 6, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: 'cube' } },
-      { binding: 7, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: 'cube' } },
-    ],
-  });
-  const bglPbrModelStatic = device.createBindGroupLayout({
-    label: 'bgl-pbr-model-static',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 4, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 5, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-    ],
-  });
-  const bglPbrModelSkinned = device.createBindGroupLayout({
-    label: 'bgl-pbr-model-skinned',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 4, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 5, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-    ],
-  });
-  const bglSteelFrame = device.createBindGroupLayout({
-    label: 'bgl-steel-frame',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'comparison' } },
-      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d' } },
-      { binding: 4, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d' } },
-    ],
-  });
-  const bglSteelModel = device.createBindGroupLayout({
-    label: 'bgl-steel-model',
-    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
-  });
-  const bglArenaFloorModel = device.createBindGroupLayout({
-    label: 'bgl-arena-floor-model',
-    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
-  });
-  const bglSurge = device.createBindGroupLayout({
-    label: 'bgl-surge',
-    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
-  });
-  const bglContactInk = device.createBindGroupLayout({
-    label: 'bgl-contact-ink',
-    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
-  });
-  const bglEmberCompute = typeof device.createComputePipeline === 'function'
-    ? device.createBindGroupLayout({
-        label: 'bgl-ember-compute',
-        entries: [
-          { binding: 0, visibility: SHADER_STAGE.COMPUTE, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: SHADER_STAGE.COMPUTE, buffer: { type: 'storage' } },
-        ],
-      })
-    : null;
-  const bglEmberRender = device.createBindGroupLayout({
-    label: 'bgl-ember-render',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'read-only-storage' } },
-    ],
-  });
-  const bglRibbon = device.createBindGroupLayout({
-    label: 'bgl-ribbon',
-    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
-  });
-  const bglParticle = device.createBindGroupLayout({
-    label: 'bgl-particle',
-    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
-  });
-  const bglDecal = device.createBindGroupLayout({
-    label: 'bgl-decal',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-    ],
-  });
-  const bglBloom = device.createBindGroupLayout({
-    label: 'bgl-bloom',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
-    ],
-  });
-  const bglPost = device.createBindGroupLayout({
-    label: 'bgl-post',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
-    ],
-  });
-  const bglFxaa = device.createBindGroupLayout({
-    label: 'bgl-fxaa',
-    entries: [
-      { binding: 0, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
-    ],
-  });
-
-  const plShadowStatic = device.createPipelineLayout({ label: 'pl-shadow-static', bindGroupLayouts: [bglShadowFrame, bglShadowModelStatic] });
-  const plShadowSkinned = device.createPipelineLayout({ label: 'pl-shadow-skinned', bindGroupLayouts: [bglShadowFrame, bglShadowModelSkinned] });
-  const plPbrStatic = device.createPipelineLayout({ label: 'pl-pbr-static', bindGroupLayouts: [bglPbrFrame, bglPbrModelStatic] });
-  const plPbrSkinned = device.createPipelineLayout({ label: 'pl-pbr-skinned', bindGroupLayouts: [bglPbrFrame, bglPbrModelSkinned] });
-  const plSteel = device.createPipelineLayout({ label: 'pl-steel', bindGroupLayouts: [bglSteelFrame, bglSteelModel] });
-  const plArenaFloor = device.createPipelineLayout({ label: 'pl-arena-floor', bindGroupLayouts: [bglSteelFrame, bglArenaFloorModel] });
-  const plSurge = device.createPipelineLayout({ label: 'pl-surge', bindGroupLayouts: [bglSurge] });
-  const plContactInk = device.createPipelineLayout({ label: 'pl-contact-ink', bindGroupLayouts: [bglContactInk] });
-  const plEmberCompute = bglEmberCompute
-    ? device.createPipelineLayout({ label: 'pl-ember-compute', bindGroupLayouts: [bglEmberCompute] })
-    : null;
-  const plEmberRender = device.createPipelineLayout({ label: 'pl-ember-render', bindGroupLayouts: [bglEmberRender] });
-  const plRibbon = device.createPipelineLayout({ label: 'pl-ribbon', bindGroupLayouts: [bglRibbon] });
-  const plParticle = device.createPipelineLayout({ label: 'pl-particle', bindGroupLayouts: [bglParticle] });
-  const plDecal = device.createPipelineLayout({ label: 'pl-decal', bindGroupLayouts: [bglDecal] });
-  const plBloom = device.createPipelineLayout({ label: 'pl-bloom', bindGroupLayouts: [bglBloom] });
-  const plPost = device.createPipelineLayout({ label: 'pl-post', bindGroupLayouts: [bglPost] });
-  const plFxaa = device.createPipelineLayout({ label: 'pl-fxaa', bindGroupLayouts: [bglFxaa] });
-
-  const pipeShadowStatic = device.createRenderPipeline({
-    label: 'pipe-shadow-static',
-    layout: plShadowStatic,
-    vertex: {
-      module: modShadow,
-      entryPoint: 'vs_static',
-      buffers: [{ arrayStride: 12, attributes: staticAttrs }],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipeShadowSkinned = device.createRenderPipeline({
-    label: 'pipe-shadow-skinned',
-    layout: plShadowSkinned,
-    vertex: {
-      module: modShadow,
-      entryPoint: 'vs_skinned',
-      buffers: [
-        { arrayStride: 12, attributes: staticAttrs },
-        { arrayStride: 8, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint16x4' }] },
-        { arrayStride: 16, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }] },
-      ],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipeShadowSkinnedU8 = device.createRenderPipeline({
-    label: 'pipe-shadow-skinned-u8',
-    layout: plShadowSkinned,
-    vertex: {
-      module: modShadow,
-      entryPoint: 'vs_skinned',
-      buffers: [
-        { arrayStride: 12, attributes: staticAttrs },
-        { arrayStride: 4, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint8x4' }] },
-        { arrayStride: 16, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }] },
-      ],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipePbrStatic = device.createRenderPipeline({
-    label: 'pipe-pbr-static',
-    layout: plPbrStatic,
-    vertex: { module: modPbr, entryPoint: 'vs_static', buffers: pbrStaticBuffers },
-    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipePbrSkinned = device.createRenderPipeline({
-    label: 'pipe-pbr-skinned',
-    layout: plPbrSkinned,
-    vertex: { module: modPbr, entryPoint: 'vs_skinned', buffers: pbrSkinnedU16Buffers },
-    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipePbrSkinnedU8 = device.createRenderPipeline({
-    label: 'pipe-pbr-skinned-u8',
-    layout: plPbrSkinned,
-    vertex: { module: modPbr, entryPoint: 'vs_skinned', buffers: pbrSkinnedU8Buffers },
-    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipePbrStaticDouble = device.createRenderPipeline({
-    label: 'pipe-pbr-static-double',
-    layout: plPbrStatic,
-    vertex: { module: modPbr, entryPoint: 'vs_static', buffers: pbrStaticBuffers },
-    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipePbrSkinnedDouble = device.createRenderPipeline({
-    label: 'pipe-pbr-skinned-double',
-    layout: plPbrSkinned,
-    vertex: { module: modPbr, entryPoint: 'vs_skinned', buffers: pbrSkinnedU16Buffers },
-    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipePbrSkinnedU8Double = device.createRenderPipeline({
-    label: 'pipe-pbr-skinned-u8-double',
-    layout: plPbrSkinned,
-    vertex: { module: modPbr, entryPoint: 'vs_skinned', buffers: pbrSkinnedU8Buffers },
-    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipeSteel = device.createRenderPipeline({
-    label: 'pipe-steel',
-    layout: plSteel,
-    vertex: { module: modSteel, entryPoint: 'vs_steel', buffers: pbrStaticBuffers },
-    fragment: { module: modSteel, entryPoint: 'fs_steel', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const pipeArenaFloor = device.createRenderPipeline({
-    label: 'pipe-arena-floor',
-    layout: plArenaFloor,
-    vertex: { module: modArenaFloor, entryPoint: 'vs_arena_floor', buffers: pbrStaticBuffers },
-    fragment: { module: modArenaFloor, entryPoint: 'fs_arena_floor', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-  const makeSurgePipe = (label, entry) => device.createRenderPipeline({
-    label,
-    layout: plSurge,
-    vertex: { module: modSurge, entryPoint: 'vs_vfx', buffers: pbrStaticBuffers },
-    fragment: { module: modSurge, entryPoint: entry, targets: [{ format: 'rgba16float', blend: addBlend }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
-  });
-  const pipeSurgeVortex = makeSurgePipe('pipe-surge-vortex', 'fs_surge_vortex');
-  const pipeSurgeRing = makeSurgePipe('pipe-surge-ring', 'fs_surge_ring');
-  const pipeFurnaceShaft = makeSurgePipe('pipe-furnace-shaft', 'fs_furnace_shaft');
-
-  const pipeContactShadow = device.createRenderPipeline({
-    label: 'pipe-contact-shadow',
-    layout: plSurge,
-    vertex: { module: modContactShadow, entryPoint: 'vs_contact_shadow', buffers: pbrStaticBuffers },
-    fragment: { module: modContactShadow, entryPoint: 'fs_contact_shadow', targets: [{ format: 'rgba16float', blend: alphaBlend }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-  });
-
-  const pipeContactInk = device.createRenderPipeline({
-    label: 'pipe-contact-ink',
-    layout: plContactInk,
-    vertex: {
-      module: modContactInk,
-      entryPoint: 'vs_contact_ink',
-      buffers: [{
-        arrayStride: SHADER_STRIDES.CONTACT_INK_BYTES,
-        stepMode: 'instance',
-        attributes: [
-          { shaderLocation: 0, offset: 0, format: 'float32x4' },
-          { shaderLocation: 1, offset: 16, format: 'float32x4' },
-          { shaderLocation: 2, offset: 32, format: 'float32x4' },
-        ],
-      }],
-    },
-    fragment: { module: modContactInk, entryPoint: 'fs_contact_ink', targets: [{ format: 'rgba16float', blend: addBlend }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
-  });
-
-  const pipeEmberCompute = (typeof device.createComputePipeline === 'function' && modEmberCompute && plEmberCompute)
-    ? device.createComputePipeline({
-        label: 'pipe-ember-compute',
-        layout: plEmberCompute,
-        compute: { module: modEmberCompute, entryPoint: 'simulateEmbers' },
-      })
-    : null;
-
-  const pipeEmberRender = device.createRenderPipeline({
-    label: 'pipe-ember-render',
-    layout: plEmberRender,
-    vertex: { module: modEmberRender, entryPoint: 'vs_ember' },
-    fragment: { module: modEmberRender, entryPoint: 'fs_ember', targets: [{ format: 'rgba16float', blend: addBlend }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
-  });
-
-  const pipeRibbon = device.createRenderPipeline({
-    label: 'pipe-ribbon',
-    layout: plRibbon,
-    vertex: {
-      module: modRibbon,
-      entryPoint: 'vs_ribbon',
-      buffers: [{
-        arrayStride: SHADER_STRIDES.RIBBON_VERT_BYTES,
-        attributes: [
-          { shaderLocation: 0, offset: 0, format: 'float32x3' },
-          { shaderLocation: 1, offset: 12, format: 'float32x2' },
-          { shaderLocation: 2, offset: 20, format: 'float32x4' },
-        ],
-      }],
-    },
-    fragment: { module: modRibbon, entryPoint: 'fs_ribbon', targets: [{ format: 'rgba16float', blend: addBlend }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
-  });
-
-  const makeParticlePipe = (label, blend) => device.createRenderPipeline({
-    label,
-    layout: plParticle,
-    vertex: {
-      module: modParticle,
-      entryPoint: 'vs_particle',
-      buffers: [{
-        arrayStride: SHADER_STRIDES.PARTICLE_BYTES,
-        stepMode: 'instance',
-        attributes: [
-          { shaderLocation: 0, offset: 0, format: 'float32x4' },
-          { shaderLocation: 1, offset: 16, format: 'float32x4' },
-          { shaderLocation: 2, offset: 32, format: 'float32x4' },
-        ],
-      }],
-    },
-    fragment: { module: modParticle, entryPoint: 'fs_particle', targets: [{ format: 'rgba16float', blend }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
-  });
-  const pipeParticleAlpha = makeParticlePipe('pipe-particle-alpha', alphaBlend);
-  const pipeParticleAdd = makeParticlePipe('pipe-particle-add', addBlend);
-
-  const pipeDecal = device.createRenderPipeline({
-    label: 'pipe-decal',
-    layout: plDecal,
-    vertex: {
-      module: modDecal,
-      entryPoint: 'vs_decal',
-      buffers: [{
-        arrayStride: SHADER_STRIDES.DECAL_BYTES,
-        stepMode: 'instance',
-        attributes: [
-          { shaderLocation: 0, offset: 0, format: 'float32x4' },
-          { shaderLocation: 1, offset: 16, format: 'float32x4' },
-        ],
-      }],
-    },
-    fragment: { module: modDecal, entryPoint: 'fs_decal', targets: [{ format: 'rgba16float', blend: alphaBlend }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-  });
-
-  const pipeBloomThresh = device.createRenderPipeline({
-    label: 'pipe-bloom-thresh',
-    layout: plBloom,
-    vertex: { module: modBloom, entryPoint: 'vs_full' },
-    fragment: { module: modBloom, entryPoint: 'fs_threshold', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list' },
-  });
-  const pipeBloomBlur = device.createRenderPipeline({
-    label: 'pipe-bloom-blur',
-    layout: plBloom,
-    vertex: { module: modBloom, entryPoint: 'vs_full' },
-    fragment: { module: modBloom, entryPoint: 'fs_blur', targets: [{ format: 'rgba16float' }] },
-    primitive: { topology: 'triangle-list' },
-  });
-  const pipePost = device.createRenderPipeline({
-    label: 'pipe-post',
-    layout: plPost,
-    vertex: { module: modPost, entryPoint: 'vs_full' },
-    fragment: { module: modPost, entryPoint: 'fs_post', targets: [{ format }] },
-    primitive: { topology: 'triangle-list' },
-  });
-  const pipePostLdr = device.createRenderPipeline({
-    label: 'pipe-post-ldr',
-    layout: plPost,
-    vertex: { module: modPost, entryPoint: 'vs_full' },
-    fragment: { module: modPost, entryPoint: 'fs_post', targets: [{ format: 'rgba8unorm' }] },
-    primitive: { topology: 'triangle-list' },
-  });
-  const pipeFxaa = device.createRenderPipeline({
-    label: 'pipe-fxaa',
-    layout: plFxaa,
-    vertex: { module: modFxaa, entryPoint: 'vs_fxaa' },
-    fragment: { module: modFxaa, entryPoint: 'fs_fxaa', targets: [{ format }] },
-    primitive: { topology: 'triangle-list' },
-  });
-
-  // Shared GPU buffers
-  const shadowFrameBuf0 = createBuf(64, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'shadow-vp-0');
-  const shadowFrameBuf1 = createBuf(64, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'shadow-vp-1');
-  const frameBuf = createBuf(SHADER_STRIDES.FRAME_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'frame-uniforms');
-  const jointBuf = createBuf(maxJoints * 4 * SHADER_STRIDES.JOINT_BYTES, BUF_USAGE.STORAGE | BUF_USAGE.COPY_DST, 'joint-palettes');
-  const ribbonBuf = createBuf(maxRibbonVerts * SHADER_STRIDES.RIBBON_VERT_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'ribbons');
-  const ribbonFrameBuf = createBuf(64, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'ribbon-frame');
-  const particleBuf = createBuf(maxParticles * SHADER_STRIDES.PARTICLE_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'particles');
-  const particleFrameAlphaBuf = createBuf(96, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'particle-frame-alpha');
-  const particleFrameAddBuf = createBuf(96, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'particle-frame-add');
-  const decalBuf = createBuf(maxDecals * SHADER_STRIDES.DECAL_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'decals');
-  const decalFrameBuf = createBuf(80, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'decal-frame');
-  const contactInkBuf = createBuf(SHADER_STRIDES.MAX_CONTACT_INKS * SHADER_STRIDES.CONTACT_INK_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'contact-inks');
-  const contactInkFrameBuf = createBuf(SHADER_STRIDES.CONTACT_INK_FRAME_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'contact-ink-frame');
-  const emberUniformBuf = createBuf(SHADER_STRIDES.EMBER_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'ember-uniforms');
-  const emberBuf = createBuf(SHADER_STRIDES.EMBER_COUNT * SHADER_STRIDES.EMBER_BYTES, BUF_USAGE.STORAGE | BUF_USAGE.COPY_DST, 'ember-storage');
-  const emberRenderFrameBuf = createBuf(96, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'ember-render-frame');
-  const bloomThreshBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-thresh-u');
-  const bloomBlurHBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-h-u');
-  const bloomBlurVBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-v-u');
-  const postBuf = createBuf(SHADER_STRIDES.POST_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'post-u');
-  const fxaaBuf = createBuf(SHADER_STRIDES.FXAA_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'fxaa-u');
-
-  // Seed 256 GPU-resident Foundry floating embers once at init (zero per-frame CPU uploads).
-  {
-    const seed = new Float32Array(SHADER_STRIDES.EMBER_COUNT * 8);
-    const phi = 0.61803398875;
-    for (let i = 0; i < SHADER_STRIDES.EMBER_COUNT; i++) {
-      const f1 = (i * phi) % 1;
-      const f2 = (i * 0.38196601125 + 0.173) % 1;
-      const f3 = (i * 0.75487766625 + 0.419) % 1;
-      const b = i * 8;
-      seed[b + 0] = -6.0 + f1 * 12.0;          // x in [-6, 6]
-      seed[b + 1] = 0.1 + f2 * 4.7;            // y in [0.1, 4.8]
-      seed[b + 2] = -3.5 + f3 * 5.0;           // z in [-3.5, 1.5]
-      seed[b + 3] = f3;                        // life in [0, 1)
-      seed[b + 4] = (f2 - 0.5) * 0.18;         // vx
-      seed[b + 5] = 0.12 + f1 * 0.28;          // vy
-      seed[b + 6] = (f1 - 0.5) * 0.10;         // vz
-      seed[b + 7] = 0.6 + f2 * 0.8;            // initial heat intensity
-    }
-    uploadBuf(emberBuf, seed);
-  }
-
-  // Seed identity joint palette so skinned meshes never read uninitialized memory.
-  const identityJoints = new Float32Array(maxJoints * 4 * 16);
-  for (let i = 0; i < maxJoints * 4; i++) mat4Identity(identityJoints.subarray(i * 16, i * 16 + 16));
-  uploadBuf(jointBuf, identityJoints);
-
-  // Reusable CPU staging arrays (zero per-frame allocations)
-  const viewMat = new Float32Array(16);
-  const projMat = new Float32Array(16);
-  const viewProj = new Float32Array(16);
-  const shadowVP0 = new Float32Array(16);
-  const shadowVP1 = new Float32Array(16);
-  const lightView = new Float32Array(16);
-  const lightProj = new Float32Array(16);
-  const frameData = new Float32Array(SHADER_STRIDES.FRAME_UNIFORM_BYTES / 4);
-  const frameDataU32 = new Uint32Array(frameData.buffer);
-  const modelUniformScratch = new Float32Array(SHADER_STRIDES.MODEL_UNIFORM_BYTES / 4);
-  const modelUniformU32 = new Uint32Array(modelUniformScratch.buffer);
-  const surgeScratch = new Float32Array(SHADER_STRIDES.SURGE_UNIFORM_BYTES / 4); // 3*mat4 + 4*vec4 = 64 floats = 256B
-  const particleFrameData = new Float32Array(24);
-  const contactInkFrameData = new Float32Array(24);
-  const emberUniformData = new Float32Array(SHADER_STRIDES.EMBER_UNIFORM_BYTES / 4);
-  const emberUniformU32 = new Uint32Array(emberUniformData.buffer);
-  const emberRenderFrameData = new Float32Array(24);
-  const decalFrameData = new Float32Array(20);
-  let emberTime = 0;
-  const bloomData = new Float32Array(4);
-  const postData = new Float32Array(SHADER_STRIDES.POST_UNIFORM_BYTES / 4);
-  const fxaaData = new Float32Array(SHADER_STRIDES.FXAA_UNIFORM_BYTES / 4);
-  const filmState = new Float32Array([
-    0.62,       // 0 strength
-    0.5, 0.5,   // 1,2 shockCenter
-    0.0,        // 3 shockRadius
-    0.0,        // 4 shockStrength
-    0.0,        // 5 beastPulse
-    1.0, 0.65, 0.20, // 6,7,8 beastTint
-    0.0,        // 9 speedLines
-    0.0,        // 10 impactFlash
-    0.0,        // 11 heatTime
-  ]);
-  const particleStaging = new Float32Array(maxParticles * SHADER_STRIDES.PARTICLE_FLOATS);
-  const ribbonStaging = new Float32Array(maxRibbonVerts * SHADER_STRIDES.RIBBON_VERT_FLOATS);
-  const decalStaging = new Float32Array(maxDecals * SHADER_STRIDES.DECAL_FLOATS);
-  const contactInkStaging = new Float32Array(SHADER_STRIDES.MAX_CONTACT_INKS * SHADER_STRIDES.CONTACT_INK_FLOATS);
-  const objectUniforms = new Map();
-  // Hoisted per-frame containers & scratch vectors (zero-allocation render() hot loop).
-  const jointOffsets = new Map();
-  const morphState = new Map();
-  const morphSlotPool = [];
-  const visibleModels = [];
-  const tmpPos = [0, 0, 0];
-  const tmpZeroPos = [0, 0, 0];
-  const tmpUnitScale = [1, 1, 1];
-  const tmpLightEye = [0, 0, 0];
-  const tmpLightTarget = [0, 0.8, 0];
-  const defaultCam = { pos: [0, 1.8, 7.2], target: [0, 1.0, 0], fov: 38, near: 0.1, far: 120 };
-  const defaultKeyDir = [-0.36, -0.86, -0.35];
-  const defaultSpotPos = [-3.5, 5, 2];
-  const defaultFx = {
-    bloomThresh: 0.92,
-    bloomStrength: 0.42,
-    exposure: 1.08,
-    contrast: 1.04,
-    saturation: 1.03,
-    vignette: 0.24,
-  };
-  const decodedFrame = decodeStageFrame(new Uint8Array([
-    0x4b, 0x53, 0x54, 0x31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  ]));
-
-  // Static bind groups built against explicit shared layouts (100% pipeline-compatible).
-  const makeFrameBG = () => device.createBindGroup({
-    layout: bglPbrFrame,
-    entries: [
-      { binding: 0, resource: { buffer: frameBuf } },
-      { binding: 1, resource: linearSampler },
-      { binding: 2, resource: shadowSampler },
-      { binding: 3, resource: shadow0.view },
-      { binding: 4, resource: shadow1.view },
-      { binding: 5, resource: iblBrdf.view },
-      { binding: 6, resource: iblIrr.view },
-      { binding: 7, resource: iblRad.view },
-    ],
-  });
-  const makeSteelFrameBG = () => device.createBindGroup({
-    layout: bglSteelFrame,
-    entries: [
-      { binding: 0, resource: { buffer: frameBuf } },
-      { binding: 2, resource: shadowSampler },
-      { binding: 3, resource: shadow0.view },
-      { binding: 4, resource: shadow1.view },
-    ],
-  });
-
-  let bgPbrFrame = makeFrameBG();
-  let bgSteelFrame = makeSteelFrameBG();
-  const rebuildIblBindGroups = () => {
-    bgPbrFrame = makeFrameBG();
-    bgSteelFrame = makeSteelFrameBG();
-  };
-
-  const bgShadow0 = device.createBindGroup({
-    layout: bglShadowFrame,
-    entries: [{ binding: 0, resource: { buffer: shadowFrameBuf0 } }],
-  });
-  const bgShadow1 = device.createBindGroup({
-    layout: bglShadowFrame,
-    entries: [{ binding: 0, resource: { buffer: shadowFrameBuf1 } }],
-  });
-  const bgRibbon = device.createBindGroup({
-    layout: bglRibbon,
-    entries: [{ binding: 0, resource: { buffer: ribbonFrameBuf } }],
-  });
-  const bgParticleAlpha = device.createBindGroup({
-    layout: bglParticle,
-    entries: [{ binding: 0, resource: { buffer: particleFrameAlphaBuf } }],
-  });
-  const bgParticleAdd = device.createBindGroup({
-    layout: bglParticle,
-    entries: [{ binding: 0, resource: { buffer: particleFrameAddBuf } }],
-  });
-  const bgContactInk = device.createBindGroup({
-    layout: bglContactInk,
-    entries: [{ binding: 0, resource: { buffer: contactInkFrameBuf } }],
-  });
-  const bgEmberCompute = (bglEmberCompute && pipeEmberCompute)
-    ? device.createBindGroup({
-        layout: bglEmberCompute,
-        entries: [
-          { binding: 0, resource: { buffer: emberUniformBuf } },
-          { binding: 1, resource: { buffer: emberBuf } },
-        ],
-      })
-    : null;
-  const bgEmberRender = device.createBindGroup({
-    layout: bglEmberRender,
-    entries: [
-      { binding: 0, resource: { buffer: emberRenderFrameBuf } },
-      { binding: 1, resource: { buffer: emberBuf } },
-    ],
-  });
-  const makeDecalBG = () => device.createBindGroup({
-    layout: bglDecal,
-    entries: [
-      { binding: 0, resource: { buffer: decalFrameBuf } },
-      { binding: 1, resource: clampSampler },
-      { binding: 2, resource: decalAlbedo.view },
-      { binding: 3, resource: decalEmissive.view },
-    ],
-  });
-  let bgDecal = makeDecalBG();
-
-  let bgBloomThresh = null;
-  let bgBloomH = null;
-  let bgBloomV = null;
-  let bgPost = null;
-  let bgFxaa = null;
-  const rebuildPostBindGroups = () => {
-    bgBloomThresh = device.createBindGroup({
-      layout: bglBloom,
-      entries: [
-        { binding: 0, resource: hdrTarget.view },
-        { binding: 1, resource: clampSampler },
-        { binding: 2, resource: { buffer: bloomThreshBuf } },
-      ],
-    });
-    bgBloomH = device.createBindGroup({
-      layout: bglBloom,
-      entries: [
-        { binding: 0, resource: bloomA.view },
-        { binding: 1, resource: clampSampler },
-        { binding: 2, resource: { buffer: bloomBlurHBuf } },
-      ],
-    });
-    bgBloomV = device.createBindGroup({
-      layout: bglBloom,
-      entries: [
-        { binding: 0, resource: bloomB.view },
-        { binding: 1, resource: clampSampler },
-        { binding: 2, resource: { buffer: bloomBlurVBuf } },
-      ],
-    });
-    bgPost = device.createBindGroup({
-      layout: bglPost,
-      entries: [
-        { binding: 0, resource: hdrTarget.view },
-        { binding: 1, resource: bloomA.view },
-        { binding: 2, resource: clampSampler },
-        { binding: 3, resource: { buffer: postBuf } },
-      ],
-    });
-    bgFxaa = device.createBindGroup({
-      layout: bglFxaa,
-      entries: [
-        { binding: 0, resource: ldrTarget.view },
-        { binding: 1, resource: clampSampler },
-        { binding: 2, resource: { buffer: fxaaBuf } },
-      ],
-    });
-  };
-  rebuildPostBindGroups();
-
-  const resolveTex = (ref, fallback) => {
-    if (!ref) return fallback;
-    if (typeof ref === 'string') return textures.get(ref) || fallback;
-    if (ref.view) return ref;
-    return fallback;
-  };
-
-  // Public API: register flat GPU-ready mesh (or multi-primitive submeshes) from WASM BIN slices.
-  // Supports both uint8x4 (glTF componentType 5121) and uint16x4 (5123) JOINTS_0.
-  function createMeshEntry(idHash, desc, idxSuffix = 0) {
-    const skinned = Boolean(desc.skinned);
-    const jointsU8 = skinned && (
-      desc.jointsFormat === 'uint8x4' ||
-      desc.jointsComponentType === 5121 ||
-      (!desc.jointsFormat && !desc.jointsComponentType && desc.joints instanceof Uint8Array)
-    );
-    const mat = desc.material || {};
-    const kind = mat.kind || 'pbr';
-
-    const makeAttrBuf = (src, label) => {
-      const view = toBytesView(src);
-      const buf = createBuf(view.byteLength, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, label);
-      uploadBuf(buf, view);
-      return buf;
-    };
-
-    const posBuf = makeAttrBuf(desc.positions, `mesh-${idHash}-${idxSuffix}-pos`);
-    const nrmBuf = desc.normals ? makeAttrBuf(desc.normals, `mesh-${idHash}-${idxSuffix}-nrm`) : makeAttrBuf(new Float32Array(desc.vertexCount * 3), `mesh-${idHash}-${idxSuffix}-nrm-zero`);
-    const uvBuf = desc.uvs ? makeAttrBuf(desc.uvs, `mesh-${idHash}-${idxSuffix}-uv`) : makeAttrBuf(new Float32Array(desc.vertexCount * 2), `mesh-${idHash}-${idxSuffix}-uv-zero`);
-    const jointAttrBuf = skinned && desc.joints ? makeAttrBuf(desc.joints, `mesh-${idHash}-${idxSuffix}-joints`) : null;
-    const weightAttrBuf = skinned && desc.weights ? makeAttrBuf(desc.weights, `mesh-${idHash}-${idxSuffix}-weights`) : null;
-
-    let idxBuf = null;
-    let idxFormat = desc.indexFormat || 'uint16';
-    let idxCount = desc.indexCount || 0;
-    if (desc.indices) {
-      const idxView = toBytesView(desc.indices);
-      if (!desc.indexFormat && desc.indices instanceof Uint32Array) idxFormat = 'uint32';
-      if (!idxCount) idxCount = idxView.byteLength / (idxFormat === 'uint32' ? 4 : 2);
-      idxBuf = createBuf(idxView.byteLength, BUF_USAGE.INDEX | BUF_USAGE.COPY_DST, `mesh-${idHash}-${idxSuffix}-idx`);
-      uploadBuf(idxBuf, idxView);
-    }
-
-    const uBuf = createBuf(
-      kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft' || kind === 'contactShadow'
-        ? SHADER_STRIDES.SURGE_UNIFORM_BYTES
-        : SHADER_STRIDES.MODEL_UNIFORM_BYTES,
-      BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST,
-      `mesh-${idHash}-${idxSuffix}-u`,
-    );
-
-    const baseTex = resolveTex(mat.baseTex, fallbackWhite);
-    const mrTex = resolveTex(mat.mrTex, fallbackWhite);
-    const nrmTex = resolveTex(mat.normalTex, fallbackNormal);
-    const emisTex = resolveTex(mat.emissiveTex, fallbackBlack);
-    let texFlags = 0;
-    if (mat.baseTex) texFlags |= 1;
-    if (mat.mrTex) texFlags |= 2;
-    if (mat.normalTex) texFlags |= 4;
-    if (mat.emissiveTex) texFlags |= 8;
-
-    const entry = {
-      idHash,
-      kind,
-      skinned,
-      jointsU8,
-      doubleSided: Boolean(desc.doubleSided || mat.doubleSided),
-      castShadow: desc.castShadow ?? (kind === 'pbr'),
-      posBuf,
-      nrmBuf,
-      uvBuf,
-      jointAttrBuf,
-      weightAttrBuf,
-      idxBuf,
-      idxFormat,
-      idxCount,
-      vertexCount: desc.vertexCount || 0,
-      uBuf,
-      mat: {
-        baseColor: mat.baseColor || (kind === 'arenaFloor' ? [] : [1, 1, 1, 1]),
-        coreColor: mat.coreColor || [1, 0.95, 0.8],
-        emissive: mat.emissive || [0, 0, 0],
-        metallic: mat.metallic ?? 0.2,
-        roughness: mat.roughness ?? (kind === 'arenaFloor' ? undefined : 0.65),
-        rimColor: mat.rimColor || (kind === 'arenaFloor' ? [] : [0.4, 0.85, 1.0]),
-        rimGain: mat.rimGain ?? 0.28,
-        texFlags,
-        extra: mat.extra ?? 0,
-      },
-      matRefs: {
-        baseTex: typeof mat.baseTex === 'string' ? mat.baseTex : null,
-        mrTex: typeof mat.mrTex === 'string' ? mat.mrTex : null,
-        normalTex: typeof mat.normalTex === 'string' ? mat.normalTex : null,
-        emissiveTex: typeof mat.emissiveTex === 'string' ? mat.emissiveTex : null,
-        rawBase: mat.baseTex || null,
-        rawMr: mat.mrTex || null,
-        rawNormal: mat.normalTex || null,
-        rawEmis: mat.emissiveTex || null,
-      },
-      shadowBG: device.createBindGroup({
-        layout: skinned ? bglShadowModelSkinned : bglShadowModelStatic,
-        entries: skinned
-          ? [
-              { binding: 0, resource: { buffer: uBuf } },
-              { binding: 1, resource: { buffer: jointBuf } },
-            ]
-          : [{ binding: 0, resource: { buffer: uBuf } }],
-      }),
-      mainBG: null,
-    };
-
-    const buildMainBG = () => {
-      if (kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft' || kind === 'contactShadow') {
-        entry.mainBG = device.createBindGroup({
-          layout: bglSurge,
-          entries: [{ binding: 0, resource: { buffer: uBuf } }],
-        });
-      } else if (kind === 'steel') {
-        entry.mainBG = device.createBindGroup({
-          layout: bglSteelModel,
-          entries: [{ binding: 0, resource: { buffer: uBuf } }],
-        });
-      } else if (kind === 'arenaFloor') {
-        entry.mainBG = device.createBindGroup({
-          layout: bglArenaFloorModel,
-          entries: [{ binding: 0, resource: { buffer: uBuf } }],
-        });
-      } else {
-        const bT = resolveTex(entry.matRefs.rawBase, fallbackWhite);
-        const mT = resolveTex(entry.matRefs.rawMr, fallbackWhite);
-        const nT = resolveTex(entry.matRefs.rawNormal, fallbackNormal);
-        const eT = resolveTex(entry.matRefs.rawEmis, fallbackBlack);
-        const pbrEntries = [
-          { binding: 0, resource: { buffer: uBuf } },
-          { binding: 2, resource: bT.view },
-          { binding: 3, resource: mT.view },
-          { binding: 4, resource: nT.view },
-          { binding: 5, resource: eT.view },
-        ];
-        if (skinned) pbrEntries.splice(1, 0, { binding: 1, resource: { buffer: jointBuf } });
-        entry.mainBG = device.createBindGroup({
-          layout: skinned ? bglPbrModelSkinned : bglPbrModelStatic,
-          entries: pbrEntries,
-        });
-      }
-    };
-    entry.rebuildMainBG = buildMainBG;
-    buildMainBG();
-    return entry;
-  }
-
-  function registerMesh(idOrHash, desc) {
-    const idHash = hashName(idOrHash);
-    if (Array.isArray(desc.submeshes)) {
-      const prev = meshes.get(idHash);
-      if (prev) for (const e of prev) destroyMeshEntry(e);
-      meshes.set(idHash, desc.submeshes.map((sub, i) => createMeshEntry(idHash, sub, i)));
-    } else if (desc.append && meshes.has(idHash)) {
-      const list = meshes.get(idHash);
-      list.push(createMeshEntry(idHash, desc, list.length));
-    } else {
-      const prev = meshes.get(idHash);
-      if (prev) for (const e of prev) destroyMeshEntry(e);
-      meshes.set(idHash, [createMeshEntry(idHash, desc, 0)]);
-    }
-    return idHash;
-  }
-
-  function unregisterMesh(idOrHash) {
-    const idHash = hashName(idOrHash);
-    const prev = meshes.get(idHash);
-    if (prev) {
-      for (const e of prev) destroyMeshEntry(e);
-      meshes.delete(idHash);
-    }
-  }
-
-  const rebuildMeshesForTexture = (key, prevRecord, nextRecord) => {
-    const matchesPrev = (raw) => prevRecord && raw && (raw === prevRecord || raw.tex === prevRecord.tex);
-    for (const list of meshes.values()) {
-      for (const entry of list) {
-        const r = entry.matRefs;
-        if (!r) continue;
-        let touched = r.baseTex === key || r.mrTex === key || r.normalTex === key || r.emissiveTex === key;
-        if (matchesPrev(r.rawBase)) { r.rawBase = nextRecord; touched = true; }
-        if (matchesPrev(r.rawMr)) { r.rawMr = nextRecord; touched = true; }
-        if (matchesPrev(r.rawNormal)) { r.rawNormal = nextRecord; touched = true; }
-        if (matchesPrev(r.rawEmis)) { r.rawEmis = nextRecord; touched = true; }
-        if (touched) entry.rebuildMainBG?.();
-      }
-    }
-  };
-
-  async function uploadTexture(key, source) {
-    if (disposed) return null;
-    let record;
-    if (source && source.data && source.width && source.height) {
-      const fmt = source.format || 'rgba8unorm';
-      const bytes = toBytesView(source.data);
-      const bpp = fmt === 'rgba16float' ? 8 : (fmt === 'rgba32float' ? 16 : 4);
-      const tex = trackTex(device.createTexture({
-        label: `tex-${key}`,
-        size: [source.width, source.height, 1],
-        format: fmt,
-        usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-      }));
-      device.queue.writeTexture(
-        { texture: tex },
-        bytes,
-        { bytesPerRow: source.width * bpp, rowsPerImage: source.height },
-        [source.width, source.height, 1],
-      );
-      record = { tex, view: tex.createView() };
-    } else {
-      let bitmap = source;
-      if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
-        const blob = new Blob([source], { type: 'image/png' });
-        bitmap = await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-      }
-      if (disposed) return null;
-      const w = bitmap.width || 1;
-      const h = bitmap.height || 1;
-      const tex = trackTex(device.createTexture({
-        label: `tex-${key}`,
-        size: [w, h, 1],
-        format: 'rgba8unorm',
-        usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST | TEX_USAGE.RENDER_ATTACHMENT,
-      }));
-      device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex }, [w, h]);
-      record = { tex, view: tex.createView() };
-    }
-    const prev = textures.get(key);
-    textures.set(key, record);
-    // Rebuild live bind groups (both string-key and direct-record refs) before destroying the previous texture.
-    rebuildMeshesForTexture(key, prev, record);
-    if (key === 'decal-albedo') { decalAlbedo = record; bgDecal = makeDecalBG(); }
-    if (key === 'decal-emissive') { decalEmissive = record; bgDecal = makeDecalBG(); }
-    if (prev && prev !== record) destroyTex(prev.tex);
-    return record;
-  }
-
-  async function uploadKtx2(slot, bytes) {
-    if (disposed) return null;
-    if (slot !== 'brdf' && slot !== 'irradiance' && slot !== 'radiance') {
-      throw new Error(`Unknown KTX2 IBL slot=${slot}`);
-    }
-    const decoded = await decodeKtx2(bytes);
-    if (disposed) return null;
-    const isCube = decoded.faces === 6;
-    const depthOrLayers = isCube ? 6 : 1;
-    const tex = trackTex(device.createTexture({
-      label: `ibl-${slot}`,
-      size: [decoded.width, decoded.height, depthOrLayers],
-      mipLevelCount: decoded.mips.length,
-      format: decoded.format,
-      usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-    }));
-    for (let lv = 0; lv < decoded.mips.length; lv++) {
-      const scale = 2 ** lv;
-      const mw = Math.max(1, Math.floor(decoded.width / scale));
-      const mh = Math.max(1, Math.floor(decoded.height / scale));
-      const bpr = mw * decoded.bytesPerPixel;
-      device.queue.writeTexture(
-        { texture: tex, mipLevel: lv },
-        decoded.mips[lv],
-        { bytesPerRow: bpr, rowsPerImage: mh },
-        [mw, mh, depthOrLayers],
-      );
-    }
-    const record = {
-      tex,
-      view: tex.createView(isCube ? { dimension: 'cube' } : undefined),
-    };
-    let prevTex = null;
-    if (slot === 'brdf') {
-      prevTex = iblBrdf?.tex;
-      iblBrdf = record;
-    } else if (slot === 'irradiance') {
-      prevTex = iblIrr?.tex;
-      iblIrr = record;
-    } else {
-      prevTex = iblRad?.tex;
-      iblRad = record;
-    }
-    // Rebuild IBL bind groups before destroying the previous texture.
-    rebuildIblBindGroups();
-    destroyTex(prevTex);
-    return record;
-  }
-
-  async function setIBL(bundle = {}) {
-    if (bundle.brdf) await uploadKtx2('brdf', bundle.brdf);
-    if (bundle.irradiance) await uploadKtx2('irradiance', bundle.irradiance);
-    if (bundle.radiance) await uploadKtx2('radiance', bundle.radiance);
-  }
-
-  async function uploadDecalAtlas(albedoSource, emissiveSource) {
-    if (disposed) return;
-    if (albedoSource) await uploadTexture('decal-albedo', albedoSource);
-    if (disposed) return;
-    if (emissiveSource) await uploadTexture('decal-emissive', emissiveSource);
-  }
-
-  function setFxaa(enabled) {
-    fxaaEnabled = Boolean(enabled);
-    diag.fxaaEnabled = fxaaEnabled;
-    publishDiag();
-  }
-
-  function resize(w, h) {
-    const nw = Math.max(1, w | 0);
-    const nh = Math.max(1, h | 0);
-    if (nw === width && nh === height) return;
-    width = nw;
-    height = nh;
-    if (canvas) {
-      canvas.width = width;
-      canvas.height = height;
-    }
-    createRenderTargets(width, height);
-    rebuildPostBindGroups();
-    diag.width = width;
-    diag.height = height;
-    publishDiag();
-  }
-
-  function drawMeshGeom(pass, mesh) {
-    pass.setVertexBuffer(0, mesh.posBuf);
-    pass.setVertexBuffer(1, mesh.nrmBuf);
-    pass.setVertexBuffer(2, mesh.uvBuf);
-    if (mesh.skinned && mesh.jointAttrBuf && mesh.weightAttrBuf) {
-      pass.setVertexBuffer(3, mesh.jointAttrBuf);
-      pass.setVertexBuffer(4, mesh.weightAttrBuf);
-    }
-    if (mesh.idxBuf) {
-      pass.setIndexBuffer(mesh.idxBuf, mesh.idxFormat);
-      pass.drawIndexed(mesh.idxCount);
-    } else {
-      pass.draw(mesh.vertexCount);
-    }
-  }
-
-  // Main per-frame executor: consumes KST1 frame bytes + flat WASM buffer views.
-  function render(input = {}) {
-    let drawCalls = 0;
-    try {
-      const stageBytes = input.stageBytes;
-      if (!stageBytes) throw new Error('render() requires stageBytes (KST1 frame)');
-      decodeStageFrame(stageBytes, decodedFrame);
-      if (decodedFrame.error) throw new Error(decodedFrame.error);
-
-      const validateObjectUniformLength = (key, vals) => {
-        const list = meshes.get(key);
-        if (!list) return;
-        for (let s = 0; s < list.length; s++) {
-          const kind = list[s].kind;
-          if ((kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft') && vals.length < 3) {
-            throw new Error(`Invalid ${kind} uniform length=${vals.length} (need >= 3)`);
-          }
-        }
-      };
-
-      const setObjectUniform = (key, vals) => {
-        if (!vals || vals.length === 0 || !allFiniteF32(vals)) {
-          throw new Error(`Invalid object uniform override for key=${key}`);
-        }
-        validateObjectUniformLength(key, vals);
-        let owned = objectUniforms.get(key);
-        if (!owned) {
-          if (objectUniforms.size >= MAX_OBJECT_UNIFORMS) {
-            objectUniforms.delete(objectUniforms.keys().next().value);
-          }
-          owned = new Float32Array(vals.length);
-          objectUniforms.set(key, owned);
-        } else if (owned.length !== vals.length) {
-          owned = new Float32Array(vals.length);
-          objectUniforms.set(key, owned);
-        }
-        for (let j = 0; j < vals.length; j++) owned[j] = Math.fround(vals[j]);
-      };
-
-      // Validate all incoming uniforms before mutating any retained state.
-      for (let i = 0; i < decodedFrame.uniforms.length; i++) {
-        const u = decodedFrame.uniforms[i];
-        if (u.targetKind === 0) validateObjectUniformLength(u.idHash, u.values);
-      }
-      if (input.uniformOverrides) {
-        for (const [k, v] of Object.entries(input.uniformOverrides)) {
-          if (!v || v.length === 0 || !allFiniteF32(v)) {
-            throw new Error(`Invalid uniform override for key=${k}`);
-          }
-          validateObjectUniformLength(toIdHash(k), v);
-        }
-      }
-
-      // Apply KST1 UNIFORMS commands (targetKind 1 = FoundryFilm post, 0 = procedural object).
-      for (let i = 0; i < decodedFrame.uniforms.length; i++) {
-        const u = decodedFrame.uniforms[i];
-        if (u.targetKind === 1) {
-          const n = Math.min(u.values.length, filmState.length);
-          for (let j = 0; j < n; j++) filmState[j] = u.values[j];
-        } else {
-          setObjectUniform(u.idHash, u.values);
-        }
-      }
-      if (input.uniformOverrides) {
-        for (const [k, v] of Object.entries(input.uniformOverrides)) {
-          setObjectUniform(toIdHash(k), v);
-        }
-      }
-
-      // Gather per-model GPU morph-dissolve / mutation parameters (zero-alloc slot reuse).
-      morphState.clear();
-      for (let i = 0; i < decodedFrame.morphs.length; i++) {
-        const mp = decodedFrame.morphs[i];
-        let slot = morphSlotPool[i];
-        if (!slot) {
-          slot = { dissolve: 0, pulse: 0 };
-          morphSlotPool[i] = slot;
-        }
-        let pulse = 0;
-        for (let w = 0; w < mp.weightCount; w++) {
-          if (mp.weights[w] > pulse) pulse = mp.weights[w];
-        }
-        slot.dissolve = mp.dissolve;
-        slot.pulse = pulse;
-        morphState.set(mp.idHash, slot);
-      }
-
-      // Upload flat WASM joint palettes (zero SLERP / zero hierarchy math!).
-      jointOffsets.clear();
-      if (input.jointPalettes) {
-        if (input.jointPalettes.data && input.jointPalettes.offsets) {
-          uploadBuf(jointBuf, input.jointPalettes.data);
-          for (const [k, off] of Object.entries(input.jointPalettes.offsets)) {
-            jointOffsets.set(toIdHash(k), off | 0);
-          }
-        } else {
-          let cursor = 0;
-          const entries = input.jointPalettes instanceof Map
-            ? input.jointPalettes.entries()
-            : Object.entries(input.jointPalettes);
-          for (const [k, matPalette] of entries) {
-            if (!matPalette || !matPalette.byteLength) continue;
-            const matCount = Math.floor(matPalette.byteLength / SHADER_STRIDES.JOINT_BYTES);
-            if (cursor + matCount > maxJoints * 4) break;
-            uploadBuf(jointBuf, matPalette, cursor * SHADER_STRIDES.JOINT_BYTES);
-            jointOffsets.set(toIdHash(k), cursor);
-            cursor += matCount;
-          }
-        }
-      }
-
-      // Camera packing
-      const cam = decodedFrame.camera || defaultCam;
-      const basis = packLookAt(cam.pos, cam.target, viewMat);
-      packPerspectiveZO(cam.fov, width / height, cam.near, cam.far, projMat);
-      mat4Mul(projMat, viewMat, viewProj);
-
-      // Select first directional light (kind === 0) for primary grounded shadow slot 0
-      // (never a point light's [0,-1,0]), and first spot light (kind === 2) for slot 1.
-      const lightCount = Math.min(decodedFrame.lights.length, SHADER_STRIDES.MAX_DYNAMIC_LIGHTS);
-      let keyLight = null;
-      let spotLight = null;
-      let shadowIdx0 = NO_SHADOW_INDEX;
-      let shadowIdx1 = NO_SHADOW_INDEX;
-      for (let i = 0; i < lightCount; i++) {
-        const L = decodedFrame.lights[i];
-        if (!keyLight && L.kind === 0) {
-          keyLight = L;
-          shadowIdx0 = i;
-        } else if (!spotLight && L.kind === 2) {
-          spotLight = L;
-          shadowIdx1 = i;
-        }
-      }
-      const l0Dir = keyLight ? keyLight.dir : defaultKeyDir;
-      tmpLightEye[0] = -l0Dir[0] * 12;
-      tmpLightEye[1] = -l0Dir[1] * 12;
-      tmpLightEye[2] = -l0Dir[2] * 12;
-      packLookAt(tmpLightEye, tmpLightTarget, lightView);
-      packOrthoZO(-5.5, 5.5, -3.5, 5.5, 1, 24, lightProj);
-      mat4Mul(lightProj, lightView, shadowVP0);
-
-      const l1Pos = spotLight ? spotLight.pos : defaultSpotPos;
-      packLookAt(l1Pos, tmpLightTarget, lightView);
-      packPerspectiveZO(55, 1, 0.5, 24, lightProj);
-      mat4Mul(lightProj, lightView, shadowVP1);
-
-      uploadBuf(shadowFrameBuf0, shadowVP0);
-      uploadBuf(shadowFrameBuf1, shadowVP1);
-
-      // Pack frame uniforms
-      frameData.fill(0);
-      frameData.set(viewProj, 0);
-      frameData.set(shadowVP0, 16);
-      frameData.set(shadowVP1, 32);
-      frameData[48] = cam.pos[0]; frameData[49] = cam.pos[1]; frameData[50] = cam.pos[2];
-      frameData[51] = filmState[11]; // heatTime
-      const atm = decodedFrame.atmosphere;
-      if (atm) {
-        frameData[52] = atm.ambientRgb[0]; frameData[53] = atm.ambientRgb[1]; frameData[54] = atm.ambientRgb[2];
-        frameData[55] = atm.envIntensity;
-        frameData[56] = atm.fogRgb[0]; frameData[57] = atm.fogRgb[1]; frameData[58] = atm.fogRgb[2];
-        frameData[59] = atm.fogDensity;
-        frameData[77] = atm.fogHeightFalloff; // uFrame.lights[0].extra.y
-        frameData[78] = atm.fogStart; // uFrame.lights[0].extra.z
-      } else {
-        frameData[52] = 0.14; frameData[53] = 0.17; frameData[54] = 0.24; frameData[55] = 0.78; // ambient + envIntensity
-        frameData[56] = 0.027; frameData[57] = 0.047; frameData[58] = 0.086; frameData[59] = 0.038; // fog rgb + density
-        frameData[77] = 0; frameData[78] = 0;
-      }
-
-      frameDataU32[60] = lightCount;
-      frameDataU32[61] = (shadowIdx0 !== NO_SHADOW_INDEX ? 1 : 0) + (shadowIdx1 !== NO_SHADOW_INDEX ? 1 : 0);
-      frameDataU32[62] = shadowIdx0;
-      frameDataU32[63] = shadowIdx1;
-
-      // Offset 64..191: 8 dynamic lights * 16 floats (FRAME_UNIFORM_BYTES = 768).
-      for (let i = 0; i < lightCount; i++) {
-        const L = decodedFrame.lights[i];
-        const base = 64 + i * 16;
-        if (base + 16 > frameData.length) break;
-        frameData[base + 0] = L.pos[0]; frameData[base + 1] = L.pos[1]; frameData[base + 2] = L.pos[2]; frameData[base + 3] = L.kind;
-        frameData[base + 4] = L.dir[0]; frameData[base + 5] = L.dir[1]; frameData[base + 6] = L.dir[2]; frameData[base + 7] = L.range;
-        frameData[base + 8] = L.rgb[0]; frameData[base + 9] = L.rgb[1]; frameData[base + 10] = L.rgb[2]; frameData[base + 11] = L.intensity;
-        frameData[base + 12] = Math.cos((L.cone || 0.75) * 0.5);
-      }
-      uploadBuf(frameBuf, frameData);
-
-      // Upload VFX flat buffers from shimu/scene3d/particles (clamped to complete rows & capacity)
-      const particleFloats = input.particles || null;
-      const particleCount = clampRowCount(particleFloats, SHADER_STRIDES.PARTICLE_FLOATS, input.particleCount, maxParticles);
-      if (particleCount > 0) {
-        const pSlice = toF32Slice(particleFloats, particleCount * SHADER_STRIDES.PARTICLE_FLOATS, particleStaging);
-        if (!allFiniteF32(pSlice)) throw new Error('Invalid non-finite particle data');
-        uploadBuf(particleBuf, pSlice);
-      }
-
-      const ribbonFloats = input.ribbons || null;
-      const ribbonVertCount = clampRowCount(ribbonFloats, SHADER_STRIDES.RIBBON_VERT_FLOATS, input.ribbonVertexCount, maxRibbonVerts);
-      if (ribbonVertCount > 0) {
-        const rSlice = toF32Slice(ribbonFloats, ribbonVertCount * SHADER_STRIDES.RIBBON_VERT_FLOATS, ribbonStaging);
-        if (!allFiniteF32(rSlice)) throw new Error('Invalid non-finite ribbon data');
-        uploadBuf(ribbonBuf, rSlice);
-      }
-
-      const decalFloats = input.decals || null;
-      const decalCount = clampRowCount(decalFloats, SHADER_STRIDES.DECAL_FLOATS, input.decalCount, maxDecals);
-      if (decalCount > 0) {
-        const dSlice = toF32Slice(decalFloats, decalCount * SHADER_STRIDES.DECAL_FLOATS, decalStaging);
-        if (!allFiniteF32(dSlice)) throw new Error('Invalid non-finite decal data');
-        uploadBuf(decalBuf, dSlice);
-      }
-
-      const contactInkFloats = input.contactInks || null;
-      const contactInkCount = clampRowCount(contactInkFloats, SHADER_STRIDES.CONTACT_INK_FLOATS, input.contactInkCount, SHADER_STRIDES.MAX_CONTACT_INKS);
-      if (contactInkCount > 0) {
-        const cSlice = toF32Slice(contactInkFloats, contactInkCount * SHADER_STRIDES.CONTACT_INK_FLOATS, contactInkStaging);
-        if (!allFiniteF32(cSlice)) throw new Error('Invalid non-finite contactInk data');
-        uploadBuf(contactInkBuf, cSlice);
-      }
-
-      const rawDt = input.dt ?? (1 / 60);
-      const rawHeat = input.emberHeat ?? 0.35;
-      if (!Number.isFinite(rawDt) || !Number.isFinite(rawHeat)) {
-        throw new Error('Invalid non-finite ember dt or emberHeat');
-      }
-      const emberDt = Math.min(Math.max(rawDt, 0.001), 0.05);
-      emberTime += emberDt;
-      const emberHeat = Math.min(Math.max(rawHeat, 0), 1);
-      const surgeBoost = Math.min(Math.max(filmState[5], 0), 1);
-      emberUniformData[0] = emberDt;
-      emberUniformData[1] = emberTime;
-      emberUniformData[2] = emberHeat;
-      emberUniformData[3] = surgeBoost;
-      emberUniformU32[4] = SHADER_STRIDES.EMBER_COUNT;
-      emberUniformU32[5] = 0;
-      emberUniformU32[6] = 0;
-      emberUniformU32[7] = 0;
-      uploadBuf(emberUniformBuf, emberUniformData);
-
-      // Prepare active models list (reuses hoisted visibleModels slots, zero per-frame allocations)
-      let visibleCount = 0;
-      let activeModelCount = 0;
-      for (let i = 0; i < decodedFrame.models.length; i++) {
-        const m = decodedFrame.models[i];
-        if (!m.visible) continue;
-        const meshList = meshes.get(m.idHash);
-        if (!meshList || meshList.length === 0) continue;
-        activeModelCount++;
-        tmpPos[0] = m.pos[0] + m.hitstopX;
-        tmpPos[1] = m.pos[1];
-        tmpPos[2] = m.pos[2];
-        for (let sm = 0; sm < meshList.length; sm++) {
-          const mesh = meshList[sm];
-          let slot = visibleModels[visibleCount];
-          if (!slot) {
-            slot = { m: null, mesh: null };
-            visibleModels[visibleCount] = slot;
-          }
-          slot.m = m;
-          slot.mesh = mesh;
-          visibleCount++;
-
-          if (mesh.kind === 'arenaFloor') {
-            const ov = objectUniforms.get(m.idHash);
-            modelUniformScratch.fill(0);
-            packModelTRS(tmpPos, m.rot, m.scale, modelUniformScratch, 0);
-            packModelTRS(tmpZeroPos, m.rot, tmpUnitScale, modelUniformScratch, 16);
-            // Matches shimu.scene3d.post.PostPackFloorUniforms:
-            // [ringRadius, wetness, crackGlow, hazardPulse, time, furnaceR, furnaceG, furnaceB, hazardR, hazardG, hazardB]
-            modelUniformScratch[32] = ov && ov.length >= 1 ? ov[0] : (mesh.mat.extra || 9.0);
-            modelUniformScratch[33] = ov && ov.length >= 2 ? ov[1] : (mesh.mat.roughness ?? 0.42);
-            modelUniformScratch[34] = ov && ov.length >= 3 ? ov[2] : 0.55;
-            modelUniformScratch[35] = ov && ov.length >= 4 ? ov[3] : 0.35;
-            modelUniformScratch[36] = ov && ov.length >= 8 ? ov[5] : 1.0;
-            modelUniformScratch[37] = ov && ov.length >= 8 ? ov[6] : 0.38;
-            modelUniformScratch[38] = ov && ov.length >= 8 ? ov[7] : 0.08;
-            modelUniformScratch[39] = ov && ov.length >= 5 ? ov[4] : filmState[11];
-            modelUniformScratch[40] = ov && ov.length >= 11 ? ov[8] : 1.0;
-            modelUniformScratch[41] = ov && ov.length >= 11 ? ov[9] : 0.28;
-            modelUniformScratch[42] = ov && ov.length >= 11 ? ov[10] : 0.06;
-            modelUniformScratch[43] = 0;
-            modelUniformScratch[44] = mesh.mat.baseColor[0] ?? 0.085;
-            modelUniformScratch[45] = mesh.mat.baseColor[1] ?? 0.105;
-            modelUniformScratch[46] = mesh.mat.baseColor[2] ?? 0.120;
-            modelUniformScratch[48] = 0.048;
-            modelUniformScratch[49] = 0.056;
-            modelUniformScratch[50] = 0.068;
-            modelUniformScratch[52] = mesh.mat.rimColor[0] ?? 0.32;
-            modelUniformScratch[53] = mesh.mat.rimColor[1] ?? 0.66;
-            modelUniformScratch[54] = mesh.mat.rimColor[2] ?? 1.0;
-            uploadBuf(mesh.uBuf, modelUniformScratch);
-          } else if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft' || mesh.kind === 'contactShadow') {
-            const ov = objectUniforms.get(m.idHash) || (mesh.kind === 'furnaceShaft' ? objectUniforms.get(0x249c8dea) : null);
-            surgeScratch.fill(0);
-            surgeScratch.set(viewProj, 0);
-            packModelTRS(tmpPos, m.rot, m.scale, surgeScratch, 16);
-            packModelTRS(tmpZeroPos, m.rot, tmpUnitScale, surgeScratch, 32);
-            surgeScratch[48] = cam.pos[0]; surgeScratch[49] = cam.pos[1]; surgeScratch[50] = cam.pos[2]; surgeScratch[51] = 0;
-            if (mesh.kind === 'contactShadow') {
-              surgeScratch[55] = ov && ov.length >= 1 ? ov[0] : m.opacity; // baseColor.w = opacity
-              surgeScratch[59] = m.opacity;
-              surgeScratch[60] = ov && ov.length >= 2 ? ov[1] : (mesh.mat.extra || 0.62); // extra.x = softness
-            } else if (mesh.kind === 'furnaceShaft' && ov && ov.length === 6) {
-              // Matches kd/fight/vfx.kd (0x249c8dea): [archIntensity, shaftIntensity, phase, glowR, glowG, glowB]
-              surgeScratch[52] = ov[3];
-              surgeScratch[53] = ov[4];
-              surgeScratch[54] = ov[5];
-              surgeScratch[55] = ov[2]; // phase
-              surgeScratch[56] = mesh.mat.coreColor[0];
-              surgeScratch[57] = mesh.mat.coreColor[1];
-              surgeScratch[58] = mesh.mat.coreColor[2];
-              surgeScratch[59] = mesh.mat.extra > 0.2 ? ov[1] : ov[0]; // shaft vs arch intensity
-              surgeScratch[60] = mesh.mat.extra; // shaftSeed
-            } else {
-              if (ov && ov.length < 3) {
-                throw new Error(`Invalid ${mesh.kind} uniform length=${ov.length} (need >= 3)`);
-              }
-              surgeScratch[52] = ov ? ov[0] : mesh.mat.baseColor[0];
-              surgeScratch[53] = ov ? ov[1] : mesh.mat.baseColor[1];
-              surgeScratch[54] = ov ? ov[2] : mesh.mat.baseColor[2];
-              surgeScratch[55] = ov && ov.length > 6 ? ov[6] : (ov && ov.length > 3 ? ov[3] : 0); // phase
-              surgeScratch[56] = ov && ov.length > 5 ? ov[3] : mesh.mat.coreColor[0];
-              surgeScratch[57] = ov && ov.length > 5 ? ov[4] : mesh.mat.coreColor[1];
-              surgeScratch[58] = ov && ov.length > 5 ? ov[5] : mesh.mat.coreColor[2];
-              surgeScratch[59] = ov && ov.length > 7 ? ov[7] : (ov && ov.length > 4 ? ov[4] : m.opacity); // intensity
-              surgeScratch[60] = ov && ov.length > 8 ? ov[8] : mesh.mat.extra; // ringMode / shaftSeed
-            }
-            uploadBuf(mesh.uBuf, surgeScratch);
-          } else {
-            modelUniformScratch.fill(0);
-            packModelTRS(tmpPos, m.rot, m.scale, modelUniformScratch, 0);
-            packModelTRS(tmpZeroPos, m.rot, tmpUnitScale, modelUniformScratch, 16);
-            modelUniformScratch[32] = mesh.mat.baseColor[0];
-            modelUniformScratch[33] = mesh.mat.baseColor[1];
-            modelUniformScratch[34] = mesh.mat.baseColor[2];
-            modelUniformScratch[35] = mesh.mat.baseColor[3] ?? 1;
-            modelUniformScratch[36] = mesh.mat.emissive[0];
-            modelUniformScratch[37] = mesh.mat.emissive[1];
-            modelUniformScratch[38] = mesh.mat.emissive[2];
-            modelUniformScratch[39] = m.hitstopX;
-            modelUniformScratch[40] = mesh.mat.metallic;
-            modelUniformScratch[41] = mesh.mat.roughness;
-            modelUniformScratch[42] = m.opacity;
-            modelUniformScratch[43] = mesh.mat.rimGain;
-            modelUniformScratch[44] = mesh.mat.rimColor[0];
-            modelUniformScratch[45] = mesh.mat.rimColor[1];
-            modelUniformScratch[46] = mesh.mat.rimColor[2];
-            modelUniformScratch[47] = mesh.mat.texFlags;
-            const mp = morphState.get(m.idHash);
-            modelUniformU32[48] = jointOffsets.get(m.idHash) ?? 0;
-            modelUniformU32[49] = mesh.skinned ? 1 : 0;
-            modelUniformScratch[50] = mp ? mp.dissolve : 0;
-            modelUniformScratch[51] = mp ? mp.pulse : 0;
-            uploadBuf(mesh.uBuf, modelUniformScratch);
-          }
-        }
-      }
-
-      // VFX & Post uniforms
-      uploadBuf(ribbonFrameBuf, viewProj);
-
-      particleFrameData.set(viewProj, 0);
-      particleFrameData[16] = basis.right[0]; particleFrameData[17] = basis.right[1]; particleFrameData[18] = basis.right[2];
-      particleFrameData[19] = 0; // alpha pass
-      particleFrameData[20] = basis.up[0]; particleFrameData[21] = basis.up[1]; particleFrameData[22] = basis.up[2];
-      uploadBuf(particleFrameAlphaBuf, particleFrameData);
-      particleFrameData[19] = 1; // additive pass
-      uploadBuf(particleFrameAddBuf, particleFrameData);
-
-      decalFrameData.set(viewProj, 0);
-      decalFrameData[16] = 2; decalFrameData[17] = 2; decalFrameData[18] = 2.8; decalFrameData[19] = 0;
-      uploadBuf(decalFrameBuf, decalFrameData);
-
-      contactInkFrameData.set(viewProj, 0);
-      contactInkFrameData[16] = basis.right[0]; contactInkFrameData[17] = basis.right[1]; contactInkFrameData[18] = basis.right[2];
-      contactInkFrameData[19] = width;
-      contactInkFrameData[20] = basis.up[0]; contactInkFrameData[21] = basis.up[1]; contactInkFrameData[22] = basis.up[2];
-      contactInkFrameData[23] = height;
-      uploadBuf(contactInkFrameBuf, contactInkFrameData);
-
-      emberRenderFrameData.set(viewProj, 0);
-      emberRenderFrameData[16] = basis.right[0]; emberRenderFrameData[17] = basis.right[1]; emberRenderFrameData[18] = basis.right[2]; emberRenderFrameData[19] = 0;
-      emberRenderFrameData[20] = basis.up[0]; emberRenderFrameData[21] = basis.up[1]; emberRenderFrameData[22] = basis.up[2]; emberRenderFrameData[23] = 0;
-      uploadBuf(emberRenderFrameBuf, emberRenderFrameData);
-
-      const fx = decodedFrame.postfx || defaultFx;
-      bloomData[0] = 1 / bloomW; bloomData[1] = 1 / bloomH; bloomData[2] = fx.bloomThresh; bloomData[3] = 0.22;
-      uploadBuf(bloomThreshBuf, bloomData);
-      bloomData[0] = 1 / bloomW; bloomData[1] = 0; bloomData[2] = 0; bloomData[3] = 0;
-      uploadBuf(bloomBlurHBuf, bloomData);
-      bloomData[0] = 0; bloomData[1] = 1 / bloomH;
-      uploadBuf(bloomBlurVBuf, bloomData);
-
-      postData[0] = fx.bloomStrength;
-      postData[1] = fx.exposure;
-      postData[2] = fx.contrast;
-      postData[3] = fx.saturation;
-      postData[4] = fx.vignette;
-      postData[5] = filmState[0];
-      postData[6] = filmState[3];
-      postData[7] = filmState[4];
-      postData[8] = filmState[1];
-      postData[9] = filmState[2];
-      postData[10] = filmState[5];
-      postData[11] = filmState[9];
-      postData[12] = filmState[6];
-      postData[13] = filmState[7];
-      postData[14] = filmState[8];
-      postData[15] = filmState[10];
-      postData[16] = filmState[11];
-      postData[17] = width;
-      postData[18] = height;
-      postData[19] = fx.bloomThresh;
-      uploadBuf(postBuf, postData);
-
-      fxaaData[0] = 1 / width;
-      fxaaData[1] = 1 / height;
-      fxaaData[2] = 0.75;   // subpix
-      fxaaData[3] = 0.125;  // edgeThresh
-      fxaaData[4] = 0.0625; // edgeMin
-      fxaaData[5] = 0.008;  // subtle 8-bit dither finish
-      fxaaData[6] = 0;
-      fxaaData[7] = 0;
-      uploadBuf(fxaaBuf, fxaaData);
-
-      const encoder = device.createCommandEncoder({ label: `shimu-frame-${decodedFrame.tick}` });
-
-      // Pass 0: GPU Compute Embers (4 workgroups × 64 = 256 embers, zero CPU uploads)
-      if (pipeEmberCompute && bgEmberCompute && typeof encoder.beginComputePass === 'function') {
-        const cPass = encoder.beginComputePass({ label: 'ember-compute' });
-        cPass.setPipeline(pipeEmberCompute);
-        cPass.setBindGroup(0, bgEmberCompute);
-        cPass.dispatchWorkgroups(SHADER_STRIDES.EMBER_COUNT / SHADER_STRIDES.EMBER_WORKGROUP_SIZE);
-        cPass.end();
-      }
-
-      // Pass 1: Shadow passes (slot 0 + slot 1)
-      const runShadowPass = (label, view, bgFrame) => {
-        const pass = encoder.beginRenderPass({
-          label,
-          colorAttachments: [],
-          depthStencilAttachment: { view, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
-        });
-        for (let i = 0; i < visibleCount; i++) {
-          const { mesh } = visibleModels[i];
-          if (!mesh.castShadow) continue;
-          const sp = mesh.skinned ? (mesh.jointsU8 ? pipeShadowSkinnedU8 : pipeShadowSkinned) : pipeShadowStatic;
-          pass.setPipeline(sp);
-          pass.setBindGroup(0, bgFrame);
-          pass.setBindGroup(1, mesh.shadowBG);
-          pass.setVertexBuffer(0, mesh.posBuf);
-          if (mesh.skinned && mesh.jointAttrBuf && mesh.weightAttrBuf) {
-            pass.setVertexBuffer(1, mesh.jointAttrBuf);
-            pass.setVertexBuffer(2, mesh.weightAttrBuf);
-          }
-          if (mesh.idxBuf) {
-            pass.setIndexBuffer(mesh.idxBuf, mesh.idxFormat);
-            pass.drawIndexed(mesh.idxCount);
-          } else {
-            pass.draw(mesh.vertexCount);
-          }
-          drawCalls++;
-        }
-        pass.end();
-      };
-      runShadowPass('shadow-0', shadow0.view, bgShadow0);
-      runShadowPass('shadow-1', shadow1.view, bgShadow1);
-
-      // Pass 2: Main HDR pass (opaque PBR + steel + decals + additive VFX + ribbons + particles)
-      const mainPass = encoder.beginRenderPass({
-        label: 'main-hdr',
-        colorAttachments: [{
-          view: hdrTarget.view,
-          clearValue: { r: 0.02, g: 0.03, b: 0.055, a: 1.0 },
-          loadOp: 'clear',
-          storeOp: 'store',
-        }],
-        depthStencilAttachment: {
-          view: depthTarget.view,
-          depthClearValue: 1.0,
-          depthLoadOp: 'clear',
-          depthStoreOp: 'store',
-        },
-      });
-
-      // Opaque meshes
-      for (let i = 0; i < visibleCount; i++) {
-        const { mesh } = visibleModels[i];
-        if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft' || mesh.kind === 'contactShadow') continue;
-        if (mesh.kind === 'steel') {
-          mainPass.setPipeline(pipeSteel);
-          mainPass.setBindGroup(0, bgSteelFrame);
-        } else if (mesh.kind === 'arenaFloor') {
-          mainPass.setPipeline(pipeArenaFloor);
-          mainPass.setBindGroup(0, bgSteelFrame);
-        } else if (mesh.skinned) {
-          if (mesh.doubleSided) {
-            mainPass.setPipeline(mesh.jointsU8 ? pipePbrSkinnedU8Double : pipePbrSkinnedDouble);
-          } else {
-            mainPass.setPipeline(mesh.jointsU8 ? pipePbrSkinnedU8 : pipePbrSkinned);
-          }
-          mainPass.setBindGroup(0, bgPbrFrame);
-        } else {
-          mainPass.setPipeline(mesh.doubleSided ? pipePbrStaticDouble : pipePbrStatic);
-          mainPass.setBindGroup(0, bgPbrFrame);
-        }
-        mainPass.setBindGroup(1, mesh.mainBG);
-        drawMeshGeom(mainPass, mesh);
-        drawCalls++;
-      }
-
-      // Floor decals
-      if (decalCount > 0) {
-        mainPass.setPipeline(pipeDecal);
-        mainPass.setBindGroup(0, bgDecal);
-        mainPass.setVertexBuffer(0, decalBuf);
-        mainPass.draw(6, decalCount);
-        drawCalls++;
-      }
-
-      // Grounded contact shadows (alpha blend, after opaque/decals, before additive VFX)
-      for (let i = 0; i < visibleCount; i++) {
-        const { mesh } = visibleModels[i];
-        if (mesh.kind !== 'contactShadow') continue;
-        mainPass.setPipeline(pipeContactShadow);
-        mainPass.setBindGroup(0, mesh.mainBG);
-        drawMeshGeom(mainPass, mesh);
-        drawCalls++;
-      }
-
-      // Procedural additive Surge/Furnace meshes
-      for (let i = 0; i < visibleCount; i++) {
-        const { mesh } = visibleModels[i];
-        if (mesh.kind !== 'surgeVortex' && mesh.kind !== 'surgeRing' && mesh.kind !== 'furnaceShaft') continue;
-        const pipe = mesh.kind === 'surgeVortex' ? pipeSurgeVortex : (mesh.kind === 'surgeRing' ? pipeSurgeRing : pipeFurnaceShaft);
-        mainPass.setPipeline(pipe);
-        mainPass.setBindGroup(0, mesh.mainBG);
-        drawMeshGeom(mainPass, mesh);
-        drawCalls++;
-      }
-
-      // GPU-resident Foundry compute embers (reads compute storage buffer directly)
-      mainPass.setPipeline(pipeEmberRender);
-      mainPass.setBindGroup(0, bgEmberRender);
-      mainPass.draw(6, SHADER_STRIDES.EMBER_COUNT);
-      drawCalls++;
-
-      // Ribbons
-      if (ribbonVertCount >= 3) {
-        mainPass.setPipeline(pipeRibbon);
-        mainPass.setBindGroup(0, bgRibbon);
-        mainPass.setVertexBuffer(0, ribbonBuf);
-        mainPass.draw(ribbonVertCount);
-        drawCalls++;
-      }
-
-      // Instanced particle billboards (alpha then additive)
-      if (particleCount > 0) {
-        mainPass.setVertexBuffer(0, particleBuf);
-        mainPass.setPipeline(pipeParticleAlpha);
-        mainPass.setBindGroup(0, bgParticleAlpha);
-        mainPass.draw(6, particleCount);
-        drawCalls++;
-        mainPass.setPipeline(pipeParticleAdd);
-        mainPass.setBindGroup(0, bgParticleAdd);
-        mainPass.draw(6, particleCount);
-        drawCalls++;
-      }
-
-      // Instanced ContactInk motifs (depthCompare: 'always' so hit/guard/surge motifs pop crisply)
-      if (contactInkCount > 0) {
-        mainPass.setPipeline(pipeContactInk);
-        mainPass.setBindGroup(0, bgContactInk);
-        mainPass.setVertexBuffer(0, contactInkBuf);
-        mainPass.draw(6, contactInkCount);
-        drawCalls++;
-      }
-      mainPass.end();
-
-      // Pass 3: Bloom (threshold -> H blur -> V blur)
-      const bloomPassT = encoder.beginRenderPass({
-        label: 'bloom-thresh',
-        colorAttachments: [{ view: bloomA.view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      });
-      bloomPassT.setPipeline(pipeBloomThresh);
-      bloomPassT.setBindGroup(0, bgBloomThresh);
-      bloomPassT.draw(3);
-      bloomPassT.end();
-      drawCalls++;
-
-      const bloomPassH = encoder.beginRenderPass({
-        label: 'bloom-h',
-        colorAttachments: [{ view: bloomB.view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      });
-      bloomPassH.setPipeline(pipeBloomBlur);
-      bloomPassH.setBindGroup(0, bgBloomH);
-      bloomPassH.draw(3);
-      bloomPassH.end();
-      drawCalls++;
-
-      const bloomPassV = encoder.beginRenderPass({
-        label: 'bloom-v',
-        colorAttachments: [{ view: bloomA.view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      });
-      bloomPassV.setPipeline(pipeBloomBlur);
-      bloomPassV.setBindGroup(0, bgBloomV);
-      bloomPassV.draw(3);
-      bloomPassV.end();
-      drawCalls++;
-
-      // Pass 4: Post-FX composite (+ optional FXAA 3.11 edge smoothing pass)
-      const swapTex = context ? context.getCurrentTexture() : null;
-      if (swapTex) {
-        if (fxaaEnabled) {
-          const postPass = encoder.beginRenderPass({
-            label: 'post-composite',
-            colorAttachments: [{ view: ldrTarget.view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-          });
-          postPass.setPipeline(pipePostLdr);
-          postPass.setBindGroup(0, bgPost);
-          postPass.draw(3);
-          postPass.end();
-          drawCalls++;
-
-          const fxaaPass = encoder.beginRenderPass({
-            label: 'fxaa-post',
-            colorAttachments: [{ view: swapTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-          });
-          fxaaPass.setPipeline(pipeFxaa);
-          fxaaPass.setBindGroup(0, bgFxaa);
-          fxaaPass.draw(3);
-          fxaaPass.end();
-          drawCalls++;
-        } else {
-          const postPass = encoder.beginRenderPass({
-            label: 'post-composite',
-            colorAttachments: [{ view: swapTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-          });
-          postPass.setPipeline(pipePost);
-          postPass.setBindGroup(0, bgPost);
-          postPass.draw(3);
-          postPass.end();
-          drawCalls++;
-        }
-      }
-
-      device.queue.submit([encoder.finish()]);
-
-      diag.ready = true;
-      diag.frameCount += 1;
-      diag.tick = decodedFrame.tick;
-      diag.drawCalls = drawCalls;
-      diag.activeModels = activeModelCount;
-      diag.activeLights = lightCount;
-      diag.activeParticles = particleCount;
-      diag.activeRibbonVerts = ribbonVertCount;
-      diag.activeDecals = decalCount;
-      diag.activeContactInks = contactInkCount;
-      diag.activeMorphs = morphState.size;
-      diag.computeEmbers = SHADER_STRIDES.EMBER_COUNT;
-      diag.lastError = null;
-      publishDiag();
-      return diag;
-    } catch (err) {
-      diag.lastError = err?.message || String(err);
-      console.error('[shimu-gpu]', diag.lastError);
-      publishDiag();
-      throw err;
-    }
-  }
-
-  function destroy() {
-    disposed = true;
-    if (typeof device.removeEventListener === 'function') {
-      device.removeEventListener('uncapturederror', onUncapturedError);
-    }
-    for (const buf of dynamicBuffers) buf?.destroy?.();
-    dynamicBuffers.clear();
-    hdrTarget?.tex?.destroy?.();
-    depthTarget?.tex?.destroy?.();
-    bloomA?.tex?.destroy?.();
-    bloomB?.tex?.destroy?.();
-    ldrTarget?.tex?.destroy?.();
-    shadow0?.tex?.destroy?.();
-    shadow1?.tex?.destroy?.();
-    for (const tex of ownedTextures) tex?.destroy?.();
-    ownedTextures.clear();
-    fallbackTextures.clear();
-    meshes.clear();
-    textures.clear();
-    objectUniforms.clear();
-    jointOffsets.clear();
-    morphState.clear();
-    visibleModels.length = 0;
-    diag.ready = false;
-    publishDiag();
-  }
-
-  diag.ready = true;
-  publishDiag();
-
-  return {
-    device,
-    format,
-    resize,
-    setFxaa,
-    registerMesh,
-    unregisterMesh,
-    uploadTexture,
-    uploadKtx2,
-    setIBL,
-    uploadDecalAtlas,
-    render,
-    getDiagnostics: () => ({ ...diag }),
-    destroy,
-    dispose: destroy,
-  };
+function kd_bufferBinding(kd_binding,kd_visibility,kd_kind){
+return ({binding:kd_binding,visibility:kd_visibility,buffer:({type:kd_kind,}),});
+}
+function kd_samplerBinding(kd_binding,kd_visibility,kd_kind){
+return ({binding:kd_binding,visibility:kd_visibility,sampler:({type:kd_kind,}),});
+}
+function kd_textureBinding(kd_binding,kd_visibility,kd_sampleType,kd_dimension){
+return ({binding:kd_binding,visibility:kd_visibility,texture:({sampleType:kd_sampleType,viewDimension:kd_dimension,}),});
+}
+function kd_bindBuffer(kd_binding,kd_buffer){
+return ({binding:kd_binding,resource:({buffer:kd_buffer,}),});
+}
+function kd_attribute(kd_location,kd_offset,kd_format){
+return ({shaderLocation:kd_location,offset:kd_offset,format:kd_format,});
+}
+function kd_textureKey(kd_value){
+return (((typeof kd_value)==="string")?kd_value:null);
+}
+function kd_ParseKtx2Header(kd_input){
+return kd_textureApi.parseHeader(kd_frames.toBytesView(kd_input));
+}
+async function kd_DecodeKtx2(kd_input){
+return (await kd_textureApi.decode(kd_frames.toBytesView(kd_input)));
+}
+function kd_makeEmptyDiagnostics(kd_width,kd_height){
+return ({ready:false,frameCount:0,tick:0,drawCalls:0,activeModels:0,activeLights:0,activeParticles:0,activeRibbonVerts:0,activeDecals:0,activeContactInks:0,activeMorphs:0,fxaaEnabled:true,computeEmbers:kd_SHADER_STRIDES.EMBER_COUNT,width:kd_width,height:kd_height,lastError:null,});
+}
+async function kd_CreateStageRenderer(kd_givenOptions){
+const kd_env=globalThis;
+const kd_options=((kd_givenOptions===(void 0))?({}):kd_givenOptions);
+const kd_canvas=(kd_options.canvas??null);
+const kd_targetWindow=((kd_options.targetWindow===(void 0))?(kd_env.window??null):kd_options.targetWindow);
+const kd_shadowSize=((kd_options.shadowSize===(void 0))?1024:kd_options.shadowSize);
+const kd_maxJoints=((kd_options.maxJoints===(void 0))?kd_SHADER_STRIDES.MAX_JOINTS:kd_options.maxJoints);
+const kd_maxParticles=((kd_options.maxParticles===(void 0))?kd_SHADER_STRIDES.MAX_PARTICLES:kd_options.maxParticles);
+const kd_maxRibbonVerts=((kd_options.maxRibbonVerts===(void 0))?kd_SHADER_STRIDES.MAX_RIBBON_VERTS:kd_options.maxRibbonVerts);
+const kd_maxDecals=((kd_options.maxDecals===(void 0))?kd_SHADER_STRIDES.MAX_DECALS:kd_options.maxDecals);
+let kd_width=kd_env.Math.max(1,(((kd_options.width??(kd_canvas?.["width"])))??1280));
+let kd_height=kd_env.Math.max(1,(((kd_options.height??(kd_canvas?.["height"])))??720));
+let kd_fxaaEnabled=(kd_options.fxaa??true);
+const kd_diag=kd_makeEmptyDiagnostics(kd_width,kd_height);
+kd_diag.fxaaEnabled=kd_env.Boolean(kd_fxaaEnabled);
+const kd_publishDiag=((kd_ignored)=>{
+if(kd_targetWindow){
+kd_targetWindow.__shimuStage=kd_env.Object.assign(({}),kd_diag);
+}
+if((kd_canvas?.["dataset"])){
+kd_canvas.dataset.shimuReady=kd_env.String(kd_env.Boolean(kd_diag.ready));
+kd_canvas.dataset.shimuFrameCount=kd_env.String(kd_diag.frameCount);
+kd_canvas.dataset.shimuDrawCalls=kd_env.String(kd_diag.drawCalls);
+kd_canvas.dataset.shimuActiveModels=kd_env.String(kd_diag.activeModels);
+kd_canvas.dataset.shimuActiveLights=kd_env.String(kd_diag.activeLights);
+kd_canvas.dataset.shimuActiveParticles=kd_env.String(kd_diag.activeParticles);
+kd_canvas.dataset.shimuActiveContactInks=kd_env.String(kd_diag.activeContactInks);
+kd_canvas.dataset.shimuActiveMorphs=kd_env.String(kd_diag.activeMorphs);
+kd_canvas.dataset.shimuFxaa=kd_env.String(kd_env.Boolean(kd_diag.fxaaEnabled));
+kd_canvas.dataset.shimuComputeEmbers=kd_env.String(kd_diag.computeEmbers);
+kd_canvas.dataset.shimuLastError=(kd_diag.lastError?kd_env.String(kd_diag.lastError):"");
+}
+}
+);
+kd_publishDiag();
+let kd_adapter=(kd_options.adapter??null);
+let kd_device=(kd_options.device??null);
+let kd_context=(kd_options.context??null);
+let kd_format=(kd_options.format??null);
+if((!kd_device)){
+if((!(kd_env.navigator?.["gpu"]))){
+kd_diag.lastError="WebGPU is not supported in this browser";
+kd_publishDiag();
+((e)=>{throw e})(new (kd_env.Error)(kd_diag.lastError));
+}
+kd_adapter=(kd_adapter||(await kd_env.navigator.gpu.requestAdapter(({powerPreference:"high-performance",}))));
+if((!kd_adapter)){
+kd_diag.lastError="Failed to acquire WebGPU adapter";
+kd_publishDiag();
+((e)=>{throw e})(new (kd_env.Error)(kd_diag.lastError));
+}
+kd_device=(await kd_adapter.requestDevice());
+}
+if(((!kd_context)&&kd_canvas)){
+kd_context=kd_canvas.getContext("webgpu");
+}
+if((!kd_format)){
+kd_format=(((kd_env.navigator?.["gpu"])?.["getPreferredCanvasFormat"]?.())||"bgra8unorm");
+}
+if((kd_context?.["configure"])){
+kd_context.configure(({device:kd_device,format:kd_format,alphaMode:"opaque",}));
+}
+const kd_onUncapturedError=((kd_ev)=>{
+kd_diag.lastError=(((kd_ev?.["error"])?.["message"])||kd_env.String(((kd_ev?.["error"])||"WebGPU uncaptured error")));
+kd_env.console.error("[shimu-gpu]",kd_diag.lastError);
+return kd_publishDiag();
+}
+);
+if(((typeof kd_device.addEventListener)==="function")){
+kd_device.addEventListener("uncapturederror",kd_onUncapturedError);
+}
+let kd_disposed=false;
+const kd_meshes=new (kd_env.Map)();
+const kd_textures=new (kd_env.Map)();
+const kd_dynamicBuffers=new (kd_env.Set)();
+const kd_ownedTextures=new (kd_env.Set)();
+const kd_fallbackTextures=new (kd_env.Set)();
+const kd_createBuf=((kd_size,kd_usage,kd_label)=>{
+const kd_aligned=kd_env.Math.max(16,(kd_env.Math.ceil((kd_size/4))*4));
+const kd_buf=kd_device.createBuffer(({label:kd_label,size:kd_aligned,usage:kd_usage,}));
+kd_dynamicBuffers.add(kd_buf);
+return kd_buf;
+}
+);
+const kd_destroyBuf=((kd_buf)=>{
+if(!(kd_buf)){
+return ;
+}
+if(kd_dynamicBuffers.delete(kd_buf)){
+(kd_buf?.["destroy"]?.());
+}
+}
+);
+const kd_trackTex=((kd_tex,kd_givenIsFallback)=>{
+const kd_isFallback=((kd_givenIsFallback===(void 0))?false:kd_givenIsFallback);
+if(!(kd_tex)){
+return kd_tex;
+}
+kd_ownedTextures.add(kd_tex);
+if(kd_isFallback){
+kd_fallbackTextures.add(kd_tex);
+}
+return kd_tex;
+}
+);
+const kd_destroyTex=((kd_tex)=>{
+if(((!kd_tex)||kd_fallbackTextures.has(kd_tex))){
+return ;
+}
+if(kd_ownedTextures.delete(kd_tex)){
+(kd_tex?.["destroy"]?.());
+}
+}
+);
+const kd_destroyMeshEntry=((kd_entry)=>{
+if(!(kd_entry)){
+return ;
+}
+kd_destroyBuf(kd_entry.posBuf);
+kd_destroyBuf(kd_entry.nrmBuf);
+kd_destroyBuf(kd_entry.uvBuf);
+kd_destroyBuf(kd_entry.jointAttrBuf);
+kd_destroyBuf(kd_entry.weightAttrBuf);
+kd_destroyBuf(kd_entry.idxBuf);
+return kd_destroyBuf(kd_entry.uBuf);
+}
+);
+const kd_uploadBuf=((kd_buf,kd_data,kd_givenOffset)=>{
+const kd_offset=((kd_givenOffset===(void 0))?0:kd_givenOffset);
+const kd_byteLength=kd_data.byteLength;
+const kd_aligned=((((kd_byteLength&3))===0)?kd_byteLength:(kd_env.Math.ceil((kd_byteLength/4))*4));
+if(((kd_offset<0)||(kd_aligned>(kd_buf.size-kd_offset)))){
+((e)=>{throw e})(new (kd_env.RangeError)(((((((("GPU buffer write overflow label="+kd_env.String(kd_buf.label))+" offset=")+kd_env.String(kd_offset))+" size=")+kd_env.String(kd_aligned))+" cap=")+kd_env.String(kd_buf.size))));
+}
+if((((kd_byteLength&3))===0)){
+kd_device.queue.writeBuffer(kd_buf,kd_offset,(kd_data.buffer||kd_data),(kd_data.byteOffset||0),kd_byteLength);
+return ;
+}
+const kd_padded=new (kd_env.Uint8Array)(kd_aligned);
+kd_padded.set(new (kd_env.Uint8Array)((kd_data.buffer||kd_data),(kd_data.byteOffset||0),kd_byteLength));
+return kd_device.queue.writeBuffer(kd_buf,kd_offset,kd_padded.buffer,0,kd_aligned);
+}
+);
+const kd_createSolidTex=((kd_rgba,kd_givenTexFormat,kd_givenLabel)=>{
+const kd_texFormat=((kd_givenTexFormat===(void 0))?"rgba8unorm":kd_givenTexFormat);
+const kd_label=((kd_givenLabel===(void 0))?"fallback":kd_givenLabel);
+const kd_tex=kd_trackTex(kd_device.createTexture(({label:kd_label,size:[1,1,1],format:kd_texFormat,usage:(kd_TEX_USAGE.TEXTURE_BINDING|kd_TEX_USAGE.COPY_DST),})),true);
+kd_device.queue.writeTexture(({texture:kd_tex,}),kd_rgba,({bytesPerRow:kd_rgba.byteLength,rowsPerImage:1,}),[1,1,1]);
+return ({tex:kd_tex,view:kd_tex.createView(),});
+}
+);
+const kd_createProceduralBrdf=((kd_ignored)=>{
+const kd_sz=32;
+const kd_bytes=kd_environmentApi.generateProceduralBrdfLut(kd_sz);
+const kd_tex=kd_trackTex(kd_device.createTexture(({label:"brdf-procedural",size:[kd_sz,kd_sz,1],format:"rg16float",usage:(kd_TEX_USAGE.TEXTURE_BINDING|kd_TEX_USAGE.COPY_DST),})),true);
+kd_device.queue.writeTexture(({texture:kd_tex,}),kd_bytes,({bytesPerRow:(kd_sz*4),rowsPerImage:kd_sz,}),[kd_sz,kd_sz,1]);
+return ({tex:kd_tex,view:kd_tex.createView(),});
+}
+);
+const kd_createProceduralCube=((kd_label,kd_baseSize,kd_mipCount)=>{
+const kd_tex=kd_trackTex(kd_device.createTexture(({label:kd_label,size:[kd_baseSize,kd_baseSize,6],mipLevelCount:kd_mipCount,format:"rgba16float",usage:(kd_TEX_USAGE.TEXTURE_BINDING|kd_TEX_USAGE.COPY_DST),})),true);
+{const $start=0,$end=kd_mipCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_lv=$start;kd_lv<$end;kd_lv++){
+const kd_sz=kd_env.Math.max(1,(kd_baseSize>>kd_lv));
+const kd_blur=((kd_mipCount>1)?(kd_lv/((kd_mipCount-1))):1);
+const kd_bytes=kd_environmentApi.generateProceduralFoundryCubeMip(kd_sz,kd_blur);
+kd_device.queue.writeTexture(({texture:kd_tex,mipLevel:kd_lv,}),kd_bytes,({bytesPerRow:(kd_sz*8),rowsPerImage:kd_sz,}),[kd_sz,kd_sz,6]);
+}
+}
+return ({tex:kd_tex,view:kd_tex.createView(({dimension:"cube",})),});
+}
+);
+const kd_fallbackWhite=kd_createSolidTex(new (kd_env.Uint8Array)([255,255,255,255]),"rgba8unorm","white");
+const kd_fallbackBlack=kd_createSolidTex(new (kd_env.Uint8Array)([0,0,0,255]),"rgba8unorm","black");
+const kd_fallbackNormal=kd_createSolidTex(new (kd_env.Uint8Array)([128,128,255,255]),"rgba8unorm","flat-normal");
+const kd_fallbackClear=kd_createSolidTex(new (kd_env.Uint8Array)([0,0,0,0]),"rgba8unorm","clear");
+const kd_fallbackBrdf=kd_createProceduralBrdf();
+const kd_fallbackIrr=kd_createProceduralCube("irr-procedural",16,1);
+const kd_fallbackRad=kd_createProceduralCube("rad-procedural",16,5);
+let kd_iblBrdf=kd_fallbackBrdf;
+let kd_iblIrr=kd_fallbackIrr;
+let kd_iblRad=kd_fallbackRad;
+let kd_decalAlbedo=kd_fallbackClear;
+let kd_decalEmissive=kd_fallbackBlack;
+const kd_linearSampler=kd_device.createSampler(({magFilter:"linear",minFilter:"linear",mipmapFilter:"linear",addressModeU:"repeat",addressModeV:"repeat",}));
+const kd_clampSampler=kd_device.createSampler(({magFilter:"linear",minFilter:"linear",mipmapFilter:"linear",addressModeU:"clamp-to-edge",addressModeV:"clamp-to-edge",}));
+const kd_shadowSampler=kd_device.createSampler(({compare:"less-equal",magFilter:"linear",minFilter:"linear",}));
+const kd_makeShadowTarget=((kd_label)=>{
+const kd_tex=kd_device.createTexture(({label:kd_label,size:[kd_shadowSize,kd_shadowSize,1],format:"depth32float",usage:(kd_TEX_USAGE.RENDER_ATTACHMENT|kd_TEX_USAGE.TEXTURE_BINDING),}));
+return ({tex:kd_tex,view:kd_tex.createView(),});
+}
+);
+const kd_shadow0=kd_makeShadowTarget("shadow-map-0");
+const kd_shadow1=kd_makeShadowTarget("shadow-map-1");
+let kd_hdrTarget=null;
+let kd_depthTarget=null;
+let kd_bloomA=null;
+let kd_bloomB=null;
+let kd_ldrTarget=null;
+let kd_bloomW=1;
+let kd_bloomH=1;
+const kd_createRenderTargets=((kd_w,kd_h)=>{
+((kd_hdrTarget?.["tex"])?.["destroy"]?.());
+((kd_depthTarget?.["tex"])?.["destroy"]?.());
+((kd_bloomA?.["tex"])?.["destroy"]?.());
+((kd_bloomB?.["tex"])?.["destroy"]?.());
+((kd_ldrTarget?.["tex"])?.["destroy"]?.());
+const kd_hdrTex=kd_device.createTexture(({label:"hdr-color",size:[kd_w,kd_h,1],format:"rgba16float",usage:(kd_TEX_USAGE.RENDER_ATTACHMENT|kd_TEX_USAGE.TEXTURE_BINDING),}));
+kd_hdrTarget=({tex:kd_hdrTex,view:kd_hdrTex.createView(),});
+const kd_dTex=kd_device.createTexture(({label:"main-depth",size:[kd_w,kd_h,1],format:"depth24plus",usage:kd_TEX_USAGE.RENDER_ATTACHMENT,}));
+kd_depthTarget=({tex:kd_dTex,view:kd_dTex.createView(),});
+kd_bloomW=kd_env.Math.max(1,kd_env.Math.floor((kd_w/2)));
+kd_bloomH=kd_env.Math.max(1,kd_env.Math.floor((kd_h/2)));
+const kd_bATex=kd_device.createTexture(({label:"bloom-a",size:[kd_bloomW,kd_bloomH,1],format:"rgba16float",usage:(kd_TEX_USAGE.RENDER_ATTACHMENT|kd_TEX_USAGE.TEXTURE_BINDING),}));
+const kd_bBTex=kd_device.createTexture(({label:"bloom-b",size:[kd_bloomW,kd_bloomH,1],format:"rgba16float",usage:(kd_TEX_USAGE.RENDER_ATTACHMENT|kd_TEX_USAGE.TEXTURE_BINDING),}));
+kd_bloomA=({tex:kd_bATex,view:kd_bATex.createView(),});
+kd_bloomB=({tex:kd_bBTex,view:kd_bBTex.createView(),});
+const kd_ldrTex=kd_device.createTexture(({label:"ldr-color",size:[kd_w,kd_h,1],format:"rgba8unorm",usage:(kd_TEX_USAGE.RENDER_ATTACHMENT|kd_TEX_USAGE.TEXTURE_BINDING),}));
+kd_ldrTarget=({tex:kd_ldrTex,view:kd_ldrTex.createView(),});
+}
+);
+kd_createRenderTargets(kd_width,kd_height);
+const kd_compileMod=((kd_label,kd_code)=>{
+const kd_mod=kd_device.createShaderModule(({label:kd_label,code:kd_code,}));
+if(((typeof kd_mod.getCompilationInfo)==="function")){
+kd_mod.getCompilationInfo().then(((kd_info)=>{
+for(const kd_msg of ((kd_info?.["messages"])||[])){
+if((kd_msg["type"]==="error")){
+kd_diag.lastError=((((((("WGSL "+kd_env.String(kd_label))+":")+kd_env.String(kd_msg.lineNum))+":")+kd_env.String(kd_msg.linePos))+": ")+kd_env.String(kd_msg.message));
+kd_env.console.error("[shimu-gpu]",kd_diag.lastError);
+kd_publishDiag();
+}
+else if((kd_msg["type"]==="warning")){
+kd_env.console.warn("[shimu-gpu]",((((("WGSL "+kd_env.String(kd_label))+":")+kd_env.String(kd_msg.lineNum))+": ")+kd_env.String(kd_msg.message)));
+}
+}
+}
+)).catch(((kd_ignored)=>{
+}
+));
+}
+return kd_mod;
+}
+);
+const kd_modShadow=kd_compileMod("shimu-shadow",kd_SHADERS.shadow);
+const kd_modPbr=kd_compileMod("shimu-pbr",kd_SHADERS.pbr);
+const kd_modSteel=kd_compileMod("shimu-steel",kd_SHADERS.foundrySteel);
+const kd_modArenaFloor=kd_compileMod("shimu-arena-floor",kd_SHADERS.arenaFloor);
+const kd_modSurge=kd_compileMod("shimu-surge",kd_SHADERS.surgeVfx);
+const kd_modContactShadow=kd_compileMod("shimu-contact-shadow",kd_SHADERS.contactShadow);
+const kd_modContactInk=kd_compileMod("shimu-contact-ink",kd_SHADERS.contactInk);
+const kd_modEmberCompute=(((typeof kd_device.createComputePipeline)==="function")?kd_compileMod("shimu-ember-compute",kd_SHADERS.emberCompute):null);
+const kd_modEmberRender=kd_compileMod("shimu-ember-render",kd_SHADERS.emberRender);
+const kd_modRibbon=kd_compileMod("shimu-ribbon",kd_SHADERS.ribbon);
+const kd_modParticle=kd_compileMod("shimu-particle",kd_SHADERS.particle);
+const kd_modDecal=kd_compileMod("shimu-decal",kd_SHADERS.decal);
+const kd_modBloom=kd_compileMod("shimu-bloom",kd_SHADERS.bloom);
+const kd_modPost=kd_compileMod("shimu-post",kd_SHADERS.post);
+const kd_modFxaa=kd_compileMod("shimu-fxaa",kd_SHADERS.fxaaPost);
+const kd_addBlend=({color:({srcFactor:"one",dstFactor:"one",operation:"add",}),alpha:({srcFactor:"one",dstFactor:"one",operation:"add",}),});
+const kd_alphaBlend=({color:({srcFactor:"src-alpha",dstFactor:"one-minus-src-alpha",operation:"add",}),alpha:({srcFactor:"one",dstFactor:"one-minus-src-alpha",operation:"add",}),});
+const kd_staticAttrs=[kd_attribute(0,0,"float32x3")];
+const kd_pbrStaticBuffers=[({arrayStride:12,attributes:[kd_attribute(0,0,"float32x3")],}),({arrayStride:12,attributes:[kd_attribute(1,0,"float32x3")],}),({arrayStride:8,attributes:[kd_attribute(2,0,"float32x2")],})];
+const kd_pbrSkinnedU16Buffers=[].concat(kd_pbrStaticBuffers,[({arrayStride:8,attributes:[kd_attribute(3,0,"uint16x4")],})],[({arrayStride:16,attributes:[kd_attribute(4,0,"float32x4")],})]);
+const kd_pbrSkinnedU8Buffers=[].concat(kd_pbrStaticBuffers,[({arrayStride:4,attributes:[kd_attribute(3,0,"uint8x4")],})],[({arrayStride:16,attributes:[kd_attribute(4,0,"float32x4")],})]);
+const kd_bglShadowFrame=kd_device.createBindGroupLayout(({label:"bgl-shadow-frame",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform")],}));
+const kd_bglShadowModelStatic=kd_device.createBindGroupLayout(({label:"bgl-shadow-model-static",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform")],}));
+const kd_bglShadowModelSkinned=kd_device.createBindGroupLayout(({label:"bgl-shadow-model-skinned",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.VERTEX,"read-only-storage")],}));
+const kd_bglPbrFrame=kd_device.createBindGroupLayout(({label:"bgl-pbr-frame",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform"),kd_samplerBinding(1,kd_SHADER_STAGE.FRAGMENT,"filtering"),kd_samplerBinding(2,kd_SHADER_STAGE.FRAGMENT,"comparison"),kd_textureBinding(3,kd_SHADER_STAGE.FRAGMENT,"depth","2d"),kd_textureBinding(4,kd_SHADER_STAGE.FRAGMENT,"depth","2d"),kd_textureBinding(5,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(6,kd_SHADER_STAGE.FRAGMENT,"float","cube"),kd_textureBinding(7,kd_SHADER_STAGE.FRAGMENT,"float","cube")],}));
+const kd_bglPbrModelStatic=kd_device.createBindGroupLayout(({label:"bgl-pbr-model-static",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform"),kd_textureBinding(2,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(3,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(4,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(5,kd_SHADER_STAGE.FRAGMENT,"float","2d")],}));
+const kd_bglPbrModelSkinned=kd_device.createBindGroupLayout(({label:"bgl-pbr-model-skinned",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.VERTEX,"read-only-storage"),kd_textureBinding(2,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(3,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(4,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(5,kd_SHADER_STAGE.FRAGMENT,"float","2d")],}));
+const kd_bglSteelFrame=kd_device.createBindGroupLayout(({label:"bgl-steel-frame",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform"),kd_samplerBinding(2,kd_SHADER_STAGE.FRAGMENT,"comparison"),kd_textureBinding(3,kd_SHADER_STAGE.FRAGMENT,"depth","2d"),kd_textureBinding(4,kd_SHADER_STAGE.FRAGMENT,"depth","2d")],}));
+const kd_bglSteelModel=kd_device.createBindGroupLayout(({label:"bgl-steel-model",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform")],}));
+const kd_bglArenaFloorModel=kd_device.createBindGroupLayout(({label:"bgl-arena-floor-model",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform")],}));
+const kd_bglSurge=kd_device.createBindGroupLayout(({label:"bgl-surge",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform")],}));
+const kd_bglContactInk=kd_device.createBindGroupLayout(({label:"bgl-contact-ink",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform")],}));
+const kd_bglEmberCompute=(((typeof kd_device.createComputePipeline)==="function")?kd_device.createBindGroupLayout(({label:"bgl-ember-compute",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.COMPUTE,"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.COMPUTE,"storage")],})):null);
+const kd_bglEmberRender=kd_device.createBindGroupLayout(({label:"bgl-ember-render",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.VERTEX,"read-only-storage")],}));
+const kd_bglRibbon=kd_device.createBindGroupLayout(({label:"bgl-ribbon",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform")],}));
+const kd_bglParticle=kd_device.createBindGroupLayout(({label:"bgl-particle",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform")],}));
+const kd_bglDecal=kd_device.createBindGroupLayout(({label:"bgl-decal",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform"),kd_samplerBinding(1,kd_SHADER_STAGE.FRAGMENT,"filtering"),kd_textureBinding(2,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(3,kd_SHADER_STAGE.FRAGMENT,"float","2d")],}));
+const kd_bglBloom=kd_device.createBindGroupLayout(({label:"bgl-bloom",entries:[kd_textureBinding(0,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_samplerBinding(1,kd_SHADER_STAGE.FRAGMENT,"filtering"),kd_bufferBinding(2,kd_SHADER_STAGE.FRAGMENT,"uniform")],}));
+const kd_bglPost=kd_device.createBindGroupLayout(({label:"bgl-post",entries:[kd_textureBinding(0,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(1,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_samplerBinding(2,kd_SHADER_STAGE.FRAGMENT,"filtering"),kd_bufferBinding(3,kd_SHADER_STAGE.FRAGMENT,"uniform")],}));
+const kd_bglFxaa=kd_device.createBindGroupLayout(({label:"bgl-fxaa",entries:[kd_textureBinding(0,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_samplerBinding(1,kd_SHADER_STAGE.FRAGMENT,"filtering"),kd_bufferBinding(2,kd_SHADER_STAGE.FRAGMENT,"uniform")],}));
+const kd_plShadowStatic=kd_device.createPipelineLayout(({label:"pl-shadow-static",bindGroupLayouts:[kd_bglShadowFrame,kd_bglShadowModelStatic],}));
+const kd_plShadowSkinned=kd_device.createPipelineLayout(({label:"pl-shadow-skinned",bindGroupLayouts:[kd_bglShadowFrame,kd_bglShadowModelSkinned],}));
+const kd_plPbrStatic=kd_device.createPipelineLayout(({label:"pl-pbr-static",bindGroupLayouts:[kd_bglPbrFrame,kd_bglPbrModelStatic],}));
+const kd_plPbrSkinned=kd_device.createPipelineLayout(({label:"pl-pbr-skinned",bindGroupLayouts:[kd_bglPbrFrame,kd_bglPbrModelSkinned],}));
+const kd_plSteel=kd_device.createPipelineLayout(({label:"pl-steel",bindGroupLayouts:[kd_bglSteelFrame,kd_bglSteelModel],}));
+const kd_plArenaFloor=kd_device.createPipelineLayout(({label:"pl-arena-floor",bindGroupLayouts:[kd_bglSteelFrame,kd_bglArenaFloorModel],}));
+const kd_plSurge=kd_device.createPipelineLayout(({label:"pl-surge",bindGroupLayouts:[kd_bglSurge],}));
+const kd_plContactInk=kd_device.createPipelineLayout(({label:"pl-contact-ink",bindGroupLayouts:[kd_bglContactInk],}));
+const kd_plEmberCompute=(kd_bglEmberCompute?kd_device.createPipelineLayout(({label:"pl-ember-compute",bindGroupLayouts:[kd_bglEmberCompute],})):null);
+const kd_plEmberRender=kd_device.createPipelineLayout(({label:"pl-ember-render",bindGroupLayouts:[kd_bglEmberRender],}));
+const kd_plRibbon=kd_device.createPipelineLayout(({label:"pl-ribbon",bindGroupLayouts:[kd_bglRibbon],}));
+const kd_plParticle=kd_device.createPipelineLayout(({label:"pl-particle",bindGroupLayouts:[kd_bglParticle],}));
+const kd_plDecal=kd_device.createPipelineLayout(({label:"pl-decal",bindGroupLayouts:[kd_bglDecal],}));
+const kd_plBloom=kd_device.createPipelineLayout(({label:"pl-bloom",bindGroupLayouts:[kd_bglBloom],}));
+const kd_plPost=kd_device.createPipelineLayout(({label:"pl-post",bindGroupLayouts:[kd_bglPost],}));
+const kd_plFxaa=kd_device.createPipelineLayout(({label:"pl-fxaa",bindGroupLayouts:[kd_bglFxaa],}));
+const kd_pipeShadowStatic=kd_device.createRenderPipeline(({label:"pipe-shadow-static",layout:kd_plShadowStatic,vertex:({module:kd_modShadow,entryPoint:"vs_static",buffers:[({arrayStride:12,attributes:kd_staticAttrs,})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth32float",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipeShadowSkinned=kd_device.createRenderPipeline(({label:"pipe-shadow-skinned",layout:kd_plShadowSkinned,vertex:({module:kd_modShadow,entryPoint:"vs_skinned",buffers:[({arrayStride:12,attributes:kd_staticAttrs,}),({arrayStride:8,attributes:[kd_attribute(3,0,"uint16x4")],}),({arrayStride:16,attributes:[kd_attribute(4,0,"float32x4")],})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth32float",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipeShadowSkinnedU8=kd_device.createRenderPipeline(({label:"pipe-shadow-skinned-u8",layout:kd_plShadowSkinned,vertex:({module:kd_modShadow,entryPoint:"vs_skinned",buffers:[({arrayStride:12,attributes:kd_staticAttrs,}),({arrayStride:4,attributes:[kd_attribute(3,0,"uint8x4")],}),({arrayStride:16,attributes:[kd_attribute(4,0,"float32x4")],})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth32float",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipePbrStatic=kd_device.createRenderPipeline(({label:"pipe-pbr-static",layout:kd_plPbrStatic,vertex:({module:kd_modPbr,entryPoint:"vs_static",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modPbr,entryPoint:"fs_main",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipePbrSkinned=kd_device.createRenderPipeline(({label:"pipe-pbr-skinned",layout:kd_plPbrSkinned,vertex:({module:kd_modPbr,entryPoint:"vs_skinned",buffers:kd_pbrSkinnedU16Buffers,}),fragment:({module:kd_modPbr,entryPoint:"fs_main",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipePbrSkinnedU8=kd_device.createRenderPipeline(({label:"pipe-pbr-skinned-u8",layout:kd_plPbrSkinned,vertex:({module:kd_modPbr,entryPoint:"vs_skinned",buffers:kd_pbrSkinnedU8Buffers,}),fragment:({module:kd_modPbr,entryPoint:"fs_main",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipePbrStaticDouble=kd_device.createRenderPipeline(({label:"pipe-pbr-static-double",layout:kd_plPbrStatic,vertex:({module:kd_modPbr,entryPoint:"vs_static",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modPbr,entryPoint:"fs_main",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipePbrSkinnedDouble=kd_device.createRenderPipeline(({label:"pipe-pbr-skinned-double",layout:kd_plPbrSkinned,vertex:({module:kd_modPbr,entryPoint:"vs_skinned",buffers:kd_pbrSkinnedU16Buffers,}),fragment:({module:kd_modPbr,entryPoint:"fs_main",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipePbrSkinnedU8Double=kd_device.createRenderPipeline(({label:"pipe-pbr-skinned-u8-double",layout:kd_plPbrSkinned,vertex:({module:kd_modPbr,entryPoint:"vs_skinned",buffers:kd_pbrSkinnedU8Buffers,}),fragment:({module:kd_modPbr,entryPoint:"fs_main",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipeSteel=kd_device.createRenderPipeline(({label:"pipe-steel",layout:kd_plSteel,vertex:({module:kd_modSteel,entryPoint:"vs_steel",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modSteel,entryPoint:"fs_steel",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipeArenaFloor=kd_device.createRenderPipeline(({label:"pipe-arena-floor",layout:kd_plArenaFloor,vertex:({module:kd_modArenaFloor,entryPoint:"vs_arena_floor",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modArenaFloor,entryPoint:"fs_arena_floor",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_makeSurgePipe=((kd_label,kd_entry)=>{
+return kd_device.createRenderPipeline(({label:kd_label,layout:kd_plSurge,vertex:({module:kd_modSurge,entryPoint:"vs_vfx",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modSurge,entryPoint:kd_entry,targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
+}
+);
+const kd_pipeSurgeVortex=kd_makeSurgePipe("pipe-surge-vortex","fs_surge_vortex");
+const kd_pipeSurgeRing=kd_makeSurgePipe("pipe-surge-ring","fs_surge_ring");
+const kd_pipeFurnaceShaft=kd_makeSurgePipe("pipe-furnace-shaft","fs_furnace_shaft");
+const kd_pipeContactShadow=kd_device.createRenderPipeline(({label:"pipe-contact-shadow",layout:kd_plSurge,vertex:({module:kd_modContactShadow,entryPoint:"vs_contact_shadow",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modContactShadow,entryPoint:"fs_contact_shadow",targets:[({format:"rgba16float",blend:kd_alphaBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less-equal",}),}));
+const kd_pipeContactInk=kd_device.createRenderPipeline(({label:"pipe-contact-ink",layout:kd_plContactInk,vertex:({module:kd_modContactInk,entryPoint:"vs_contact_ink",buffers:[({arrayStride:kd_SHADER_STRIDES.CONTACT_INK_BYTES,stepMode:"instance",attributes:[kd_attribute(0,0,"float32x4"),kd_attribute(1,16,"float32x4"),kd_attribute(2,32,"float32x4")],})],}),fragment:({module:kd_modContactInk,entryPoint:"fs_contact_ink",targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"always",}),}));
+const kd_pipeEmberCompute=(((((typeof kd_device.createComputePipeline)==="function")&&kd_modEmberCompute)&&kd_plEmberCompute)?kd_device.createComputePipeline(({label:"pipe-ember-compute",layout:kd_plEmberCompute,compute:({module:kd_modEmberCompute,entryPoint:"simulateEmbers",}),})):null);
+const kd_pipeEmberRender=kd_device.createRenderPipeline(({label:"pipe-ember-render",layout:kd_plEmberRender,vertex:({module:kd_modEmberRender,entryPoint:"vs_ember",}),fragment:({module:kd_modEmberRender,entryPoint:"fs_ember",targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
+const kd_pipeRibbon=kd_device.createRenderPipeline(({label:"pipe-ribbon",layout:kd_plRibbon,vertex:({module:kd_modRibbon,entryPoint:"vs_ribbon",buffers:[({arrayStride:kd_SHADER_STRIDES.RIBBON_VERT_BYTES,attributes:[kd_attribute(0,0,"float32x3"),kd_attribute(1,12,"float32x2"),kd_attribute(2,20,"float32x4")],})],}),fragment:({module:kd_modRibbon,entryPoint:"fs_ribbon",targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
+const kd_makeParticlePipe=((kd_label,kd_blend)=>{
+return kd_device.createRenderPipeline(({label:kd_label,layout:kd_plParticle,vertex:({module:kd_modParticle,entryPoint:"vs_particle",buffers:[({arrayStride:kd_SHADER_STRIDES.PARTICLE_BYTES,stepMode:"instance",attributes:[kd_attribute(0,0,"float32x4"),kd_attribute(1,16,"float32x4"),kd_attribute(2,32,"float32x4")],})],}),fragment:({module:kd_modParticle,entryPoint:"fs_particle",targets:[({format:"rgba16float",blend:kd_blend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
+}
+);
+const kd_pipeParticleAlpha=kd_makeParticlePipe("pipe-particle-alpha",kd_alphaBlend);
+const kd_pipeParticleAdd=kd_makeParticlePipe("pipe-particle-add",kd_addBlend);
+const kd_pipeDecal=kd_device.createRenderPipeline(({label:"pipe-decal",layout:kd_plDecal,vertex:({module:kd_modDecal,entryPoint:"vs_decal",buffers:[({arrayStride:kd_SHADER_STRIDES.DECAL_BYTES,stepMode:"instance",attributes:[kd_attribute(0,0,"float32x4"),kd_attribute(1,16,"float32x4")],})],}),fragment:({module:kd_modDecal,entryPoint:"fs_decal",targets:[({format:"rgba16float",blend:kd_alphaBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less-equal",}),}));
+const kd_pipeBloomThresh=kd_device.createRenderPipeline(({label:"pipe-bloom-thresh",layout:kd_plBloom,vertex:({module:kd_modBloom,entryPoint:"vs_full",}),fragment:({module:kd_modBloom,entryPoint:"fs_threshold",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",}),}));
+const kd_pipeBloomBlur=kd_device.createRenderPipeline(({label:"pipe-bloom-blur",layout:kd_plBloom,vertex:({module:kd_modBloom,entryPoint:"vs_full",}),fragment:({module:kd_modBloom,entryPoint:"fs_blur",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",}),}));
+const kd_pipePost=kd_device.createRenderPipeline(({label:"pipe-post",layout:kd_plPost,vertex:({module:kd_modPost,entryPoint:"vs_full",}),fragment:({module:kd_modPost,entryPoint:"fs_post",targets:[({format:kd_format,})],}),primitive:({topology:"triangle-list",}),}));
+const kd_pipePostLdr=kd_device.createRenderPipeline(({label:"pipe-post-ldr",layout:kd_plPost,vertex:({module:kd_modPost,entryPoint:"vs_full",}),fragment:({module:kd_modPost,entryPoint:"fs_post",targets:[({format:"rgba8unorm",})],}),primitive:({topology:"triangle-list",}),}));
+const kd_pipeFxaa=kd_device.createRenderPipeline(({label:"pipe-fxaa",layout:kd_plFxaa,vertex:({module:kd_modFxaa,entryPoint:"vs_fxaa",}),fragment:({module:kd_modFxaa,entryPoint:"fs_fxaa",targets:[({format:kd_format,})],}),primitive:({topology:"triangle-list",}),}));
+const kd_shadowFrameBuf0=kd_createBuf(64,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"shadow-vp-0");
+const kd_shadowFrameBuf1=kd_createBuf(64,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"shadow-vp-1");
+const kd_frameBuf=kd_createBuf(kd_SHADER_STRIDES.FRAME_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"frame-uniforms");
+const kd_jointBuf=kd_createBuf(((kd_maxJoints*4)*kd_SHADER_STRIDES.JOINT_BYTES),(kd_BUF_USAGE.STORAGE|kd_BUF_USAGE.COPY_DST),"joint-palettes");
+const kd_ribbonBuf=kd_createBuf((kd_maxRibbonVerts*kd_SHADER_STRIDES.RIBBON_VERT_BYTES),(kd_BUF_USAGE.VERTEX|kd_BUF_USAGE.COPY_DST),"ribbons");
+const kd_ribbonFrameBuf=kd_createBuf(64,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"ribbon-frame");
+const kd_particleBuf=kd_createBuf((kd_maxParticles*kd_SHADER_STRIDES.PARTICLE_BYTES),(kd_BUF_USAGE.VERTEX|kd_BUF_USAGE.COPY_DST),"particles");
+const kd_particleFrameAlphaBuf=kd_createBuf(96,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"particle-frame-alpha");
+const kd_particleFrameAddBuf=kd_createBuf(96,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"particle-frame-add");
+const kd_decalBuf=kd_createBuf((kd_maxDecals*kd_SHADER_STRIDES.DECAL_BYTES),(kd_BUF_USAGE.VERTEX|kd_BUF_USAGE.COPY_DST),"decals");
+const kd_decalFrameBuf=kd_createBuf(80,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"decal-frame");
+const kd_contactInkBuf=kd_createBuf((kd_SHADER_STRIDES.MAX_CONTACT_INKS*kd_SHADER_STRIDES.CONTACT_INK_BYTES),(kd_BUF_USAGE.VERTEX|kd_BUF_USAGE.COPY_DST),"contact-inks");
+const kd_contactInkFrameBuf=kd_createBuf(kd_SHADER_STRIDES.CONTACT_INK_FRAME_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"contact-ink-frame");
+const kd_emberUniformBuf=kd_createBuf(kd_SHADER_STRIDES.EMBER_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"ember-uniforms");
+const kd_emberBuf=kd_createBuf((kd_SHADER_STRIDES.EMBER_COUNT*kd_SHADER_STRIDES.EMBER_BYTES),(kd_BUF_USAGE.STORAGE|kd_BUF_USAGE.COPY_DST),"ember-storage");
+const kd_emberRenderFrameBuf=kd_createBuf(96,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"ember-render-frame");
+const kd_bloomThreshBuf=kd_createBuf(kd_SHADER_STRIDES.BLOOM_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"bloom-thresh-u");
+const kd_bloomBlurHBuf=kd_createBuf(kd_SHADER_STRIDES.BLOOM_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"bloom-h-u");
+const kd_bloomBlurVBuf=kd_createBuf(kd_SHADER_STRIDES.BLOOM_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"bloom-v-u");
+const kd_postBuf=kd_createBuf(kd_SHADER_STRIDES.POST_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"post-u");
+const kd_fxaaBuf=kd_createBuf(kd_SHADER_STRIDES.FXAA_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"fxaa-u");
+const kd_seed=new (kd_env.Float32Array)((kd_SHADER_STRIDES.EMBER_COUNT*8));
+const kd_phi=0.61803398875;
+{const $start=0,$end=kd_SHADER_STRIDES.EMBER_COUNT;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_f1=((kd_i*kd_phi)%1);
+const kd_f2=((((kd_i*0.38196601125)+0.173))%1);
+const kd_f3=((((kd_i*0.75487766625)+0.419))%1);
+const kd_b=(kd_i*8);
+kd_seed[(kd_b+0)]=((-6)+(kd_f1*12));
+kd_seed[(kd_b+1)]=(0.1+(kd_f2*4.7));
+kd_seed[(kd_b+2)]=((-3.5)+(kd_f3*5));
+kd_seed[(kd_b+3)]=kd_f3;
+kd_seed[(kd_b+4)]=(((kd_f2-0.5))*0.18);
+kd_seed[(kd_b+5)]=(0.12+(kd_f1*0.28));
+kd_seed[(kd_b+6)]=(((kd_f1-0.5))*0.1);
+kd_seed[(kd_b+7)]=(0.6+(kd_f2*0.8));
+}
+}
+kd_uploadBuf(kd_emberBuf,kd_seed);
+const kd_identityJoints=new (kd_env.Float32Array)(((kd_maxJoints*4)*16));
+{const $start=0,$end=(kd_maxJoints*4);if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+kd_transformsApi.mat4Identity(kd_identityJoints.subarray((kd_i*16),((kd_i*16)+16)));
+}
+}
+kd_uploadBuf(kd_jointBuf,kd_identityJoints);
+const kd_viewMat=new (kd_env.Float32Array)(16);
+const kd_projMat=new (kd_env.Float32Array)(16);
+const kd_viewProj=new (kd_env.Float32Array)(16);
+const kd_shadowVP0=new (kd_env.Float32Array)(16);
+const kd_shadowVP1=new (kd_env.Float32Array)(16);
+const kd_lightView=new (kd_env.Float32Array)(16);
+const kd_lightProj=new (kd_env.Float32Array)(16);
+const kd_frameData=new (kd_env.Float32Array)((kd_SHADER_STRIDES.FRAME_UNIFORM_BYTES/4));
+const kd_frameDataU32=new (kd_env.Uint32Array)(kd_frameData.buffer);
+const kd_modelUniformScratch=new (kd_env.Float32Array)((kd_SHADER_STRIDES.MODEL_UNIFORM_BYTES/4));
+const kd_modelUniformU32=new (kd_env.Uint32Array)(kd_modelUniformScratch.buffer);
+const kd_surgeScratch=new (kd_env.Float32Array)((kd_SHADER_STRIDES.SURGE_UNIFORM_BYTES/4));
+const kd_particleFrameData=new (kd_env.Float32Array)(24);
+const kd_contactInkFrameData=new (kd_env.Float32Array)(24);
+const kd_emberUniformData=new (kd_env.Float32Array)((kd_SHADER_STRIDES.EMBER_UNIFORM_BYTES/4));
+const kd_emberUniformU32=new (kd_env.Uint32Array)(kd_emberUniformData.buffer);
+const kd_emberRenderFrameData=new (kd_env.Float32Array)(24);
+const kd_decalFrameData=new (kd_env.Float32Array)(20);
+let kd_emberTime=0;
+const kd_bloomData=new (kd_env.Float32Array)(4);
+const kd_postData=new (kd_env.Float32Array)((kd_SHADER_STRIDES.POST_UNIFORM_BYTES/4));
+const kd_fxaaData=new (kd_env.Float32Array)((kd_SHADER_STRIDES.FXAA_UNIFORM_BYTES/4));
+const kd_filmState=new (kd_env.Float32Array)([0.62,0.5,0.5,0,0,0,1,0.65,0.2,0,0,0]);
+const kd_particleStaging=new (kd_env.Float32Array)((kd_maxParticles*kd_SHADER_STRIDES.PARTICLE_FLOATS));
+const kd_ribbonStaging=new (kd_env.Float32Array)((kd_maxRibbonVerts*kd_SHADER_STRIDES.RIBBON_VERT_FLOATS));
+const kd_decalStaging=new (kd_env.Float32Array)((kd_maxDecals*kd_SHADER_STRIDES.DECAL_FLOATS));
+const kd_contactInkStaging=new (kd_env.Float32Array)((kd_SHADER_STRIDES.MAX_CONTACT_INKS*kd_SHADER_STRIDES.CONTACT_INK_FLOATS));
+const kd_objectUniforms=new (kd_env.Map)();
+const kd_jointOffsets=new (kd_env.Map)();
+const kd_morphState=new (kd_env.Map)();
+const kd_morphSlotPool=[];
+const kd_visibleModels=[];
+const kd_tmpPos=[0,0,0];
+const kd_tmpZeroPos=[0,0,0];
+const kd_tmpUnitScale=[1,1,1];
+const kd_tmpLightEye=[0,0,0];
+const kd_tmpLightTarget=[0,0.8,0];
+const kd_defaultCam=({pos:[0,1.8,7.2],target:[0,1,0],fov:38,near:0.1,far:120,});
+const kd_defaultKeyDir=[(-0.36),(-0.86),(-0.35)];
+const kd_defaultSpotPos=[(-3.5),5,2];
+const kd_defaultFx=({bloomThresh:0.92,bloomStrength:0.42,exposure:1.08,contrast:1.04,saturation:1.03,vignette:0.24,});
+const kd_decodedFrame=kd_DecodeStageFrame(new (kd_env.Uint8Array)([0x4b,0x53,0x54,0x31,1,0,0,0,0,0,0,0,0,0,0,0]),(void 0));
+const kd_makeFrameBG=((kd_ignored)=>{
+return kd_device.createBindGroup(({layout:kd_bglPbrFrame,entries:[kd_bindBuffer(0,kd_frameBuf),({binding:1,resource:kd_linearSampler,}),({binding:2,resource:kd_shadowSampler,}),({binding:3,resource:kd_shadow0.view,}),({binding:4,resource:kd_shadow1.view,}),({binding:5,resource:kd_iblBrdf.view,}),({binding:6,resource:kd_iblIrr.view,}),({binding:7,resource:kd_iblRad.view,})],}));
+}
+);
+const kd_makeSteelFrameBG=((kd_ignored)=>{
+return kd_device.createBindGroup(({layout:kd_bglSteelFrame,entries:[kd_bindBuffer(0,kd_frameBuf),({binding:2,resource:kd_shadowSampler,}),({binding:3,resource:kd_shadow0.view,}),({binding:4,resource:kd_shadow1.view,})],}));
+}
+);
+let kd_bgPbrFrame=kd_makeFrameBG();
+let kd_bgSteelFrame=kd_makeSteelFrameBG();
+const kd_rebuildIblBindGroups=((kd_ignored)=>{
+kd_bgPbrFrame=kd_makeFrameBG();
+kd_bgSteelFrame=kd_makeSteelFrameBG();
+}
+);
+const kd_bgShadow0=kd_device.createBindGroup(({layout:kd_bglShadowFrame,entries:[kd_bindBuffer(0,kd_shadowFrameBuf0)],}));
+const kd_bgShadow1=kd_device.createBindGroup(({layout:kd_bglShadowFrame,entries:[kd_bindBuffer(0,kd_shadowFrameBuf1)],}));
+const kd_bgRibbon=kd_device.createBindGroup(({layout:kd_bglRibbon,entries:[kd_bindBuffer(0,kd_ribbonFrameBuf)],}));
+const kd_bgParticleAlpha=kd_device.createBindGroup(({layout:kd_bglParticle,entries:[kd_bindBuffer(0,kd_particleFrameAlphaBuf)],}));
+const kd_bgParticleAdd=kd_device.createBindGroup(({layout:kd_bglParticle,entries:[kd_bindBuffer(0,kd_particleFrameAddBuf)],}));
+const kd_bgContactInk=kd_device.createBindGroup(({layout:kd_bglContactInk,entries:[kd_bindBuffer(0,kd_contactInkFrameBuf)],}));
+const kd_bgEmberCompute=((kd_bglEmberCompute&&kd_pipeEmberCompute)?kd_device.createBindGroup(({layout:kd_bglEmberCompute,entries:[kd_bindBuffer(0,kd_emberUniformBuf),kd_bindBuffer(1,kd_emberBuf)],})):null);
+const kd_bgEmberRender=kd_device.createBindGroup(({layout:kd_bglEmberRender,entries:[kd_bindBuffer(0,kd_emberRenderFrameBuf),kd_bindBuffer(1,kd_emberBuf)],}));
+const kd_makeDecalBG=((kd_ignored)=>{
+return kd_device.createBindGroup(({layout:kd_bglDecal,entries:[kd_bindBuffer(0,kd_decalFrameBuf),({binding:1,resource:kd_clampSampler,}),({binding:2,resource:kd_decalAlbedo.view,}),({binding:3,resource:kd_decalEmissive.view,})],}));
+}
+);
+let kd_bgDecal=kd_makeDecalBG();
+let kd_bgBloomThresh=null;
+let kd_bgBloomH=null;
+let kd_bgBloomV=null;
+let kd_bgPost=null;
+let kd_bgFxaa=null;
+const kd_rebuildPostBindGroups=((kd_ignored)=>{
+kd_bgBloomThresh=kd_device.createBindGroup(({layout:kd_bglBloom,entries:[({binding:0,resource:kd_hdrTarget.view,}),({binding:1,resource:kd_clampSampler,}),kd_bindBuffer(2,kd_bloomThreshBuf)],}));
+kd_bgBloomH=kd_device.createBindGroup(({layout:kd_bglBloom,entries:[({binding:0,resource:kd_bloomA.view,}),({binding:1,resource:kd_clampSampler,}),kd_bindBuffer(2,kd_bloomBlurHBuf)],}));
+kd_bgBloomV=kd_device.createBindGroup(({layout:kd_bglBloom,entries:[({binding:0,resource:kd_bloomB.view,}),({binding:1,resource:kd_clampSampler,}),kd_bindBuffer(2,kd_bloomBlurVBuf)],}));
+kd_bgPost=kd_device.createBindGroup(({layout:kd_bglPost,entries:[({binding:0,resource:kd_hdrTarget.view,}),({binding:1,resource:kd_bloomA.view,}),({binding:2,resource:kd_clampSampler,}),kd_bindBuffer(3,kd_postBuf)],}));
+kd_bgFxaa=kd_device.createBindGroup(({layout:kd_bglFxaa,entries:[({binding:0,resource:kd_ldrTarget.view,}),({binding:1,resource:kd_clampSampler,}),kd_bindBuffer(2,kd_fxaaBuf)],}));
+}
+);
+kd_rebuildPostBindGroups();
+const kd_resolveTex=((kd_ref,kd_fallback)=>{
+if(!(kd_ref)){
+return kd_fallback;
+}
+if(((typeof kd_ref)==="string")){
+return (kd_textures.get(kd_ref)||kd_fallback);
+}
+if(kd_ref.view){
+return kd_ref;
+}
+return kd_fallback;
+}
+);
+const kd_createMeshEntry=((kd_idHash,kd_desc,kd_givenIdxSuffix)=>{
+const kd_idxSuffix=((kd_givenIdxSuffix===(void 0))?0:kd_givenIdxSuffix);
+const kd_skinned=kd_env.Boolean(kd_desc.skinned);
+const kd_jointsU8=(kd_skinned&&((((kd_desc.jointsFormat==="uint8x4")||(kd_desc.jointsComponentType===5121))||(((!kd_desc.jointsFormat)&&(!kd_desc.jointsComponentType))&&(kd_desc.joints instanceof kd_env.Uint8Array)))));
+const kd_mat=(kd_desc.material||({}));
+const kd_kind=(kd_mat.kind||"pbr");
+const kd_makeAttrBuf=((kd_src,kd_label)=>{
+const kd_view=kd_frames.toBytesView(kd_src);
+const kd_buf=kd_createBuf(kd_view.byteLength,(kd_BUF_USAGE.VERTEX|kd_BUF_USAGE.COPY_DST),kd_label);
+kd_uploadBuf(kd_buf,kd_view);
+return kd_buf;
+}
+);
+const kd_posBuf=kd_makeAttrBuf(kd_desc.positions,(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-pos"));
+const kd_nrmBuf=(kd_desc.normals?kd_makeAttrBuf(kd_desc.normals,(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-nrm")):kd_makeAttrBuf(new (kd_env.Float32Array)((kd_desc.vertexCount*3)),(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-nrm-zero")));
+const kd_uvBuf=(kd_desc.uvs?kd_makeAttrBuf(kd_desc.uvs,(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-uv")):kd_makeAttrBuf(new (kd_env.Float32Array)((kd_desc.vertexCount*2)),(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-uv-zero")));
+const kd_jointAttrBuf=((kd_skinned&&kd_desc.joints)?kd_makeAttrBuf(kd_desc.joints,(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-joints")):null);
+const kd_weightAttrBuf=((kd_skinned&&kd_desc.weights)?kd_makeAttrBuf(kd_desc.weights,(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-weights")):null);
+let kd_idxBuf=null;
+let kd_idxFormat=(kd_desc.indexFormat||"uint16");
+let kd_idxCount=(kd_desc.indexCount||0);
+if(kd_desc.indices){
+const kd_idxView=kd_frames.toBytesView(kd_desc.indices);
+if(((!kd_desc.indexFormat)&&(kd_desc.indices instanceof kd_env.Uint32Array))){
+kd_idxFormat="uint32";
+}
+if((!kd_idxCount)){
+kd_idxCount=(kd_idxView.byteLength/(((kd_idxFormat==="uint32")?4:2)));
+}
+kd_idxBuf=kd_createBuf(kd_idxView.byteLength,(kd_BUF_USAGE.INDEX|kd_BUF_USAGE.COPY_DST),(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-idx"));
+kd_uploadBuf(kd_idxBuf,kd_idxView);
+}
+const kd_uBuf=kd_createBuf((((((kd_kind==="surgeVortex")||(kd_kind==="surgeRing"))||(kd_kind==="furnaceShaft"))||(kd_kind==="contactShadow"))?kd_SHADER_STRIDES.SURGE_UNIFORM_BYTES:kd_SHADER_STRIDES.MODEL_UNIFORM_BYTES),(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-u"));
+const kd_baseTex=kd_resolveTex(kd_mat.baseTex,kd_fallbackWhite);
+const kd_mrTex=kd_resolveTex(kd_mat.mrTex,kd_fallbackWhite);
+const kd_nrmTex=kd_resolveTex(kd_mat.normalTex,kd_fallbackNormal);
+const kd_emisTex=kd_resolveTex(kd_mat.emissiveTex,kd_fallbackBlack);
+let kd_texFlags=0;
+if(kd_mat.baseTex){
+kd_texFlags|=1;
+}
+if(kd_mat.mrTex){
+kd_texFlags|=2;
+}
+if(kd_mat.normalTex){
+kd_texFlags|=4;
+}
+if(kd_mat.emissiveTex){
+kd_texFlags|=8;
+}
+const kd_material=({baseColor:(kd_mat.baseColor||(((kd_kind==="arenaFloor")?[]:[1,1,1,1]))),coreColor:(kd_mat.coreColor||[1,0.95,0.8]),emissive:(kd_mat.emissive||[0,0,0]),metallic:(kd_mat.metallic??0.2),roughness:(kd_mat.roughness??(((kd_kind==="arenaFloor")?(void 0):0.65))),rimColor:(kd_mat.rimColor||(((kd_kind==="arenaFloor")?[]:[0.4,0.85,1]))),rimGain:(kd_mat.rimGain??0.28),texFlags:kd_texFlags,extra:(kd_mat.extra??0),});
+const kd_references=({baseTex:kd_textureKey(kd_mat.baseTex),mrTex:kd_textureKey(kd_mat.mrTex),normalTex:kd_textureKey(kd_mat.normalTex),emissiveTex:kd_textureKey(kd_mat.emissiveTex),rawBase:(kd_mat.baseTex||null),rawMr:(kd_mat.mrTex||null),rawNormal:(kd_mat.normalTex||null),rawEmis:(kd_mat.emissiveTex||null),});
+const kd_shadowGroup=kd_device.createBindGroup(({layout:(kd_skinned?kd_bglShadowModelSkinned:kd_bglShadowModelStatic),entries:(kd_skinned?[kd_bindBuffer(0,kd_uBuf),kd_bindBuffer(1,kd_jointBuf)]:[kd_bindBuffer(0,kd_uBuf)]),}));
+const kd_entry=({idHash:kd_idHash,kind:kd_kind,skinned:kd_skinned,jointsU8:kd_jointsU8,doubleSided:kd_env.Boolean((kd_desc.doubleSided||kd_mat.doubleSided)),castShadow:(kd_desc.castShadow??(kd_kind==="pbr")),posBuf:kd_posBuf,nrmBuf:kd_nrmBuf,uvBuf:kd_uvBuf,jointAttrBuf:kd_jointAttrBuf,weightAttrBuf:kd_weightAttrBuf,idxBuf:kd_idxBuf,idxFormat:kd_idxFormat,idxCount:kd_idxCount,vertexCount:(kd_desc.vertexCount||0),uBuf:kd_uBuf,mat:kd_material,matRefs:kd_references,shadowBG:kd_shadowGroup,mainBG:null,});
+const kd_buildMainBG=((kd_ignored)=>{
+if(((((kd_kind==="surgeVortex")||(kd_kind==="surgeRing"))||(kd_kind==="furnaceShaft"))||(kd_kind==="contactShadow"))){
+kd_entry.mainBG=kd_device.createBindGroup(({layout:kd_bglSurge,entries:[kd_bindBuffer(0,kd_uBuf)],}));
+}
+else if((kd_kind==="steel")){
+kd_entry.mainBG=kd_device.createBindGroup(({layout:kd_bglSteelModel,entries:[kd_bindBuffer(0,kd_uBuf)],}));
+}
+else if((kd_kind==="arenaFloor")){
+kd_entry.mainBG=kd_device.createBindGroup(({layout:kd_bglArenaFloorModel,entries:[kd_bindBuffer(0,kd_uBuf)],}));
+}
+else {
+const kd_bT=kd_resolveTex(kd_entry.matRefs.rawBase,kd_fallbackWhite);
+const kd_mT=kd_resolveTex(kd_entry.matRefs.rawMr,kd_fallbackWhite);
+const kd_nT=kd_resolveTex(kd_entry.matRefs.rawNormal,kd_fallbackNormal);
+const kd_eT=kd_resolveTex(kd_entry.matRefs.rawEmis,kd_fallbackBlack);
+const kd_pbrEntries=[kd_bindBuffer(0,kd_uBuf),({binding:2,resource:kd_bT.view,}),({binding:3,resource:kd_mT.view,}),({binding:4,resource:kd_nT.view,}),({binding:5,resource:kd_eT.view,})];
+if(kd_skinned){
+kd_pbrEntries.splice(1,0,kd_bindBuffer(1,kd_jointBuf));
+}
+kd_entry.mainBG=kd_device.createBindGroup(({layout:(kd_skinned?kd_bglPbrModelSkinned:kd_bglPbrModelStatic),entries:kd_pbrEntries,}));
+}
+}
+);
+kd_entry.rebuildMainBG=kd_buildMainBG;
+kd_buildMainBG();
+return kd_entry;
+}
+);
+const kd_registerMesh=((kd_idOrHash,kd_desc)=>{
+const kd_idHash=kd_HashName(kd_idOrHash);
+if(kd_env.Array.isArray(kd_desc.submeshes)){
+const kd_prev=kd_meshes.get(kd_idHash);
+if(kd_prev){
+for(const kd_e of kd_prev){
+kd_destroyMeshEntry(kd_e);
+}
+}
+kd_meshes.set(kd_idHash,kd_desc.submeshes.map(((kd_sub,kd_i)=>{
+return kd_createMeshEntry(kd_idHash,kd_sub,kd_i);
+}
+)));
+}
+else if((kd_desc.append&&kd_meshes.has(kd_idHash))){
+const kd_list=kd_meshes.get(kd_idHash);
+kd_list.push(kd_createMeshEntry(kd_idHash,kd_desc,kd_list.length));
+}
+else {
+const kd_prev=kd_meshes.get(kd_idHash);
+if(kd_prev){
+for(const kd_e of kd_prev){
+kd_destroyMeshEntry(kd_e);
+}
+}
+kd_meshes.set(kd_idHash,[kd_createMeshEntry(kd_idHash,kd_desc,0)]);
+}
+return kd_idHash;
+}
+);
+const kd_unregisterMesh=((kd_idOrHash)=>{
+const kd_idHash=kd_HashName(kd_idOrHash);
+const kd_prev=kd_meshes.get(kd_idHash);
+if(kd_prev){
+for(const kd_e of kd_prev){
+kd_destroyMeshEntry(kd_e);
+}
+kd_meshes.delete(kd_idHash);
+}
+}
+);
+const kd_rebuildMeshesForTexture=((kd_key,kd_prevRecord,kd_nextRecord)=>{
+const kd_matchesPrev=((kd_raw)=>{
+return ((kd_prevRecord&&kd_raw)&&(((kd_raw===kd_prevRecord)||(kd_raw.tex===kd_prevRecord.tex))));
+}
+);
+for(const kd_list of kd_meshes.values()){
+for(const kd_entry of kd_list){
+const kd_r=kd_entry.matRefs;
+if((!kd_r)){
+continue;
+}
+let kd_touched=((((kd_r.baseTex===kd_key)||(kd_r.mrTex===kd_key))||(kd_r.normalTex===kd_key))||(kd_r.emissiveTex===kd_key));
+if(kd_matchesPrev(kd_r.rawBase)){
+kd_r.rawBase=kd_nextRecord;
+kd_touched=true;
+}
+if(kd_matchesPrev(kd_r.rawMr)){
+kd_r.rawMr=kd_nextRecord;
+kd_touched=true;
+}
+if(kd_matchesPrev(kd_r.rawNormal)){
+kd_r.rawNormal=kd_nextRecord;
+kd_touched=true;
+}
+if(kd_matchesPrev(kd_r.rawEmis)){
+kd_r.rawEmis=kd_nextRecord;
+kd_touched=true;
+}
+if(kd_touched){
+(kd_entry?.["rebuildMainBG"]?.());
+}
+}
+}
+}
+);
+const kd_uploadTexture=(async(kd_key,kd_source)=>{
+if(kd_disposed){
+return null;
+}
+let kd_record=(void 0);
+if((((kd_source&&kd_source.data)&&kd_source.width)&&kd_source.height)){
+const kd_fmt=(kd_source.format||"rgba8unorm");
+const kd_bytes=kd_frames.toBytesView(kd_source.data);
+const kd_bpp=((kd_fmt==="rgba16float")?8:((kd_fmt==="rgba32float")?16:4));
+const kd_tex=kd_trackTex(kd_device.createTexture(({label:("tex-"+kd_env.String(kd_key)),size:[kd_source.width,kd_source.height,1],format:kd_fmt,usage:(kd_TEX_USAGE.TEXTURE_BINDING|kd_TEX_USAGE.COPY_DST),})));
+kd_device.queue.writeTexture(({texture:kd_tex,}),kd_bytes,({bytesPerRow:(kd_source.width*kd_bpp),rowsPerImage:kd_source.height,}),[kd_source.width,kd_source.height,1]);
+kd_record=({tex:kd_tex,view:kd_tex.createView(),});
+}
+else {
+let kd_bitmap=kd_source;
+if(((kd_source instanceof kd_env.Uint8Array)||(kd_source instanceof kd_env.ArrayBuffer))){
+const kd_blob=new (kd_env.Blob)([kd_source],({type:"image/png",}));
+kd_bitmap=(await kd_env.createImageBitmap(kd_blob,({premultiplyAlpha:"none",colorSpaceConversion:"none",})));
+}
+if(kd_disposed){
+return null;
+}
+const kd_w=(kd_bitmap.width||1);
+const kd_h=(kd_bitmap.height||1);
+const kd_tex=kd_trackTex(kd_device.createTexture(({label:("tex-"+kd_env.String(kd_key)),size:[kd_w,kd_h,1],format:"rgba8unorm",usage:((kd_TEX_USAGE.TEXTURE_BINDING|kd_TEX_USAGE.COPY_DST)|kd_TEX_USAGE.RENDER_ATTACHMENT),})));
+kd_device.queue.copyExternalImageToTexture(({source:kd_bitmap,}),({texture:kd_tex,}),[kd_w,kd_h]);
+kd_record=({tex:kd_tex,view:kd_tex.createView(),});
+}
+const kd_prev=kd_textures.get(kd_key);
+kd_textures.set(kd_key,kd_record);
+kd_rebuildMeshesForTexture(kd_key,kd_prev,kd_record);
+if((kd_key==="decal-albedo")){
+kd_decalAlbedo=kd_record;
+kd_bgDecal=kd_makeDecalBG();
+}
+if((kd_key==="decal-emissive")){
+kd_decalEmissive=kd_record;
+kd_bgDecal=kd_makeDecalBG();
+}
+if((kd_prev&&(kd_prev!==kd_record))){
+kd_destroyTex(kd_prev.tex);
+}
+return kd_record;
+}
+);
+const kd_uploadKtx2=(async(kd_slot,kd_bytes)=>{
+if(kd_disposed){
+return null;
+}
+if((((kd_slot!=="brdf")&&(kd_slot!=="irradiance"))&&(kd_slot!=="radiance"))){
+((e)=>{throw e})(new (kd_env.Error)(("Unknown KTX2 IBL slot="+kd_env.String(kd_slot))));
+}
+const kd_decoded=(await kd_DecodeKtx2(kd_bytes));
+if(kd_disposed){
+return null;
+}
+const kd_isCube=(kd_decoded.faces===6);
+const kd_depthOrLayers=(kd_isCube?6:1);
+const kd_tex=kd_trackTex(kd_device.createTexture(({label:("ibl-"+kd_env.String(kd_slot)),size:[kd_decoded.width,kd_decoded.height,kd_depthOrLayers],mipLevelCount:kd_decoded.mips.length,format:kd_decoded.format,usage:(kd_TEX_USAGE.TEXTURE_BINDING|kd_TEX_USAGE.COPY_DST),})));
+{const $start=0,$end=kd_decoded.mips.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_lv=$start;kd_lv<$end;kd_lv++){
+const kd_scale=kd_env.Math.pow(2,kd_lv);
+const kd_mw=kd_env.Math.max(1,kd_env.Math.floor((kd_decoded.width/kd_scale)));
+const kd_mh=kd_env.Math.max(1,kd_env.Math.floor((kd_decoded.height/kd_scale)));
+const kd_bpr=(kd_mw*kd_decoded.bytesPerPixel);
+kd_device.queue.writeTexture(({texture:kd_tex,mipLevel:kd_lv,}),kd_decoded.mips[kd_lv],({bytesPerRow:kd_bpr,rowsPerImage:kd_mh,}),[kd_mw,kd_mh,kd_depthOrLayers]);
+}
+}
+const kd_record=({tex:kd_tex,view:kd_tex.createView((kd_isCube?({dimension:"cube",}):(void 0))),});
+let kd_prevTex=null;
+if((kd_slot==="brdf")){
+kd_prevTex=(kd_iblBrdf?.["tex"]);
+kd_iblBrdf=kd_record;
+}
+else if((kd_slot==="irradiance")){
+kd_prevTex=(kd_iblIrr?.["tex"]);
+kd_iblIrr=kd_record;
+}
+else {
+kd_prevTex=(kd_iblRad?.["tex"]);
+kd_iblRad=kd_record;
+}
+kd_rebuildIblBindGroups();
+kd_destroyTex(kd_prevTex);
+return kd_record;
+}
+);
+const kd_setIBL=(async(kd_givenBundle)=>{
+const kd_bundle=((kd_givenBundle===(void 0))?({}):kd_givenBundle);
+if(kd_bundle.brdf){
+(await kd_uploadKtx2("brdf",kd_bundle.brdf));
+}
+if(kd_bundle.irradiance){
+(await kd_uploadKtx2("irradiance",kd_bundle.irradiance));
+}
+if(kd_bundle.radiance){
+(await kd_uploadKtx2("radiance",kd_bundle.radiance));
+}
+}
+);
+const kd_uploadDecalAtlas=(async(kd_albedoSource,kd_emissiveSource)=>{
+if(kd_disposed){
+return ;
+}
+if(kd_albedoSource){
+(await kd_uploadTexture("decal-albedo",kd_albedoSource));
+}
+if(kd_disposed){
+return ;
+}
+if(kd_emissiveSource){
+(await kd_uploadTexture("decal-emissive",kd_emissiveSource));
+}
+}
+);
+const kd_setFxaa=((kd_enabled)=>{
+kd_fxaaEnabled=kd_env.Boolean(kd_enabled);
+kd_diag.fxaaEnabled=kd_fxaaEnabled;
+return kd_publishDiag();
+}
+);
+const kd_resize=((kd_w,kd_h)=>{
+const kd_nw=kd_env.Math.max(1,(kd_w|0));
+const kd_nh=kd_env.Math.max(1,(kd_h|0));
+if(((kd_nw===kd_width)&&(kd_nh===kd_height))){
+return ;
+}
+kd_width=kd_nw;
+kd_height=kd_nh;
+if(kd_canvas){
+kd_canvas.width=kd_width;
+kd_canvas.height=kd_height;
+}
+kd_createRenderTargets(kd_width,kd_height);
+kd_rebuildPostBindGroups();
+kd_diag.width=kd_width;
+kd_diag.height=kd_height;
+return kd_publishDiag();
+}
+);
+const kd_drawMeshGeom=((kd_pass,kd_mesh)=>{
+kd_pass.setVertexBuffer(0,kd_mesh.posBuf);
+kd_pass.setVertexBuffer(1,kd_mesh.nrmBuf);
+kd_pass.setVertexBuffer(2,kd_mesh.uvBuf);
+if(((kd_mesh.skinned&&kd_mesh.jointAttrBuf)&&kd_mesh.weightAttrBuf)){
+kd_pass.setVertexBuffer(3,kd_mesh.jointAttrBuf);
+kd_pass.setVertexBuffer(4,kd_mesh.weightAttrBuf);
+}
+if(kd_mesh.idxBuf){
+kd_pass.setIndexBuffer(kd_mesh.idxBuf,kd_mesh.idxFormat);
+kd_pass.drawIndexed(kd_mesh.idxCount);
+}
+else {
+kd_pass.draw(kd_mesh.vertexCount);
+}
+}
+);
+const kd_render=((kd_givenInput)=>{
+const kd_input=((kd_givenInput===(void 0))?({}):kd_givenInput);
+let kd_drawCalls=0;
+return ((run,fail)=>{try{return run()}catch(e){return fail(e)}})(((kd_attempt)=>{
+const kd_stageBytes=kd_input.stageBytes;
+if((!kd_stageBytes)){
+((e)=>{throw e})(new (kd_env.Error)("render() requires stageBytes (KST1 frame)"));
+}
+kd_DecodeStageFrame(kd_stageBytes,kd_decodedFrame);
+if(kd_decodedFrame.error){
+((e)=>{throw e})(new (kd_env.Error)(kd_decodedFrame.error));
+}
+const kd_validateObjectUniformLength=((kd_key,kd_vals)=>{
+const kd_list=kd_meshes.get(kd_key);
+if(!(kd_list)){
+return ;
+}
+{const $start=0,$end=kd_list.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_s=$start;kd_s<$end;kd_s++){
+const kd_kind=kd_list[kd_s].kind;
+if((((((kd_kind==="surgeVortex")||(kd_kind==="surgeRing"))||(kd_kind==="furnaceShaft")))&&(kd_vals.length<3))){
+((e)=>{throw e})(new (kd_env.Error)((((("Invalid "+kd_env.String(kd_kind))+" uniform length=")+kd_env.String(kd_vals.length))+" (need >= 3)")));
+}
+}
+}
+}
+);
+const kd_setObjectUniform=((kd_key,kd_vals)=>{
+if((((!kd_vals)||(kd_vals.length===0))||(!kd_frames.allFiniteF32(kd_vals)))){
+((e)=>{throw e})(new (kd_env.Error)(("Invalid object uniform override for key="+kd_env.String(kd_key))));
+}
+kd_validateObjectUniformLength(kd_key,kd_vals);
+let kd_owned=kd_objectUniforms.get(kd_key);
+if((!kd_owned)){
+if((kd_objectUniforms.size>=kd_MAX_OBJECT_UNIFORMS)){
+kd_objectUniforms.delete(kd_objectUniforms.keys().next().value);
+}
+kd_owned=new (kd_env.Float32Array)(kd_vals.length);
+kd_objectUniforms.set(kd_key,kd_owned);
+}
+else if((kd_owned.length!==kd_vals.length)){
+kd_owned=new (kd_env.Float32Array)(kd_vals.length);
+kd_objectUniforms.set(kd_key,kd_owned);
+}
+{const $start=0,$end=kd_vals.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_j=$start;kd_j<$end;kd_j++){
+kd_owned[kd_j]=kd_env.Math.fround(kd_vals[kd_j]);
+}
+}
+}
+);
+{const $start=0,$end=kd_decodedFrame.uniforms.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_u=kd_decodedFrame.uniforms[kd_i];
+if((kd_u.targetKind===0)){
+kd_validateObjectUniformLength(kd_u.idHash,kd_u.values);
+}
+}
+}
+if(kd_input.uniformOverrides){
+for(const kd_row of kd_env.Object.entries(kd_input.uniformOverrides)){
+const kd_k=kd_row[0];
+const kd_v=kd_row[1];
+if((((!kd_v)||(kd_v.length===0))||(!kd_frames.allFiniteF32(kd_v)))){
+((e)=>{throw e})(new (kd_env.Error)(("Invalid uniform override for key="+kd_env.String(kd_k))));
+}
+kd_validateObjectUniformLength(kd_frames.toIdHash(kd_k),kd_v);
+}
+}
+{const $start=0,$end=kd_decodedFrame.uniforms.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_u=kd_decodedFrame.uniforms[kd_i];
+if((kd_u.targetKind===1)){
+const kd_n=kd_env.Math.min(kd_u.values.length,kd_filmState.length);
+{const $start=0,$end=kd_n;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_j=$start;kd_j<$end;kd_j++){
+kd_filmState[kd_j]=kd_u.values[kd_j];
+}
+}
+}
+else {
+kd_setObjectUniform(kd_u.idHash,kd_u.values);
+}
+}
+}
+if(kd_input.uniformOverrides){
+for(const kd_row of kd_env.Object.entries(kd_input.uniformOverrides)){
+const kd_k=kd_row[0];
+const kd_v=kd_row[1];
+kd_setObjectUniform(kd_frames.toIdHash(kd_k),kd_v);
+}
+}
+kd_morphState.clear();
+{const $start=0,$end=kd_decodedFrame.morphs.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_mp=kd_decodedFrame.morphs[kd_i];
+let kd_slot=kd_morphSlotPool[kd_i];
+if((!kd_slot)){
+kd_slot=({dissolve:0,pulse:0,});
+kd_morphSlotPool[kd_i]=kd_slot;
+}
+let kd_pulse=0;
+{const $start=0,$end=kd_mp.weightCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_w=$start;kd_w<$end;kd_w++){
+if((kd_mp.weights[kd_w]>kd_pulse)){
+kd_pulse=kd_mp.weights[kd_w];
+}
+}
+}
+kd_slot.dissolve=kd_mp.dissolve;
+kd_slot.pulse=kd_pulse;
+kd_morphState.set(kd_mp.idHash,kd_slot);
+}
+}
+kd_jointOffsets.clear();
+if(kd_input.jointPalettes){
+if((kd_input.jointPalettes.data&&kd_input.jointPalettes.offsets)){
+kd_uploadBuf(kd_jointBuf,kd_input.jointPalettes.data);
+for(const kd_row of kd_env.Object.entries(kd_input.jointPalettes.offsets)){
+const kd_k=kd_row[0];
+const kd_off=kd_row[1];
+kd_jointOffsets.set(kd_frames.toIdHash(kd_k),(kd_off|0));
+}
+}
+else {
+let kd_cursor=0;
+const kd_entries=((kd_input.jointPalettes instanceof kd_env.Map)?kd_input.jointPalettes.entries():kd_env.Object.entries(kd_input.jointPalettes));
+for(const kd_row of kd_entries){
+const kd_k=kd_row[0];
+const kd_matPalette=kd_row[1];
+if(((!kd_matPalette)||(!kd_matPalette.byteLength))){
+continue;
+}
+const kd_matCount=kd_env.Math.floor((kd_matPalette.byteLength/kd_SHADER_STRIDES.JOINT_BYTES));
+if(((kd_cursor+kd_matCount)>(kd_maxJoints*4))){
+break;
+}
+kd_uploadBuf(kd_jointBuf,kd_matPalette,(kd_cursor*kd_SHADER_STRIDES.JOINT_BYTES));
+kd_jointOffsets.set(kd_frames.toIdHash(kd_k),kd_cursor);
+kd_cursor+=kd_matCount;
+}
+}
+}
+const kd_cam=(kd_decodedFrame.camera||kd_defaultCam);
+const kd_basis=kd_transformsApi.packLookAt(kd_cam.pos,kd_cam.target,kd_viewMat);
+kd_transformsApi.packPerspectiveZO(kd_cam.fov,(kd_width/kd_height),kd_cam.near,kd_cam.far,kd_projMat);
+kd_transformsApi.mat4Mul(kd_projMat,kd_viewMat,kd_viewProj);
+const kd_lightCount=kd_env.Math.min(kd_decodedFrame.lights.length,kd_SHADER_STRIDES.MAX_DYNAMIC_LIGHTS);
+let kd_keyLight=null;
+let kd_spotLight=null;
+let kd_shadowIdx0=kd_NO_SHADOW_INDEX;
+let kd_shadowIdx1=kd_NO_SHADOW_INDEX;
+{const $start=0,$end=kd_lightCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_L=kd_decodedFrame.lights[kd_i];
+if(((!kd_keyLight)&&(kd_L.kind===0))){
+kd_keyLight=kd_L;
+kd_shadowIdx0=kd_i;
+}
+else if(((!kd_spotLight)&&(kd_L.kind===2))){
+kd_spotLight=kd_L;
+kd_shadowIdx1=kd_i;
+}
+}
+}
+const kd_l0Dir=(kd_keyLight?kd_keyLight.dir:kd_defaultKeyDir);
+kd_tmpLightEye[0]=((-kd_l0Dir[0])*12);
+kd_tmpLightEye[1]=((-kd_l0Dir[1])*12);
+kd_tmpLightEye[2]=((-kd_l0Dir[2])*12);
+kd_transformsApi.packLookAt(kd_tmpLightEye,kd_tmpLightTarget,kd_lightView);
+kd_transformsApi.packOrthoZO((-5.5),5.5,(-3.5),5.5,1,24,kd_lightProj);
+kd_transformsApi.mat4Mul(kd_lightProj,kd_lightView,kd_shadowVP0);
+const kd_l1Pos=(kd_spotLight?kd_spotLight.pos:kd_defaultSpotPos);
+kd_transformsApi.packLookAt(kd_l1Pos,kd_tmpLightTarget,kd_lightView);
+kd_transformsApi.packPerspectiveZO(55,1,0.5,24,kd_lightProj);
+kd_transformsApi.mat4Mul(kd_lightProj,kd_lightView,kd_shadowVP1);
+kd_uploadBuf(kd_shadowFrameBuf0,kd_shadowVP0);
+kd_uploadBuf(kd_shadowFrameBuf1,kd_shadowVP1);
+kd_frameData.fill(0);
+kd_frameData.set(kd_viewProj,0);
+kd_frameData.set(kd_shadowVP0,16);
+kd_frameData.set(kd_shadowVP1,32);
+kd_frameData[48]=kd_cam.pos[0];
+kd_frameData[49]=kd_cam.pos[1];
+kd_frameData[50]=kd_cam.pos[2];
+kd_frameData[51]=kd_filmState[11];
+const kd_atm=kd_decodedFrame.atmosphere;
+if(kd_atm){
+kd_frameData[52]=kd_atm.ambientRgb[0];
+kd_frameData[53]=kd_atm.ambientRgb[1];
+kd_frameData[54]=kd_atm.ambientRgb[2];
+kd_frameData[55]=kd_atm.envIntensity;
+kd_frameData[56]=kd_atm.fogRgb[0];
+kd_frameData[57]=kd_atm.fogRgb[1];
+kd_frameData[58]=kd_atm.fogRgb[2];
+kd_frameData[59]=kd_atm.fogDensity;
+kd_frameData[77]=kd_atm.fogHeightFalloff;
+kd_frameData[78]=kd_atm.fogStart;
+}
+else {
+kd_frameData[52]=0.14;
+kd_frameData[53]=0.17;
+kd_frameData[54]=0.24;
+kd_frameData[55]=0.78;
+kd_frameData[56]=0.027;
+kd_frameData[57]=0.047;
+kd_frameData[58]=0.086;
+kd_frameData[59]=0.038;
+kd_frameData[77]=0;
+kd_frameData[78]=0;
+}
+kd_frameDataU32[60]=kd_lightCount;
+kd_frameDataU32[61]=((((kd_shadowIdx0!==kd_NO_SHADOW_INDEX)?1:0))+(((kd_shadowIdx1!==kd_NO_SHADOW_INDEX)?1:0)));
+kd_frameDataU32[62]=kd_shadowIdx0;
+kd_frameDataU32[63]=kd_shadowIdx1;
+{const $start=0,$end=kd_lightCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_L=kd_decodedFrame.lights[kd_i];
+const kd_base=(64+(kd_i*16));
+if(((kd_base+16)>kd_frameData.length)){
+break;
+}
+kd_frameData[(kd_base+0)]=kd_L.pos[0];
+kd_frameData[(kd_base+1)]=kd_L.pos[1];
+kd_frameData[(kd_base+2)]=kd_L.pos[2];
+kd_frameData[(kd_base+3)]=kd_L.kind;
+kd_frameData[(kd_base+4)]=kd_L.dir[0];
+kd_frameData[(kd_base+5)]=kd_L.dir[1];
+kd_frameData[(kd_base+6)]=kd_L.dir[2];
+kd_frameData[(kd_base+7)]=kd_L.range;
+kd_frameData[(kd_base+8)]=kd_L.rgb[0];
+kd_frameData[(kd_base+9)]=kd_L.rgb[1];
+kd_frameData[(kd_base+10)]=kd_L.rgb[2];
+kd_frameData[(kd_base+11)]=kd_L.intensity;
+kd_frameData[(kd_base+12)]=kd_env.Math.cos((((kd_L.cone?kd_L.cone:0.75))*0.5));
+}
+}
+kd_uploadBuf(kd_frameBuf,kd_frameData);
+const kd_particleFloats=(kd_input.particles||null);
+const kd_particleCount=kd_clampRowCount(kd_particleFloats,kd_SHADER_STRIDES.PARTICLE_FLOATS,kd_input.particleCount,kd_maxParticles);
+if((kd_particleCount>0)){
+const kd_pSlice=kd_toF32Slice(kd_particleFloats,(kd_particleCount*kd_SHADER_STRIDES.PARTICLE_FLOATS),kd_particleStaging);
+if((!kd_frames.allFiniteF32(kd_pSlice))){
+((e)=>{throw e})(new (kd_env.Error)("Invalid non-finite particle data"));
+}
+kd_uploadBuf(kd_particleBuf,kd_pSlice);
+}
+const kd_ribbonFloats=(kd_input.ribbons||null);
+const kd_ribbonVertCount=kd_clampRowCount(kd_ribbonFloats,kd_SHADER_STRIDES.RIBBON_VERT_FLOATS,kd_input.ribbonVertexCount,kd_maxRibbonVerts);
+if((kd_ribbonVertCount>0)){
+const kd_rSlice=kd_toF32Slice(kd_ribbonFloats,(kd_ribbonVertCount*kd_SHADER_STRIDES.RIBBON_VERT_FLOATS),kd_ribbonStaging);
+if((!kd_frames.allFiniteF32(kd_rSlice))){
+((e)=>{throw e})(new (kd_env.Error)("Invalid non-finite ribbon data"));
+}
+kd_uploadBuf(kd_ribbonBuf,kd_rSlice);
+}
+const kd_decalFloats=(kd_input.decals||null);
+const kd_decalCount=kd_clampRowCount(kd_decalFloats,kd_SHADER_STRIDES.DECAL_FLOATS,kd_input.decalCount,kd_maxDecals);
+if((kd_decalCount>0)){
+const kd_dSlice=kd_toF32Slice(kd_decalFloats,(kd_decalCount*kd_SHADER_STRIDES.DECAL_FLOATS),kd_decalStaging);
+if((!kd_frames.allFiniteF32(kd_dSlice))){
+((e)=>{throw e})(new (kd_env.Error)("Invalid non-finite decal data"));
+}
+kd_uploadBuf(kd_decalBuf,kd_dSlice);
+}
+const kd_contactInkFloats=(kd_input.contactInks||null);
+const kd_contactInkCount=kd_clampRowCount(kd_contactInkFloats,kd_SHADER_STRIDES.CONTACT_INK_FLOATS,kd_input.contactInkCount,kd_SHADER_STRIDES.MAX_CONTACT_INKS);
+if((kd_contactInkCount>0)){
+const kd_cSlice=kd_toF32Slice(kd_contactInkFloats,(kd_contactInkCount*kd_SHADER_STRIDES.CONTACT_INK_FLOATS),kd_contactInkStaging);
+if((!kd_frames.allFiniteF32(kd_cSlice))){
+((e)=>{throw e})(new (kd_env.Error)("Invalid non-finite contactInk data"));
+}
+kd_uploadBuf(kd_contactInkBuf,kd_cSlice);
+}
+const kd_rawDt=(kd_input.dt??(1/60));
+const kd_rawHeat=(kd_input.emberHeat??0.35);
+if(((!kd_env.Number.isFinite(kd_rawDt))||(!kd_env.Number.isFinite(kd_rawHeat)))){
+((e)=>{throw e})(new (kd_env.Error)("Invalid non-finite ember dt or emberHeat"));
+}
+const kd_emberDt=kd_env.Math.min(kd_env.Math.max(kd_rawDt,0.001),0.05);
+kd_emberTime+=kd_emberDt;
+const kd_emberHeat=kd_env.Math.min(kd_env.Math.max(kd_rawHeat,0),1);
+const kd_surgeBoost=kd_env.Math.min(kd_env.Math.max(kd_filmState[5],0),1);
+kd_emberUniformData[0]=kd_emberDt;
+kd_emberUniformData[1]=kd_emberTime;
+kd_emberUniformData[2]=kd_emberHeat;
+kd_emberUniformData[3]=kd_surgeBoost;
+kd_emberUniformU32[4]=kd_SHADER_STRIDES.EMBER_COUNT;
+kd_emberUniformU32[5]=0;
+kd_emberUniformU32[6]=0;
+kd_emberUniformU32[7]=0;
+kd_uploadBuf(kd_emberUniformBuf,kd_emberUniformData);
+let kd_visibleCount=0;
+let kd_activeModelCount=0;
+{const $start=0,$end=kd_decodedFrame.models.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_m=kd_decodedFrame.models[kd_i];
+if((!kd_m.visible)){
+continue;
+}
+const kd_meshList=kd_meshes.get(kd_m.idHash);
+if(((!kd_meshList)||(kd_meshList.length===0))){
+continue;
+}
+kd_activeModelCount+=1;
+kd_tmpPos[0]=(kd_m.pos[0]+kd_m.hitstopX);
+kd_tmpPos[1]=kd_m.pos[1];
+kd_tmpPos[2]=kd_m.pos[2];
+{const $start=0,$end=kd_meshList.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_sm=$start;kd_sm<$end;kd_sm++){
+const kd_mesh=kd_meshList[kd_sm];
+let kd_slot=kd_visibleModels[kd_visibleCount];
+if((!kd_slot)){
+kd_slot=({m:null,mesh:null,});
+kd_visibleModels[kd_visibleCount]=kd_slot;
+}
+kd_slot.m=kd_m;
+kd_slot.mesh=kd_mesh;
+kd_visibleCount+=1;
+if((kd_mesh.kind==="arenaFloor")){
+const kd_ov=kd_objectUniforms.get(kd_m.idHash);
+kd_modelUniformScratch.fill(0);
+kd_transformsApi.packModelTRS(kd_tmpPos,kd_m.rot,kd_m.scale,kd_modelUniformScratch,0);
+kd_transformsApi.packModelTRS(kd_tmpZeroPos,kd_m.rot,kd_tmpUnitScale,kd_modelUniformScratch,16);
+kd_modelUniformScratch[32]=((kd_ov&&(kd_ov.length>=1))?kd_ov[0]:(kd_mesh.mat.extra||9));
+kd_modelUniformScratch[33]=((kd_ov&&(kd_ov.length>=2))?kd_ov[1]:(kd_mesh.mat.roughness??0.42));
+kd_modelUniformScratch[34]=((kd_ov&&(kd_ov.length>=3))?kd_ov[2]:0.55);
+kd_modelUniformScratch[35]=((kd_ov&&(kd_ov.length>=4))?kd_ov[3]:0.35);
+kd_modelUniformScratch[36]=((kd_ov&&(kd_ov.length>=8))?kd_ov[5]:1);
+kd_modelUniformScratch[37]=((kd_ov&&(kd_ov.length>=8))?kd_ov[6]:0.38);
+kd_modelUniformScratch[38]=((kd_ov&&(kd_ov.length>=8))?kd_ov[7]:0.08);
+kd_modelUniformScratch[39]=((kd_ov&&(kd_ov.length>=5))?kd_ov[4]:kd_filmState[11]);
+kd_modelUniformScratch[40]=((kd_ov&&(kd_ov.length>=11))?kd_ov[8]:1);
+kd_modelUniformScratch[41]=((kd_ov&&(kd_ov.length>=11))?kd_ov[9]:0.28);
+kd_modelUniformScratch[42]=((kd_ov&&(kd_ov.length>=11))?kd_ov[10]:0.06);
+kd_modelUniformScratch[43]=0;
+kd_modelUniformScratch[44]=(kd_mesh.mat.baseColor[0]??0.085);
+kd_modelUniformScratch[45]=(kd_mesh.mat.baseColor[1]??0.105);
+kd_modelUniformScratch[46]=(kd_mesh.mat.baseColor[2]??0.12);
+kd_modelUniformScratch[48]=0.048;
+kd_modelUniformScratch[49]=0.056;
+kd_modelUniformScratch[50]=0.068;
+kd_modelUniformScratch[52]=(kd_mesh.mat.rimColor[0]??0.32);
+kd_modelUniformScratch[53]=(kd_mesh.mat.rimColor[1]??0.66);
+kd_modelUniformScratch[54]=(kd_mesh.mat.rimColor[2]??1);
+kd_uploadBuf(kd_mesh.uBuf,kd_modelUniformScratch);
+}
+else if(((((kd_mesh.kind==="surgeVortex")||(kd_mesh.kind==="surgeRing"))||(kd_mesh.kind==="furnaceShaft"))||(kd_mesh.kind==="contactShadow"))){
+const kd_ov=(kd_objectUniforms.get(kd_m.idHash)||(((kd_mesh.kind==="furnaceShaft")?kd_objectUniforms.get(0x249c8dea):null)));
+kd_surgeScratch.fill(0);
+kd_surgeScratch.set(kd_viewProj,0);
+kd_transformsApi.packModelTRS(kd_tmpPos,kd_m.rot,kd_m.scale,kd_surgeScratch,16);
+kd_transformsApi.packModelTRS(kd_tmpZeroPos,kd_m.rot,kd_tmpUnitScale,kd_surgeScratch,32);
+kd_surgeScratch[48]=kd_cam.pos[0];
+kd_surgeScratch[49]=kd_cam.pos[1];
+kd_surgeScratch[50]=kd_cam.pos[2];
+kd_surgeScratch[51]=0;
+if((kd_mesh.kind==="contactShadow")){
+kd_surgeScratch[55]=((kd_ov&&(kd_ov.length>=1))?kd_ov[0]:kd_m.opacity);
+kd_surgeScratch[59]=kd_m.opacity;
+kd_surgeScratch[60]=((kd_ov&&(kd_ov.length>=2))?kd_ov[1]:(kd_mesh.mat.extra||0.62));
+}
+else if((((kd_mesh.kind==="furnaceShaft")&&kd_ov)&&(kd_ov.length===6))){
+kd_surgeScratch[52]=kd_ov[3];
+kd_surgeScratch[53]=kd_ov[4];
+kd_surgeScratch[54]=kd_ov[5];
+kd_surgeScratch[55]=kd_ov[2];
+kd_surgeScratch[56]=kd_mesh.mat.coreColor[0];
+kd_surgeScratch[57]=kd_mesh.mat.coreColor[1];
+kd_surgeScratch[58]=kd_mesh.mat.coreColor[2];
+kd_surgeScratch[59]=((kd_mesh.mat.extra>0.2)?kd_ov[1]:kd_ov[0]);
+kd_surgeScratch[60]=kd_mesh.mat.extra;
+}
+else {
+if((kd_ov&&(kd_ov.length<3))){
+((e)=>{throw e})(new (kd_env.Error)((((("Invalid "+kd_env.String(kd_mesh.kind))+" uniform length=")+kd_env.String(kd_ov.length))+" (need >= 3)")));
+}
+kd_surgeScratch[52]=(kd_ov?kd_ov[0]:kd_mesh.mat.baseColor[0]);
+kd_surgeScratch[53]=(kd_ov?kd_ov[1]:kd_mesh.mat.baseColor[1]);
+kd_surgeScratch[54]=(kd_ov?kd_ov[2]:kd_mesh.mat.baseColor[2]);
+kd_surgeScratch[55]=((kd_ov&&(kd_ov.length>6))?kd_ov[6]:((kd_ov&&(kd_ov.length>3))?kd_ov[3]:0));
+kd_surgeScratch[56]=((kd_ov&&(kd_ov.length>5))?kd_ov[3]:kd_mesh.mat.coreColor[0]);
+kd_surgeScratch[57]=((kd_ov&&(kd_ov.length>5))?kd_ov[4]:kd_mesh.mat.coreColor[1]);
+kd_surgeScratch[58]=((kd_ov&&(kd_ov.length>5))?kd_ov[5]:kd_mesh.mat.coreColor[2]);
+kd_surgeScratch[59]=((kd_ov&&(kd_ov.length>7))?kd_ov[7]:((kd_ov&&(kd_ov.length>4))?kd_ov[4]:kd_m.opacity));
+kd_surgeScratch[60]=((kd_ov&&(kd_ov.length>8))?kd_ov[8]:kd_mesh.mat.extra);
+}
+kd_uploadBuf(kd_mesh.uBuf,kd_surgeScratch);
+}
+else {
+kd_modelUniformScratch.fill(0);
+kd_transformsApi.packModelTRS(kd_tmpPos,kd_m.rot,kd_m.scale,kd_modelUniformScratch,0);
+kd_transformsApi.packModelTRS(kd_tmpZeroPos,kd_m.rot,kd_tmpUnitScale,kd_modelUniformScratch,16);
+kd_modelUniformScratch[32]=kd_mesh.mat.baseColor[0];
+kd_modelUniformScratch[33]=kd_mesh.mat.baseColor[1];
+kd_modelUniformScratch[34]=kd_mesh.mat.baseColor[2];
+kd_modelUniformScratch[35]=(kd_mesh.mat.baseColor[3]??1);
+kd_modelUniformScratch[36]=kd_mesh.mat.emissive[0];
+kd_modelUniformScratch[37]=kd_mesh.mat.emissive[1];
+kd_modelUniformScratch[38]=kd_mesh.mat.emissive[2];
+kd_modelUniformScratch[39]=kd_m.hitstopX;
+kd_modelUniformScratch[40]=kd_mesh.mat.metallic;
+kd_modelUniformScratch[41]=kd_mesh.mat.roughness;
+kd_modelUniformScratch[42]=kd_m.opacity;
+kd_modelUniformScratch[43]=kd_mesh.mat.rimGain;
+kd_modelUniformScratch[44]=kd_mesh.mat.rimColor[0];
+kd_modelUniformScratch[45]=kd_mesh.mat.rimColor[1];
+kd_modelUniformScratch[46]=kd_mesh.mat.rimColor[2];
+kd_modelUniformScratch[47]=kd_mesh.mat.texFlags;
+const kd_mp=kd_morphState.get(kd_m.idHash);
+kd_modelUniformU32[48]=(kd_jointOffsets.get(kd_m.idHash)??0);
+kd_modelUniformU32[49]=(kd_mesh.skinned?1:0);
+kd_modelUniformScratch[50]=(kd_mp?kd_mp.dissolve:0);
+kd_modelUniformScratch[51]=(kd_mp?kd_mp.pulse:0);
+kd_uploadBuf(kd_mesh.uBuf,kd_modelUniformScratch);
+}
+}
+}
+}
+}
+kd_uploadBuf(kd_ribbonFrameBuf,kd_viewProj);
+kd_particleFrameData.set(kd_viewProj,0);
+kd_particleFrameData[16]=kd_basis.right[0];
+kd_particleFrameData[17]=kd_basis.right[1];
+kd_particleFrameData[18]=kd_basis.right[2];
+kd_particleFrameData[19]=0;
+kd_particleFrameData[20]=kd_basis.up[0];
+kd_particleFrameData[21]=kd_basis.up[1];
+kd_particleFrameData[22]=kd_basis.up[2];
+kd_uploadBuf(kd_particleFrameAlphaBuf,kd_particleFrameData);
+kd_particleFrameData[19]=1;
+kd_uploadBuf(kd_particleFrameAddBuf,kd_particleFrameData);
+kd_decalFrameData.set(kd_viewProj,0);
+kd_decalFrameData[16]=2;
+kd_decalFrameData[17]=2;
+kd_decalFrameData[18]=2.8;
+kd_decalFrameData[19]=0;
+kd_uploadBuf(kd_decalFrameBuf,kd_decalFrameData);
+kd_contactInkFrameData.set(kd_viewProj,0);
+kd_contactInkFrameData[16]=kd_basis.right[0];
+kd_contactInkFrameData[17]=kd_basis.right[1];
+kd_contactInkFrameData[18]=kd_basis.right[2];
+kd_contactInkFrameData[19]=kd_width;
+kd_contactInkFrameData[20]=kd_basis.up[0];
+kd_contactInkFrameData[21]=kd_basis.up[1];
+kd_contactInkFrameData[22]=kd_basis.up[2];
+kd_contactInkFrameData[23]=kd_height;
+kd_uploadBuf(kd_contactInkFrameBuf,kd_contactInkFrameData);
+kd_emberRenderFrameData.set(kd_viewProj,0);
+kd_emberRenderFrameData[16]=kd_basis.right[0];
+kd_emberRenderFrameData[17]=kd_basis.right[1];
+kd_emberRenderFrameData[18]=kd_basis.right[2];
+kd_emberRenderFrameData[19]=0;
+kd_emberRenderFrameData[20]=kd_basis.up[0];
+kd_emberRenderFrameData[21]=kd_basis.up[1];
+kd_emberRenderFrameData[22]=kd_basis.up[2];
+kd_emberRenderFrameData[23]=0;
+kd_uploadBuf(kd_emberRenderFrameBuf,kd_emberRenderFrameData);
+const kd_fx=(kd_decodedFrame.postfx||kd_defaultFx);
+kd_bloomData[0]=(1/kd_bloomW);
+kd_bloomData[1]=(1/kd_bloomH);
+kd_bloomData[2]=kd_fx.bloomThresh;
+kd_bloomData[3]=0.22;
+kd_uploadBuf(kd_bloomThreshBuf,kd_bloomData);
+kd_bloomData[0]=(1/kd_bloomW);
+kd_bloomData[1]=0;
+kd_bloomData[2]=0;
+kd_bloomData[3]=0;
+kd_uploadBuf(kd_bloomBlurHBuf,kd_bloomData);
+kd_bloomData[0]=0;
+kd_bloomData[1]=(1/kd_bloomH);
+kd_uploadBuf(kd_bloomBlurVBuf,kd_bloomData);
+kd_postData[0]=kd_fx.bloomStrength;
+kd_postData[1]=kd_fx.exposure;
+kd_postData[2]=kd_fx.contrast;
+kd_postData[3]=kd_fx.saturation;
+kd_postData[4]=kd_fx.vignette;
+kd_postData[5]=kd_filmState[0];
+kd_postData[6]=kd_filmState[3];
+kd_postData[7]=kd_filmState[4];
+kd_postData[8]=kd_filmState[1];
+kd_postData[9]=kd_filmState[2];
+kd_postData[10]=kd_filmState[5];
+kd_postData[11]=kd_filmState[9];
+kd_postData[12]=kd_filmState[6];
+kd_postData[13]=kd_filmState[7];
+kd_postData[14]=kd_filmState[8];
+kd_postData[15]=kd_filmState[10];
+kd_postData[16]=kd_filmState[11];
+kd_postData[17]=kd_width;
+kd_postData[18]=kd_height;
+kd_postData[19]=kd_fx.bloomThresh;
+kd_uploadBuf(kd_postBuf,kd_postData);
+kd_fxaaData[0]=(1/kd_width);
+kd_fxaaData[1]=(1/kd_height);
+kd_fxaaData[2]=0.75;
+kd_fxaaData[3]=0.125;
+kd_fxaaData[4]=0.0625;
+kd_fxaaData[5]=0.008;
+kd_fxaaData[6]=0;
+kd_fxaaData[7]=0;
+kd_uploadBuf(kd_fxaaBuf,kd_fxaaData);
+const kd_encoder=kd_device.createCommandEncoder(({label:("shimu-frame-"+kd_env.String(kd_decodedFrame.tick)),}));
+if(((kd_pipeEmberCompute&&kd_bgEmberCompute)&&((typeof kd_encoder.beginComputePass)==="function"))){
+const kd_cPass=kd_encoder.beginComputePass(({label:"ember-compute",}));
+kd_cPass.setPipeline(kd_pipeEmberCompute);
+kd_cPass.setBindGroup(0,kd_bgEmberCompute);
+kd_cPass.dispatchWorkgroups((kd_SHADER_STRIDES.EMBER_COUNT/kd_SHADER_STRIDES.EMBER_WORKGROUP_SIZE));
+kd_cPass.end();
+}
+const kd_runShadowPass=((kd_label,kd_view,kd_bgFrame)=>{
+const kd_pass=kd_encoder.beginRenderPass(({label:kd_label,colorAttachments:[],depthStencilAttachment:({view:kd_view,depthClearValue:1,depthLoadOp:"clear",depthStoreOp:"store",}),}));
+{const $start=0,$end=kd_visibleCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_fields=kd_visibleModels[kd_i];
+const kd_mesh=kd_fields.mesh;
+if((!kd_mesh.castShadow)){
+continue;
+}
+const kd_sp=(kd_mesh.skinned?((kd_mesh.jointsU8?kd_pipeShadowSkinnedU8:kd_pipeShadowSkinned)):kd_pipeShadowStatic);
+kd_pass.setPipeline(kd_sp);
+kd_pass.setBindGroup(0,kd_bgFrame);
+kd_pass.setBindGroup(1,kd_mesh.shadowBG);
+kd_pass.setVertexBuffer(0,kd_mesh.posBuf);
+if(((kd_mesh.skinned&&kd_mesh.jointAttrBuf)&&kd_mesh.weightAttrBuf)){
+kd_pass.setVertexBuffer(1,kd_mesh.jointAttrBuf);
+kd_pass.setVertexBuffer(2,kd_mesh.weightAttrBuf);
+}
+if(kd_mesh.idxBuf){
+kd_pass.setIndexBuffer(kd_mesh.idxBuf,kd_mesh.idxFormat);
+kd_pass.drawIndexed(kd_mesh.idxCount);
+}
+else {
+kd_pass.draw(kd_mesh.vertexCount);
+}
+kd_drawCalls+=1;
+}
+}
+return kd_pass.end();
+}
+);
+kd_runShadowPass("shadow-0",kd_shadow0.view,kd_bgShadow0);
+kd_runShadowPass("shadow-1",kd_shadow1.view,kd_bgShadow1);
+const kd_mainPass=kd_encoder.beginRenderPass(({label:"main-hdr",colorAttachments:[({view:kd_hdrTarget.view,clearValue:({r:0.02,g:0.03,b:0.055,a:1,}),loadOp:"clear",storeOp:"store",})],depthStencilAttachment:({view:kd_depthTarget.view,depthClearValue:1,depthLoadOp:"clear",depthStoreOp:"store",}),}));
+{const $start=0,$end=kd_visibleCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_fields=kd_visibleModels[kd_i];
+const kd_mesh=kd_fields.mesh;
+if(((((kd_mesh.kind==="surgeVortex")||(kd_mesh.kind==="surgeRing"))||(kd_mesh.kind==="furnaceShaft"))||(kd_mesh.kind==="contactShadow"))){
+continue;
+}
+if((kd_mesh.kind==="steel")){
+kd_mainPass.setPipeline(kd_pipeSteel);
+kd_mainPass.setBindGroup(0,kd_bgSteelFrame);
+}
+else if((kd_mesh.kind==="arenaFloor")){
+kd_mainPass.setPipeline(kd_pipeArenaFloor);
+kd_mainPass.setBindGroup(0,kd_bgSteelFrame);
+}
+else if(kd_mesh.skinned){
+if(kd_mesh.doubleSided){
+kd_mainPass.setPipeline((kd_mesh.jointsU8?kd_pipePbrSkinnedU8Double:kd_pipePbrSkinnedDouble));
+}
+else {
+kd_mainPass.setPipeline((kd_mesh.jointsU8?kd_pipePbrSkinnedU8:kd_pipePbrSkinned));
+}
+kd_mainPass.setBindGroup(0,kd_bgPbrFrame);
+}
+else {
+kd_mainPass.setPipeline((kd_mesh.doubleSided?kd_pipePbrStaticDouble:kd_pipePbrStatic));
+kd_mainPass.setBindGroup(0,kd_bgPbrFrame);
+}
+kd_mainPass.setBindGroup(1,kd_mesh.mainBG);
+kd_drawMeshGeom(kd_mainPass,kd_mesh);
+kd_drawCalls+=1;
+}
+}
+if((kd_decalCount>0)){
+kd_mainPass.setPipeline(kd_pipeDecal);
+kd_mainPass.setBindGroup(0,kd_bgDecal);
+kd_mainPass.setVertexBuffer(0,kd_decalBuf);
+kd_mainPass.draw(6,kd_decalCount);
+kd_drawCalls+=1;
+}
+{const $start=0,$end=kd_visibleCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_fields=kd_visibleModels[kd_i];
+const kd_mesh=kd_fields.mesh;
+if((kd_mesh.kind!=="contactShadow")){
+continue;
+}
+kd_mainPass.setPipeline(kd_pipeContactShadow);
+kd_mainPass.setBindGroup(0,kd_mesh.mainBG);
+kd_drawMeshGeom(kd_mainPass,kd_mesh);
+kd_drawCalls+=1;
+}
+}
+{const $start=0,$end=kd_visibleCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_fields=kd_visibleModels[kd_i];
+const kd_mesh=kd_fields.mesh;
+if((((kd_mesh.kind!=="surgeVortex")&&(kd_mesh.kind!=="surgeRing"))&&(kd_mesh.kind!=="furnaceShaft"))){
+continue;
+}
+const kd_pipe=((kd_mesh.kind==="surgeVortex")?kd_pipeSurgeVortex:((kd_mesh.kind==="surgeRing")?kd_pipeSurgeRing:kd_pipeFurnaceShaft));
+kd_mainPass.setPipeline(kd_pipe);
+kd_mainPass.setBindGroup(0,kd_mesh.mainBG);
+kd_drawMeshGeom(kd_mainPass,kd_mesh);
+kd_drawCalls+=1;
+}
+}
+kd_mainPass.setPipeline(kd_pipeEmberRender);
+kd_mainPass.setBindGroup(0,kd_bgEmberRender);
+kd_mainPass.draw(6,kd_SHADER_STRIDES.EMBER_COUNT);
+kd_drawCalls+=1;
+if((kd_ribbonVertCount>=3)){
+kd_mainPass.setPipeline(kd_pipeRibbon);
+kd_mainPass.setBindGroup(0,kd_bgRibbon);
+kd_mainPass.setVertexBuffer(0,kd_ribbonBuf);
+kd_mainPass.draw(kd_ribbonVertCount);
+kd_drawCalls+=1;
+}
+if((kd_particleCount>0)){
+kd_mainPass.setVertexBuffer(0,kd_particleBuf);
+kd_mainPass.setPipeline(kd_pipeParticleAlpha);
+kd_mainPass.setBindGroup(0,kd_bgParticleAlpha);
+kd_mainPass.draw(6,kd_particleCount);
+kd_drawCalls+=1;
+kd_mainPass.setPipeline(kd_pipeParticleAdd);
+kd_mainPass.setBindGroup(0,kd_bgParticleAdd);
+kd_mainPass.draw(6,kd_particleCount);
+kd_drawCalls+=1;
+}
+if((kd_contactInkCount>0)){
+kd_mainPass.setPipeline(kd_pipeContactInk);
+kd_mainPass.setBindGroup(0,kd_bgContactInk);
+kd_mainPass.setVertexBuffer(0,kd_contactInkBuf);
+kd_mainPass.draw(6,kd_contactInkCount);
+kd_drawCalls+=1;
+}
+kd_mainPass.end();
+const kd_bloomPassT=kd_encoder.beginRenderPass(({label:"bloom-thresh",colorAttachments:[({view:kd_bloomA.view,clearValue:({r:0,g:0,b:0,a:1,}),loadOp:"clear",storeOp:"store",})],}));
+kd_bloomPassT.setPipeline(kd_pipeBloomThresh);
+kd_bloomPassT.setBindGroup(0,kd_bgBloomThresh);
+kd_bloomPassT.draw(3);
+kd_bloomPassT.end();
+kd_drawCalls+=1;
+const kd_bloomPassH=kd_encoder.beginRenderPass(({label:"bloom-h",colorAttachments:[({view:kd_bloomB.view,clearValue:({r:0,g:0,b:0,a:1,}),loadOp:"clear",storeOp:"store",})],}));
+kd_bloomPassH.setPipeline(kd_pipeBloomBlur);
+kd_bloomPassH.setBindGroup(0,kd_bgBloomH);
+kd_bloomPassH.draw(3);
+kd_bloomPassH.end();
+kd_drawCalls+=1;
+const kd_bloomPassV=kd_encoder.beginRenderPass(({label:"bloom-v",colorAttachments:[({view:kd_bloomA.view,clearValue:({r:0,g:0,b:0,a:1,}),loadOp:"clear",storeOp:"store",})],}));
+kd_bloomPassV.setPipeline(kd_pipeBloomBlur);
+kd_bloomPassV.setBindGroup(0,kd_bgBloomV);
+kd_bloomPassV.draw(3);
+kd_bloomPassV.end();
+kd_drawCalls+=1;
+const kd_swapTex=(kd_context?kd_context.getCurrentTexture():null);
+if(kd_swapTex){
+if(kd_fxaaEnabled){
+const kd_postPass=kd_encoder.beginRenderPass(({label:"post-composite",colorAttachments:[({view:kd_ldrTarget.view,clearValue:({r:0,g:0,b:0,a:1,}),loadOp:"clear",storeOp:"store",})],}));
+kd_postPass.setPipeline(kd_pipePostLdr);
+kd_postPass.setBindGroup(0,kd_bgPost);
+kd_postPass.draw(3);
+kd_postPass.end();
+kd_drawCalls+=1;
+const kd_fxaaPass=kd_encoder.beginRenderPass(({label:"fxaa-post",colorAttachments:[({view:kd_swapTex.createView(),clearValue:({r:0,g:0,b:0,a:1,}),loadOp:"clear",storeOp:"store",})],}));
+kd_fxaaPass.setPipeline(kd_pipeFxaa);
+kd_fxaaPass.setBindGroup(0,kd_bgFxaa);
+kd_fxaaPass.draw(3);
+kd_fxaaPass.end();
+kd_drawCalls+=1;
+}
+else {
+const kd_postPass=kd_encoder.beginRenderPass(({label:"post-composite",colorAttachments:[({view:kd_swapTex.createView(),clearValue:({r:0,g:0,b:0,a:1,}),loadOp:"clear",storeOp:"store",})],}));
+kd_postPass.setPipeline(kd_pipePost);
+kd_postPass.setBindGroup(0,kd_bgPost);
+kd_postPass.draw(3);
+kd_postPass.end();
+kd_drawCalls+=1;
+}
+}
+kd_device.queue.submit([kd_encoder.finish()]);
+kd_diag.ready=true;
+kd_diag.frameCount+=1;
+kd_diag.tick=kd_decodedFrame.tick;
+kd_diag.drawCalls=kd_drawCalls;
+kd_diag.activeModels=kd_activeModelCount;
+kd_diag.activeLights=kd_lightCount;
+kd_diag.activeParticles=kd_particleCount;
+kd_diag.activeRibbonVerts=kd_ribbonVertCount;
+kd_diag.activeDecals=kd_decalCount;
+kd_diag.activeContactInks=kd_contactInkCount;
+kd_diag.activeMorphs=kd_morphState.size;
+kd_diag.computeEmbers=kd_SHADER_STRIDES.EMBER_COUNT;
+kd_diag.lastError=null;
+kd_publishDiag();
+return kd_diag;
+}
+),((kd_err)=>{
+kd_diag.lastError=((kd_err?.["message"])||kd_env.String(kd_err));
+kd_env.console.error("[shimu-gpu]",kd_diag.lastError);
+kd_publishDiag();
+return ((e)=>{throw e})(kd_err);
+}
+));
+}
+);
+const kd_destroy=((kd_ignored)=>{
+kd_disposed=true;
+if(((typeof kd_device.removeEventListener)==="function")){
+kd_device.removeEventListener("uncapturederror",kd_onUncapturedError);
+}
+for(const kd_buf of kd_dynamicBuffers){
+(kd_buf?.["destroy"]?.());
+}
+kd_dynamicBuffers.clear();
+((kd_hdrTarget?.["tex"])?.["destroy"]?.());
+((kd_depthTarget?.["tex"])?.["destroy"]?.());
+((kd_bloomA?.["tex"])?.["destroy"]?.());
+((kd_bloomB?.["tex"])?.["destroy"]?.());
+((kd_ldrTarget?.["tex"])?.["destroy"]?.());
+((kd_shadow0?.["tex"])?.["destroy"]?.());
+((kd_shadow1?.["tex"])?.["destroy"]?.());
+for(const kd_tex of kd_ownedTextures){
+(kd_tex?.["destroy"]?.());
+}
+kd_ownedTextures.clear();
+kd_fallbackTextures.clear();
+kd_meshes.clear();
+kd_textures.clear();
+kd_objectUniforms.clear();
+kd_jointOffsets.clear();
+kd_morphState.clear();
+kd_visibleModels.length=0;
+kd_diag.ready=false;
+return kd_publishDiag();
+}
+);
+kd_diag.ready=true;
+kd_publishDiag();
+return ({device:kd_device,format:kd_format,resize:kd_resize,setFxaa:kd_setFxaa,registerMesh:kd_registerMesh,unregisterMesh:kd_unregisterMesh,uploadTexture:kd_uploadTexture,uploadKtx2:kd_uploadKtx2,setIBL:kd_setIBL,uploadDecalAtlas:kd_uploadDecalAtlas,render:kd_render,getDiagnostics:((kd_ignored)=>{
+return kd_env.Object.assign(({}),kd_diag);
+}
+),destroy:kd_destroy,dispose:kd_destroy,});
 }
