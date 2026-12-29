@@ -1393,6 +1393,13 @@ test('KIND_MORPH decodes 0..8 weights, rejects invalid payloads, and drives skin
   assert.equal(u2[51], 0);
 });
 
+test('procedural cubemap rounds the negative Z green channel up across a half-float exponent', () => {
+  const mip = generateProceduralFoundryCubeMip(1, 1);
+  // At the centre of -Z, ambient + rim + furnace green is 0.4999101.
+  const green = new Uint16Array(mip.buffer, mip.byteOffset)[5 * 4 + 1];
+  assert.equal(green, 0x3800); // 0.5
+});
+
 test('Wave 8: KIND_ATMOSPHERE decode/wiring, procedural IBL fallback, Vogel shadows & AgX Punch', async () => {
   assert.equal(KIND_ATMOSPHERE, 10);
   assert.equal(ATMOSPHERE_SIZE, 40);

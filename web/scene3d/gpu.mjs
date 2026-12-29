@@ -789,7 +789,9 @@ function f32ToF16(val) {
     return sign | ((mant + 0x1000) >>> 13);
   }
   if (exp >= 31) return sign | 0x7bff;
-  return sign | (exp << 10) | ((mant + 0x1000) >>> 13);
+  // Rounding can carry into the exponent, even when its low bit is set.
+  const rounded = (mant + 0xfff + ((mant >>> 13) & 1)) >>> 13;
+  return sign | Math.min(0x7bff, (exp << 10) + rounded);
 }
 
 // Generates a 32x32 rg16float GGX split-sum BRDF LUT (zero external files).
