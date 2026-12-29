@@ -1,0 +1,365 @@
+pkg sceneHost
+
+import (
+    x.browser
+    "../shell/shell.mjs" as shellApi
+    "../kdb/kdb.js" as kdbApi
+)
+
+// Standardized declarative 3D browser host for Shimu WASM applications.
+// Coordinates ResizeObserver DPR sync, visibility/blur pause, keyboard and
+// gamepad polling, fixed-step animation loop, KST1/KDB1/audio-cue routing,
+// and optional binary WebSocket relay.
+// Create a declarative browser host bound to a canvas and Shimu renderer.
+@export("createSceneHost")
+func CreateSceneHost(givenOptions: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let options = if givenOptions == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOptions
+    }
+    let canvas = options.canvas ?? null
+    let root = options.root ?? null
+    let renderer = options.renderer ?? null
+    let modules = options.modules ?? null
+    let audioSink = options.audioSink ?? null
+    let storage = options.storage ?? null
+    let wsUrl = if options.wsUrl == browser.Undefined() {
+        ""
+    } else {
+        options.wsUrl
+    }
+    let fixedHz = if options.fixedHz == browser.Undefined() {
+        60
+    } else {
+        options.fixedHz
+    }
+    let maxDtSec = if options.maxDtSec == browser.Undefined() {
+        0.05
+    } else {
+        options.maxDtSec
+    }
+    let maxSteps = if options.maxSteps == browser.Undefined() {
+        5
+    } else {
+        options.maxSteps
+    }
+    let onStep = options.onStep ?? null
+    let onRender = options.onRender ?? null
+    let onWsMessage = options.onWsMessage ?? null
+    let onError = options.onError ?? null
+    let applyKdbFn = if options.applyKdbFn == browser.Undefined() {
+        kdbApi.applyKdb
+    } else {
+        options.applyKdbFn
+    }
+    let decodeAudioFn = if options.decodeAudioFn == browser.Undefined() {
+        shellApi.decodeAudioCues16
+    } else {
+        options.decodeAudioFn
+    }
+    let win = (options.windowObj ?? env.window) ?? null
+    let doc = (options.documentObj ?? env.document) ?? null
+    let nav = (options.navigatorObj ?? env.navigator) ?? null
+    let ResizeObsCtor = (options.ResizeObserverCtor ?? env.ResizeObserver) ?? null
+    let WsCtor = (options.wsCtor ?? env.WebSocket) ?? null
+    let rafFn = options.rafFn ?? browser.Invoke(browser.Get(win, "requestAnimationFrame"), "bind", win) ?? env.requestAnimationFrame
+    let cafFn = options.cafFn ?? browser.Invoke(browser.Get(win, "cancelAnimationFrame"), "bind", win) ?? env.cancelAnimationFrame
+    let nowFn = options.nowFn ?? (|ignored: browser.Value| {
+        return browser.Invoke(env.performance, "now") ?? env.Date.now()
+    })
+    let stepDt = 1 / env.Math.max(1, fixedHz)
+    let keys = browser.New(env.Set)
+    let cleanups = []
+    var running = false
+    var paused = false
+    var disposed = false
+    var rafId = 0
+    var lastTimeMs = 0
+    var accumulator = 0
+    var lastAudioSeq = -1
+    var socket = null
+    var resizeObs = null
+    let safeError = |err: browser.Value| {
+        if browser.Type(onError) == "function" {
+            onError(err)
+        }
+    }
+    let syncCanvasSize = |ignored: browser.Value| {
+        guard canvas else {
+            return browser.Object.{ width: 0, height: 0, dpr: 1 }
+        }
+        let dpr = env.Math.max(1, env.Math.min(3, env.Number(browser.Get(win, "devicePixelRatio")) || 1))
+        let cssW = env.Math.max(1, env.Math.round(canvas.clientWidth || canvas.width || 1))
+        let cssH = env.Math.max(1, env.Math.round(canvas.clientHeight || canvas.height || 1))
+        let pxW = env.Math.max(1, env.Math.round(cssW * dpr))
+        let pxH = env.Math.max(1, env.Math.round(cssH * dpr))
+        if canvas.width != pxW {
+            canvas.width = pxW
+        }
+        if canvas.height != pxH {
+            canvas.height = pxH
+        }
+        browser.Invoke(renderer, "resize", pxW, pxH)
+        return browser.Object.{ width: pxW, height: pxH, dpr: dpr }
+    }
+    let clearInput = |ignored: browser.Value| {
+        keys.clear()
+    }
+    let onKeyDown = |e: browser.Value| {
+        if browser.Get(e, "code") {
+            keys.add(e.code)
+        }
+    }
+    let onKeyUp = |e: browser.Value| {
+        if browser.Get(e, "code") {
+            keys.delete(e.code)
+        }
+    }
+    let onBlur = |ignored: browser.Value| {
+        clearInput()
+    }
+    let onVisibilityChange = |ignored: browser.Value| {
+        if browser.Get(doc, "hidden") {
+            paused = true
+            clearInput()
+        } else {
+            paused = false
+            lastTimeMs = nowFn()
+            accumulator = 0
+        }
+    }
+    let pollGamepads = |ignored: browser.Value| {
+        let pads = browser.Invoke(nav, "getGamepads")
+        guard pads else {
+            return []
+        }
+        let out = []
+        for i in 0..pads.length {
+            let p = pads[i]
+            if !p || !p.connected {
+                continue
+            }
+            var buttons = 0
+            let bLen = env.Math.min(32, browser.Get(p.buttons, "length") ?? 0)
+            for b in 0..bLen {
+                if browser.Get(p.buttons[b], "pressed") {
+                    buttons |= 1 << b
+                }
+            }
+            out.push(browser.Object.{ index: p.index ?? i, id: p.id ?? "", buttons: browser.U32(buttons), axes: if p.axes {
+                env.Array.from(p.axes)
+            } else {
+                []
+            }
+            })
+        }
+        return out
+    }
+    let submitFrame = |givenFrame: browser.Value| {
+        let frame = if givenFrame == browser.Undefined() {
+            browser.Object.{  }
+        } else {
+            givenFrame
+        }
+        if disposed {
+            return
+        }
+        if frame.stageBytes && renderer && browser.Type(renderer.render) == "function" {
+            browser.Try(|attempt: browser.Value| {
+                renderer.render(env.Object.assign(browser.Object.{  }, frame, browser.Object.{ dt: frame.dt ?? stepDt }))
+            }, |err: browser.Value| {
+                safeError(err)
+            })
+        }
+        if frame.uiBytes && root && browser.Type(applyKdbFn) == "function" {
+            browser.Try(|attempt: browser.Value| {
+                applyKdbFn(frame.uiBytes, root)
+            }, |err: browser.Value| {
+                safeError(err)
+            })
+        }
+        if frame.audioBytes && browser.Type(audioSink) == "function" {
+            browser.Try(|attempt: browser.Value| {
+                let decoded = decodeAudioFn(frame.audioBytes)
+                let fresh = []
+                for cue in decoded {
+                    let seq = browser.U32(cue.seq)
+                    let delta = browser.U32(seq - lastAudioSeq)
+                    if lastAudioSeq < 0 || delta > 0 && delta < 0x80000000 {
+                        fresh.push(cue)
+                        lastAudioSeq = seq
+                    }
+                }
+                if fresh.length > 0 {
+                    audioSink(fresh)
+                }
+            }, |err: browser.Value| {
+                safeError(err)
+            })
+        }
+    }
+    let animation = browser.Object.{  }
+    animation.tick = |tsMs: f64| {
+        if !running || disposed {
+            return
+        }
+        if !paused {
+            let rawDt = env.Math.max(0, (tsMs - lastTimeMs) / 1000)
+            lastTimeMs = tsMs
+            let clampedDt = env.Math.min(maxDtSec, rawDt)
+            accumulator += clampedDt
+            var steps = 0
+            let pads = pollGamepads()
+            while accumulator >= stepDt && steps < maxSteps {
+                accumulator -= stepDt
+                steps += 1
+                if browser.Type(onStep) == "function" {
+                    browser.Try(|attempt: browser.Value| {
+                        onStep(browser.Object.{ dt: stepDt, keys: keys, gamepads: pads, modules: modules })
+                    }, |err: browser.Value| {
+                        safeError(err)
+                    })
+                }
+            }
+            if accumulator >= stepDt {
+                accumulator %= stepDt
+            }
+            if browser.Type(onRender) == "function" {
+                browser.Try(|attempt: browser.Value| {
+                    let out = onRender(browser.Object.{ dt: clampedDt, alpha: accumulator / stepDt, modules: modules })
+                    if out {
+                        submitFrame(out)
+                    }
+                }, |err: browser.Value| {
+                    safeError(err)
+                })
+            }
+        } else {
+            lastTimeMs = tsMs
+        }
+        if running && !disposed && browser.Type(rafFn) == "function" {
+            rafId = rafFn(animation.tick)
+        }
+    }
+    let attachListeners = |ignored: browser.Value| {
+        if browser.Get(win, "addEventListener") {
+            win.addEventListener("keydown", onKeyDown)
+            win.addEventListener("keyup", onKeyUp)
+            win.addEventListener("blur", onBlur)
+            cleanups.push(|ignoredLocal: browser.Value| {
+                win.removeEventListener("keydown", onKeyDown)
+                win.removeEventListener("keyup", onKeyUp)
+                win.removeEventListener("blur", onBlur)
+            })
+        }
+        if browser.Get(doc, "addEventListener") {
+            doc.addEventListener("visibilitychange", onVisibilityChange)
+            cleanups.push(|ignoredLocal: browser.Value| {
+                return doc.removeEventListener("visibilitychange", onVisibilityChange)
+            })
+        }
+        if canvas && browser.Type(ResizeObsCtor) == "function" {
+            resizeObs = browser.New(ResizeObsCtor, |ignoredLocal: browser.Value| {
+                return syncCanvasSize()
+            })
+            resizeObs.observe(canvas)
+            cleanups.push(|ignoredLocal: browser.Value| {
+                browser.Invoke(resizeObs, "disconnect")
+                resizeObs = null
+            })
+        }
+        if wsUrl && browser.Type(WsCtor) == "function" {
+            socket = browser.New(WsCtor, wsUrl)
+            socket.binaryType = "arraybuffer"
+            let msgHandler = |evt: browser.Value| {
+                if browser.Type(onWsMessage) == "function" {
+                    onWsMessage(evt.data)
+                }
+            }
+            let errHandler = |err: browser.Value| {
+                return safeError(err)
+            }
+            browser.Invoke(socket, "addEventListener", "message", msgHandler)
+            browser.Invoke(socket, "addEventListener", "error", errHandler)
+            cleanups.push(|ignoredLocal: browser.Value| {
+                browser.Invoke(socket, "removeEventListener", "message", msgHandler)
+                browser.Invoke(socket, "removeEventListener", "error", errHandler)
+                browser.Invoke(socket, "close")
+                socket = null
+            })
+        }
+    }
+    let sendWs = |data: browser.Value| {
+        if !socket || socket.readyState != 1 {
+            return false
+        }
+        socket.send(data)
+        return true
+    }
+    let start = |ignored: browser.Value| {
+        if running || disposed {
+            return
+        }
+        if cleanups.length == 0 {
+            attachListeners()
+        }
+        syncCanvasSize()
+        running = true
+        paused = !(!browser.Get(doc, "hidden"))
+        lastTimeMs = nowFn()
+        accumulator = 0
+        if browser.Type(rafFn) == "function" {
+            rafId = rafFn(animation.tick)
+        }
+    }
+    let stop = |ignored: browser.Value| {
+        guard running else {
+            return
+        }
+        running = false
+        clearInput()
+        if rafId && browser.Type(cafFn) == "function" {
+            cafFn(rafId)
+            rafId = 0
+        }
+    }
+    let stepOnce = |givenDt: browser.Value| {
+        let dt = if givenDt == browser.Undefined() {
+            stepDt
+        } else {
+            givenDt
+        }
+        if disposed {
+            return
+        }
+        let pads = pollGamepads()
+        browser.Invoke(onStep, "call", browser.Undefined(), browser.Object.{ dt: dt, keys: keys, gamepads: pads, modules: modules })
+        let out = browser.Invoke(onRender, "call", browser.Undefined(), browser.Object.{ dt: dt, alpha: 0, modules: modules })
+        if out {
+            submitFrame(out)
+        }
+    }
+    let dispose = |ignored: browser.Value| {
+        if disposed {
+            return
+        }
+        stop()
+        disposed = true
+        clearInput()
+        while cleanups.length > 0 {
+            let callback = cleanups.pop()
+            browser.Try(|attempt: browser.Value| {
+                callback()
+            }, |err: browser.Value| {
+                safeError(err)
+            })
+        }
+    }
+    return browser.Object.{ start: start, stop: stop, stepOnce: stepOnce, submitFrame: submitFrame, syncCanvasSize: syncCanvasSize, pollGamepads: pollGamepads, sendWs: sendWs, getKeys: |ignored: browser.Value| {
+        return env.Array.from(keys)
+    }, getState: |ignored: browser.Value| {
+        return browser.Object.{ running: running, paused: paused, disposed: disposed, lastAudioSeq: lastAudioSeq, keyCount: keys.size }
+    }, dispose: dispose }
+}

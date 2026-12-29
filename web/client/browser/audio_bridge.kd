@@ -1,0 +1,420 @@
+pkg audioBridge
+
+import x.browser
+
+// Standardized AudioWorklet + 16-byte CueRecord16 sink bridge for Shimu clients.
+// Transfers compiled WASM audio kernels into a generic AudioWorkletProcessor
+// with zero JS-side synthesis (no oscillators, filters, or buffer sources).
+func clamp(v: browser.Value, lo: f64, hi: f64) -> browser.Value {
+    let env = browser.Global()
+    guard env.Number.isFinite(v) else {
+        return lo
+    }
+    return if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+func readStoredMute(storage: browser.Value, key: browser.Value) -> browser.Value {
+    if !storage || !key {
+        return false
+    }
+    return browser.Try(|attempt: browser.Value| {
+        return storage.getItem(key) == "off"
+    }, |err: browser.Value| {
+        return false
+    })
+}
+
+func writeStoredMute(storage: browser.Value, key: browser.Value, muted: browser.Value) {
+    if !storage || !key {
+        return
+    }
+    browser.Try(|attempt: browser.Value| {
+        storage.setItem(key, if muted {
+            "off"
+        } else {
+            "on"
+        })
+    }, |err: browser.Value| {})
+}
+
+func normalizeCue(cueRecord16: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    guard cueRecord16 else {
+        return null
+    }
+    if browser.IsInstance(cueRecord16, env.Uint8Array) {
+        if cueRecord16.byteLength < 16 {
+            return null
+        }
+        let dv = browser.New(env.DataView, cueRecord16.buffer, cueRecord16.byteOffset, 16)
+        return browser.Object.{ code: cueRecord16[0], bus: cueRecord16[1], combo: cueRecord16[2], actorId: cueRecord16[3], intensity: dv.getUint16(4, true) / 1000, pan: dv.getInt16(6, true) / 1000, depth: dv.getInt16(8, true) / 1000, flags: dv.getUint16(10, true), seq: dv.getUint32(12, true) }
+    }
+    if browser.Type(cueRecord16) == "object" && browser.Type(cueRecord16.code) == "number" {
+        return browser.Object.{ code: browser.U32(cueRecord16.code), bus: browser.U32(cueRecord16.bus ?? 0), combo: browser.U32(cueRecord16.combo ?? 0), actorId: browser.U32((cueRecord16.actorId ?? cueRecord16.charId) ?? 0), intensity: if browser.Type(cueRecord16.intensity) == "number" {
+            cueRecord16.intensity
+        } else {
+            (cueRecord16.intensityQ1000 ?? 1000) / 1000
+        }, pan: if browser.Type(cueRecord16.pan) == "number" {
+            cueRecord16.pan
+        } else {
+            (cueRecord16.panQ1000 ?? 0) / 1000
+        }, depth: if browser.Type(cueRecord16.depth) == "number" {
+            cueRecord16.depth
+        } else {
+            (cueRecord16.depthQ1000 ?? 0) / 1000
+        }, flags: browser.U32(cueRecord16.flags ?? 0), seq: browser.U32(cueRecord16.seq ?? 0) }
+    }
+    return null
+}
+
+// Create a standardized AudioWorklet + CueRecord16 sink bridge.
+@export("createAudioWorkletBridge")
+func CreateAudioWorkletBridge(givenOptions: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let options = if givenOptions == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOptions
+    }
+    let workletUrl = if options.workletUrl == browser.Undefined() {
+        ""
+    } else {
+        options.workletUrl
+    }
+    let processorName = if options.processorName == browser.Undefined() {
+        "shimu-audio"
+    } else {
+        options.processorName
+    }
+    let kernelWasmUrl = if options.kernelWasmUrl == browser.Undefined() {
+        ""
+    } else {
+        options.kernelWasmUrl
+    }
+    let cueMap = options.cueMap ?? null
+    let storageKey = if options.storageKey == browser.Undefined() {
+        ""
+    } else {
+        options.storageKey
+    }
+    let sampleRate = if options.sampleRate == browser.Undefined() {
+        48000
+    } else {
+        options.sampleRate
+    }
+    let baseGain = if options.baseGain == browser.Undefined() {
+        0.85
+    } else {
+        options.baseGain
+    }
+    let processorOptions = if options.processorOptions == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        options.processorOptions
+    }
+    let onReady = options.onReady ?? null
+    let onMessage = options.onMessage ?? null
+    let onError = options.onError ?? null
+    let AudioCtxCtor = ((options.AudioContextCtor ?? env.AudioContext) ?? env.webkitAudioContext) ?? null
+    let WorkletNodeCtor = (options.AudioWorkletNodeCtor ?? env.AudioWorkletNode) ?? null
+    let fetchFn = options.fetchFn ?? env.fetch
+    var storage = options.storage
+    if storage == browser.Undefined() && storageKey {
+        browser.Try(|attempt: browser.Value| {
+            storage = env.localStorage
+        }, |err: browser.Value| {
+            storage = null
+        })
+    }
+    let setTimer = options.setTimeoutFn ?? env.setTimeout
+    let clearTimer = options.clearTimeoutFn ?? env.clearTimeout
+    var ctx = null
+    var node = null
+    var gainNode = null
+    var unlockPromise = null
+    var ready = false
+    var disposed = false
+    var muted = readStoredMute(storage, storageKey)
+    var currentState = ""
+    var duckTimer = 0
+    var duckLevel = 1
+    var lastError = ""
+    let macros = browser.New(env.Map)
+    let gestureCleanups = []
+    let applyGain = |ignored: browser.Value| {
+        if !browser.Get(gainNode, "gain") || !ctx {
+            return
+        }
+        let target = if muted {
+            0
+        } else {
+            clamp(baseGain * duckLevel, 0, 1.5)
+        }
+        let now = ctx.currentTime ?? 0
+        if browser.Type(gainNode.gain.setTargetAtTime) == "function" {
+            gainNode.gain.setTargetAtTime(target, now, 0.015)
+        } else {
+            gainNode.gain.value = target
+        }
+    }
+    let post = |msg: browser.Value| {
+        if !browser.Get(node, "port") || disposed {
+            return false
+        }
+        return browser.Try(|attempt: browser.Value| {
+            node.port.postMessage(msg)
+            return true
+        }, |err: browser.Value| {
+            lastError = env.String(browser.Get(err, "message") ?? err)
+            browser.Invoke(onError, "call", browser.Undefined(), err)
+            return false
+        })
+    }
+    let reportError = |err: browser.Value| {
+        lastError = env.String(browser.Get(err, "message") ?? err)
+        browser.Invoke(onError, "call", browser.Undefined(), err)
+    }
+    let initWorklet = |ignored: browser.Value| {
+        if disposed {
+            return false
+        }
+        if !AudioCtxCtor || !WorkletNodeCtor || !workletUrl {
+            return false
+        }
+        return browser.Await(browser.TryAsync(|attempt: browser.Value| {
+            ctx = browser.New(AudioCtxCtor, browser.Object.{ sampleRate: sampleRate })
+            if ctx.state == "suspended" && browser.Type(ctx.resume) == "function" {
+                browser.Await(ctx.resume())
+            }
+            if disposed {
+                return false
+            }
+            browser.Await(ctx.audioWorklet.addModule(workletUrl))
+            if disposed {
+                return false
+            }
+            var wasmModule = options.wasmModule ?? null
+            if !wasmModule && kernelWasmUrl && browser.Type(fetchFn) == "function" {
+                let res = browser.Await(fetchFn(kernelWasmUrl))
+                if !res.ok {
+                    browser.Throw(browser.New(env.Error, "failed to fetch audio kernel " + env.String(kernelWasmUrl) + ": HTTP " + env.String(res.status)))
+                }
+                let bytes = browser.Await(res.arrayBuffer())
+                wasmModule = browser.Await(env.WebAssembly.compile(bytes))
+            }
+            if disposed {
+                return false
+            }
+            let settings = env.Object.assign(browser.Object.{  }, processorOptions)
+            if wasmModule {
+                settings.m = wasmModule
+            }
+            let config = browser.Object.{ numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: settings }
+            node = browser.New(WorkletNodeCtor, ctx, processorName, config)
+            if node.port {
+                node.port.onmessage = |evt: browser.Value| {
+                    browser.Invoke(onMessage, "call", browser.Undefined(), evt.data)
+                }
+            }
+            if browser.Type(ctx.createGain) == "function" {
+                gainNode = ctx.createGain()
+                node.connect(gainNode)
+                gainNode.connect(ctx.destination)
+            } else {
+                node.connect(ctx.destination)
+            }
+            ready = true
+            applyGain()
+            // Replay any state/macros set before unlock completed.
+            if currentState != "" {
+                post(browser.Object.{ t: "state", state: currentState })
+            }
+            for row in macros.entries() {
+                let name = row[0]
+                let value = row[1]
+                post(browser.Object.{ t: "macro", name: name, value: value })
+            }
+            browser.Invoke(onReady, "call", browser.Undefined(), browser.Object.{ ctx: ctx, node: node, gainNode: gainNode })
+            return true
+        }, |err: browser.Value| {
+            if disposed {
+                return false
+            }
+            reportError(err)
+            if ctx {
+                browser.Await(browser.TryAsync(|attempt: browser.Value| {
+                    browser.Await(browser.Invoke(ctx, "close"))
+                }, |errLocal: browser.Value| {}))
+            }
+            ctx = null
+            node = null
+            gainNode = null
+            ready = false
+            return false
+        }))
+    }
+    let unlock = |ignored: browser.Value| {
+        if disposed {
+            return env.Promise.resolve(false)
+        }
+        if ready {
+            if browser.Get(ctx, "state") == "suspended" && browser.Type(ctx.resume) == "function" {
+                return ctx.resume().then(|ignoredLocal: browser.Value| {
+                    return true
+                }, |ignoredLocal: browser.Value| {
+                    return false
+                })
+            }
+            return env.Promise.resolve(true)
+        }
+        if !unlockPromise {
+            unlockPromise = initWorklet().finally(|ignoredLocal: browser.Value| {
+                unlockPromise = null
+            })
+        }
+        return unlockPromise
+    }
+    let bindUnlock = |target: browser.Value| {
+        if disposed || !browser.Get(target, "addEventListener") {
+            return |ignored: browser.Value| {}
+        }
+        let evts = ["pointerdown", "keydown"]
+        let subscription = browser.Object.{  }
+        subscription.remove = |ignored: browser.Value| {
+            for ev in evts {
+                browser.Invoke(target, "removeEventListener", ev, subscription.handler, true)
+            }
+            let i = gestureCleanups.indexOf(subscription.remove)
+            if i >= 0 {
+                gestureCleanups.splice(i, 1)
+            }
+        }
+        subscription.handler = |ignored: browser.Value| {
+            // A blocked resume or a transient module failure can be retried
+            // on the next user gesture.
+            if browser.Await(unlock()) {
+                while gestureCleanups.length {
+                    gestureCleanups.pop()()
+                }
+            }
+        }
+        for ev in evts {
+            target.addEventListener(ev, subscription.handler, true)
+        }
+        gestureCleanups.push(subscription.remove)
+        return subscription.remove
+    }
+    let play = |cueRecord16: browser.Value| {
+        if disposed {
+            return false
+        }
+        let cue = normalizeCue(cueRecord16)
+        if !cue || cue.code == 0 {
+            return false
+        }
+        let mapped = if cueMap && browser.Type(cueMap) == "object" {
+            cueMap[cue.code] ?? null
+        } else {
+            null
+        }
+        if cueMap && !mapped {
+            return false
+        }
+        return post(browser.Object.{ t: "cue", name: mapped, cue: cue })
+    }
+    let setState = |state: browser.Value| {
+        if disposed || browser.Type(state) != "string" {
+            return false
+        }
+        currentState = state
+        guard ready else {
+            return false
+        }
+        return post(browser.Object.{ t: "state", state: state })
+    }
+    let setMacro = |name: browser.Value, value: browser.Value| {
+        if disposed || browser.Type(name) != "string" {
+            return false
+        }
+        let v = clamp(env.Number(value), 0, 1)
+        macros.set(name, v)
+        guard ready else {
+            return false
+        }
+        return post(browser.Object.{ t: "macro", name: name, value: v })
+    }
+    let setMuted = |nextMuted: browser.Value| {
+        muted = !(!nextMuted)
+        writeStoredMute(storage, storageKey, muted)
+        applyGain()
+        post(browser.Object.{ t: "muted", muted: muted })
+        return muted
+    }
+    let duck = |givenLevel: browser.Value, givenHoldMs: browser.Value| {
+        let level = if givenLevel == browser.Undefined() {
+            0.25
+        } else {
+            givenLevel
+        }
+        let holdMs = if givenHoldMs == browser.Undefined() {
+            350
+        } else {
+            givenHoldMs
+        }
+        if disposed {
+            return
+        }
+        duckLevel = clamp(env.Number(level), 0.05, 1)
+        applyGain()
+        if duckTimer != 0 {
+            clearTimer(duckTimer)
+            duckTimer = 0
+        }
+        let ms = env.Math.max(0, env.Number(holdMs) || 0)
+        duckTimer = setTimer(|ignored: browser.Value| {
+            duckTimer = 0
+            duckLevel = 1
+            applyGain()
+        }, ms)
+    }
+    let dispose = |ignored: browser.Value| {
+        if disposed {
+            return
+        }
+        disposed = true
+        ready = false
+        if duckTimer != 0 {
+            clearTimer(duckTimer)
+            duckTimer = 0
+        }
+        while gestureCleanups.length {
+            gestureCleanups.pop()()
+        }
+        if browser.Get(node, "port") {
+            node.port.onmessage = null
+        }
+        browser.Try(|attempt: browser.Value| {
+            browser.Invoke(node, "disconnect")
+        }, |err: browser.Value| {})
+        browser.Try(|attemptLocal: browser.Value| {
+            browser.Invoke(gainNode, "disconnect")
+        }, |err: browser.Value| {})
+        browser.Try(|attempt2: browser.Value| {
+            env.Promise.resolve(browser.Invoke(ctx, "close")).catch(|ignoredLocal: browser.Value| {})
+        }, |err: browser.Value| {})
+        node = null
+        gainNode = null
+        ctx = null
+    }
+    return browser.Object.{ unlock: unlock, bindUnlock: bindUnlock, play: play, setState: setState, setMacro: setMacro, setMuted: setMuted, isMuted: |ignored: browser.Value| {
+        return muted
+    }, duck: duck, getState: |ignored: browser.Value| {
+        return browser.Object.{ ready: ready, disposed: disposed, muted: muted, state: currentState, duckLevel: duckLevel, lastError: lastError, macroCount: macros.size }
+    }, dispose: dispose }
+}

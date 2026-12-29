@@ -1,0 +1,263 @@
+pkg wasmArena
+
+import x.browser
+
+// Shared WebAssembly bootstrap and single-grow linear-memory allocator
+// for Shimu browser clients.
+@export("WASM_PAGE_BYTES")
+const WASM_PAGE_BYTES: f64 = 65536
+
+const _utf8: browser.Value = if browser.Type(browser.Global().TextEncoder) != "undefined" {
+    browser.New(browser.Global().TextEncoder)
+} else {
+    null
+}
+
+const TYPED_ARRAY_SPECS: browser.Value = browser.Global().Object.freeze(browser.Object.{ u8: browser.Object.{ Ctor: browser.Global().Uint8Array, elemBytes: 1 }, u16: browser.Object.{ Ctor: browser.Global().Uint16Array, elemBytes: 2 }, u32: browser.Object.{ Ctor: browser.Global().Uint32Array, elemBytes: 4 }, i32: browser.Object.{ Ctor: browser.Global().Int32Array, elemBytes: 4 }, f32: browser.Object.{ Ctor: browser.Global().Float32Array, elemBytes: 4 }, f64: browser.Object.{ Ctor: browser.Global().Float64Array, elemBytes: 8 } })
+
+// Canonical FNV-1a-32 byte hash matching scene3d/stage.HashName and web/kdb.hashId.
+@export("hashName")
+func HashName(input: browser.Value) -> f64 {
+    let env = browser.Global()
+    if browser.Type(input) == "number" {
+        return browser.U32(input)
+    }
+    let bytes = if browser.IsInstance(input, env.Uint8Array) {
+        input
+    } else if _utf8 {
+        _utf8.encode(env.String(input))
+    } else {
+        env.Uint8Array.from(env.String(input), |ch: browser.Value| {
+            return ch.charCodeAt(0) & 0xff
+        })
+    }
+    var h = browser.U32(2166136261)
+    for i in 0..bytes.length {
+        h ^= bytes[i]
+        h = browser.U32(env.Math.imul(h, 16777619))
+    }
+    return browser.U32(h)
+}
+
+func isPow2(n: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    return env.Number.isSafeInteger(n) && n > 0 && n <= 1048576 && (n & n - 1) == 0
+}
+
+func alignUp(offset: f64, align: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    return env.Math.ceil(offset / align) * align
+}
+
+// Loads a single WebAssembly module from a URL/Request, bytes, ArrayBuffer,
+// or precompiled WebAssembly.Module. Uses instantiateStreaming with an
+// ArrayBuffer fallback when the server omits application/wasm.
+@export("loadWasmModule")
+func LoadWasmModule(source: browser.Value, givenImports: browser.Value, signal: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let imports = if givenImports == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenImports
+    }
+    if browser.IsInstance(source, env.WebAssembly.Module) {
+        let inst = browser.Await(env.WebAssembly.instantiate(source, imports))
+        return inst.exports
+    }
+    if browser.IsInstance(source, env.Uint8Array) || browser.IsInstance(source, env.ArrayBuffer) {
+        let res = browser.Await(env.WebAssembly.instantiate(source, imports))
+        return (res.instance || res).exports
+    }
+    if env.ArrayBuffer.isView(source) {
+        let slice = browser.New(env.Uint8Array, source.buffer, source.byteOffset, source.byteLength)
+        let res = browser.Await(env.WebAssembly.instantiate(slice, imports))
+        return (res.instance || res).exports
+    }
+    let resp = browser.Await(env.fetch(if browser.IsInstance(source, env.Request) {
+        source
+    } else {
+        env.String(source)
+    }, browser.Object.{ signal: signal }))
+    if !resp.ok {
+        browser.Throw(browser.New(env.Error, "wasm fetch failed: " + env.String(resp.status)))
+    }
+    if browser.Type(env.WebAssembly.instantiateStreaming) == "function" {
+        let streamed = browser.Await(browser.TryAsync(|attempt: browser.Value| {
+            let res = browser.Await(env.WebAssembly.instantiateStreaming(resp.clone(), imports))
+            return res.instance.exports
+        }, |err: browser.Value| {
+            // Never run a start function twice after it has trapped.
+            if !browser.IsInstance(err, env.TypeError) || browser.Get(signal, "aborted") {
+                browser.Throw(err)
+            }
+            return null
+        }))
+        if streamed != null {
+            return streamed
+        }
+    }
+    let buf = browser.Await(resp.arrayBuffer())
+    let res = browser.Await(env.WebAssembly.instantiate(buf, imports))
+    return res.instance.exports
+}
+
+func isDescriptor(asset: browser.Value) -> bool {
+    let env = browser.Global()
+    if asset == null || browser.Type(asset) != "object" || env.ArrayBuffer.isView(asset) {
+        return false
+    }
+    if browser.IsInstance(asset, env.ArrayBuffer) || browser.IsInstance(asset, env.WebAssembly.Module) {
+        return false
+    }
+    if browser.Type(env.Request) != "undefined" && browser.IsInstance(asset, env.Request) {
+        return false
+    }
+    if browser.Type(env.URL) != "undefined" && browser.IsInstance(asset, env.URL) {
+        return false
+    }
+    return env.Object.prototype.hasOwnProperty.call(asset, "source")
+}
+
+// Loads multiple WebAssembly modules in parallel from a manifest object:
+// { key: sourceOrDescriptor, ... }
+// where each descriptor is either a direct loadWasmModule source or
+// { source, imports?, asInstance? }.
+@export("loadWasmModules")
+func LoadWasmModules(manifest: browser.Value, signal: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    if !manifest || browser.Type(manifest) != "object" {
+        browser.Throw(browser.New(env.TypeError, "loadWasmModules requires a manifest object"))
+    }
+    let entries = env.Object.entries(manifest)
+    let results = browser.Await(env.Promise.all(entries.map(|entry: browser.Value| {
+        let name = entry[0]
+        let asset = entry[1]
+        let isDesc = isDescriptor(asset)
+        let source = if isDesc {
+            asset.source
+        } else {
+            asset
+        }
+        let imports = if isDesc && asset.imports {
+            asset.imports
+        } else {
+            browser.Object.{  }
+        }
+        let exports = browser.Await(LoadWasmModule(source, imports, signal))
+        return [name, exports]
+    })))
+    let out = browser.Object.{  }
+    for i in 0..results.length {
+        out[results[i][0]] = results[i][1]
+    }
+    return out
+}
+
+// Allocates named, aligned slices inside a WebAssembly.Memory, growing the
+// memory at most ONCE upfront so returned typed array views never detach.
+//
+// Each spec entry is either:
+// { bytes: number, align?: number }
+// { type: 'u8'|'u16'|'u32'|'i32'|'f32'|'f64', count: number, align?: number }
+@export("createWasmArena")
+func CreateWasmArena(memory: browser.Value, spec: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    if !browser.IsInstance(memory, env.WebAssembly.Memory) {
+        browser.Throw(browser.New(env.TypeError, "createWasmArena requires a WebAssembly.Memory"))
+    }
+    if !spec || browser.Type(spec) != "object" {
+        browser.Throw(browser.New(env.TypeError, "createWasmArena requires a spec object"))
+    }
+    let entries = env.Object.entries(spec)
+    let layout = []
+    for i in 0..entries.length {
+        let pair = entries[i]
+        let name = pair[0]
+        let desc = pair[1]
+        if !desc || browser.Type(desc) != "object" {
+            browser.Throw(browser.New(env.TypeError, "Invalid memory slot descriptor for \"" + env.String(name) + "\""))
+        }
+        var Ctor = browser.Undefined()
+        var byteLength = browser.Undefined()
+        var count = browser.Undefined()
+        var align = browser.Undefined()
+        if env.Object.prototype.hasOwnProperty.call(desc, "type") {
+            let info = env.Object.hasOwn(TYPED_ARRAY_SPECS, desc["type"]) && TYPED_ARRAY_SPECS[desc["type"]]
+            if !info {
+                browser.Throw(browser.New(env.RangeError, "Unsupported typed slot \"" + env.String(desc["type"]) + "\" for \"" + env.String(name) + "\""))
+            }
+            if !env.Number.isInteger(desc.count) || desc.count < 0 {
+                browser.Throw(browser.New(env.RangeError, "Invalid element count for \"" + env.String(name) + "\""))
+            }
+            align = if desc.align == browser.Undefined() {
+                info.elemBytes
+            } else {
+                desc.align
+            }
+            if !isPow2(align) || align < info.elemBytes {
+                browser.Throw(browser.New(env.RangeError, "Invalid alignment " + env.String(align) + " for \"" + env.String(name) + "\" (type " + env.String(desc["type"]) + ")"))
+            }
+            Ctor = info.Ctor
+            count = desc.count
+            byteLength = count * info.elemBytes
+        } else if env.Object.prototype.hasOwnProperty.call(desc, "bytes") {
+            if !env.Number.isInteger(desc.bytes) || desc.bytes < 0 {
+                browser.Throw(browser.New(env.RangeError, "Invalid byte length for \"" + env.String(name) + "\""))
+            }
+            align = if desc.align == browser.Undefined() {
+                16
+            } else {
+                desc.align
+            }
+            if !isPow2(align) {
+                browser.Throw(browser.New(env.RangeError, "Invalid alignment " + env.String(align) + " for \"" + env.String(name) + "\""))
+            }
+            Ctor = env.Uint8Array
+            count = desc.bytes
+            byteLength = desc.bytes
+        } else {
+            browser.Throw(browser.New(env.TypeError, "Slot \"" + env.String(name) + "\" must specify either \"bytes\" or \"type\"+\"count\""))
+        }
+        // Match scene3d/clientabi.ComputeArenaLayout, including tail padding.
+        if !env.Number.isSafeInteger(byteLength) {
+            browser.Throw(browser.New(env.RangeError, "invalid region size"))
+        }
+        align = env.Math.max(16, align)
+        layout.push(browser.Object.{ name: name, Ctor: Ctor, count: count, byteLength: byteLength, align: align, ptr: 0 })
+    }
+    let currentBytes = memory.buffer.byteLength
+    let base = alignUp(currentBytes, 16)
+    var cursor = base
+    for i in 0..layout.length {
+        let slot = layout[i]
+        cursor = alignUp(cursor, slot.align)
+        slot.ptr = cursor
+        cursor += alignUp(slot.byteLength, slot.align)
+        if cursor > 0xffffffff {
+            browser.Throw(browser.New(env.RangeError, "arena exceeds wasm32 memory"))
+        }
+    }
+    let totalBytes = cursor - base
+    var pages = 0
+    if cursor > currentBytes {
+        pages = env.Math.ceil((cursor - currentBytes) / WASM_PAGE_BYTES)
+        memory.grow(pages)
+    }
+    let buf = memory.buffer
+    let ptrs = env.Object.create(null)
+    let sizes = env.Object.create(null)
+    let views = env.Object.create(null)
+    for i in 0..layout.length {
+        let slot = layout[i]
+        ptrs[slot.name] = slot.ptr
+        sizes[slot.name] = slot.byteLength
+        views[slot.name] = browser.New(slot.Ctor, buf, slot.ptr, slot.count)
+    }
+    let dataView = |name: browser.Value| {
+        if !env.Object.prototype.hasOwnProperty.call(ptrs, name) {
+            browser.Throw(browser.New(env.RangeError, "Unknown memory slot \"" + env.String(name) + "\""))
+        }
+        return browser.New(env.DataView, memory.buffer, ptrs[name], sizes[name])
+    }
+    return browser.Object.{ base: base, totalBytes: totalBytes, pages: pages, ptrs: ptrs, sizes: sizes, views: views, dataView: dataView }
+}
