@@ -1,0 +1,170 @@
+pkg shimu.web.query
+
+// A route owns a key and up to four exact invalidation tags, for example
+// "project:7" and "team:3". Store one Loader per cache and serialize access.
+// Fetch outside the critical section, then publish by ticket.
+struct LoadKey {
+    size: usize,
+    data: [64]u8,
+}
+
+struct LoadSlot {
+    key: LoadKey,
+    tags: [4]LoadKey,
+    count: usize,
+    ticket: u64,
+    until: u64,
+    stale: u64,
+    expire: u64,
+    accessed: u64,
+}
+
+struct Loader {
+    cache: Cache,
+    slots: [32]LoadSlot,
+    serial: u64,
+}
+
+enum LoadState {
+    Rejected,
+    Fresh,
+    Fetch,
+    Revalidate,
+    Waiting,
+    Stale,
+}
+
+struct Decision {
+    state: LoadState,
+    ticket: u64,
+}
+
+func (l: &Loader) Read(key: []u8, now: u64) -> ?EntryView {
+    return l.cache.Get(key, now)
+}
+
+func (s: &LoadSlot) SameTags(tags: []str) -> bool {
+    if s.count != tags.len {
+        return false
+    }
+    for i in 0..tags.len {
+        if !bytesEq(s.tags[i].data[..s.tags[i].size], tags[i].bytes()) {
+            return false
+        }
+    }
+    return true
+}
+
+// Begin elects one caller to fetch a missing or stale resource. Other
+// callers may read stale bytes until hard expiry. No I/O happens here.
+func (l: &mut Loader) Begin(r: &Resource, tags: []str, now: u64, lease: u64) -> Decision {
+    let reject = Decision.{ state: .Rejected, ticket: 0u64 }
+    guard r.key.len > 0 && r.key.len <= MAX_KEY_LEN && tags.len <= 4 && satAdd(now, lease) > now else {
+        return reject
+    }
+    for tag in tags {
+        if tag.len == 0 || tag.len > MAX_KEY_LEN {
+            return reject
+        }
+    }
+    var slot = l.slots.len
+    var victim = l.slots.len
+    for i in 0..l.slots.len {
+        let s = &l.slots[i]
+        if bytesEq(s.key.data[..s.key.size], r.key) {
+            slot = i
+            break
+        }
+        if s.ticket == 0u64 || now >= s.until {
+            if victim == l.slots.len || s.key.size == 0 || (l.slots[victim].key.size > 0 && s.accessed < l.slots[victim].accessed) {
+                victim = i
+            }
+        }
+    }
+    if slot == l.slots.len {
+        if victim == l.slots.len {
+            return reject
+        }
+        slot = victim
+        if l.slots[slot].key.size != 0 {
+            l.cache.Invalidate(l.slots[slot].key.data[..l.slots[slot].key.size])
+        }
+        l.slots[slot].ticket = 0u64
+        l.slots[slot].key.size = r.key.len
+        copyKey(l.slots[slot].key.data[..], r.key)
+        l.slots[slot].count = tags.len
+        for i in 0..tags.len {
+            l.slots[slot].tags[i].size = tags[i].len
+            copyKey(l.slots[slot].tags[i].data[..], tags[i].bytes())
+        }
+        l.slots[slot].stale = r.stale_ms
+        l.slots[slot].expire = r.expire_ms
+    } else if !l.slots[slot].SameTags(tags) || l.slots[slot].stale != r.stale_ms || l.slots[slot].expire != r.expire_ms {
+        // Conflicting loader definitions must never share a result.
+        return reject
+    }
+    l.slots[slot].accessed = now
+    let cached = l.cache.Get(r.key, now)
+    if cached.is_some() && !cached.val.stale {
+        return Decision.{ state: .Fresh, ticket: 0u64 }
+    }
+    if l.slots[slot].ticket != 0u64 && now < l.slots[slot].until {
+        if cached.is_some() {
+            return Decision.{ state: .Stale, ticket: 0u64 }
+        }
+        return Decision.{ state: .Waiting, ticket: 0u64 }
+    }
+    if l.serial == 0xffffffffffffffffu64 {
+        return reject
+    }
+    l.serial += 1u64
+    l.slots[slot].ticket = l.serial
+    l.slots[slot].until = satAdd(now, lease)
+    if cached.is_some() {
+        return Decision.{ state: .Revalidate, ticket: l.serial }
+    }
+    return Decision.{ state: .Fetch, ticket: l.serial }
+}
+
+// A failed refresh preserves the previous value. Expired, cancelled and
+// already consumed tickets cannot overwrite a newer result.
+func (l: &mut Loader) Finish(ticket: u64, value: []u8, now: u64, ok: bool) -> bool {
+    guard ticket != 0u64 else {
+        return false
+    }
+    for i in 0..l.slots.len {
+        if ticket == l.slots[i].ticket {
+            l.slots[i].ticket = 0u64
+            let s = &l.slots[i]
+            guard ok && now < s.until && now >= s.accessed else {
+                return false
+            }
+            return l.cache.Set(s.key.data[..s.key.size], value, now, s.stale, s.expire) != 0u64
+        }
+    }
+    return false
+}
+
+// A successful mutation also cancels in-flight reads of dependent routes.
+func (l: &mut Loader) InvalidateAfter(tag: []u8, persisted: bool) -> usize {
+    guard persisted && tag.len > 0 else {
+        return 0
+    }
+    var removed: usize = 0
+    for i in 0..l.slots.len {
+        var matched = bytesEq(l.slots[i].key.data[..l.slots[i].key.size], tag)
+        for j in 0..l.slots[i].count {
+            if bytesEq(l.slots[i].tags[j].data[..l.slots[i].tags[j].size], tag) {
+                matched = true
+            }
+        }
+        if matched {
+            l.cache.Invalidate(l.slots[i].key.data[..l.slots[i].key.size])
+            l.slots[i].key.size = 0
+            l.slots[i].count = 0
+            l.slots[i].ticket = 0u64
+            removed += 1
+        }
+    }
+    return removed
+}

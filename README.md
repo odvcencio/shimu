@@ -191,6 +191,33 @@ More in this folder:
 
 Read next: [pages and routing](site/pages/content/routing-ssr.md), [forms and sign-in](site/pages/content/auth-oauth.md), [live patches](site/pages/content/kdb-wire.md), [data and posts](site/pages/content/deltadb-cms.md).
 
+### Load a route and refresh its data
+
+Keep a `query.Loader` per cache. Call `Begin` under the same lock as `Read`, `Finish` and `InvalidateAfter`. Release the lock for the actual fetch. The loader holds 32 keys, up to four dependency tags per key, and 256 bytes of data per entry. Use different keys for different users or keep private data in a separate cache.
+
+```kuda
+let page = query.Resource.{ key: b"agenda", stale_ms: 5000u64, expire_ms: 60000u64 }
+let tags = ["team:7", "calendar"]
+let next = loader.Begin(&page, tags[..], now_ms, 3000u64)
+```
+
+A nonzero ticket elects the caller to fetch. Call `loader.Finish(next.ticket, data, finished_ms, ok)` once. A successful write followed by `loader.InvalidateAfter(b"team:7", true)` discards matching entries and cancels their outstanding tickets. Keep the tag order and freshness windows stable for the lifetime of a key.
+
+| State | What to do |
+| --- | --- |
+| `Fresh` | Use `loader.Read(page.key, now_ms)`. Copy borrowed bytes before releasing the lock. |
+| `Fetch` | Fetch and publish the result. |
+| `Revalidate` | Serve the old value and start a refresh. |
+| `Stale` | Another request is refreshing. Serve the old value. |
+| `Waiting` | No usable value yet. Wait or retry after the active fetch. |
+| `Rejected` | Check inputs or bypass a busy cache. |
+
+### Navigate without replacing the document
+
+Serve [navigation.js](web/nav/navigation.js) and include `<script type="module" data-shimu-nav src="/navigation.js"></script>`. Render links with `nav.Link`. For requests that pass `nav.Partial`, return one `<main>`, an optional `<title>`, and the headers from `nav.Headers`. Responses with scripts or without the opt-in header use normal page navigation.
+
+Only use `nav.PublicHeaders` for public pages that can be reused for 15 seconds. Explicitly prefetched links warm on hover and keyboard focus. Submitting a form drops warm entries. After a mutation outside a form, dispatch `shimu:invalidate` on the document. The browser keeps history and restores scroll on back or forward.
+
 ## Serve requests: `net/`
 
 A handler gets a request and a response from Kuda's `std/http` and returns whether it answered. [`net/static`](net/static) serves files with an `ETag`, picks a precompressed copy when there is one, and refuses paths that leave the folder.
