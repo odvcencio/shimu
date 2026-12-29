@@ -1,550 +1,512 @@
-// WebGPU executor for Kuda 0.19.0 Selena v1 pass graphs (`kuda selena --plan`).
-//
-// Features:
-// - Strict v1 schema validation (`validateSelenaGraphPlan`)
-// - Physical texture slot aliasing (logical targets sharing `physical` share 1 GPUTexture)
-// - Declared `upload`/`storage` buffers (with `VERTEX`/`INDIRECT`/`COPY_DST` bits)
-// - Explicit GPUBindGroupLayout + GPUPipelineLayout everywhere (ZERO `layout: 'auto'`)
-// - Pipeline sharing across passes with the same `pass.pipeline` owner index
-// - `once` pass caching + `resetOnce()`, `conditional` gating + alternate buffer fallback
-// - `tiles(n)` compute dispatch math, `indirect` indexed draws, `load` vs `clear` attachments
-// - Clean `resize(width, height)` and `destroy()`
-
-import { computeGraphDispatch } from './dispatch.mjs';
-
-import { validateSelenaGraphPlan, validBufferSize, isFinitePosInt, drawStride } from './graph.mjs';
-
-export { computeGraphDispatch, validateSelenaGraphPlan };
-
-const BUF_USAGE = {
-  COPY_DST: globalThis.GPUBufferUsage?.COPY_DST ?? 0x08,
-  VERTEX: globalThis.GPUBufferUsage?.VERTEX ?? 0x20,
-  UNIFORM: globalThis.GPUBufferUsage?.UNIFORM ?? 0x40,
-  STORAGE: globalThis.GPUBufferUsage?.STORAGE ?? 0x80,
-  INDIRECT: globalThis.GPUBufferUsage?.INDIRECT ?? 0x100,
-};
-const TEX_USAGE = {
-  COPY_DST: globalThis.GPUTextureUsage?.COPY_DST ?? 0x02,
-  TEXTURE_BINDING: globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04,
-  RENDER_ATTACHMENT: globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10,
-};
-const STAGE = {
-  VERTEX: globalThis.GPUShaderStage?.VERTEX ?? 0x1,
-  FRAGMENT: globalThis.GPUShaderStage?.FRAGMENT ?? 0x2,
-  COMPUTE: globalThis.GPUShaderStage?.COMPUTE ?? 0x4,
-};
-
-function resolveSurfaceFormat(fmt, swapFormat) {
-  if (fmt === 'surface' || fmt === 'swapchain') return swapFormat;
-  return fmt;
+// Compiled from web/scene3d/browser/selena_graph.kd. Rebuild with kuda run cmd/browser.
+import * as kd_dispatchApi from "./dispatch.mjs";
+import * as kd_graphApi from "./graph.mjs";
+export {kd_ComputeGraphDispatch as computeGraphDispatch};
+export {kd_ValidateSelenaGraphPlan as validateSelenaGraphPlan};
+export {kd_CreateSelenaGraphExecutor as createSelenaGraphExecutor};
+const kd_ComputeGraphDispatch=kd_dispatchApi.computeGraphDispatch;
+const kd_ValidateSelenaGraphPlan=kd_graphApi.validateSelenaGraphPlan;
+const kd_BUF_USAGE=({COPY_DST:((globalThis.GPUBufferUsage?.["COPY_DST"])??0x08),VERTEX:((globalThis.GPUBufferUsage?.["VERTEX"])??0x20),UNIFORM:((globalThis.GPUBufferUsage?.["UNIFORM"])??0x40),STORAGE:((globalThis.GPUBufferUsage?.["STORAGE"])??0x80),INDIRECT:((globalThis.GPUBufferUsage?.["INDIRECT"])??0x100),});
+const kd_TEX_USAGE=({COPY_DST:((globalThis.GPUTextureUsage?.["COPY_DST"])??0x02),TEXTURE_BINDING:((globalThis.GPUTextureUsage?.["TEXTURE_BINDING"])??0x04),RENDER_ATTACHMENT:((globalThis.GPUTextureUsage?.["RENDER_ATTACHMENT"])??0x10),});
+const kd_STAGE=({VERTEX:((globalThis.GPUShaderStage?.["VERTEX"])??0x1),FRAGMENT:((globalThis.GPUShaderStage?.["FRAGMENT"])??0x2),COMPUTE:((globalThis.GPUShaderStage?.["COMPUTE"])??0x4),});
+function kd_resolveSurfaceFormat(kd_fmt,kd_swapFormat){
+if(((kd_fmt==="surface")||(kd_fmt==="swapchain"))){
+return kd_swapFormat;
 }
-
-/**
- * Creates a WebGPU executor for a validated Selena v1 graph plan.
- *
- * `shaderBundles` maps `alias` -> `{ wgsl?, renderWgsl?, computeWgsl?, plan?, vertexEntry?, fragmentEntry?, computeEntry?, vertexBuffers? }`.
- * When `bundle.plan` (emitted `plan.json`) is supplied, entry points, vertex buffer layouts,
- * WGSL source fallbacks, and uniform block sizes are read directly from reflection.
- * All bind-group & pipeline layouts are constructed explicitly (`0` `layout: 'auto'`).
- */
-export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, options = {}) {
-  const plan = validateSelenaGraphPlan(rawPlan);
-  const swapFormat = options.swapFormat || 'bgra8unorm';
-  const maxSide = plan.maxSide;
-  let width = Math.min(maxSide, Math.max(1, (options.width ?? maxSide) | 0));
-  let height = Math.min(maxSide, Math.max(1, (options.height ?? maxSide) | 0));
-
-  const texMetaByName = new Map();
-  const physicalSpecs = new Map(); // slot -> { format, fixedW, fixedH, sampled, isDepth, tex, view }
-  const ownedTextures = new Set();
-  const externalTextures = new Map(Object.entries(options.externalTextures || {}));
-
-  for (const meta of plan.textures) {
-    texMetaByName.set(meta.name, meta);
-    if (meta.name === 'swapchain' || meta.external || meta.physical === undefined || meta.physical === null) {
-      continue;
-    }
-    const slot = meta.physical;
-    const isDepth = String(meta.format).startsWith('depth');
-    const existing = physicalSpecs.get(slot);
-    if (existing) {
-      // Logical textures sharing a physical slot share one backing GPUTexture.
-      existing.sampled = existing.sampled || Boolean(meta.sampled);
-      existing.isDepth = existing.isDepth || isDepth;
-      if (!existing.fixedW && meta.width) existing.fixedW = Math.min(maxSide, meta.width);
-      if (!existing.fixedH && meta.height) existing.fixedH = Math.min(maxSide, meta.height);
-    } else {
-      physicalSpecs.set(slot, {
-        slot,
-        format: resolveSurfaceFormat(meta.format, swapFormat),
-        fixedW: meta.width ? Math.min(maxSide, meta.width) : 0,
-        fixedH: meta.height ? Math.min(maxSide, meta.height) : 0,
-        sampled: Boolean(meta.sampled),
-        isDepth,
-        tex: null,
-        view: null,
-      });
-    }
-  }
-
-  const createPhysicalTexture = (spec, w, h, force = false) => {
-    const tw = spec.fixedW || Math.min(maxSide, Math.max(1, w));
-    const th = spec.fixedH || Math.min(maxSide, Math.max(1, h));
-    if (!force && spec.tex && spec.fixedW && spec.fixedH) return false;
-    if (spec.tex) {
-      spec.tex.destroy?.();
-      ownedTextures.delete(spec.tex);
-    }
-    const tex = device.createTexture({
-      label: `selena-phys-${spec.slot}`,
-      size: [tw, th, 1],
-      format: spec.format,
-      usage: TEX_USAGE.RENDER_ATTACHMENT | (spec.sampled ? TEX_USAGE.TEXTURE_BINDING : 0),
-    });
-    spec.tex = tex;
-    spec.view = tex.createView();
-    spec.w = tw;
-    spec.h = th;
-    ownedTextures.add(tex);
-    return true;
-  };
-
-  for (const spec of physicalSpecs.values()) {
-    createPhysicalTexture(spec, width, height, true);
-  }
-
-  // Declared upload / storage buffers
-  const buffers = new Map();
-  const ownedBuffers = [];
-  for (const bMeta of plan.buffers) {
-    let usage = BUF_USAGE.COPY_DST;
-    if (bMeta.mode === 'storage') usage |= BUF_USAGE.STORAGE;
-    if (bMeta.mode === 'upload') usage |= BUF_USAGE.STORAGE | BUF_USAGE.UNIFORM;
-    if (bMeta.instance) usage |= BUF_USAGE.VERTEX;
-    if (bMeta.indirect) usage |= BUF_USAGE.INDIRECT;
-    const aligned = Math.max(16, Math.ceil(bMeta.bytes / 4) * 4);
-    const buf = device.createBuffer({
-      label: `selena-buf-${bMeta.name}`,
-      size: aligned,
-      usage,
-    });
-    buffers.set(bMeta.name, { meta: bMeta, buffer: buf });
-    ownedBuffers.push(buf);
-  }
-
-  // Declared uniform blocks (shared across passes referencing the same uniform name)
-  const uniformBuffers = new Map();
-  for (const uMeta of plan.uniforms || []) {
-    const reflectedBytes = shaderBundles[uMeta.shader]?.plan?.layout?.uniformBlock?.size;
-    const rawBytes = uMeta.bytes ?? reflectedBytes ?? 256;
-    if (!validBufferSize(rawBytes)) {
-      throw new RangeError(`Invalid uniform bytes=${rawBytes} for '${uMeta.name}'`);
-    }
-    const size = Math.max(16, Math.ceil(rawBytes / 16) * 16);
-    const buf = device.createBuffer({
-      label: `selena-u-${uMeta.name}`,
-      size,
-      usage: BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST,
-    });
-    uniformBuffers.set(uMeta.name, buf);
-    ownedBuffers.push(buf);
-  }
-
-  const linearSampler = device.createSampler({
-    magFilter: 'linear',
-    minFilter: 'linear',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-  });
-  const repeatSampler = device.createSampler({
-    magFilter: 'linear',
-    minFilter: 'linear',
-    addressModeU: 'repeat',
-    addressModeV: 'repeat',
-  });
-
-  // Compile shader modules once per alias + stage.
-  const shaderModules = new Map();
-  const getShaderModule = (alias, isCompute) => {
-    const key = `${alias}:${isCompute ? 'c' : 'r'}`;
-    if (shaderModules.has(key)) return shaderModules.get(key);
-    const bundle = shaderBundles[alias];
-    if (!bundle) {
-      throw new Error(`Missing shaderBundle for alias '${alias}'`);
-    }
-    const code = isCompute
-      ? (bundle.computeWgsl || bundle.wgsl || bundle.plan?.compute?.source)
-      : (bundle.renderWgsl || bundle.wgsl || bundle.plan?.render?.source);
-    if (!code || typeof code !== 'string') {
-      throw new Error(`Missing WGSL source for alias '${alias}' (${isCompute ? 'compute' : 'render'})`);
-    }
-    const mod = device.createShaderModule({ label: `selena-${alias}-${isCompute ? 'c' : 'r'}`, code });
-    shaderModules.set(key, mod);
-    return mod;
-  };
-
-  // Explicit BGL + pipeline sharing keyed by `pass.pipeline` owner declaration index.
-  const pipelines = new Map(); // ownerIdx -> { kind, bgl, layout, pipeline }
-  const buildPassPipeline = (pass) => {
-    if (pipelines.has(pass.pipeline)) {
-      return pipelines.get(pass.pipeline);
-    }
-    const bundle = shaderBundles[pass.shader] || {};
-    const entries = [];
-    const seenBindings = new Set();
-    const pushEntry = (e) => {
-      if (seenBindings.has(e.binding)) return;
-      seenBindings.add(e.binding);
-      entries.push(e);
-    };
-
-    const vis = pass.kind === 'compute' ? STAGE.COMPUTE : (STAGE.VERTEX | STAGE.FRAGMENT);
-    if (pass.uniformField || (pass.materials && pass.materials.length > 0)) {
-      pushEntry({ binding: 0, visibility: vis, buffer: { type: 'uniform' } });
-    }
-    for (const inp of pass.inputs || []) {
-      if (inp.buffer) {
-        pushEntry({
-          binding: inp.binding,
-          visibility: vis,
-          buffer: { type: inp.writable ? 'storage' : 'read-only-storage' },
-        });
-      } else if (inp.texture) {
-        const tm = texMetaByName.get(inp.texture);
-        const isDepth = tm && String(tm.format).startsWith('depth');
-        pushEntry({
-          binding: inp.binding,
-          visibility: pass.kind === 'compute' ? STAGE.COMPUTE : STAGE.FRAGMENT,
-          texture: { sampleType: isDepth ? 'depth' : 'float', viewDimension: '2d' },
-        });
-        if (inp.samplerBinding !== undefined && inp.samplerBinding !== null) {
-          pushEntry({
-            binding: inp.samplerBinding,
-            visibility: pass.kind === 'compute' ? STAGE.COMPUTE : STAGE.FRAGMENT,
-            sampler: { type: 'filtering' },
-          });
-        }
-      }
-    }
-    entries.sort((a, b) => a.binding - b.binding);
-    const bgl = device.createBindGroupLayout({ label: `selena-bgl-${pass.pipeline}`, entries });
-    const layout = device.createPipelineLayout({ label: `selena-pl-${pass.pipeline}`, bindGroupLayouts: [bgl] });
-
-    let pipeline;
-    if (pass.kind === 'compute') {
-      const mod = getShaderModule(pass.shader, true);
-      const computeEntry = pass.kernel || bundle.computeEntry || bundle.plan?.compute?.kernels?.[0]?.name || 'main';
-      pipeline = device.createComputePipeline({
-        label: `selena-pipe-${pass.name}`,
-        layout,
-        compute: { module: mod, entryPoint: computeEntry },
-      });
-    } else {
-      const mod = getShaderModule(pass.shader, false);
-      const targets = (pass.colors || []).map((cName) => {
-        const meta = texMetaByName.get(cName);
-        return { format: resolveSurfaceFormat(meta?.format || swapFormat, swapFormat) };
-      });
-      const vertexEntry = bundle.vertexEntry || bundle.plan?.render?.vertex || bundle.plan?.layout?.entryPoints?.vertex || 'vertexMain';
-      const fragmentEntry = bundle.fragmentEntry || bundle.plan?.render?.fragment || bundle.plan?.layout?.entryPoints?.fragment || 'fragmentMain';
-      const reflectedBuffers = Array.isArray(bundle.plan?.render?.buffers)
-        ? bundle.plan.render.buffers.map((b) => ({
-            arrayStride: b.arrayStride,
-            stepMode: b.stepMode || 'vertex',
-            attributes: b.attributes,
-          }))
-        : undefined;
-      const vertexBuffers = bundle.vertexBuffers ?? reflectedBuffers;
-      const desc = {
-        label: `selena-pipe-${pass.name}`,
-        layout,
-        vertex: {
-          module: mod,
-          entryPoint: vertexEntry,
-          ...(vertexBuffers && vertexBuffers.length > 0 ? { buffers: vertexBuffers } : {}),
-        },
-        fragment: {
-          module: mod,
-          entryPoint: fragmentEntry,
-          targets,
-        },
-        primitive: { topology: 'triangle-list' },
-      };
-      if (pass.depth) {
-        const dm = texMetaByName.get(pass.depth);
-        desc.depthStencil = {
-          format: dm?.format || 'depth32float',
-          depthWriteEnabled: true,
-          depthCompare: 'less',
-        };
-      }
-      pipeline = device.createRenderPipeline(desc);
-    }
-
-    const record = { kind: pass.kind, bgl, layout, pipeline };
-    pipelines.set(pass.pipeline, record);
-    return record;
-  };
-
-  for (const pass of plan.passes) {
-    buildPassPipeline(pass);
-  }
-
-  const completedOnce = new Set();
-  const resolveTextureView = (name, frameCtx) => {
-    if (name === 'swapchain') {
-      if (frameCtx?.swapchainView) return frameCtx.swapchainView;
-      throw new Error("Pass references 'swapchain' without frameCtx.swapchainView");
-    }
-    const override = frameCtx?.externalTextures?.[name] || externalTextures.get(name);
-    if (override) return override.view || override;
-    const meta = texMetaByName.get(name);
-    const spec = meta ? physicalSpecs.get(meta.physical) : null;
-    if (!spec?.view) throw new Error(`Missing texture view for '${name}'`);
-    return spec.view;
-  };
-
-  const isGateEnabled = (pass, frameCtx) => {
-    if (!pass.conditional) return true;
-    if (frameCtx?.gates && typeof frameCtx.gates === 'object') {
-      if (pass.name in frameCtx.gates) return Boolean(frameCtx.gates[pass.name]);
-      if (pass.index in frameCtx.gates) return Boolean(frameCtx.gates[pass.index]);
-    }
-    if (frameCtx?.gateEnabled !== undefined) return Boolean(frameCtx.gateEnabled);
-    return true;
-  };
-
-  const buildBindGroup = (pass, pipeRec, frameCtx, gatesDisabled, materialName = null) => {
-    const bgEntries = [];
-    const seen = new Set();
-    const push = (e) => {
-      if (seen.has(e.binding)) return;
-      seen.add(e.binding);
-      bgEntries.push(e);
-    };
-    if (pass.uniformField || (pass.materials && pass.materials.length > 0)) {
-      const uName = materialName || pass.materials?.[0];
-      const uBuf = (uName && uniformBuffers.get(uName)) || uniformBuffers.values().next().value;
-      if (uBuf) push({ binding: 0, resource: { buffer: uBuf } });
-    }
-    for (const inp of pass.inputs || []) {
-      if (inp.buffer) {
-        const altName = inp.alternate || inp.fallback;
-        const useAlt = Boolean(altName && (gatesDisabled || frameCtx?.useAlternate?.[pass.name]));
-        const bRec = buffers.get(useAlt ? altName : inp.buffer);
-        if (!bRec) throw new Error(`Missing buffer '${useAlt ? altName : inp.buffer}' for pass '${pass.name}'`);
-        push({ binding: inp.binding, resource: { buffer: bRec.buffer } });
-      } else if (inp.texture) {
-        push({ binding: inp.binding, resource: resolveTextureView(inp.texture, frameCtx) });
-        if (inp.samplerBinding !== undefined && inp.samplerBinding !== null) {
-          const tm = texMetaByName.get(inp.texture);
-          push({ binding: inp.samplerBinding, resource: tm?.repeat ? repeatSampler : linearSampler });
-        }
-      }
-    }
-    bgEntries.sort((a, b) => a.binding - b.binding);
-    return device.createBindGroup({ layout: pipeRec.bgl, entries: bgEntries });
-  };
-
-  const bindMeshBuffers = (rPass, pass, mesh) => {
-    if (mesh?.vertexBuffers) {
-      for (let vb = 0; vb < mesh.vertexBuffers.length; vb++) {
-        rPass.setVertexBuffer(vb, mesh.vertexBuffers[vb]);
-      }
-    }
-    if (pass.instances && buffers.has(pass.instances)) {
-      rPass.setVertexBuffer(mesh?.vertexBuffers?.length ?? 0, buffers.get(pass.instances).buffer);
-    }
-    if (pass.indexed && mesh?.indexBuffer) {
-      rPass.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat || 'uint16');
-    }
-  };
-
-  function execute(encoder, frameCtx = {}) {
-    let executedPasses = 0;
-    let skippedOnce = 0;
-    let skippedGated = 0;
-    let conditionalDisabled = false;
-    const pendingOnce = [];
-    for (const pass of plan.passes) {
-      if (pass.conditional && !isGateEnabled(pass, frameCtx)) {
-        conditionalDisabled = true;
-        skippedGated++;
-      }
-    }
-    for (const pass of plan.passes) {
-      if (pass.once && completedOnce.has(pass.index)) {
-        skippedOnce++;
-        continue;
-      }
-      if (pass.conditional && !isGateEnabled(pass, frameCtx)) {
-        continue;
-      }
-      const pipeRec = pipelines.get(pass.pipeline);
-      const useFallback = Boolean(conditionalDisabled && !pass.conditional);
-      const bg = buildBindGroup(pass, pipeRec, frameCtx, useFallback);
-
-      if (pass.kind === 'compute') {
-        const cPass = encoder.beginComputePass({ label: pass.name });
-        cPass.setPipeline(pipeRec.pipeline);
-        cPass.setBindGroup(0, bg);
-        const [dx, dy, dz] = computeGraphDispatch(pass, width, height);
-        cPass.dispatchWorkgroups(dx, dy, dz);
-        cPass.end();
-      } else {
-        const clear = pass.clear || [0, 0, 0, 1];
-        const colorAttachments = (pass.colors || []).map((cName) => ({
-          view: resolveTextureView(cName, frameCtx),
-          clearValue: { r: clear[0] ?? 0, g: clear[1] ?? 0, b: clear[2] ?? 0, a: clear[3] ?? 1 },
-          loadOp: pass.load ? 'load' : 'clear',
-          storeOp: 'store',
-        }));
-        const rpDesc = { label: pass.name, colorAttachments };
-        if (pass.depth) {
-          rpDesc.depthStencilAttachment = {
-            view: resolveTextureView(pass.depth, frameCtx),
-            depthClearValue: 1.0,
-            depthLoadOp: pass.load ? 'load' : 'clear',
-            depthStoreOp: 'store',
-          };
-        }
-        const rPass = encoder.beginRenderPass(rpDesc);
-        rPass.setPipeline(pipeRec.pipeline);
-        rPass.setBindGroup(0, bg);
-        if (pass.arguments && buffers.has(pass.arguments)) {
-          const argBufMeta = buffers.get(pass.arguments);
-          const argBuf = argBufMeta.buffer;
-          const mesh = frameCtx?.meshes?.[pass.name] || frameCtx?.mesh;
-          bindMeshBuffers(rPass, pass, mesh);
-          const stride = drawStride(pass.indexed);
-          const count = pass.indirectCount ?? 1;
-          if (!isFinitePosInt(count) || argBufMeta.meta.bytes < count * stride) {
-            throw new RangeError(`Pass '${pass.name}' indirect draw count=${count} exceeds buffer '${pass.arguments}' (${argBufMeta.meta.bytes} B, stride=${stride})`);
-          }
-          const materials = Array.isArray(pass.materials) ? pass.materials : [];
-          let boundMat = materials[0] ?? null;
-          for (let k = 0; k < count; k++) {
-            const batchMat = materials.length > 0 ? materials[Math.min(k, materials.length - 1)] : null;
-            if (batchMat && batchMat !== boundMat) {
-              rPass.setBindGroup(0, buildBindGroup(pass, pipeRec, frameCtx, useFallback, batchMat));
-              boundMat = batchMat;
-            }
-            const byteOff = k * stride;
-            if (pass.indexed && typeof rPass.drawIndexedIndirect === 'function') {
-              rPass.drawIndexedIndirect(argBuf, byteOff);
-            } else if (typeof rPass.drawIndirect === 'function') {
-              rPass.drawIndirect(argBuf, byteOff);
-            } else if (pass.indexed) {
-              rPass.drawIndexed(mesh?.indexCount ?? 3);
-            } else {
-              rPass.draw(3);
-            }
-          }
-        } else if (pass.kind === 'post') {
-          rPass.draw(3);
-        } else {
-          const mesh = frameCtx?.meshes?.[pass.name] || frameCtx?.mesh;
-          bindMeshBuffers(rPass, pass, mesh);
-          if (mesh?.indexBuffer) {
-            rPass.drawIndexed(mesh.indexCount ?? 3);
-          } else {
-            rPass.draw(mesh?.vertexCount ?? 3);
-          }
-        }
-        rPass.end();
-      }
-      if (pass.once) pendingOnce.push(pass.index);
-      executedPasses++;
-    }
-    for (const idx of pendingOnce) completedOnce.add(idx);
-    return { executedPasses, skippedOnce, skippedGated };
-  }
-
-  function resetOnce() {
-    completedOnce.clear();
-  }
-
-  function resize(newW, newH) {
-    const nw = Math.min(maxSide, Math.max(1, newW | 0));
-    const nh = Math.min(maxSide, Math.max(1, newH | 0));
-    if (nw === width && nh === height) return;
-    width = nw;
-    height = nh;
-    const resizedSlots = new Set();
-    for (const spec of physicalSpecs.values()) {
-      if (createPhysicalTexture(spec, width, height, false)) {
-        resizedSlots.add(spec.slot);
-      }
-    }
-    if (resizedSlots.size > 0 && completedOnce.size > 0) {
-      // Invalidate once passes targeting or reading a resized slot, plus transitive dependents.
-      const invalidated = new Set();
-      const touchesResized = (pass) => {
-        for (const c of pass.colors || []) {
-          const m = texMetaByName.get(c);
-          if (m && resizedSlots.has(m.physical)) return true;
-        }
-        if (pass.depth) {
-          const m = texMetaByName.get(pass.depth);
-          if (m && resizedSlots.has(m.physical)) return true;
-        }
-        for (const inp of pass.inputs || []) {
-          if (inp.texture) {
-            const m = texMetaByName.get(inp.texture);
-            if (m && resizedSlots.has(m.physical)) return true;
-          }
-        }
-        return false;
-      };
-      for (const pass of plan.passes) {
-        if (pass.once && touchesResized(pass)) invalidated.add(pass.index);
-      }
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const pass of plan.passes) {
-          if (!pass.once || invalidated.has(pass.index)) continue;
-          if ((pass.needs || []).some((dep) => invalidated.has(dep))) {
-            invalidated.add(pass.index);
-            changed = true;
-          }
-        }
-      }
-      for (const idx of invalidated) completedOnce.delete(idx);
-    }
-  }
-
-  function destroy() {
-    for (const buf of ownedBuffers) buf?.destroy?.();
-    ownedBuffers.length = 0;
-    buffers.clear();
-    uniformBuffers.clear();
-    for (const tex of ownedTextures) tex?.destroy?.();
-    ownedTextures.clear();
-    for (const spec of physicalSpecs.values()) {
-      spec.tex = null;
-      spec.view = null;
-    }
-    completedOnce.clear();
-  }
-
-  return {
-    plan,
-    buffers,
-    uniformBuffers,
-    pipelines,
-    execute,
-    resetOnce,
-    resize,
-    destroy,
-    getStats: () => ({
-      physicalTextureCount: physicalSpecs.size,
-      logicalTextureCount: plan.textures.filter((t) => t.name !== 'swapchain' && !t.external).length,
-      bufferCount: buffers.size,
-      pipelineCount: pipelines.size,
-      completedOnceCount: completedOnce.size,
-      width,
-      height,
-    }),
-  };
+return kd_fmt;
+}
+function kd_CreateSelenaGraphExecutor(kd_device,kd_rawPlan,kd_givenShaderBundles,kd_givenOptions){
+const kd_env=globalThis;
+const kd_shaderBundles=((kd_givenShaderBundles===(void 0))?({}):kd_givenShaderBundles);
+const kd_options=((kd_givenOptions===(void 0))?({}):kd_givenOptions);
+const kd_plan=kd_graphApi.validateSelenaGraphPlan(kd_rawPlan);
+const kd_swapFormat=(kd_options.swapFormat||"bgra8unorm");
+const kd_maxSide=kd_plan.maxSide;
+let kd_width=kd_env.Math.min(kd_maxSide,kd_env.Math.max(1,((kd_options.width??kd_maxSide)|0)));
+let kd_height=kd_env.Math.min(kd_maxSide,kd_env.Math.max(1,((kd_options.height??kd_maxSide)|0)));
+const kd_texMetaByName=new (kd_env.Map)();
+const kd_physicalSpecs=new (kd_env.Map)();
+const kd_ownedTextures=new (kd_env.Set)();
+const kd_externalTextures=new (kd_env.Map)(kd_env.Object.entries((kd_options.externalTextures||({}))));
+for(const kd_meta of kd_plan.textures){
+kd_texMetaByName.set(kd_meta.name,kd_meta);
+if(((((kd_meta.name==="swapchain")||kd_meta.external)||(kd_meta.physical===(void 0)))||(kd_meta.physical===null))){
+continue;
+}
+const kd_slot=kd_meta.physical;
+const kd_isDepth=kd_env.String(kd_meta.format).startsWith("depth");
+const kd_existing=kd_physicalSpecs.get(kd_slot);
+if(kd_existing){
+kd_existing.sampled=(kd_existing.sampled||kd_env.Boolean(kd_meta.sampled));
+kd_existing.isDepth=(kd_existing.isDepth||kd_isDepth);
+if(((!kd_existing.fixedW)&&kd_meta.width)){
+kd_existing.fixedW=kd_env.Math.min(kd_maxSide,kd_meta.width);
+}
+if(((!kd_existing.fixedH)&&kd_meta.height)){
+kd_existing.fixedH=kd_env.Math.min(kd_maxSide,kd_meta.height);
+}
+}
+else {
+kd_physicalSpecs.set(kd_slot,({slot:kd_slot,format:kd_resolveSurfaceFormat(kd_meta.format,kd_swapFormat),fixedW:(kd_meta.width?kd_env.Math.min(kd_maxSide,kd_meta.width):0),fixedH:(kd_meta.height?kd_env.Math.min(kd_maxSide,kd_meta.height):0),sampled:kd_env.Boolean(kd_meta.sampled),isDepth:kd_isDepth,tex:null,view:null,}));
+}
+}
+const kd_createPhysicalTexture=((kd_spec,kd_w,kd_h,kd_givenForce)=>{
+const kd_force=((kd_givenForce===(void 0))?false:kd_givenForce);
+const kd_tw=(kd_spec.fixedW||kd_env.Math.min(kd_maxSide,kd_env.Math.max(1,kd_w)));
+const kd_th=(kd_spec.fixedH||kd_env.Math.min(kd_maxSide,kd_env.Math.max(1,kd_h)));
+if(((((!kd_force)&&kd_spec.tex)&&kd_spec.fixedW)&&kd_spec.fixedH)){
+return false;
+}
+if(kd_spec.tex){
+(kd_spec.tex?.["destroy"]?.());
+kd_ownedTextures.delete(kd_spec.tex);
+}
+const kd_tex=kd_device.createTexture(({label:("selena-phys-"+kd_env.String(kd_spec.slot)),size:[kd_tw,kd_th,1],format:kd_spec.format,usage:(kd_TEX_USAGE.RENDER_ATTACHMENT|((kd_spec.sampled?kd_TEX_USAGE.TEXTURE_BINDING:0))),}));
+kd_spec.tex=kd_tex;
+kd_spec.view=kd_tex.createView();
+kd_spec.w=kd_tw;
+kd_spec.h=kd_th;
+kd_ownedTextures.add(kd_tex);
+return true;
+}
+);
+for(const kd_spec of kd_physicalSpecs.values()){
+kd_createPhysicalTexture(kd_spec,kd_width,kd_height,true);
+}
+const kd_buffers=new (kd_env.Map)();
+const kd_ownedBuffers=[];
+for(const kd_bMeta of kd_plan.buffers){
+let kd_usage=kd_BUF_USAGE.COPY_DST;
+if((kd_bMeta.mode==="storage")){
+kd_usage|=kd_BUF_USAGE.STORAGE;
+}
+if((kd_bMeta.mode==="upload")){
+kd_usage|=(kd_BUF_USAGE.STORAGE|kd_BUF_USAGE.UNIFORM);
+}
+if(kd_bMeta.instance){
+kd_usage|=kd_BUF_USAGE.VERTEX;
+}
+if(kd_bMeta.indirect){
+kd_usage|=kd_BUF_USAGE.INDIRECT;
+}
+const kd_aligned=kd_env.Math.max(16,(kd_env.Math.ceil((kd_bMeta.bytes/4))*4));
+const kd_buf=kd_device.createBuffer(({label:("selena-buf-"+kd_env.String(kd_bMeta.name)),size:kd_aligned,usage:kd_usage,}));
+kd_buffers.set(kd_bMeta.name,({meta:kd_bMeta,buffer:kd_buf,}));
+kd_ownedBuffers.push(kd_buf);
+}
+const kd_uniformBuffers=new (kd_env.Map)();
+for(const kd_uMeta of (kd_plan.uniforms||[])){
+const kd_reflectedBytes=((((kd_shaderBundles[kd_uMeta.shader]?.["plan"])?.["layout"])?.["uniformBlock"])?.["size"]);
+const kd_rawBytes=(((kd_uMeta.bytes??kd_reflectedBytes))??256);
+if((!kd_graphApi.validBufferSize(kd_rawBytes))){
+((e)=>{throw e})(new (kd_env.RangeError)((((("Invalid uniform bytes="+kd_env.String(kd_rawBytes))+" for '")+kd_env.String(kd_uMeta.name))+"'")));
+}
+const kd_size=kd_env.Math.max(16,(kd_env.Math.ceil((kd_rawBytes/16))*16));
+const kd_buf=kd_device.createBuffer(({label:("selena-u-"+kd_env.String(kd_uMeta.name)),size:kd_size,usage:(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),}));
+kd_uniformBuffers.set(kd_uMeta.name,kd_buf);
+kd_ownedBuffers.push(kd_buf);
+}
+const kd_linearSampler=kd_device.createSampler(({magFilter:"linear",minFilter:"linear",addressModeU:"clamp-to-edge",addressModeV:"clamp-to-edge",}));
+const kd_repeatSampler=kd_device.createSampler(({magFilter:"linear",minFilter:"linear",addressModeU:"repeat",addressModeV:"repeat",}));
+const kd_shaderModules=new (kd_env.Map)();
+const kd_getShaderModule=((kd_alias,kd_isCompute)=>{
+const kd_key=((kd_env.String(kd_alias)+":")+kd_env.String((kd_isCompute?"c":"r")));
+if(kd_shaderModules.has(kd_key)){
+return kd_shaderModules.get(kd_key);
+}
+const kd_bundle=kd_shaderBundles[kd_alias];
+if((!kd_bundle)){
+((e)=>{throw e})(new (kd_env.Error)((("Missing shaderBundle for alias '"+kd_env.String(kd_alias))+"'")));
+}
+const kd_code=(kd_isCompute?((kd_bundle.computeWgsl||kd_bundle.wgsl)||((kd_bundle.plan?.["compute"])?.["source"])):((kd_bundle.renderWgsl||kd_bundle.wgsl)||((kd_bundle.plan?.["render"])?.["source"])));
+if(((!kd_code)||((typeof kd_code)!=="string"))){
+((e)=>{throw e})(new (kd_env.Error)((((("Missing WGSL source for alias '"+kd_env.String(kd_alias))+"' (")+kd_env.String((kd_isCompute?"compute":"render")))+")")));
+}
+const kd_mod=kd_device.createShaderModule(({label:((("selena-"+kd_env.String(kd_alias))+"-")+kd_env.String((kd_isCompute?"c":"r"))),code:kd_code,}));
+kd_shaderModules.set(kd_key,kd_mod);
+return kd_mod;
+}
+);
+const kd_pipelines=new (kd_env.Map)();
+const kd_buildPassPipeline=((kd_pass)=>{
+if(kd_pipelines.has(kd_pass.pipeline)){
+return kd_pipelines.get(kd_pass.pipeline);
+}
+const kd_bundle=(kd_shaderBundles[kd_pass.shader]||({}));
+const kd_entries=[];
+const kd_seenBindings=new (kd_env.Set)();
+const kd_pushEntry=((kd_e)=>{
+if(kd_seenBindings.has(kd_e.binding)){
+return ;
+}
+kd_seenBindings.add(kd_e.binding);
+return kd_entries.push(kd_e);
+}
+);
+const kd_vis=((kd_pass.kind==="compute")?kd_STAGE.COMPUTE:(kd_STAGE.VERTEX|kd_STAGE.FRAGMENT));
+if((kd_pass.uniformField||(kd_pass.materials&&(kd_pass.materials.length>0)))){
+kd_pushEntry(({binding:0,visibility:kd_vis,buffer:({type:"uniform",}),}));
+}
+for(const kd_inp of (kd_pass.inputs||[])){
+if(kd_inp.buffer){
+kd_pushEntry(({binding:kd_inp.binding,visibility:kd_vis,buffer:({type:(kd_inp.writable?"storage":"read-only-storage"),}),}));
+}
+else if(kd_inp.texture){
+const kd_tm=kd_texMetaByName.get(kd_inp.texture);
+const kd_isDepth=(kd_tm&&kd_env.String(kd_tm.format).startsWith("depth"));
+kd_pushEntry(({binding:kd_inp.binding,visibility:((kd_pass.kind==="compute")?kd_STAGE.COMPUTE:kd_STAGE.FRAGMENT),texture:({sampleType:(kd_isDepth?"depth":"float"),viewDimension:"2d",}),}));
+if(((kd_inp.samplerBinding!==(void 0))&&(kd_inp.samplerBinding!==null))){
+kd_pushEntry(({binding:kd_inp.samplerBinding,visibility:((kd_pass.kind==="compute")?kd_STAGE.COMPUTE:kd_STAGE.FRAGMENT),sampler:({type:"filtering",}),}));
+}
+}
+}
+kd_entries.sort(((kd_a,kd_b)=>{
+return (kd_a.binding-kd_b.binding);
+}
+));
+const kd_bgl=kd_device.createBindGroupLayout(({label:("selena-bgl-"+kd_env.String(kd_pass.pipeline)),entries:kd_entries,}));
+const kd_layout=kd_device.createPipelineLayout(({label:("selena-pl-"+kd_env.String(kd_pass.pipeline)),bindGroupLayouts:[kd_bgl],}));
+let kd_pipeline=(void 0);
+if((kd_pass.kind==="compute")){
+const kd_mod=kd_getShaderModule(kd_pass.shader,true);
+const kd_computeEntry=(((kd_pass.kernel||kd_bundle.computeEntry)||((((kd_bundle.plan?.["compute"])?.["kernels"])?.[0])?.["name"]))||"main");
+kd_pipeline=kd_device.createComputePipeline(({label:("selena-pipe-"+kd_env.String(kd_pass.name)),layout:kd_layout,compute:({module:kd_mod,entryPoint:kd_computeEntry,}),}));
+}
+else {
+const kd_mod=kd_getShaderModule(kd_pass.shader,false);
+const kd_targets=((kd_pass.colors||[])).map(((kd_cName)=>{
+const kd_meta=kd_texMetaByName.get(kd_cName);
+return ({format:kd_resolveSurfaceFormat(((kd_meta?.["format"])||kd_swapFormat),kd_swapFormat),});
+}
+));
+const kd_vertexEntry=(((kd_bundle.vertexEntry||((kd_bundle.plan?.["render"])?.["vertex"]))||(((kd_bundle.plan?.["layout"])?.["entryPoints"])?.["vertex"]))||"vertexMain");
+const kd_fragmentEntry=(((kd_bundle.fragmentEntry||((kd_bundle.plan?.["render"])?.["fragment"]))||(((kd_bundle.plan?.["layout"])?.["entryPoints"])?.["fragment"]))||"fragmentMain");
+const kd_reflectedBuffers=(kd_env.Array.isArray(((kd_bundle.plan?.["render"])?.["buffers"]))?kd_bundle.plan.render.buffers.map(((kd_b)=>{
+return ({arrayStride:kd_b.arrayStride,stepMode:(kd_b.stepMode||"vertex"),attributes:kd_b.attributes,});
+}
+)):(void 0));
+const kd_vertexBuffers=(kd_bundle.vertexBuffers??kd_reflectedBuffers);
+const kd_vertex=({module:kd_mod,entryPoint:kd_vertexEntry,});
+if((kd_vertexBuffers&&(kd_vertexBuffers.length>0))){
+kd_vertex.buffers=kd_vertexBuffers;
+}
+const kd_fragment=({module:kd_mod,entryPoint:kd_fragmentEntry,targets:kd_targets,});
+const kd_desc=({label:("selena-pipe-"+kd_env.String(kd_pass.name)),layout:kd_layout,vertex:kd_vertex,fragment:kd_fragment,primitive:({topology:"triangle-list",}),});
+if(kd_pass.depth){
+const kd_dm=kd_texMetaByName.get(kd_pass.depth);
+kd_desc.depthStencil=({format:((kd_dm?.["format"])||"depth32float"),depthWriteEnabled:true,depthCompare:"less",});
+}
+kd_pipeline=kd_device.createRenderPipeline(kd_desc);
+}
+const kd_record=({kind:kd_pass.kind,bgl:kd_bgl,layout:kd_layout,pipeline:kd_pipeline,});
+kd_pipelines.set(kd_pass.pipeline,kd_record);
+return kd_record;
+}
+);
+for(const kd_pass of kd_plan.passes){
+kd_buildPassPipeline(kd_pass);
+}
+const kd_completedOnce=new (kd_env.Set)();
+const kd_resolveTextureView=((kd_name,kd_frameCtx)=>{
+if((kd_name==="swapchain")){
+if((kd_frameCtx?.["swapchainView"])){
+return kd_frameCtx.swapchainView;
+}
+((e)=>{throw e})(new (kd_env.Error)("Pass references 'swapchain' without frameCtx.swapchainView"));
+}
+const kd_override=(((kd_frameCtx?.["externalTextures"])?.[kd_name])||kd_externalTextures.get(kd_name));
+if(kd_override){
+return (kd_override.view||kd_override);
+}
+const kd_meta=kd_texMetaByName.get(kd_name);
+const kd_spec=(kd_meta?kd_physicalSpecs.get(kd_meta.physical):null);
+if((!(kd_spec?.["view"]))){
+((e)=>{throw e})(new (kd_env.Error)((("Missing texture view for '"+kd_env.String(kd_name))+"'")));
+}
+return kd_spec.view;
+}
+);
+const kd_isGateEnabled=((kd_pass,kd_frameCtx)=>{
+if(!(kd_pass.conditional)){
+return true;
+}
+if(((kd_frameCtx?.["gates"])&&((typeof kd_frameCtx.gates)==="object"))){
+if(kd_env.Reflect.has(kd_frameCtx.gates,kd_pass.name)){
+return kd_env.Boolean(kd_frameCtx.gates[kd_pass.name]);
+}
+if(kd_env.Reflect.has(kd_frameCtx.gates,kd_pass.index)){
+return kd_env.Boolean(kd_frameCtx.gates[kd_pass.index]);
+}
+}
+if(((kd_frameCtx?.["gateEnabled"])!==(void 0))){
+return kd_env.Boolean(kd_frameCtx.gateEnabled);
+}
+return true;
+}
+);
+const kd_buildBindGroup=((kd_pass,kd_pipeRec,kd_frameCtx,kd_gatesDisabled,kd_givenMaterialName)=>{
+const kd_materialName=((kd_givenMaterialName===(void 0))?null:kd_givenMaterialName);
+const kd_bgEntries=[];
+const kd_seen=new (kd_env.Set)();
+const kd_push=((kd_e)=>{
+if(kd_seen.has(kd_e.binding)){
+return ;
+}
+kd_seen.add(kd_e.binding);
+return kd_bgEntries.push(kd_e);
+}
+);
+if((kd_pass.uniformField||(kd_pass.materials&&(kd_pass.materials.length>0)))){
+const kd_uName=(kd_materialName||(kd_pass.materials?.[0]));
+const kd_uBuf=((kd_uName&&kd_uniformBuffers.get(kd_uName))||kd_uniformBuffers.values().next().value);
+if(kd_uBuf){
+kd_push(({binding:0,resource:({buffer:kd_uBuf,}),}));
+}
+}
+for(const kd_inp of (kd_pass.inputs||[])){
+if(kd_inp.buffer){
+const kd_altName=(kd_inp.alternate||kd_inp.fallback);
+const kd_useAlt=kd_env.Boolean((kd_altName&&((kd_gatesDisabled||((kd_frameCtx?.["useAlternate"])?.[kd_pass.name])))));
+const kd_bRec=kd_buffers.get((kd_useAlt?kd_altName:kd_inp.buffer));
+if((!kd_bRec)){
+((e)=>{throw e})(new (kd_env.Error)((((("Missing buffer '"+kd_env.String((kd_useAlt?kd_altName:kd_inp.buffer)))+"' for pass '")+kd_env.String(kd_pass.name))+"'")));
+}
+kd_push(({binding:kd_inp.binding,resource:({buffer:kd_bRec.buffer,}),}));
+}
+else if(kd_inp.texture){
+kd_push(({binding:kd_inp.binding,resource:kd_resolveTextureView(kd_inp.texture,kd_frameCtx),}));
+if(((kd_inp.samplerBinding!==(void 0))&&(kd_inp.samplerBinding!==null))){
+const kd_tm=kd_texMetaByName.get(kd_inp.texture);
+kd_push(({binding:kd_inp.samplerBinding,resource:((kd_tm?.["repeat"])?kd_repeatSampler:kd_linearSampler),}));
+}
+}
+}
+kd_bgEntries.sort(((kd_a,kd_b)=>{
+return (kd_a.binding-kd_b.binding);
+}
+));
+return kd_device.createBindGroup(({layout:kd_pipeRec.bgl,entries:kd_bgEntries,}));
+}
+);
+const kd_bindMeshBuffers=((kd_rPass,kd_pass,kd_mesh)=>{
+if((kd_mesh?.["vertexBuffers"])){
+{const $start=0,$end=kd_mesh.vertexBuffers.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_vb=$start;kd_vb<$end;kd_vb++){
+kd_rPass.setVertexBuffer(kd_vb,kd_mesh.vertexBuffers[kd_vb]);
+}
+}
+}
+if((kd_pass.instances&&kd_buffers.has(kd_pass.instances))){
+kd_rPass.setVertexBuffer((((kd_mesh?.["vertexBuffers"])?.["length"])??0),kd_buffers.get(kd_pass.instances).buffer);
+}
+if((kd_pass.indexed&&(kd_mesh?.["indexBuffer"]))){
+kd_rPass.setIndexBuffer(kd_mesh.indexBuffer,(kd_mesh.indexFormat||"uint16"));
+}
+}
+);
+const kd_execute=((kd_encoder,kd_givenFrameCtx)=>{
+const kd_frameCtx=((kd_givenFrameCtx===(void 0))?({}):kd_givenFrameCtx);
+let kd_executedPasses=0;
+let kd_skippedOnce=0;
+let kd_skippedGated=0;
+let kd_conditionalDisabled=false;
+const kd_pendingOnce=[];
+for(const kd_pass of kd_plan.passes){
+if((kd_pass.conditional&&(!kd_isGateEnabled(kd_pass,kd_frameCtx)))){
+kd_conditionalDisabled=true;
+kd_skippedGated+=1;
+}
+}
+for(const kd_pass of kd_plan.passes){
+if((kd_pass.once&&kd_completedOnce.has(kd_pass.index))){
+kd_skippedOnce+=1;
+continue;
+}
+if((kd_pass.conditional&&(!kd_isGateEnabled(kd_pass,kd_frameCtx)))){
+continue;
+}
+const kd_pipeRec=kd_pipelines.get(kd_pass.pipeline);
+const kd_useFallback=kd_env.Boolean((kd_conditionalDisabled&&(!kd_pass.conditional)));
+const kd_bg=kd_buildBindGroup(kd_pass,kd_pipeRec,kd_frameCtx,kd_useFallback);
+if((kd_pass.kind==="compute")){
+const kd_cPass=kd_encoder.beginComputePass(({label:kd_pass.name,}));
+kd_cPass.setPipeline(kd_pipeRec.pipeline);
+kd_cPass.setBindGroup(0,kd_bg);
+const kd_pair=kd_dispatchApi.computeGraphDispatch(kd_pass,kd_width,kd_height);
+const kd_dx=kd_pair[0];
+const kd_dy=kd_pair[1];
+const kd_dz=kd_pair[2];
+kd_cPass.dispatchWorkgroups(kd_dx,kd_dy,kd_dz);
+kd_cPass.end();
+}
+else {
+const kd_clear=(kd_pass.clear||[0,0,0,1]);
+const kd_colorAttachments=((kd_pass.colors||[])).map(((kd_cName)=>{
+return ({view:kd_resolveTextureView(kd_cName,kd_frameCtx),clearValue:({r:(kd_clear[0]??0),g:(kd_clear[1]??0),b:(kd_clear[2]??0),a:(kd_clear[3]??1),}),loadOp:(kd_pass.load?"load":"clear"),storeOp:"store",});
+}
+));
+const kd_rpDesc=({label:kd_pass.name,colorAttachments:kd_colorAttachments,});
+if(kd_pass.depth){
+kd_rpDesc.depthStencilAttachment=({view:kd_resolveTextureView(kd_pass.depth,kd_frameCtx),depthClearValue:1,depthLoadOp:(kd_pass.load?"load":"clear"),depthStoreOp:"store",});
+}
+const kd_rPass=kd_encoder.beginRenderPass(kd_rpDesc);
+kd_rPass.setPipeline(kd_pipeRec.pipeline);
+kd_rPass.setBindGroup(0,kd_bg);
+if((kd_pass.arguments&&kd_buffers.has(kd_pass.arguments))){
+const kd_argBufMeta=kd_buffers.get(kd_pass.arguments);
+const kd_argBuf=kd_argBufMeta.buffer;
+const kd_mesh=(((kd_frameCtx?.["meshes"])?.[kd_pass.name])||(kd_frameCtx?.["mesh"]));
+kd_bindMeshBuffers(kd_rPass,kd_pass,kd_mesh);
+const kd_stride=kd_graphApi.drawStride(kd_pass.indexed);
+const kd_count=(kd_pass.indirectCount??1);
+if(((!kd_graphApi.isFinitePosInt(kd_count))||(kd_argBufMeta.meta.bytes<(kd_count*kd_stride)))){
+((e)=>{throw e})(new (kd_env.RangeError)((((((((((("Pass '"+kd_env.String(kd_pass.name))+"' indirect draw count=")+kd_env.String(kd_count))+" exceeds buffer '")+kd_env.String(kd_pass.arguments))+"' (")+kd_env.String(kd_argBufMeta.meta.bytes))+" B, stride=")+kd_env.String(kd_stride))+")")));
+}
+const kd_materials=(kd_env.Array.isArray(kd_pass.materials)?kd_pass.materials:[]);
+let kd_boundMat=(kd_materials[0]??null);
+{const $start=0,$end=kd_count;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_k=$start;kd_k<$end;kd_k++){
+const kd_batchMat=((kd_materials.length>0)?kd_materials[kd_env.Math.min(kd_k,(kd_materials.length-1))]:null);
+if((kd_batchMat&&(kd_batchMat!==kd_boundMat))){
+kd_rPass.setBindGroup(0,kd_buildBindGroup(kd_pass,kd_pipeRec,kd_frameCtx,kd_useFallback,kd_batchMat));
+kd_boundMat=kd_batchMat;
+}
+const kd_byteOff=(kd_k*kd_stride);
+if((kd_pass.indexed&&((typeof kd_rPass.drawIndexedIndirect)==="function"))){
+kd_rPass.drawIndexedIndirect(kd_argBuf,kd_byteOff);
+}
+else if(((typeof kd_rPass.drawIndirect)==="function")){
+kd_rPass.drawIndirect(kd_argBuf,kd_byteOff);
+}
+else if(kd_pass.indexed){
+kd_rPass.drawIndexed(((kd_mesh?.["indexCount"])??3));
+}
+else {
+kd_rPass.draw(3);
+}
+}
+}
+}
+else if((kd_pass.kind==="post")){
+kd_rPass.draw(3);
+}
+else {
+const kd_mesh=(((kd_frameCtx?.["meshes"])?.[kd_pass.name])||(kd_frameCtx?.["mesh"]));
+kd_bindMeshBuffers(kd_rPass,kd_pass,kd_mesh);
+if((kd_mesh?.["indexBuffer"])){
+kd_rPass.drawIndexed((kd_mesh.indexCount??3));
+}
+else {
+kd_rPass.draw(((kd_mesh?.["vertexCount"])??3));
+}
+}
+kd_rPass.end();
+}
+if(kd_pass.once){
+kd_pendingOnce.push(kd_pass.index);
+}
+kd_executedPasses+=1;
+}
+for(const kd_idx of kd_pendingOnce){
+kd_completedOnce.add(kd_idx);
+}
+return ({executedPasses:kd_executedPasses,skippedOnce:kd_skippedOnce,skippedGated:kd_skippedGated,});
+}
+);
+const kd_resetOnce=((kd_ignored)=>{
+return kd_completedOnce.clear();
+}
+);
+const kd_resize=((kd_newW,kd_newH)=>{
+const kd_nw=kd_env.Math.min(kd_maxSide,kd_env.Math.max(1,(kd_newW|0)));
+const kd_nh=kd_env.Math.min(kd_maxSide,kd_env.Math.max(1,(kd_newH|0)));
+if(((kd_nw===kd_width)&&(kd_nh===kd_height))){
+return ;
+}
+kd_width=kd_nw;
+kd_height=kd_nh;
+const kd_resizedSlots=new (kd_env.Set)();
+for(const kd_spec of kd_physicalSpecs.values()){
+if(kd_createPhysicalTexture(kd_spec,kd_width,kd_height,false)){
+kd_resizedSlots.add(kd_spec.slot);
+}
+}
+if(((kd_resizedSlots.size>0)&&(kd_completedOnce.size>0))){
+const kd_invalidated=new (kd_env.Set)();
+const kd_touchesResized=((kd_pass)=>{
+for(const kd_c of (kd_pass.colors||[])){
+const kd_m=kd_texMetaByName.get(kd_c);
+if((kd_m&&kd_resizedSlots.has(kd_m.physical))){
+return true;
+}
+}
+if(kd_pass.depth){
+const kd_m=kd_texMetaByName.get(kd_pass.depth);
+if((kd_m&&kd_resizedSlots.has(kd_m.physical))){
+return true;
+}
+}
+for(const kd_inp of (kd_pass.inputs||[])){
+if(kd_inp.texture){
+const kd_m=kd_texMetaByName.get(kd_inp.texture);
+if((kd_m&&kd_resizedSlots.has(kd_m.physical))){
+return true;
+}
+}
+}
+return false;
+}
+);
+for(const kd_pass of kd_plan.passes){
+if((kd_pass.once&&kd_touchesResized(kd_pass))){
+kd_invalidated.add(kd_pass.index);
+}
+}
+let kd_changed=true;
+while(kd_changed){
+kd_changed=false;
+for(const kd_pass of kd_plan.passes){
+if(((!kd_pass.once)||kd_invalidated.has(kd_pass.index))){
+continue;
+}
+if(((kd_pass.needs||[])).some(((kd_dep)=>{
+return kd_invalidated.has(kd_dep);
+}
+))){
+kd_invalidated.add(kd_pass.index);
+kd_changed=true;
+}
+}
+}
+for(const kd_idx of kd_invalidated){
+kd_completedOnce.delete(kd_idx);
+}
+}
+}
+);
+const kd_destroy=((kd_ignored)=>{
+for(const kd_buf of kd_ownedBuffers){
+(kd_buf?.["destroy"]?.());
+}
+kd_ownedBuffers.length=0;
+kd_buffers.clear();
+kd_uniformBuffers.clear();
+for(const kd_tex of kd_ownedTextures){
+(kd_tex?.["destroy"]?.());
+}
+kd_ownedTextures.clear();
+for(const kd_spec of kd_physicalSpecs.values()){
+kd_spec.tex=null;
+kd_spec.view=null;
+}
+return kd_completedOnce.clear();
+}
+);
+return ({plan:kd_plan,buffers:kd_buffers,uniformBuffers:kd_uniformBuffers,pipelines:kd_pipelines,execute:kd_execute,resetOnce:kd_resetOnce,resize:kd_resize,destroy:kd_destroy,getStats:((kd_ignored)=>{
+return ({physicalTextureCount:kd_physicalSpecs.size,logicalTextureCount:kd_plan.textures.filter(((kd_t)=>{
+return ((kd_t.name!=="swapchain")&&(!kd_t.external));
+}
+)).length,bufferCount:kd_buffers.size,pipelineCount:kd_pipelines.size,completedOnceCount:kd_completedOnce.size,width:kd_width,height:kd_height,});
+}
+),});
 }

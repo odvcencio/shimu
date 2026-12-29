@@ -1,0 +1,615 @@
+pkg selenaGraph
+
+import (
+    x.browser
+    "./dispatch.mjs" as dispatchApi
+    "./graph.mjs" as graphApi
+)
+
+// WebGPU executor for Kuda 0.19.0 Selena v1 pass graphs (`kuda selena --plan`).
+//
+// Features:
+// - Strict v1 schema validation (`validateSelenaGraphPlan`)
+// - Physical texture slot aliasing (logical targets sharing `physical` share 1 GPUTexture)
+// - Declared `upload`/`storage` buffers (with `VERTEX`/`INDIRECT`/`COPY_DST` bits)
+// - Explicit GPUBindGroupLayout + GPUPipelineLayout everywhere (ZERO `layout: 'auto'`)
+// - Pipeline sharing across passes with the same `pass.pipeline` owner index
+// - `once` pass caching + `resetOnce()`, `conditional` gating + alternate buffer fallback
+// - `tiles(n)` compute dispatch math, `indirect` indexed draws, `load` vs `clear` attachments
+// - Clean `resize(width, height)` and `destroy()`
+@export("computeGraphDispatch")
+const ComputeGraphDispatch: browser.Value = dispatchApi.computeGraphDispatch
+
+@export("validateSelenaGraphPlan")
+const ValidateSelenaGraphPlan: browser.Value = graphApi.validateSelenaGraphPlan
+
+const BUF_USAGE: browser.Value = browser.Object.{ COPY_DST: browser.Get(browser.Global().GPUBufferUsage, "COPY_DST") ?? 0x08, VERTEX: browser.Get(browser.Global().GPUBufferUsage, "VERTEX") ?? 0x20, UNIFORM: browser.Get(browser.Global().GPUBufferUsage, "UNIFORM") ?? 0x40, STORAGE: browser.Get(browser.Global().GPUBufferUsage, "STORAGE") ?? 0x80, INDIRECT: browser.Get(browser.Global().GPUBufferUsage, "INDIRECT") ?? 0x100 }
+
+const TEX_USAGE: browser.Value = browser.Object.{ COPY_DST: browser.Get(browser.Global().GPUTextureUsage, "COPY_DST") ?? 0x02, TEXTURE_BINDING: browser.Get(browser.Global().GPUTextureUsage, "TEXTURE_BINDING") ?? 0x04, RENDER_ATTACHMENT: browser.Get(browser.Global().GPUTextureUsage, "RENDER_ATTACHMENT") ?? 0x10 }
+
+const STAGE: browser.Value = browser.Object.{ VERTEX: browser.Get(browser.Global().GPUShaderStage, "VERTEX") ?? 0x1, FRAGMENT: browser.Get(browser.Global().GPUShaderStage, "FRAGMENT") ?? 0x2, COMPUTE: browser.Get(browser.Global().GPUShaderStage, "COMPUTE") ?? 0x4 }
+
+func resolveSurfaceFormat(fmt: browser.Value, swapFormat: browser.Value) -> browser.Value {
+    if fmt == "surface" || fmt == "swapchain" {
+        return swapFormat
+    }
+    return fmt
+}
+
+// Creates a WebGPU executor for a validated Selena v1 graph plan.
+// `shaderBundles` maps `alias` -> `{ wgsl?, renderWgsl?, computeWgsl?, plan?, vertexEntry?, fragmentEntry?, computeEntry?, vertexBuffers? }`.
+// When `bundle.plan` (emitted `plan.json`) is supplied, entry points, vertex buffer layouts,
+// WGSL source fallbacks, and uniform block sizes are read directly from reflection.
+// All bind-group & pipeline layouts are constructed explicitly (`0` `layout: 'auto'`).
+@export("createSelenaGraphExecutor")
+func CreateSelenaGraphExecutor(device: browser.Value, rawPlan: browser.Value, givenShaderBundles: browser.Value, givenOptions: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let shaderBundles = if givenShaderBundles == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenShaderBundles
+    }
+    let options = if givenOptions == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOptions
+    }
+    let plan = graphApi.validateSelenaGraphPlan(rawPlan)
+    let swapFormat = options.swapFormat || "bgra8unorm"
+    let maxSide = plan.maxSide
+    var width = env.Math.min(maxSide, env.Math.max(1, browser.I32(options.width ?? maxSide)))
+    var height = env.Math.min(maxSide, env.Math.max(1, browser.I32(options.height ?? maxSide)))
+    let texMetaByName = browser.New(env.Map)
+    let physicalSpecs = browser.New(env.Map)
+    let ownedTextures = browser.New(env.Set)
+    let externalTextures = browser.New(env.Map, env.Object.entries(options.externalTextures || browser.Object.{  }))
+    for meta in plan.textures {
+        texMetaByName.set(meta.name, meta)
+        if meta.name == "swapchain" || meta.external || meta.physical == browser.Undefined() || meta.physical == null {
+            continue
+        }
+        let slot = meta.physical
+        let isDepth = env.String(meta.format).startsWith("depth")
+        let existing = physicalSpecs.get(slot)
+        if existing {
+            // Logical textures sharing a physical slot share one backing GPUTexture.
+            existing.sampled = existing.sampled || env.Boolean(meta.sampled)
+            existing.isDepth = existing.isDepth || isDepth
+            if !existing.fixedW && meta.width {
+                existing.fixedW = env.Math.min(maxSide, meta.width)
+            }
+            if !existing.fixedH && meta.height {
+                existing.fixedH = env.Math.min(maxSide, meta.height)
+            }
+        } else {
+            physicalSpecs.set(slot, browser.Object.{ slot: slot, format: resolveSurfaceFormat(meta.format, swapFormat), fixedW: if meta.width {
+                env.Math.min(maxSide, meta.width)
+            } else {
+                0
+            }, fixedH: if meta.height {
+                env.Math.min(maxSide, meta.height)
+            } else {
+                0
+            }, sampled: env.Boolean(meta.sampled), isDepth: isDepth, tex: null, view: null })
+        }
+    }
+    let createPhysicalTexture = |spec: browser.Value, w: f64, h: f64, givenForce: browser.Value| {
+        let force = if givenForce == browser.Undefined() {
+            false
+        } else {
+            givenForce
+        }
+        let tw = spec.fixedW || env.Math.min(maxSide, env.Math.max(1, w))
+        let th = spec.fixedH || env.Math.min(maxSide, env.Math.max(1, h))
+        if !force && spec.tex && spec.fixedW && spec.fixedH {
+            return false
+        }
+        if spec.tex {
+            browser.Invoke(spec.tex, "destroy")
+            ownedTextures.delete(spec.tex)
+        }
+        let tex = device.createTexture(browser.Object.{ label: "selena-phys-" + env.String(spec.slot), size: [tw, th, 1], format: spec.format, usage: TEX_USAGE.RENDER_ATTACHMENT | (if spec.sampled {
+            TEX_USAGE.TEXTURE_BINDING
+        } else {
+            0
+        }
+        ) })
+        spec.tex = tex
+        spec.view = tex.createView()
+        spec.w = tw
+        spec.h = th
+        ownedTextures.add(tex)
+        return true
+    }
+    for spec in physicalSpecs.values() {
+        createPhysicalTexture(spec, width, height, true)
+    }
+    // Declared upload / storage buffers
+    let buffers = browser.New(env.Map)
+    let ownedBuffers = []
+    for bMeta in plan.buffers {
+        var usage = BUF_USAGE.COPY_DST
+        if bMeta.mode == "storage" {
+            usage |= BUF_USAGE.STORAGE
+        }
+        if bMeta.mode == "upload" {
+            usage |= BUF_USAGE.STORAGE | BUF_USAGE.UNIFORM
+        }
+        if bMeta.instance {
+            usage |= BUF_USAGE.VERTEX
+        }
+        if bMeta.indirect {
+            usage |= BUF_USAGE.INDIRECT
+        }
+        let aligned = env.Math.max(16, env.Math.ceil(bMeta.bytes / 4) * 4)
+        let buf = device.createBuffer(browser.Object.{ label: "selena-buf-" + env.String(bMeta.name), size: aligned, usage: usage })
+        buffers.set(bMeta.name, browser.Object.{ meta: bMeta, buffer: buf })
+        ownedBuffers.push(buf)
+    }
+    // Declared uniform blocks (shared across passes referencing the same uniform name)
+    let uniformBuffers = browser.New(env.Map)
+    for uMeta in plan.uniforms || [] {
+        let reflectedBytes = browser.Get(browser.Get(browser.Get(browser.Get(shaderBundles[uMeta.shader], "plan"), "layout"), "uniformBlock"), "size")
+        let rawBytes = (uMeta.bytes ?? reflectedBytes) ?? 256
+        if !graphApi.validBufferSize(rawBytes) {
+            browser.Throw(browser.New(env.RangeError, "Invalid uniform bytes=" + env.String(rawBytes) + " for '" + env.String(uMeta.name) + "'"))
+        }
+        let size = env.Math.max(16, env.Math.ceil(rawBytes / 16) * 16)
+        let buf = device.createBuffer(browser.Object.{ label: "selena-u-" + env.String(uMeta.name), size: size, usage: BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST })
+        uniformBuffers.set(uMeta.name, buf)
+        ownedBuffers.push(buf)
+    }
+    let linearSampler = device.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
+    let repeatSampler = device.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat" })
+    // Compile shader modules once per alias + stage.
+    let shaderModules = browser.New(env.Map)
+    let getShaderModule = |alias: browser.Value, isCompute: browser.Value| {
+        let key = env.String(alias) + ":" + env.String(if isCompute {
+            "c"
+        } else {
+            "r"
+        })
+        if shaderModules.has(key) {
+            return shaderModules.get(key)
+        }
+        let bundle = shaderBundles[alias]
+        if !bundle {
+            browser.Throw(browser.New(env.Error, "Missing shaderBundle for alias '" + env.String(alias) + "'"))
+        }
+        let code = if isCompute {
+            bundle.computeWgsl || bundle.wgsl || browser.Get(browser.Get(bundle.plan, "compute"), "source")
+        } else {
+            bundle.renderWgsl || bundle.wgsl || browser.Get(browser.Get(bundle.plan, "render"), "source")
+        }
+        if !code || browser.Type(code) != "string" {
+            browser.Throw(browser.New(env.Error, "Missing WGSL source for alias '" + env.String(alias) + "' (" + env.String(if isCompute {
+                "compute"
+            } else {
+                "render"
+            }) + ")"))
+        }
+        let mod = device.createShaderModule(browser.Object.{ label: "selena-" + env.String(alias) + "-" + env.String(if isCompute {
+            "c"
+        } else {
+            "r"
+        }), code: code })
+        shaderModules.set(key, mod)
+        return mod
+    }
+    // Explicit BGL + pipeline sharing keyed by `pass.pipeline` owner declaration index.
+    let pipelines = browser.New(env.Map)
+    let buildPassPipeline = |pass: browser.Value| {
+        if pipelines.has(pass.pipeline) {
+            return pipelines.get(pass.pipeline)
+        }
+        let bundle = shaderBundles[pass.shader] || browser.Object.{  }
+        let entries = []
+        let seenBindings = browser.New(env.Set)
+        let pushEntry = |e: browser.Value| {
+            if seenBindings.has(e.binding) {
+                return
+            }
+            seenBindings.add(e.binding)
+            entries.push(e)
+        }
+        let vis = if pass.kind == "compute" {
+            STAGE.COMPUTE
+        } else {
+            STAGE.VERTEX | STAGE.FRAGMENT
+        }
+        if pass.uniformField || pass.materials && pass.materials.length > 0 {
+            pushEntry(browser.Object.{ binding: 0, visibility: vis, buffer: browser.Object.{ type: "uniform" } })
+        }
+        for inp in pass.inputs || [] {
+            if inp.buffer {
+                pushEntry(browser.Object.{ binding: inp.binding, visibility: vis, buffer: browser.Object.{ type: if inp.writable {
+                    "storage"
+                } else {
+                    "read-only-storage"
+                }
+                } })
+            } else if inp.texture {
+                let tm = texMetaByName.get(inp.texture)
+                let isDepth = tm && env.String(tm.format).startsWith("depth")
+                pushEntry(browser.Object.{ binding: inp.binding, visibility: if pass.kind == "compute" {
+                    STAGE.COMPUTE
+                } else {
+                    STAGE.FRAGMENT
+                }, texture: browser.Object.{ sampleType: if isDepth {
+                    "depth"
+                } else {
+                    "float"
+                }, viewDimension: "2d" } })
+                if inp.samplerBinding != browser.Undefined() && inp.samplerBinding != null {
+                    pushEntry(browser.Object.{ binding: inp.samplerBinding, visibility: if pass.kind == "compute" {
+                        STAGE.COMPUTE
+                    } else {
+                        STAGE.FRAGMENT
+                    }, sampler: browser.Object.{ type: "filtering" } })
+                }
+            }
+        }
+        entries.sort(|a: browser.Value, b: browser.Value| {
+            return a.binding - b.binding
+        })
+        let bgl = device.createBindGroupLayout(browser.Object.{ label: "selena-bgl-" + env.String(pass.pipeline), entries: entries })
+        let layout = device.createPipelineLayout(browser.Object.{ label: "selena-pl-" + env.String(pass.pipeline), bindGroupLayouts: [bgl] })
+        var pipeline = browser.Undefined()
+        if pass.kind == "compute" {
+            let mod = getShaderModule(pass.shader, true)
+            let computeEntry = pass.kernel || bundle.computeEntry || browser.Get(browser.Get(browser.Get(browser.Get(bundle.plan, "compute"), "kernels"), 0), "name") || "main"
+            pipeline = device.createComputePipeline(browser.Object.{ label: "selena-pipe-" + env.String(pass.name), layout: layout, compute: browser.Object.{ module: mod, entryPoint: computeEntry } })
+        } else {
+            let mod = getShaderModule(pass.shader, false)
+            let targets = (pass.colors || []).map(|cName: browser.Value| {
+                let meta = texMetaByName.get(cName)
+                return browser.Object.{ format: resolveSurfaceFormat(browser.Get(meta, "format") || swapFormat, swapFormat) }
+            })
+            let vertexEntry = bundle.vertexEntry || browser.Get(browser.Get(bundle.plan, "render"), "vertex") || browser.Get(browser.Get(browser.Get(bundle.plan, "layout"), "entryPoints"), "vertex") || "vertexMain"
+            let fragmentEntry = bundle.fragmentEntry || browser.Get(browser.Get(bundle.plan, "render"), "fragment") || browser.Get(browser.Get(browser.Get(bundle.plan, "layout"), "entryPoints"), "fragment") || "fragmentMain"
+            let reflectedBuffers = if env.Array.isArray(browser.Get(browser.Get(bundle.plan, "render"), "buffers")) {
+                bundle.plan.render.buffers.map(|b: browser.Value| {
+                    return browser.Object.{ arrayStride: b.arrayStride, stepMode: b.stepMode || "vertex", attributes: b.attributes }
+                })
+            } else {
+                browser.Undefined()
+            }
+            let vertexBuffers = bundle.vertexBuffers ?? reflectedBuffers
+            let vertex = browser.Object.{ module: mod, entryPoint: vertexEntry }
+            if vertexBuffers && vertexBuffers.length > 0 {
+                vertex.buffers = vertexBuffers
+            }
+            let fragment = browser.Object.{ module: mod, entryPoint: fragmentEntry, targets: targets }
+            let desc = browser.Object.{ label: "selena-pipe-" + env.String(pass.name), layout: layout, vertex: vertex, fragment: fragment, primitive: browser.Object.{ topology: "triangle-list" } }
+            if pass.depth {
+                let dm = texMetaByName.get(pass.depth)
+                desc.depthStencil = browser.Object.{ format: browser.Get(dm, "format") || "depth32float", depthWriteEnabled: true, depthCompare: "less" }
+            }
+            pipeline = device.createRenderPipeline(desc)
+        }
+        let record = browser.Object.{ kind: pass.kind, bgl: bgl, layout: layout, pipeline: pipeline }
+        pipelines.set(pass.pipeline, record)
+        return record
+    }
+    for pass in plan.passes {
+        buildPassPipeline(pass)
+    }
+    let completedOnce = browser.New(env.Set)
+    let resolveTextureView = |name: browser.Value, frameCtx: browser.Value| {
+        if name == "swapchain" {
+            if browser.Get(frameCtx, "swapchainView") {
+                return frameCtx.swapchainView
+            }
+            browser.Throw(browser.New(env.Error, "Pass references 'swapchain' without frameCtx.swapchainView"))
+        }
+        let override = browser.Get(browser.Get(frameCtx, "externalTextures"), name) || externalTextures.get(name)
+        if override {
+            return override.view || override
+        }
+        let meta = texMetaByName.get(name)
+        let spec = if meta {
+            physicalSpecs.get(meta.physical)
+        } else {
+            null
+        }
+        if !browser.Get(spec, "view") {
+            browser.Throw(browser.New(env.Error, "Missing texture view for '" + env.String(name) + "'"))
+        }
+        return spec.view
+    }
+    let isGateEnabled = |pass: browser.Value, frameCtx: browser.Value| {
+        guard pass.conditional else {
+            return true
+        }
+        if browser.Get(frameCtx, "gates") && browser.Type(frameCtx.gates) == "object" {
+            if env.Reflect.has(frameCtx.gates, pass.name) {
+                return env.Boolean(frameCtx.gates[pass.name])
+            }
+            if env.Reflect.has(frameCtx.gates, pass.index) {
+                return env.Boolean(frameCtx.gates[pass.index])
+            }
+        }
+        if browser.Get(frameCtx, "gateEnabled") != browser.Undefined() {
+            return env.Boolean(frameCtx.gateEnabled)
+        }
+        return true
+    }
+    let buildBindGroup = |pass: browser.Value, pipeRec: browser.Value, frameCtx: browser.Value, gatesDisabled: browser.Value, givenMaterialName: browser.Value| {
+        let materialName = if givenMaterialName == browser.Undefined() {
+            null
+        } else {
+            givenMaterialName
+        }
+        let bgEntries = []
+        let seen = browser.New(env.Set)
+        let push = |e: browser.Value| {
+            if seen.has(e.binding) {
+                return
+            }
+            seen.add(e.binding)
+            bgEntries.push(e)
+        }
+        if pass.uniformField || pass.materials && pass.materials.length > 0 {
+            let uName = materialName || browser.Get(pass.materials, 0)
+            let uBuf = uName && uniformBuffers.get(uName) || uniformBuffers.values().next().value
+            if uBuf {
+                push(browser.Object.{ binding: 0, resource: browser.Object.{ buffer: uBuf } })
+            }
+        }
+        for inp in pass.inputs || [] {
+            if inp.buffer {
+                let altName = inp.alternate || inp.fallback
+                let useAlt = env.Boolean(altName && (gatesDisabled || browser.Get(browser.Get(frameCtx, "useAlternate"), pass.name)))
+                let bRec = buffers.get(if useAlt {
+                    altName
+                } else {
+                    inp.buffer
+                })
+                if !bRec {
+                    browser.Throw(browser.New(env.Error, "Missing buffer '" + env.String(if useAlt {
+                        altName
+                    } else {
+                        inp.buffer
+                    }) + "' for pass '" + env.String(pass.name) + "'"))
+                }
+                push(browser.Object.{ binding: inp.binding, resource: browser.Object.{ buffer: bRec.buffer } })
+            } else if inp.texture {
+                push(browser.Object.{ binding: inp.binding, resource: resolveTextureView(inp.texture, frameCtx) })
+                if inp.samplerBinding != browser.Undefined() && inp.samplerBinding != null {
+                    let tm = texMetaByName.get(inp.texture)
+                    push(browser.Object.{ binding: inp.samplerBinding, resource: if browser.Get(tm, "repeat") {
+                        repeatSampler
+                    } else {
+                        linearSampler
+                    }
+                    })
+                }
+            }
+        }
+        bgEntries.sort(|a: browser.Value, b: browser.Value| {
+            return a.binding - b.binding
+        })
+        return device.createBindGroup(browser.Object.{ layout: pipeRec.bgl, entries: bgEntries })
+    }
+    let bindMeshBuffers = |rPass: browser.Value, pass: browser.Value, mesh: browser.Value| {
+        if browser.Get(mesh, "vertexBuffers") {
+            for vb in 0..mesh.vertexBuffers.length {
+                rPass.setVertexBuffer(vb, mesh.vertexBuffers[vb])
+            }
+        }
+        if pass.instances && buffers.has(pass.instances) {
+            rPass.setVertexBuffer(browser.Get(browser.Get(mesh, "vertexBuffers"), "length") ?? 0, buffers.get(pass.instances).buffer)
+        }
+        if pass.indexed && browser.Get(mesh, "indexBuffer") {
+            rPass.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat || "uint16")
+        }
+    }
+    let execute = |encoder: browser.Value, givenFrameCtx: browser.Value| {
+        let frameCtx = if givenFrameCtx == browser.Undefined() {
+            browser.Object.{  }
+        } else {
+            givenFrameCtx
+        }
+        var executedPasses = 0
+        var skippedOnce = 0
+        var skippedGated = 0
+        var conditionalDisabled = false
+        let pendingOnce = []
+        for pass in plan.passes {
+            if pass.conditional && !isGateEnabled(pass, frameCtx) {
+                conditionalDisabled = true
+                skippedGated += 1
+            }
+        }
+        for pass in plan.passes {
+            if pass.once && completedOnce.has(pass.index) {
+                skippedOnce += 1
+                continue
+            }
+            if pass.conditional && !isGateEnabled(pass, frameCtx) {
+                continue
+            }
+            let pipeRec = pipelines.get(pass.pipeline)
+            let useFallback = env.Boolean(conditionalDisabled && !pass.conditional)
+            let bg = buildBindGroup(pass, pipeRec, frameCtx, useFallback)
+            if pass.kind == "compute" {
+                let cPass = encoder.beginComputePass(browser.Object.{ label: pass.name })
+                cPass.setPipeline(pipeRec.pipeline)
+                cPass.setBindGroup(0, bg)
+                let pair = dispatchApi.computeGraphDispatch(pass, width, height)
+                let dx = pair[0]
+                let dy = pair[1]
+                let dz = pair[2]
+                cPass.dispatchWorkgroups(dx, dy, dz)
+                cPass.end()
+            } else {
+                let clear = pass.clear || [0, 0, 0, 1]
+                let colorAttachments = (pass.colors || []).map(|cName: browser.Value| {
+                    return browser.Object.{ view: resolveTextureView(cName, frameCtx), clearValue: browser.Object.{ r: clear[0] ?? 0, g: clear[1] ?? 0, b: clear[2] ?? 0, a: clear[3] ?? 1 }, loadOp: if pass.load {
+                        "load"
+                    } else {
+                        "clear"
+                    }, storeOp: "store" }
+                })
+                let rpDesc = browser.Object.{ label: pass.name, colorAttachments: colorAttachments }
+                if pass.depth {
+                    rpDesc.depthStencilAttachment = browser.Object.{ view: resolveTextureView(pass.depth, frameCtx), depthClearValue: 1, depthLoadOp: if pass.load {
+                        "load"
+                    } else {
+                        "clear"
+                    }, depthStoreOp: "store" }
+                }
+                let rPass = encoder.beginRenderPass(rpDesc)
+                rPass.setPipeline(pipeRec.pipeline)
+                rPass.setBindGroup(0, bg)
+                if pass.arguments && buffers.has(pass.arguments) {
+                    let argBufMeta = buffers.get(pass.arguments)
+                    let argBuf = argBufMeta.buffer
+                    let mesh = browser.Get(browser.Get(frameCtx, "meshes"), pass.name) || browser.Get(frameCtx, "mesh")
+                    bindMeshBuffers(rPass, pass, mesh)
+                    let stride = graphApi.drawStride(pass.indexed)
+                    let count = pass.indirectCount ?? 1
+                    if !graphApi.isFinitePosInt(count) || argBufMeta.meta.bytes < count * stride {
+                        browser.Throw(browser.New(env.RangeError, "Pass '" + env.String(pass.name) + "' indirect draw count=" + env.String(count) + " exceeds buffer '" + env.String(pass.arguments) + "' (" + env.String(argBufMeta.meta.bytes) + " B, stride=" + env.String(stride) + ")"))
+                    }
+                    let materials = if env.Array.isArray(pass.materials) {
+                        pass.materials
+                    } else {
+                        []
+                    }
+                    var boundMat = materials[0] ?? null
+                    for k in 0..count {
+                        let batchMat = if materials.length > 0 {
+                            materials[env.Math.min(k, materials.length - 1)]
+                        } else {
+                            null
+                        }
+                        if batchMat && batchMat != boundMat {
+                            rPass.setBindGroup(0, buildBindGroup(pass, pipeRec, frameCtx, useFallback, batchMat))
+                            boundMat = batchMat
+                        }
+                        let byteOff = k * stride
+                        if pass.indexed && browser.Type(rPass.drawIndexedIndirect) == "function" {
+                            rPass.drawIndexedIndirect(argBuf, byteOff)
+                        } else if browser.Type(rPass.drawIndirect) == "function" {
+                            rPass.drawIndirect(argBuf, byteOff)
+                        } else if pass.indexed {
+                            rPass.drawIndexed(browser.Get(mesh, "indexCount") ?? 3)
+                        } else {
+                            rPass.draw(3)
+                        }
+                    }
+                } else if pass.kind == "post" {
+                    rPass.draw(3)
+                } else {
+                    let mesh = browser.Get(browser.Get(frameCtx, "meshes"), pass.name) || browser.Get(frameCtx, "mesh")
+                    bindMeshBuffers(rPass, pass, mesh)
+                    if browser.Get(mesh, "indexBuffer") {
+                        rPass.drawIndexed(mesh.indexCount ?? 3)
+                    } else {
+                        rPass.draw(browser.Get(mesh, "vertexCount") ?? 3)
+                    }
+                }
+                rPass.end()
+            }
+            if pass.once {
+                pendingOnce.push(pass.index)
+            }
+            executedPasses += 1
+        }
+        for idx in pendingOnce {
+            completedOnce.add(idx)
+        }
+        return browser.Object.{ executedPasses: executedPasses, skippedOnce: skippedOnce, skippedGated: skippedGated }
+    }
+    let resetOnce = |ignored: browser.Value| {
+        completedOnce.clear()
+    }
+    let resize = |newW: browser.Value, newH: browser.Value| {
+        let nw = env.Math.min(maxSide, env.Math.max(1, browser.I32(newW)))
+        let nh = env.Math.min(maxSide, env.Math.max(1, browser.I32(newH)))
+        if nw == width && nh == height {
+            return
+        }
+        width = nw
+        height = nh
+        let resizedSlots = browser.New(env.Set)
+        for spec in physicalSpecs.values() {
+            if createPhysicalTexture(spec, width, height, false) {
+                resizedSlots.add(spec.slot)
+            }
+        }
+        if resizedSlots.size > 0 && completedOnce.size > 0 {
+            // Invalidate once passes targeting or reading a resized slot, plus transitive dependents.
+            let invalidated = browser.New(env.Set)
+            let touchesResized = |pass: browser.Value| {
+                for c in pass.colors || [] {
+                    let m = texMetaByName.get(c)
+                    if m && resizedSlots.has(m.physical) {
+                        return true
+                    }
+                }
+                if pass.depth {
+                    let m = texMetaByName.get(pass.depth)
+                    if m && resizedSlots.has(m.physical) {
+                        return true
+                    }
+                }
+                for inp in pass.inputs || [] {
+                    if inp.texture {
+                        let m = texMetaByName.get(inp.texture)
+                        if m && resizedSlots.has(m.physical) {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+            for pass in plan.passes {
+                if pass.once && touchesResized(pass) {
+                    invalidated.add(pass.index)
+                }
+            }
+            var changed = true
+            while changed {
+                changed = false
+                for pass in plan.passes {
+                    if !pass.once || invalidated.has(pass.index) {
+                        continue
+                    }
+                    if (pass.needs || []).some(|dep: browser.Value| {
+                        return invalidated.has(dep)
+                    }) {
+                        invalidated.add(pass.index)
+                        changed = true
+                    }
+                }
+            }
+            for idx in invalidated {
+                completedOnce.delete(idx)
+            }
+        }
+    }
+    let destroy = |ignored: browser.Value| {
+        for buf in ownedBuffers {
+            browser.Invoke(buf, "destroy")
+        }
+        ownedBuffers.length = 0
+        buffers.clear()
+        uniformBuffers.clear()
+        for tex in ownedTextures {
+            browser.Invoke(tex, "destroy")
+        }
+        ownedTextures.clear()
+        for spec in physicalSpecs.values() {
+            spec.tex = null
+            spec.view = null
+        }
+        completedOnce.clear()
+    }
+    return browser.Object.{ plan: plan, buffers: buffers, uniformBuffers: uniformBuffers, pipelines: pipelines, execute: execute, resetOnce: resetOnce, resize: resize, destroy: destroy, getStats: |ignored: browser.Value| {
+        return browser.Object.{ physicalTextureCount: physicalSpecs.size, logicalTextureCount: plan.textures.filter(|t: browser.Value| {
+            return t.name != "swapchain" && !t.external
+        }).length, bufferCount: buffers.size, pipelineCount: pipelines.size, completedOnceCount: completedOnce.size, width: width, height: height }
+    } }
+}
