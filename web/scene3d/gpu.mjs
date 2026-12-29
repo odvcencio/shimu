@@ -1525,6 +1525,30 @@ export async function createStageRenderer(options = {}) {
     primitive: { topology: 'triangle-list', cullMode: 'back' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
   });
+  const pipePbrStaticDouble = device.createRenderPipeline({
+    label: 'pipe-pbr-static-double',
+    layout: plPbrStatic,
+    vertex: { module: modPbr, entryPoint: 'vs_static', buffers: pbrStaticBuffers },
+    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipePbrSkinnedDouble = device.createRenderPipeline({
+    label: 'pipe-pbr-skinned-double',
+    layout: plPbrSkinned,
+    vertex: { module: modPbr, entryPoint: 'vs_skinned', buffers: pbrSkinnedU16Buffers },
+    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipePbrSkinnedU8Double = device.createRenderPipeline({
+    label: 'pipe-pbr-skinned-u8-double',
+    layout: plPbrSkinned,
+    vertex: { module: modPbr, entryPoint: 'vs_skinned', buffers: pbrSkinnedU8Buffers },
+    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
   const pipeSteel = device.createRenderPipeline({
     label: 'pipe-steel',
     layout: plSteel,
@@ -2010,6 +2034,7 @@ export async function createStageRenderer(options = {}) {
       kind,
       skinned,
       jointsU8,
+      doubleSided: Boolean(desc.doubleSided || mat.doubleSided),
       castShadow: desc.castShadow ?? (kind === 'pbr'),
       posBuf,
       nrmBuf,
@@ -2782,10 +2807,14 @@ export async function createStageRenderer(options = {}) {
           mainPass.setPipeline(pipeArenaFloor);
           mainPass.setBindGroup(0, bgSteelFrame);
         } else if (mesh.skinned) {
-          mainPass.setPipeline(mesh.jointsU8 ? pipePbrSkinnedU8 : pipePbrSkinned);
+          if (mesh.doubleSided) {
+            mainPass.setPipeline(mesh.jointsU8 ? pipePbrSkinnedU8Double : pipePbrSkinnedDouble);
+          } else {
+            mainPass.setPipeline(mesh.jointsU8 ? pipePbrSkinnedU8 : pipePbrSkinned);
+          }
           mainPass.setBindGroup(0, bgPbrFrame);
         } else {
-          mainPass.setPipeline(pipePbrStatic);
+          mainPass.setPipeline(mesh.doubleSided ? pipePbrStaticDouble : pipePbrStatic);
           mainPass.setBindGroup(0, bgPbrFrame);
         }
         mainPass.setBindGroup(1, mesh.mainBG);
