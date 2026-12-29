@@ -10,6 +10,10 @@
 // - `tiles(n)` compute dispatch math, `indirect` indexed draws, `load` vs `clear` attachments
 // - Clean `resize(width, height)` and `destroy()`
 
+import { computeGraphDispatch } from './dispatch.mjs';
+
+export { computeGraphDispatch };
+
 const BUF_USAGE = {
   COPY_DST: globalThis.GPUBufferUsage?.COPY_DST ?? 0x08,
   VERTEX: globalThis.GPUBufferUsage?.VERTEX ?? 0x20,
@@ -198,18 +202,6 @@ export function validateSelenaGraphPlan(plan) {
   }
 
   return plan;
-}
-
-/**
- * Computes exact WebGPU dispatch workgroup counts honoring `tiles(n)` ceiling division.
- */
-export function computeGraphDispatch(pass, width, height) {
-  const d = pass.dispatch || [1, 1, 1];
-  const t = pass.tiled || [false, false, false];
-  const x = t[0] ? Math.ceil(Math.max(1, width) / Math.max(1, d[0])) : Math.max(1, d[0] | 0);
-  const y = t[1] ? Math.ceil(Math.max(1, height) / Math.max(1, d[1])) : Math.max(1, d[1] | 0);
-  const z = Math.max(1, d[2] | 0);
-  return [x, y, z];
 }
 
 /**
