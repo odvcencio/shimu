@@ -1,0 +1,130 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createAudioWorkletBridge } from './audio_bridge.mjs';
+
+function makeCueBytes(code, seq, intensityQ1000 = 800, panQ1000 = -250) {
+  const buf = new Uint8Array(16);
+  const dv = new DataView(buf.buffer);
+  buf[0] = code;
+  buf[1] = 1;
+  dv.setUint16(4, intensityQ1000, true);
+  dv.setInt16(6, panQ1000, true);
+  dv.setUint32(12, seq, true);
+  return buf;
+}
+
+test('createAudioWorkletBridge unlocks, transfers WASM, routes cues/state/macros, ducks, and disposes', async () => {
+  const posted = [];
+  const connected = [];
+  let closed = false;
+  let gainValue = 1;
+  let timerCb = null;
+
+  class MockAudioContext {
+    constructor(opts) {
+      this.sampleRate = opts.sampleRate;
+      this.state = 'suspended';
+      this.currentTime = 0;
+      this.destination = { id: 'dest' };
+      this.audioWorklet = { addModule: async (url) => { this.moduleUrl = url; } };
+    }
+    async resume() { this.state = 'running'; }
+    createGain() {
+      return {
+        gain: {
+          value: gainValue,
+          setTargetAtTime: (v) => { gainValue = v; },
+        },
+        connect: (dst) => connected.push(['gain', dst.id]),
+        disconnect: () => {},
+      };
+    }
+    async close() { closed = true; }
+  }
+
+  class MockWorkletNode {
+    constructor(_ctx, name, opts) {
+      this.name = name;
+      this.opts = opts;
+      this.port = {
+        onmessage: null,
+        postMessage: (m) => posted.push(m),
+      };
+    }
+    connect() { connected.push(['node', 'gain']); }
+    disconnect() {}
+  }
+
+  const fakeStorage = new Map();
+  const storage = {
+    getItem: (k) => fakeStorage.get(k) ?? null,
+    setItem: (k, v) => fakeStorage.set(k, v),
+  };
+
+  let readyCalled = false;
+  const fakeWasmMod = { kind: 'mock-wasm-module' };
+  const bridge = createAudioWorkletBridge({
+    workletUrl: '/audio/processor.js',
+    processorName: 'shimu-audio',
+    cueMap: { 6: 'hit_soft', 7: 'hit_strong' },
+    storageKey: 'test-audio',
+    storage,
+    wasmModule: fakeWasmMod,
+    AudioContextCtor: MockAudioContext,
+    AudioWorkletNodeCtor: MockWorkletNode,
+    setTimeoutFn: (fn) => { timerCb = fn; return 7; },
+    clearTimeoutFn: () => { timerCb = null; },
+    onReady: () => { readyCalled = true; },
+  });
+
+  // Pre-unlock state and macro replay cleanly once unlocked.
+  bridge.setState('active');
+  bridge.setMacro('intensity', 0.65);
+
+  const ok = await bridge.unlock();
+  assert.equal(ok, true);
+  assert.equal(readyCalled, true);
+  assert.deepEqual(connected, [['node', 'gain'], ['gain', 'dest']]);
+  assert.deepEqual(posted[0], { t: 'state', state: 'active' });
+  assert.deepEqual(posted[1], { t: 'macro', name: 'intensity', value: 0.65 });
+
+  // Raw 16-byte LE cue packet mapped through cueMap.
+  assert.equal(bridge.play(makeCueBytes(7, 12, 900, 500)), true);
+  assert.equal(posted[2].t, 'cue');
+  assert.equal(posted[2].name, 'hit_strong');
+  assert.equal(posted[2].cue.seq, 12);
+  assert.equal(posted[2].cue.pan, 0.5);
+
+  // Unmapped cue rejected cleanly.
+  assert.equal(bridge.play(makeCueBytes(99, 13)), false);
+
+  // Mute persists to storage.
+  assert.equal(bridge.setMuted(true), true);
+  assert.equal(gainValue, 0);
+  assert.equal(fakeStorage.get('test-audio'), 'off');
+  bridge.setMuted(false);
+  assert.ok(gainValue > 0.8);
+
+  // Duck temporarily lowers gain and restores on timer callback.
+  bridge.duck(0.2, 200);
+  assert.ok(gainValue < 0.25);
+  timerCb?.();
+  assert.ok(gainValue > 0.8);
+
+  bridge.dispose();
+  assert.equal(closed, true);
+  assert.equal(bridge.getState().disposed, true);
+});
+
+test('createAudioWorkletBridge degrades gracefully when AudioWorklet is unavailable', async () => {
+  const bridge = createAudioWorkletBridge({
+    workletUrl: '/audio/processor.js',
+    AudioContextCtor: null,
+    AudioWorkletNodeCtor: null,
+  });
+  const ok = await bridge.unlock();
+  assert.equal(ok, false);
+  assert.equal(bridge.play(makeCueBytes(6, 1)), false);
+  bridge.dispose();
+});
