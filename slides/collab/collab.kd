@@ -1,0 +1,368 @@
+// shimu.slides.collab — Unified --collab CRDT draft editing, anchored review
+// comments, 2D/3D live presence, and splat impulses built on web/crdt, net/room,
+// and net/roomstore (optional DeltaDB persistence, replacing split JSON/SSE maps).
+pkg shimu.slides.collab
+
+import (
+    "github.com/odvcencio/deltadb/client" as db
+    shimu.net.room
+    shimu.net.roomstore
+    shimu.web.crdt
+    shimu.web.kdb
+    std.text
+)
+
+const MAX_COMMENTS: usize = 64
+
+const MAX_IMPULSES: usize = 32
+
+const MAX_COMMENT_BODY: usize = 256
+
+const MAX_SLIDE_ID: usize = 64
+
+const MAX_AUTHOR_NAME: usize = 32
+
+struct ReviewComment {
+    used: bool,
+    resolved: bool,
+    id: u32,
+    slide_id: [64]u8,
+    slide_id_len: usize,
+    anchor_line: u32,
+    author: [32]u8,
+    author_len: usize,
+    body: [256]u8,
+    body_len: usize,
+    created_ms: i64,
+}
+
+struct SlideCursor {
+    active: bool,
+    slot: usize,
+    slide_index: u32,
+    cue_index: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    updated_ms: i64,
+}
+
+struct SplatImpulse {
+    seq: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    strength: f32,
+    radius: f32,
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
+    at_ms: i64,
+}
+
+struct CollabRoom {
+    room_id: u32,
+    revision: u32,
+    clock: crdt.LamportClock,
+    doc: crdt.RGAText,
+    last_stamp: crdt.Stamp,
+    roster: room.Room,
+    aoi: room.AOIGrid,
+    cursors: [16]SlideCursor,
+    comments: [64]ReviewComment,
+    next_comment_id: u32,
+    impulses: [32]SplatImpulse,
+    impulse_head: usize,
+    impulse_count: usize,
+    next_impulse_seq: u64,
+}
+
+func NewCollabRoom(room_id: u32, actor_id: u32) -> CollabRoom {
+    var r: CollabRoom
+    r.room_id = room_id
+    r.revision = 1u32
+    r.clock = crdt.LamportClock.{ ts: 0u64, actor: actor_id }
+    r.last_stamp = crdt.RootStamp()
+    r.aoi.Init(16)
+    r.next_comment_id = 1u32
+    r.impulse_head = 0
+    r.impulse_count = 0
+    r.next_impulse_seq = 1u64
+    return r
+}
+
+func clampF32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+func copyBounded(src: []u8, mut dst: []mut u8) -> usize {
+    let n = if src.len <= dst.len { src.len } else { dst.len }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func (r: &mut CollabRoom) JoinPeer(peer_id: u64, name: []u8, now_ms: u64) -> ?usize {
+    let slot = r.roster.Join(peer_id, name, now_ms)
+    if slot.is_some() {
+        let idx = slot.val
+        if idx < 16 {
+            r.cursors[idx] = SlideCursor.{
+                active: true,
+                slot: idx,
+                slide_index: 0u32,
+                cue_index: 0u32,
+                x: 0.0 as f32,
+                y: 0.0 as f32,
+                z: 0.0 as f32,
+                updated_ms: now_ms as i64,
+            }
+        }
+        r.revision += 1u32
+    }
+    return slot
+}
+
+func (r: &mut CollabRoom) LeavePeer(slot: usize) -> bool {
+    let ok = r.roster.Leave(slot)
+    if ok && slot < 16 {
+        r.cursors[slot].active = false
+        r.revision += 1u32
+    }
+    return ok
+}
+
+func (r: &mut CollabRoom) UpdatePresence(slot: usize, slide_index: u32, cue_index: u32, x: f32, y: f32, z: f32, now_ms: u64) -> bool {
+    if slot >= 16 || !r.roster.Touch(slot, now_ms) {
+        return false
+    }
+    r.cursors[slot] = SlideCursor.{
+        active: true,
+        slot: slot,
+        slide_index: slide_index,
+        cue_index: cue_index,
+        x: clampF32(x, -1000.0, 1000.0),
+        y: clampF32(y, -1000.0, 1000.0),
+        z: clampF32(z, -1000.0, 1000.0),
+        updated_ms: now_ms as i64,
+    }
+    r.aoi.Register(slot as u32, x as i32, y as i32)
+    r.revision += 1u32
+    return true
+}
+
+func (r: &mut CollabRoom) EvictStale(now_ms: u64, max_idle_ms: u64) -> usize {
+    let evicted = r.roster.EvictStale(now_ms, max_idle_ms)
+    if evicted > 0 {
+        for i in 0..16 {
+            if !r.roster.seats[i].active {
+                r.cursors[i].active = false
+            }
+        }
+        r.revision += 1u32
+    }
+    return evicted
+}
+
+func (r: &mut CollabRoom) AppendDraftByte(ch: u8) -> bool {
+    let id = r.clock.Tick()
+    if !r.doc.InsertAfter(r.last_stamp, id, ch) {
+        return false
+    }
+    r.last_stamp = id
+    r.revision += 1u32
+    return true
+}
+
+func (r: &mut CollabRoom) AppendDraftBytes(data: []u8) -> usize {
+    var added: usize = 0
+    for i in 0..data.len {
+        if !r.AppendDraftByte(data[i]) {
+            break
+        }
+        added += 1
+    }
+    return added
+}
+
+func (r: &mut CollabRoom) MergeRemoteDoc(other: &crdt.RGAText) -> bool {
+    if !r.doc.Merge(other) {
+        return false
+    }
+    r.revision += 1u32
+    return true
+}
+
+func (r: &CollabRoom) RenderDraft(mut out: []mut u8) -> usize {
+    return r.doc.Render(out)
+}
+
+func (r: &CollabRoom) EmitDraftKDB(target_id: u32, mut out: []mut u8) -> usize {
+    var text_buf: [256]u8
+    let n = r.doc.Render(text_buf[0..256])
+    var w: kdb.Writer
+    w.Init(out)
+    w.SetRevision(r.revision)
+    if !w.Text(target_id, text_buf[0..n]) {
+        return 0
+    }
+    return w.Finish()
+}
+
+func (r: &mut CollabRoom) AddComment(slide_id: []u8, anchor_line: u32, author: []u8, body: []u8, now_ms: i64) -> u32 {
+    if body.len == 0 || slide_id.len == 0 {
+        return 0u32
+    }
+    var slot: usize = MAX_COMMENTS
+    for i in 0..MAX_COMMENTS {
+        if !r.comments[i].used {
+            slot = i
+            break
+        }
+    }
+    if slot >= MAX_COMMENTS {
+        return 0u32
+    }
+    let cid = r.next_comment_id
+    r.next_comment_id += 1u32
+    var c: ReviewComment
+    c.used = true
+    c.resolved = false
+    c.id = cid
+    c.anchor_line = anchor_line
+    c.created_ms = now_ms
+    c.slide_id_len = copyBounded(slide_id, c.slide_id[0..MAX_SLIDE_ID])
+    c.author_len = copyBounded(author, c.author[0..MAX_AUTHOR_NAME])
+    c.body_len = copyBounded(body, c.body[0..MAX_COMMENT_BODY])
+    r.comments[slot] = c
+    r.revision += 1u32
+    return cid
+}
+
+func (r: &mut CollabRoom) ResolveComment(id: u32, resolved: bool) -> bool {
+    for i in 0..MAX_COMMENTS {
+        if r.comments[i].used && r.comments[i].id == id {
+            r.comments[i].resolved = resolved
+            r.revision += 1u32
+            return true
+        }
+    }
+    return false
+}
+
+func (r: &CollabRoom) UnresolvedCommentCount() -> usize {
+    var count: usize = 0
+    for i in 0..MAX_COMMENTS {
+        if r.comments[i].used && !r.comments[i].resolved {
+            count += 1
+        }
+    }
+    return count
+}
+
+func (r: &mut CollabRoom) EnqueueSplatImpulse(
+    x: f32, y: f32, z: f32,
+    strength: f32, radius: f32,
+    color_r: f32, color_g: f32, color_b: f32,
+    at_ms: i64,
+) -> u64 {
+    if radius <= 0.0 || strength == 0.0 {
+        return 0u64
+    }
+    let seq = r.next_impulse_seq
+    r.next_impulse_seq += 1u64
+    let ev = SplatImpulse.{
+        seq: seq,
+        x: clampF32(x, -100.0, 100.0),
+        y: clampF32(y, -100.0, 100.0),
+        z: clampF32(z, -100.0, 100.0),
+        strength: clampF32(strength, -10.0, 10.0),
+        radius: clampF32(radius, 0.01, 50.0),
+        color_r: clampF32(color_r, 0.0, 1.0),
+        color_g: clampF32(color_g, 0.0, 1.0),
+        color_b: clampF32(color_b, 0.0, 1.0),
+        at_ms: at_ms,
+    }
+    let idx = (r.impulse_head + r.impulse_count) % MAX_IMPULSES
+    if r.impulse_count < MAX_IMPULSES {
+        r.impulse_count += 1
+    } else {
+        r.impulse_head = (r.impulse_head + 1) % MAX_IMPULSES
+    }
+    r.impulses[idx] = ev
+    r.revision += 1u32
+    return seq
+}
+
+// Fail-closed same-origin check for collab writes (Origin header must match Host).
+func CheckSameOrigin(origin: []u8, host: []u8) -> bool {
+    if origin.len == 0 || host.len == 0 {
+        return false
+    }
+    var rest = origin
+    if origin.len > 8 && text.EqIgnoreAsciiCase(origin[0..8], b"https://") {
+        rest = origin[8..origin.len]
+    } else if origin.len > 7 && text.EqIgnoreAsciiCase(origin[0..7], b"http://") {
+        rest = origin[7..origin.len]
+    } else {
+        return false
+    }
+    return text.EqIgnoreAsciiCase(rest, host)
+}
+
+func putRaw(mut dst: []mut u8, pos: usize, s: []u8) -> usize {
+    if pos + s.len > dst.len {
+        return dst.len + 1
+    }
+    for i in 0..s.len {
+        dst[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+func putU64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
+    var tmp: [24]u8
+    let opt = text.FormatU64(v, tmp[0..24])
+    guard opt.is_some() else {
+        return dst.len + 1
+    }
+    return putRaw(dst, pos, opt.val)
+}
+
+// Emits a unified SSE snapshot replacing split JSON/SSE team maps.
+func (r: &CollabRoom) EncodeStateSSE(mut out: []mut u8) -> usize {
+    var p: usize = 0
+    p = putRaw(out, p, b"id: ")
+    p = putU64(out, p, r.revision as u64)
+    p = putRaw(out, p, b"\nevent: collab\ndata: {\"room\":")
+    p = putU64(out, p, r.room_id as u64)
+    p = putRaw(out, p, b",\"rev\":")
+    p = putU64(out, p, r.revision as u64)
+    p = putRaw(out, p, b",\"peers\":")
+    p = putU64(out, p, r.roster.ActiveCount() as u64)
+    p = putRaw(out, p, b",\"unresolved\":")
+    p = putU64(out, p, r.UnresolvedCommentCount() as u64)
+    p = putRaw(out, p, b",\"impulses\":")
+    p = putU64(out, p, r.impulse_count as u64)
+    p = putRaw(out, p, b"}\n\n")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+// Optional DeltaDB persistence hook delegating directly to shimu.net.roomstore.
+func PersistDraftToRoomStore(store: &db.Config, room_id: u32, payload: []u8) -> u64 ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    return roomstore.Publish(store, room_id, payload)
+}
+
+func PublishPresenceToRoomStore(store: &db.Config, r: &CollabRoom) -> u64 ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    return roomstore.PublishPresence(store, r.room_id, &r.roster)
+}
