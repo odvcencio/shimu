@@ -403,20 +403,48 @@ func loadRouteConfigs(fsDir: []u8, cfg: &mut RouteConfig) -> !void uses /fs:ro {
     }
 }
 
-// Replace the component name inside a .kdm file so generated files under pages/
-// never collide across sibling route folders.
+// Replace the component name inside its `component <oldName>` declaration so
+// comments, imports, or heading text matching oldName are never corrupted.
 func rewriteKdmComponentName(src: []u8, oldName: []u8, newName: []u8, mut out: []mut u8) -> !usize {
-    let hit = text.Find(src, oldName)
-    guard hit.is_some() else {
-        fail ERR_PROTO
+    var pos: usize = 0
+    while pos < src.len {
+        let end = web.Find(src, pos, 10)
+        var lead = pos
+        while lead < end && (src[lead] == 32 || src[lead] == 9) {
+            lead += 1
+        }
+        let line = src[lead..end]
+        var kwLen: usize = 0
+        if line.len > 17 && text.Equal(line[0..17], b"stream component ") {
+            kwLen = 17
+        } else if line.len > 18 && text.Equal(line[0..18], b"@stream component ") {
+            kwLen = 18
+        } else if line.len > 18 && text.Equal(line[0..18], b"@island component ") {
+            kwLen = 18
+        } else if line.len > 10 && text.Equal(line[0..10], b"component ") {
+            kwLen = 10
+        }
+        if kwLen > 0 {
+            var nameStart = lead + kwLen
+            while nameStart < end && (src[nameStart] == 32 || src[nameStart] == 9) {
+                nameStart += 1
+            }
+            if end - nameStart >= oldName.len && text.Equal(src[nameStart..nameStart + oldName.len], oldName) {
+                let after = nameStart + oldName.len
+                if after == end || !isIdentChar(src[after]) {
+                    var n = text.Put(out, 0, src[0..nameStart])
+                    n = text.Put(out, n, newName)
+                    n = text.Put(out, n, src[after..src.len])
+                    guard n <= out.len else {
+                        fail ERR_NOSPC
+                    }
+                    return n
+                }
+            }
+        }
+        pos = end + 1
     }
-    var n = text.Put(out, 0, src[0..hit.val])
-    n = text.Put(out, n, newName)
-    n = text.Put(out, n, src[hit.val + oldName.len..src.len])
-    guard n <= out.len else {
-        fail ERR_NOSPC
-    }
-    return n
+    fail ERR_PROTO
 }
 
 // Strip leading `pkg <name>` line so wrapped layout + page share one `pkg pages`.
@@ -439,38 +467,61 @@ func stripPkgLine(src: []u8) -> []u8 {
     return src
 }
 
-// Auto-inject <input type="hidden" name="_kd_csrf" value={csrf} /> after opening
-// <form ...> when a form targets an action without an explicit CSRF input.
+func findCloseForm(src: []u8, start: usize) -> usize {
+    var i = start
+    while i + 7 <= src.len {
+        if text.EqIgnoreCaseASCII(src[i..i + 6], b"</form") {
+            var p = i + 6
+            while p < src.len && isAsciiWs(src[p]) {
+                p += 1
+            }
+            if p < src.len && src[p] == 62 {
+                return p + 1
+            }
+        }
+        i += 1
+    }
+    return src.len
+}
+
+// Auto-inject <input type="hidden" name="_kd_csrf" value={csrf} /> into every
+// <form ...> (case-insensitive) that lacks a _kd_csrf input within its body.
 func injectCsrfInput(src: []u8, mut out: []mut u8) -> !usize {
-    if text.Find(src, b"_kd_csrf").is_some() {
-        let n = text.Put(out, 0, src)
-        guard n <= out.len else {
-            fail ERR_NOSPC
-        }
-        return n
-    }
-    let hit = text.Find(src, b"<form")
-    if hit.is_none() {
-        let n = text.Put(out, 0, src)
-        guard n <= out.len else {
-            fail ERR_NOSPC
-        }
-        return n
-    }
-    let gt = web.Find(src, hit.val, 62)
-    guard gt < src.len else {
-        let n = text.Put(out, 0, src)
-        guard n <= out.len else {
-            fail ERR_NOSPC
-        }
-        return n
-    }
     let snippet = b"\n  <input type=\"hidden\" name=\"_kd_csrf\" value={csrf} />"
-    var n = text.Put(out, 0, src[0..gt + 1])
-    n = text.Put(out, n, snippet)
-    n = text.Put(out, n, src[gt + 1..src.len])
-    guard n <= out.len else {
-        fail ERR_NOSPC
+    var n: usize = 0
+    var at: usize = 0
+    while at < src.len {
+        let lt = web.Find(src, at, 60)
+        if lt >= src.len {
+            n = text.Put(out, n, src[at..src.len])
+            guard n <= out.len else {
+                fail ERR_NOSPC
+            }
+            break
+        }
+        if src.len - lt >= 6 && text.EqIgnoreCaseASCII(src[lt..lt + 5], b"<form") && (isAsciiWs(src[lt + 5]) || src[lt + 5] == 62) {
+            let gt = web.Find(src, lt, 62)
+            if gt < src.len {
+                n = text.Put(out, n, src[at..gt + 1])
+                guard n <= out.len else {
+                    fail ERR_NOSPC
+                }
+                let closeAt = findCloseForm(src, gt + 1)
+                if text.Find(src[gt + 1..closeAt], b"_kd_csrf").is_none() {
+                    n = text.Put(out, n, snippet)
+                    guard n <= out.len else {
+                        fail ERR_NOSPC
+                    }
+                }
+                at = gt + 1
+                continue
+            }
+        }
+        n = text.Put(out, n, src[at..lt + 1])
+        guard n <= out.len else {
+            fail ERR_NOSPC
+        }
+        at = lt + 1
     }
     return n
 }
@@ -566,7 +617,7 @@ func (p: &mut Project) KdmPage(index: usize, dir: []u8, pattern: []u8, cfg: &Rou
     // Rewrite page component name and inject CSRF input if needed.
     let renamedLen = rewriteKdmComponentName(stripPkgLine(pageBuf[0..pn]), pageDecl.name[0..pageDecl.nameLen], pageComp[0..pcn], temp[..])?
     var pageFinalLen = renamedLen
-    if needsCsrf && !pDir.hasCsrfInput && pDir.hasForm {
+    if needsCsrf && pDir.hasForm {
         pageFinalLen = injectCsrfInput(temp[0..renamedLen], pageBuf[..])?
     } else {
         pageFinalLen = text.Put(pageBuf[..], 0, temp[0..renamedLen])
@@ -642,11 +693,7 @@ func (p: &mut Project) KdmPage(index: usize, dir: []u8, pattern: []u8, cfg: &Rou
     ofn = text.Put(outFile[..], ofn, b"_gen.kdm")
 
     if p.list || p.exportPages {
-        var mode = "kdm-stream"
-        if cfg.prerenderSet && cfg.prerender {
-            mode = "static"
-        }
-        println("{} {} ({} B kdm, {} B CSS)", pattern.as_str(), mode, gn, cssBytes)
+        println("{} kdm-stream ({} B kdm, {} B CSS)", pattern.as_str(), gn, cssBytes)
     }
     if !p.list && !p.exportPages {
         generated(b"public/_shimu", sheet, styles[0..cssBytes])?
