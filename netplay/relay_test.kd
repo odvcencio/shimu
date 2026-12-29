@@ -1,0 +1,125 @@
+pkg shimu.netplay
+
+func makeTestInputPkt(tag: u64, seq: u32, delay: u8, frame: u32, ack: u32, start: u32, entries: []u8, nentries: usize, isz: usize, nsums: usize, sframe: u32, ssum: u64, sepoch: u8, mut dst: []mut u8) -> usize {
+    EncodeHeader(tag, 2u8, delay, false, seq, 100u32, 0u32, 0u32, dst)
+    corePutU32LE(dst, 28, frame)
+    corePutU32LE(dst, 32, ack)
+    corePutU32LE(dst, 36, start)
+    corePutU16LE(dst, 40, nentries as u16)
+    dst[42] = nsums as u8
+    var i: usize = 0
+    while i < nentries * isz {
+        dst[43 + i] = entries[i]
+        i += 1
+    }
+    var o = 43 + nentries * isz
+    if nsums > 0 {
+        corePutU32LE(dst, o, sframe)
+        corePutU64LE(dst, o + 4, ssum)
+        dst[o + 12] = sepoch
+        o += 13
+    }
+    return o
+}
+
+test "wasm_core header codec and flat snapshot ring" {
+    var buf: [64]u8
+    let n = EncodeHeader(0x1122334455667788u64, 2u8, 3u8, true, 9u32, 10u32, 20u32, 30u32, buf)
+    assert(n == 28)
+    let h = DecodeHeader(buf, n, 2u8)
+    assert(h.ok && h.tag == 0x1122334455667788u64 && h.delay == 3u8 && h.has_echo && h.seq == 9u32)
+    assert(!DecodeHeader(buf, n, 1u8).ok)
+    var ring: [128]u8
+    var mf: [8]u32
+    var ms: [8]u32
+    var msum: [8]u64
+    var mv: [8]u8
+    let state: [4]u8 = [10u8, 20u8, 30u8, 40u8]
+    let sum = RingSave(ring, mf, ms, msum, mv, 16, 8, 5u32, state, 4)
+    assert(sum != 0u64)
+    var outSum: [1]u64
+    assert(RingChecksumAt(mf, msum, mv, 8, 5u32, outSum) && outSum[0] == sum)
+    var outState: [8]u8
+    assert(RingLoad(ring, mf, ms, mv, 16, 8, 5u32, outState) == 4i32)
+    assert(outState[0] == 10u8 && outState[3] == 40u8)
+    RingClearFrom(mf, mv, 8, 5u32)
+    assert(RingLoad(ring, mf, ms, mv, 16, 8, 5u32, outState) == -1i32)
+}
+
+test "relay rejects bad packet, future, impossible ack, no resend, conflict, and delay violations" {
+    var st: [1]RelayState
+    var cfg = RelayDefaultConfig(0xabcdefu64, 2)
+    cfg.spectator_delay_frames = 2u32
+    assert(RelayInit(st, cfg))
+    var ring: [512]u8
+    var pkt: [256]u8
+    var fwd: [1200]u8
+    var fwdLen: [1]usize
+    // 1. Bad packet (wrong tag).
+    let ent1: [4]u8 = [1u8, 2u8, 3u8, 4u8]
+    var n = makeTestInputPkt(0x999u64, 1u32, 1u8, 0u32, 0u32, 0u32, ent1, 2, 2, 0, 0u32, 0u64, 0u8, pkt)
+    assert(!RelayHandleInputPacket(st, ring, 0, pkt, n, fwd, fwdLen))
+    assert(st[0].players[0].violation_counts[VIOLATION_BAD_PACKET as usize] == 1u32)
+    // 2. Bad delay (> max_input_delay=3 -> clamped to 3).
+    n = makeTestInputPkt(0xabcdefu64, 2u32, 9u8, 1u32, 0u32, 0u32, ent1, 2, 2, 0, 0u32, 0u64, 0u8, pkt)
+    assert(RelayHandleInputPacket(st, ring, 0, pkt, n, fwd, fwdLen))
+    assert(st[0].players[0].violation_counts[VIOLATION_BAD_DELAY as usize] == 1u32)
+    assert(st[0].delay[0] == 3u32)
+    assert(st[0].log_n[0] == 2u32)
+    assert(fwdLen[0] == 43 + 4)
+    // 3. Delay change (3 -> 1).
+    n = makeTestInputPkt(0xabcdefu64, 3u32, 1u8, 1u32, 0u32, 0u32, ent1, 2, 2, 0, 0u32, 0u64, 0u8, pkt)
+    assert(RelayHandleInputPacket(st, ring, 0, pkt, n, fwd, fwdLen))
+    assert(st[0].players[0].violation_counts[VIOLATION_DELAY_CHANGE as usize] == 1u32)
+    assert(st[0].delay[0] == 3u32)
+    // 4. Conflict (frame 0 byte changed) + authoritative forward still sends original bytes!
+    let badEnt: [2]u8 = [99u8, 88u8]
+    n = makeTestInputPkt(0xabcdefu64, 4u32, 0xffu8, 1u32, 0u32, 0u32, badEnt, 1, 2, 0, 0u32, 0u64, 0u8, pkt)
+    assert(RelayHandleInputPacket(st, ring, 0, pkt, n, fwd, fwdLen))
+    assert(st[0].players[0].violation_counts[VIOLATION_CONFLICT as usize] == 1u32)
+    assert(fwd[43] == 1u8 && fwd[44] == 2u8)
+    // 5. Impossible ack (p0 acks 5 when p1 has 0) and NoResend (start=1 > ack[1]=0).
+    n = makeTestInputPkt(0xabcdefu64, 5u32, 0xffu8, 1u32, 5u32, 1u32, ent1, 1, 2, 0, 0u32, 0u64, 0u8, pkt)
+    assert(RelayHandleInputPacket(st, ring, 0, pkt, n, fwd, fwdLen))
+    assert(st[0].players[0].violation_counts[VIOLATION_IMPOSSIBLE_ACK as usize] == 1u32)
+    assert(st[0].players[0].violation_counts[VIOLATION_NO_RESEND as usize] == 1u32)
+    assert(st[0].ack[0] == 0u32)
+    // 6. Future frames (end=40 > 0 + 8 + 3 + 8 = 19).
+    n = makeTestInputPkt(0xabcdefu64, 6u32, 0xffu8, 39u32, 0u32, 39u32, ent1, 1, 2, 0, 0u32, 0u64, 0u8, pkt)
+    assert(!RelayHandleInputPacket(st, ring, 0, pkt, n, fwd, fwdLen))
+    assert(st[0].players[0].violation_counts[VIOLATION_FUTURE as usize] == 1u32)
+}
+
+test "relay checksum desync, resync ack, double desync end, and spectator cursor" {
+    var st: [1]RelayState
+    var cfg = RelayDefaultConfig(0x42u64, 2)
+    cfg.checksum_interval = 2u32
+    cfg.spectator_delay_frames = 1u32
+    assert(RelayInit(st, cfg))
+    var ring: [512]u8
+    var pkt: [256]u8
+    var fwd: [1200]u8
+    var fwdLen: [1]usize
+    let ent: [6]u8 = [1u8, 0u8, 2u8, 0u8, 3u8, 0u8]
+    // Both players log 3 frames -> conf_n=3, spectator cursor=2.
+    var n = makeTestInputPkt(0x42u64, 1u32, 1u8, 2u32, 0u32, 0u32, ent, 3, 2, 1, 2u32, 0xaaaau64, 0u8, pkt)
+    assert(RelayHandleInputPacket(st, ring, 0, pkt, n, fwd, fwdLen))
+    n = makeTestInputPkt(0x42u64, 1u32, 1u8, 2u32, 0u32, 0u32, ent, 3, 2, 0, 0u32, 0u64, 0u8, pkt)
+    assert(RelayHandleInputPacket(st, ring, 1, pkt, n, fwd, fwdLen))
+    assert(st[0].conf_n == 3u32)
+    assert(RelaySpectatorCursor(st) == 2u32)
+    // Authoritative checkpoint at frame 2 disagrees with p0 -> desync 1, epoch bumped.
+    RelayRecordChecksum(st, 2u32, 0xbbbbu64)
+    assert(st[0].players[0].desyncs == 1u32)
+    assert(st[0].players[0].first_desync_frame == 2u32)
+    assert(st[0].sent_epoch[0] == 1u8)
+    assert(!st[0].ended)
+    // Peer acknowledges resync epoch 1.
+    assert(RelayAckResync(st, 0, 1u8))
+    assert(st[0].acked_epoch[0] == 1u8)
+    // Second distinct desync frame 4 ends match with EndDesync (1).
+    RelayRecordChecksum(st, 4u32, 0xccccu64)
+    n = makeTestInputPkt(0x42u64, 2u32, 1u8, 2u32, 0u32, 0u32, ent, 1, 2, 1, 4u32, 0xddddu64, 1u8, pkt)
+    assert(RelayHandleInputPacket(st, ring, 0, pkt, n, fwd, fwdLen))
+    assert(st[0].ended && st[0].end_reason == 1u8)
+}
