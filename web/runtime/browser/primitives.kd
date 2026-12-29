@@ -1,0 +1,2270 @@
+pkg primitives
+
+import (
+    x.browser
+    "../kdb/kdb.js" as kdb
+)
+
+// Pure-Kuda browser runtime implementing Shimu's GoSX-parity declarative HTML
+// primitives speaking KDB1: managed forms, ARIA toast host, draftguard,
+// disclosure/modal focus trap, regions (swap/append/prepend, cursor, ETag/304,
+// interval/signal/SSE triggers), reorder & transfer with optimistic rollback,
+// countdown & watch, cross-platform Mod+K command palette, and controllers.
+
+const KDB_MAGIC: f64 = 0x3142444b
+
+func isSameOrigin(env: browser.Value, win: browser.Value, rawUrl: str) -> bool {
+    let loc = browser.Get(win, "location")
+    if !loc || !rawUrl {
+        return false
+    }
+    return browser.Try(|run: browser.Value| {
+        let u = browser.New(env.URL, rawUrl, loc.href)
+        return u.origin == loc.origin && (u.protocol == "http:" || u.protocol == "https:")
+    }, |err: browser.Value| {
+        return false
+    })
+}
+
+func resolveUrl(env: browser.Value, win: browser.Value, rawUrl: str) -> str {
+    let loc = browser.Get(win, "location")
+    if !loc {
+        return rawUrl
+    }
+    return browser.Try(|run: browser.Value| {
+        return browser.New(env.URL, rawUrl, loc.href).href
+    }, |err: browser.Value| {
+        return rawUrl
+    })
+}
+
+func csrfFrom(doc: browser.Value, el: browser.Value) -> str {
+    let field = browser.Invoke(el, "querySelector", "input[name='_csrf'], input[name='csrf_token']")
+    let fval = browser.Get(field, "value")
+    if fval {
+        return fval
+    }
+    let meta = browser.Invoke(doc, "querySelector", "meta[name='shimu-csrf'], meta[name='csrf-token']")
+    return browser.Invoke(meta, "getAttribute", "content") || ""
+}
+
+func parseDurationMs(env: browser.Value, raw: browser.Value) -> f64 {
+    let s = env.String(raw ?? "").trim()
+    if !s {
+        return 0
+    }
+    let digits = browser.New(env.RegExp, "^[0-9]+$")
+    if digits.test(s) {
+        return env.Number(s) * 1000
+    }
+    let re = browser.New(env.RegExp, "^(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?$")
+    let m = re.exec(s)
+    if !m || (!m[1] && !m[2] && !m[3]) {
+        return 0
+    }
+    return (env.Number(m[1] || 0) * 3600 + env.Number(m[2] || 0) * 60 + env.Number(m[3] || 0)) * 1000
+}
+
+func parseActionSpec(raw: browser.Value, fallbackMethod: str) -> browser.Value {
+    let s = browser.Global().String(raw ?? "").trim()
+    if !s {
+        return browser.Object.{ method: fallbackMethod, url: "" }
+    }
+    let sp = s.indexOf(" ")
+    if sp > 0 {
+        return browser.Object.{ method: s.slice(0, sp).toUpperCase(), url: s.slice(sp + 1).trim() }
+    }
+    return browser.Object.{ method: fallbackMethod, url: s }
+}
+
+func isKdbBytes(env: browser.Value, u8: browser.Value) -> bool {
+    if !u8 || u8.byteLength < 8 {
+        return false
+    }
+    let dv = browser.New(env.DataView, u8.buffer, u8.byteOffset, u8.byteLength)
+    return dv.getUint32(0, true) == KDB_MAGIC
+}
+
+// ---------- Cross-platform chord parser & ARIA keyshortcuts ----------
+
+@export("parseChord")
+func ParseChord(raw: str, givenPlatform: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let parts = env.String(raw || "").split("+").map(|p: str| {
+        return p.trim().toLowerCase()
+    })
+    let token = parts.pop()
+    if !token {
+        return null
+    }
+    let named = browser.Object.{
+        space: " ", plus: "+", minus: "-", enter: "Enter",
+        escape: "Escape", esc: "Escape", tab: "Tab",
+        delete: "Delete", del: "Delete", backspace: "Backspace",
+        home: "Home", end: "End", pageup: "PageUp", pagedown: "PageDown",
+        insert: "Insert", arrowup: "ArrowUp", up: "ArrowUp",
+        arrowdown: "ArrowDown", down: "ArrowDown",
+        arrowleft: "ArrowLeft", left: "ArrowLeft",
+        arrowright: "ArrowRight", right: "ArrowRight",
+    }
+    let fkeyRe = browser.New(env.RegExp, "^f[0-9]+$")
+    var key = token
+    if env.Array.from(key).length != 1 {
+        if env.Object.hasOwn(named, key) {
+            key = named[key]
+        } else if fkeyRe.test(key) {
+            key = key.toUpperCase()
+        } else {
+            return null
+        }
+    }
+    let chord = browser.Object.{ key: key, ctrl: false, alt: false, meta: false, shift: false }
+    var useMod = false
+    for mod in parts {
+        if mod == "mod" {
+            useMod = true
+        } else if mod == "ctrl" || mod == "control" {
+            chord.ctrl = true
+        } else if mod == "alt" || mod == "option" {
+            chord.alt = true
+        } else if mod == "shift" {
+            chord.shift = true
+        } else if mod == "meta" || mod == "cmd" || mod == "command" || mod == "super" {
+            chord.meta = true
+        } else {
+            return null
+        }
+    }
+    if useMod && (chord.ctrl || chord.meta) {
+        return null
+    }
+    if useMod {
+        let plat = env.String(givenPlatform ?? browser.Get(browser.Get(env.navigator, "userAgentData"), "platform") ?? browser.Get(env.navigator, "platform") ?? "")
+        let macRe = browser.New(env.RegExp, "mac|iphone|ipad|ipod", "i")
+        if macRe.test(plat) {
+            chord.meta = true
+        } else {
+            chord.ctrl = true
+        }
+    }
+    return chord
+}
+
+@export("formatAriaKeyshortcuts")
+func FormatAriaKeyshortcuts(chord: browser.Value) -> str {
+    if !chord {
+        return ""
+    }
+    let parts = browser.Array()
+    if chord.ctrl {
+        parts.push("Control")
+    }
+    if chord.alt {
+        parts.push("Alt")
+    }
+    if chord.meta {
+        parts.push("Meta")
+    }
+    if chord.shift {
+        parts.push("Shift")
+    }
+    let k = chord.key
+    if k == " " {
+        parts.push("Space")
+    } else if k == "+" {
+        parts.push("Plus")
+    } else if browser.Global().Array.from(k).length == 1 {
+        parts.push(k.toUpperCase())
+    } else {
+        parts.push(k)
+    }
+    return parts.join("+")
+}
+
+func chordMatches(chord: browser.Value, ev: browser.Value) -> bool {
+    let env = browser.Global()
+    if !chord || !ev {
+        return false
+    }
+    let alnumRe = browser.New(env.RegExp, "[a-z0-9 ]", "i")
+    let isSymbol = chord.key.length == 1 && !alnumRe.test(chord.key)
+    let bCtrl = env.Boolean(ev.ctrlKey)
+    let bAlt = env.Boolean(ev.altKey)
+    let bMeta = env.Boolean(ev.metaKey)
+    let bShift = env.Boolean(ev.shiftKey)
+    if (chord.ctrl != bCtrl) || (chord.alt != bAlt) || (chord.meta != bMeta) {
+        return false
+    }
+    if (!isSymbol) && (chord.shift != bShift) {
+        return false
+    }
+    if isSymbol && chord.shift && (!bShift) {
+        return false
+    }
+    let key = env.String(ev.key || "")
+    if key.toLowerCase() == chord.key.toLowerCase() {
+        return true
+    }
+    let code = env.String(ev.code || "")
+    if chord.key.length == 1 {
+        let letterRe = browser.New(env.RegExp, "^[a-z]$")
+        let digitRe = browser.New(env.RegExp, "^[0-9]$")
+        if letterRe.test(chord.key) {
+            return code == "Key" + chord.key.toUpperCase()
+        }
+        if digitRe.test(chord.key) {
+            return code == "Digit" + chord.key
+        }
+    }
+    return false
+}
+
+func isEditable(target: browser.Value) -> bool {
+    if !target {
+        return false
+    }
+    let tag = browser.Global().String(target.tagName || "").toUpperCase()
+    if tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" || target.isContentEditable {
+        return true
+    }
+    return !(!browser.Invoke(target, "closest", "[contenteditable=true],[contenteditable=''],[contenteditable=plaintext-only]"))
+}
+
+// ---------- Shared signals map ----------
+
+func createSignals() -> browser.Value {
+    let env = browser.Global()
+    let store = browser.New(env.Map)
+    let subs = browser.New(env.Map)
+    let get = |name: str, fallback: browser.Value| {
+        if store.has(name) {
+            return store.get(name)
+        }
+        return fallback
+    }
+    let set = |name: str, value: browser.Value| {
+        store.set(name, value)
+        let list = subs.get(name)
+        if list {
+            for fn in env.Array.from(list) {
+                fn(value)
+            }
+        }
+    }
+    let subscribe = |name: str, fn: browser.Value, immediate: bool| {
+        if !subs.has(name) {
+            subs.set(name, browser.New(env.Set))
+        }
+        subs.get(name).add(fn)
+        if immediate && store.has(name) {
+            fn(store.get(name))
+        }
+        let box = browser.Object.{ fn: |ignoredU: browser.Value| {
+            browser.Invoke(subs.get(name), "delete", fn)
+        } }
+        return box.fn
+    }
+    return browser.Object.{ get: get, set: set, subscribe: subscribe }
+}
+
+// ---------- Toast Host ([data-shimu-toast-host]) ----------
+
+@export("createToastHost")
+func CreateToastHost(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let maxVisible = opts.maxVisible ?? 5
+    let durationMs = opts.durationMs ?? 5000
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let entries = browser.Array()
+    let ensureHost = |ignoredEh: browser.Value| {
+        let existing = browser.Invoke(doc, "querySelector", "[data-shimu-toast-host]")
+        if existing {
+            return existing
+        }
+        let body = browser.Get(doc, "body")
+        if !body {
+            return null
+        }
+        let host = doc.createElement("div")
+        host.setAttribute("data-shimu-toast-host", "")
+        host.setAttribute("role", "region")
+        host.setAttribute("aria-label", opts.label ?? "Notifications")
+        host.setAttribute("aria-live", "polite")
+        host.setAttribute("aria-relevant", "additions text")
+        host.className = "shimu-toast-host"
+        body.append(host)
+        return host
+    }
+    let closeEntry = |entry: browser.Value| {
+        if entry.closed {
+            return
+        }
+        entry.closed = true
+        if entry.timer != null {
+            env.clearTimeout(entry.timer)
+            entry.timer = null
+        }
+        let idx = entries.indexOf(entry)
+        if idx >= 0 {
+            entries.splice(idx, 1)
+        }
+        browser.Invoke(entry.node, "remove")
+    }
+    let show = |item: browser.Value| {
+        let msg = if browser.Type(item) == "string" {
+            item.trim()
+        } else {
+            env.String(browser.Get(item, "message") ?? "").trim()
+        }
+        if !msg {
+            return null
+        }
+        let tone = env.String(browser.Get(item, "tone") ?? "info").toLowerCase()
+        let host = ensureHost()
+        if !host {
+            return null
+        }
+        while entries.length >= maxVisible {
+            closeEntry(entries[0])
+        }
+        let el = doc.createElement("div")
+        el.className = "shimu-toast"
+        el.setAttribute("data-toast-tone", tone)
+        el.setAttribute("role", if tone == "error" || tone == "warning" {
+            "alert"
+        } else {
+            "status"
+        })
+        let textEl = doc.createElement("span")
+        textEl.className = "shimu-toast__message"
+        textEl.textContent = msg
+        let dismiss = doc.createElement("button")
+        dismiss.type = "button"
+        dismiss.className = "shimu-toast__dismiss"
+        dismiss.setAttribute("aria-label", "Dismiss notification")
+        dismiss.textContent = "×"
+        el.append(textEl, dismiss)
+        host.append(el)
+        let entry = browser.Object.{ node: el, timer: null, closed: false }
+        browser.Invoke(dismiss, "addEventListener", "click", |ignoredCl: browser.Value| {
+            closeEntry(entry)
+        }, browser.Object.{ signal: sig })
+        if durationMs > 0 {
+            entry.timer = env.setTimeout(|ignoredTm: browser.Value| {
+                closeEntry(entry)
+            }, durationMs)
+        }
+        entries.push(entry)
+        return entry
+    }
+    let dismissLatest = |ignoredDl: browser.Value| {
+        if entries.length == 0 {
+            return false
+        }
+        closeEntry(entries[entries.length - 1])
+        return true
+    }
+    let dismissAll = |ignoredDa: browser.Value| {
+        for entry in entries.slice() {
+            closeEntry(entry)
+        }
+    }
+    if browser.Get(doc, "addEventListener") {
+        let evOpts = browser.Object.{ signal: sig }
+        doc.addEventListener("shimu:toast", |ev: browser.Value| {
+            if browser.Get(ev, "detail") {
+                show(ev.detail)
+            }
+        }, evOpts)
+        doc.addEventListener("keydown", |evKey: browser.Value| {
+            if evKey.key == "Escape" && dismissLatest() {
+                browser.Invoke(evKey, "preventDefault")
+            }
+        }, evOpts)
+    }
+    return browser.Object.{
+        show: show,
+        dismissLatest: dismissLatest,
+        dismissAll: dismissAll,
+        count: |ignoredCnt: browser.Value| {
+            return entries.length
+        },
+        dispose: |ignoredDisp: browser.Value| {
+            abort.abort()
+            dismissAll()
+        },
+    }
+}
+
+// ---------- Disclosure / Modal Focus-Trap ([data-shimu-disclosure]) ----------
+
+@export("createDisclosure")
+func CreateDisclosure(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let focusableSel = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"
+    let stack = browser.Array()
+    let records = browser.New(env.Map)
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let targetFor = |selector: browser.Value| {
+        if !selector {
+            return null
+        }
+        return browser.Try(|t: browser.Value| {
+            return browser.Invoke(doc, "querySelector", selector) || null
+        }, |e: browser.Value| {
+            return null
+        })
+    }
+    let panelFor = |subject: browser.Value| {
+        if !subject || !browser.Get(subject, "getAttribute") {
+            return null
+        }
+        let sel = subject.getAttribute("data-shimu-disclosure-target") || subject.getAttribute("data-shimu-disclosure-close") || subject.getAttribute("data-shimu-disclosure-backdrop")
+        if sel {
+            return targetFor(sel)
+        }
+        if browser.Invoke(subject, "hasAttribute", "data-shimu-disclosure") {
+            return subject
+        }
+        return null
+    }
+    let isConnected = |node: browser.Value| {
+        if !node {
+            return false
+        }
+        if browser.Type(node.isConnected) == "boolean" {
+            return node.isConnected
+        }
+        return true
+    }
+    let setHidden = |el: browser.Value, hidden: bool| {
+        if !el {
+            return
+        }
+        el.hidden = hidden
+        if hidden {
+            browser.Invoke(el, "setAttribute", "hidden", "")
+        } else {
+            browser.Invoke(el, "removeAttribute", "hidden")
+        }
+    }
+    let focusables = |panel: browser.Value| {
+        let all = browser.Invoke(panel, "querySelectorAll", focusableSel)
+        if !all {
+            return browser.Array()
+        }
+        return env.Array.from(all).filter(|n: browser.Value| {
+            return isConnected(n) && !n.disabled && !n.hidden
+        })
+    }
+    let focusInitial = |panel: browser.Value, rec: browser.Value| {
+        let init = browser.Invoke(panel, "querySelector", "[data-shimu-disclosure-initial-focus]")
+        if init && isConnected(init) && browser.Type(init.focus) == "function" {
+            init.focus()
+            return
+        }
+        let list = focusables(panel)
+        if list.length > 0 && browser.Type(list[0].focus) == "function" {
+            list[0].focus()
+            return
+        }
+        if browser.Type(panel.focus) == "function" {
+            if !browser.Invoke(panel, "hasAttribute", "tabindex") {
+                browser.Invoke(panel, "setAttribute", "tabindex", "-1")
+                rec.addedTabindex = true
+            }
+            panel.focus()
+        }
+    }
+    let inertBox = browser.Object.{ fn: null }
+    inertBox.fn = |container: browser.Value, allowed: browser.Value, rec: browser.Value| {
+        let kids = env.Array.from(browser.Get(container, "children") || [])
+        for child in kids {
+            if allowed.indexOf(child) >= 0 {
+                continue
+            }
+            let onPath = allowed.some(|node: browser.Value| {
+                return node == child || browser.Invoke(child, "contains", node)
+            })
+            if onPath {
+                inertBox.fn(child, allowed, rec)
+                continue
+            }
+            let hadAttr = !(!browser.Invoke(child, "hasAttribute", "inert"))
+            let prevAttr = if hadAttr {
+                browser.Invoke(child, "getAttribute", "inert")
+            } else {
+                null
+            }
+            rec.inert.push(browser.Object.{ el: child, hadAttr: hadAttr, prevAttr: prevAttr, prevProp: child.inert })
+            child.inert = true
+            browser.Invoke(child, "setAttribute", "inert", "")
+        }
+    }
+    let restoreInert = |rec: browser.Value| {
+        var i = rec.inert.length
+        while i > 0 {
+            i -= 1
+            let saved = rec.inert[i]
+            saved.el.inert = !(!saved.prevProp)
+            if saved.hadAttr {
+                browser.Invoke(saved.el, "setAttribute", "inert", saved.prevAttr ?? "")
+            } else {
+                browser.Invoke(saved.el, "removeAttribute", "inert")
+            }
+        }
+        rec.inert.length = 0
+    }
+    let setBackdrops = |panel: browser.Value, hidden: bool| {
+        let id = browser.Invoke(panel, "getAttribute", "id")
+        if !id {
+            return browser.Array()
+        }
+        let bds = browser.Invoke(doc, "querySelectorAll", "[data-shimu-disclosure-backdrop='#" + id + "']")
+        let arr = if bds {
+            env.Array.from(bds)
+        } else {
+            browser.Array()
+        }
+        for bd in arr {
+            setHidden(bd, hidden)
+        }
+        return arr
+    }
+    let topmost = |ignoredTop: browser.Value| {
+        while stack.length > 0 {
+            let p = stack[stack.length - 1]
+            if records.has(p) && isConnected(p) {
+                return p
+            }
+            stack.pop()
+            let r = records.get(p)
+            if r {
+                restoreInert(r)
+                records.delete(p)
+            }
+        }
+        return null
+    }
+    let open = |subject: browser.Value| {
+        let panel = panelFor(subject)
+        if !panel {
+            return false
+        }
+        let existing = records.get(panel)
+        if existing {
+            let idx = stack.indexOf(panel)
+            if idx >= 0 {
+                stack.splice(idx, 1)
+            }
+            stack.push(panel)
+            focusInitial(panel, existing)
+            return true
+        }
+        let trigger = if browser.Invoke(subject, "getAttribute", "data-shimu-disclosure-target") {
+            subject
+        } else {
+            null
+        }
+        let rec = browser.Object.{
+            panel: panel,
+            trigger: trigger,
+            previousFocus: browser.Get(doc, "activeElement") || trigger,
+            inert: browser.Array(),
+            addedTabindex: false,
+        }
+        records.set(panel, rec)
+        stack.push(panel)
+        setHidden(panel, false)
+        let bds = setBackdrops(panel, false)
+        if trigger {
+            browser.Invoke(trigger, "setAttribute", "aria-expanded", "true")
+        }
+        let isModal = browser.Invoke(panel, "getAttribute", "aria-modal") == "true" || browser.Invoke(panel, "hasAttribute", "data-shimu-disclosure-modal")
+        if isModal && browser.Get(doc, "body") {
+            inertBox.fn(doc.body, [panel].concat(bds), rec)
+        }
+        focusInitial(panel, rec)
+        return true
+    }
+    let close = |subject: browser.Value, givenCloseOpts: browser.Value| {
+        let panel = panelFor(subject) || subject
+        let rec = records.get(panel)
+        if !panel || !rec {
+            return false
+        }
+        let restoreFocus = browser.Get(givenCloseOpts, "restoreFocus") != false
+        setHidden(panel, true)
+        setBackdrops(panel, true)
+        restoreInert(rec)
+        if rec.addedTabindex {
+            browser.Invoke(panel, "removeAttribute", "tabindex")
+        }
+        if rec.trigger {
+            browser.Invoke(rec.trigger, "setAttribute", "aria-expanded", "false")
+        }
+        let idx = stack.indexOf(panel)
+        if idx >= 0 {
+            stack.splice(idx, 1)
+        }
+        records.delete(panel)
+        let prev = rec.previousFocus || rec.trigger
+        if restoreFocus && isConnected(prev) && browser.Type(prev.focus) == "function" {
+            prev.focus()
+        }
+        return true
+    }
+    let closeAll = |restoreFocus: bool| {
+        for p in stack.slice().reverse() {
+            close(p, browser.Object.{ restoreFocus: restoreFocus })
+        }
+    }
+    if browser.Get(doc, "addEventListener") {
+        let capOpts = browser.Object.{ capture: true, signal: sig }
+        doc.addEventListener("click", |ev: browser.Value| {
+            let closer = browser.Invoke(ev.target, "closest", "[data-shimu-disclosure-close], [data-shimu-disclosure-backdrop]")
+            if closer {
+                browser.Invoke(ev, "preventDefault")
+                close(panelFor(closer), browser.Undefined())
+                return
+            }
+            let trig = browser.Invoke(ev.target, "closest", "[data-shimu-disclosure-target]")
+            if trig {
+                browser.Invoke(ev, "preventDefault")
+                open(trig)
+            }
+        }, capOpts)
+        doc.addEventListener("keydown", |evKey: browser.Value| {
+            let panel = topmost()
+            if !panel {
+                return
+            }
+            if evKey.key == "Escape" {
+                browser.Invoke(evKey, "preventDefault")
+                close(panel, browser.Undefined())
+                return
+            }
+            if evKey.key != "Tab" {
+                return
+            }
+            let items = focusables(panel)
+            if items.length == 0 {
+                browser.Invoke(evKey, "preventDefault")
+                browser.Invoke(panel, "focus")
+                return
+            }
+            let first = items[0]
+            let last = items[items.length - 1]
+            let active = browser.Get(doc, "activeElement")
+            let inside = active == panel || browser.Invoke(panel, "contains", active)
+            if !inside {
+                browser.Invoke(evKey, "preventDefault")
+                if evKey.shiftKey {
+                    last.focus()
+                } else {
+                    first.focus()
+                }
+            } else if evKey.shiftKey && active == first {
+                browser.Invoke(evKey, "preventDefault")
+                last.focus()
+            } else if !evKey.shiftKey && active == last {
+                browser.Invoke(evKey, "preventDefault")
+                first.focus()
+            }
+        }, capOpts)
+        doc.addEventListener("shimu:navigated", |ignoredNav: browser.Value| {
+            closeAll(false)
+        }, browser.Object.{ signal: sig })
+    }
+    return browser.Object.{
+        open: open,
+        close: close,
+        closeAll: |ignoredCa: browser.Value| {
+            closeAll(false)
+        },
+        top: topmost,
+        size: |ignoredSz: browser.Value| {
+            return stack.length
+        },
+        dispose: |ignoredDisp: browser.Value| {
+            abort.abort()
+            closeAll(false)
+        },
+    }
+}
+
+// ---------- DraftGuard ([data-shimu-draftguard]) ----------
+
+@export("createDraftGuard")
+func CreateDraftGuard(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let win = if opts.win == browser.Undefined() {
+        env.window
+    } else {
+        opts.win
+    }
+    let confirmFn = if opts.confirm == browser.Undefined() {
+        (|msg: str| {
+            let cf = browser.Get(win, "confirm")
+            if browser.Type(cf) == "function" {
+                return cf(msg)
+            }
+            return true
+        })
+    } else {
+        opts.confirm
+    }
+    let otherMsg = opts.otherFormConfirmMsg ?? "Other forms have unsaved changes. Continue and discard those edits?"
+    let leaveMsg = opts.leaveViewConfirmMsg ?? "Discard unsaved edits and leave this view?"
+    let dirtyText = opts.dirtyStatusText ?? "Unsaved changes"
+    let dirtyForms = browser.New(env.Set)
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let updateStatus = |form: browser.Value, isDirty: bool| {
+        if opts.statusId {
+            let el = browser.Invoke(doc, "getElementById", opts.statusId)
+            if el {
+                el.textContent = if isDirty {
+                    dirtyText
+                } else {
+                    ""
+                }
+            }
+        }
+        if isDirty {
+            browser.Invoke(form, "setAttribute", "data-dirty", "true")
+        } else {
+            browser.Invoke(form, "removeAttribute", "data-dirty")
+        }
+    }
+    let markDirty = |form: browser.Value| {
+        if !form {
+            return
+        }
+        dirtyForms.add(form)
+        updateStatus(form, true)
+    }
+    let clearForm = |form: browser.Value| {
+        dirtyForms.delete(form)
+        updateStatus(form, false)
+    }
+    let clear = |ignoredClr: browser.Value| {
+        for f in env.Array.from(dirtyForms) {
+            updateStatus(f, false)
+        }
+        dirtyForms.clear()
+    }
+    let hasOtherDirty = |form: browser.Value| {
+        for f in dirtyForms {
+            if f != form {
+                return true
+            }
+        }
+        return false
+    }
+    let protects = |root: browser.Value| {
+        for f in dirtyForms {
+            if f == root || browser.Invoke(root, "contains", f) {
+                return true
+            }
+        }
+        return false
+    }
+    if browser.Get(doc, "addEventListener") {
+        let evOpts = browser.Object.{ signal: sig }
+        let onEdit = |ev: browser.Value| {
+            let form = browser.Invoke(ev.target, "closest", "form[data-shimu-draftguard]")
+            if form {
+                markDirty(form)
+            }
+        }
+        doc.addEventListener("input", onEdit, evOpts)
+        doc.addEventListener("change", onEdit, evOpts)
+        doc.addEventListener("submit", |evSub: browser.Value| {
+            let target = evSub.target
+            if hasOtherDirty(target) && !confirmFn(otherMsg) {
+                browser.Invoke(evSub, "preventDefault")
+                return
+            }
+            if dirtyForms.has(target) {
+                clearForm(target)
+            }
+        }, evOpts)
+        doc.addEventListener("click", |evClk: browser.Value| {
+            if dirtyForms.size == 0 || evClk.defaultPrevented {
+                return
+            }
+            let a = browser.Invoke(evClk.target, "closest", "a[href]")
+            if !a || browser.Invoke(a, "hasAttribute", "download") {
+                return
+            }
+            let tgt = env.String(browser.Invoke(a, "getAttribute", "target") || "").trim().toLowerCase()
+            if tgt && tgt != "_self" && tgt != "_parent" && tgt != "_top" {
+                return
+            }
+            if !confirmFn(leaveMsg) {
+                browser.Invoke(evClk, "preventDefault")
+            }
+        }, evOpts)
+    }
+    if browser.Get(win, "addEventListener") {
+        win.addEventListener("beforeunload", |evBu: browser.Value| {
+            if dirtyForms.size > 0 {
+                browser.Invoke(evBu, "preventDefault")
+                evBu.returnValue = leaveMsg
+            }
+        }, browser.Object.{ signal: sig })
+    }
+    let existing = browser.Invoke(doc, "querySelectorAll", "form[data-shimu-draftguard][data-dirty]")
+    if existing {
+        for f in env.Array.from(existing) {
+            dirtyForms.add(f)
+        }
+    }
+    return browser.Object.{
+        markDirty: markDirty,
+        clearForm: clearForm,
+        clear: clear,
+        protects: protects,
+        dirtyCount: |ignoredDc: browser.Value| {
+            return dirtyForms.size
+        },
+        dispose: |ignoredDisp: browser.Value| {
+            abort.abort()
+        },
+    }
+}
+
+// ---------- Managed Forms ([data-shimu-managed]) ----------
+
+@export("createManagedForms")
+func CreateManagedForms(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let win = if opts.win == browser.Undefined() {
+        env.window
+    } else {
+        opts.win
+    }
+    let fetchFn = if opts.fetch == browser.Undefined() {
+        browser.Get(win, "fetch") || env.fetch
+    } else {
+        opts.fetch
+    }
+    let toast = opts.toast ?? null
+    let draftGuard = opts.draftGuard ?? null
+    let kdbFn = if opts.kdbFn == browser.Undefined() {
+        kdb.applyKdb
+    } else {
+        opts.kdbFn
+    }
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let emit = |target: browser.Value, name: str, detail: browser.Value| {
+        browser.Invoke(target, "dispatchEvent", browser.New(env.CustomEvent, name, browser.Object.{ bubbles: true, detail: detail }))
+    }
+    let clearErrors = |form: browser.Value| {
+        let errs = browser.Invoke(form, "querySelectorAll", "[data-shimu-field-error]")
+        if errs {
+            for e in env.Array.from(errs) {
+                e.textContent = ""
+            }
+        }
+        let invs = browser.Invoke(form, "querySelectorAll", "[aria-invalid='true']")
+        if invs {
+            for el in env.Array.from(invs) {
+                browser.Invoke(el, "removeAttribute", "aria-invalid")
+            }
+        }
+    }
+    let applyFieldErrors = |form: browser.Value, fieldErrors: browser.Value| {
+        if !fieldErrors {
+            return
+        }
+        let keys = env.Object.keys(fieldErrors)
+        for k in keys {
+            let msg = env.String(fieldErrors[k] ?? "")
+            let input = browser.Invoke(form, "querySelector", "[name='" + k + "']")
+            if input {
+                browser.Invoke(input, "setAttribute", "aria-invalid", "true")
+            }
+            let errEl = browser.Invoke(form, "querySelector", "[data-shimu-field-error='" + k + "']")
+            if errEl {
+                errEl.textContent = msg
+            }
+        }
+    }
+    let submitForm = |form: browser.Value| {
+        let p = browser.TryAsync(|runSub: browser.Value| {
+            let action = browser.Invoke(form, "getAttribute", "action") || browser.Get(browser.Get(win, "location"), "href") || ""
+            let method = env.String(browser.Invoke(form, "getAttribute", "method") || "POST").toUpperCase()
+            if !isSameOrigin(env, win, action) {
+                browser.Invoke(form, "setAttribute", "data-shimu-form-state", "error")
+                return browser.Object.{ ok: false, error: "cross-origin blocked" }
+            }
+            clearErrors(form)
+            browser.Invoke(form, "setAttribute", "data-shimu-form-state", "pending")
+            browser.Invoke(form, "setAttribute", "aria-busy", "true")
+            defer {
+                browser.Invoke(form, "removeAttribute", "aria-busy")
+            }
+            let hdrs = browser.Object.{ Accept: "application/vnd.shimu.kdb1, application/json" }
+            hdrs["X-Requested-With"] = "XMLHttpRequest"
+            let token = csrfFrom(doc, form)
+            if token != "" {
+                hdrs["X-CSRF-Token"] = token
+            }
+            let body = if method == "GET" || method == "HEAD" {
+                browser.Undefined()
+            } else {
+                browser.New(env.FormData, form)
+            }
+            let resp = browser.Await(fetchFn(resolveUrl(env, win, action), browser.Object.{ method: method, headers: hdrs, body: body, credentials: "same-origin" }))
+            let ct = env.String(browser.Invoke(resp.headers, "get", "content-type") || "").toLowerCase()
+            if ct.includes("kdb") {
+                let buf = browser.Await(resp.arrayBuffer())
+                let u8 = browser.New(env.Uint8Array, buf)
+                if isKdbBytes(env, u8) {
+                    kdbFn(u8, doc)
+                }
+                browser.Invoke(form, "setAttribute", "data-shimu-form-state", if resp.ok {
+                    "success"
+                } else {
+                    "error"
+                })
+                if resp.ok && draftGuard {
+                    draftGuard.clearForm(form)
+                }
+                emit(form, "shimu:managed:result", browser.Object.{ ok: resp.ok, status: resp.status, kdb: true })
+                return browser.Object.{ ok: resp.ok, status: resp.status, kdb: true }
+            }
+            let result = browser.Await(browser.TryAsync(|pj: browser.Value| {
+                return browser.Await(resp.json())
+            }, |ej: browser.Value| {
+                return null
+            }))
+            let failed = !resp.ok || browser.Get(result, "ok") == false
+            if failed {
+                browser.Invoke(form, "setAttribute", "data-shimu-form-state", "error")
+                applyFieldErrors(form, browser.Get(result, "fieldErrors"))
+                let errMsg = browser.Get(result, "message")
+                if errMsg && toast {
+                    toast.show(browser.Object.{ message: errMsg, tone: "error" })
+                }
+                emit(form, "shimu:managed:error", browser.Object.{ status: resp.status, result: result })
+                return browser.Object.{ ok: false, status: resp.status, result: result }
+            }
+            browser.Invoke(form, "setAttribute", "data-shimu-form-state", "success")
+            if draftGuard {
+                draftGuard.clearForm(form)
+            }
+            let okMsg = browser.Get(result, "message")
+            if okMsg && toast {
+                toast.show(browser.Object.{ message: okMsg, tone: "success" })
+            }
+            let redir = browser.Get(result, "redirect")
+            if redir && isSameOrigin(env, win, redir) {
+                browser.Invoke(browser.Get(win, "location"), "assign", resolveUrl(env, win, redir))
+            }
+            emit(form, "shimu:managed:result", browser.Object.{ ok: true, status: resp.status, result: result })
+            return browser.Object.{ ok: true, status: resp.status, result: result }
+        }, |errSub: browser.Value| {
+            browser.Invoke(form, "setAttribute", "data-shimu-form-state", "error")
+            if toast {
+                toast.show(browser.Object.{ message: "Request failed. Please try again.", tone: "error" })
+            }
+            emit(form, "shimu:managed:error", browser.Object.{ error: errSub })
+            return browser.Object.{ ok: false, error: errSub }
+        })
+        return p
+    }
+    if browser.Get(doc, "addEventListener") {
+        doc.addEventListener("submit", |ev: browser.Value| {
+            let form = browser.Invoke(ev.target, "closest", "form[data-shimu-managed]")
+            if !form || ev.defaultPrevented {
+                return
+            }
+            browser.Invoke(ev, "preventDefault")
+            submitForm(form)
+        }, browser.Object.{ signal: sig })
+    }
+    return browser.Object.{
+        submit: submitForm,
+        dispose: |ignoredDisp: browser.Value| {
+            abort.abort()
+        },
+    }
+}
+
+// ---------- Declarative Regions ([data-shimu-region]) ----------
+
+@export("createRegions")
+func CreateRegions(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let win = if opts.win == browser.Undefined() {
+        env.window
+    } else {
+        opts.win
+    }
+    let fetchFn = if opts.fetch == browser.Undefined() {
+        browser.Get(win, "fetch") || env.fetch
+    } else {
+        opts.fetch
+    }
+    let signals = opts.signals ?? createSignals()
+    let kdbFn = if opts.kdbFn == browser.Undefined() {
+        kdb.applyKdb
+    } else {
+        opts.kdbFn
+    }
+    let bindings = browser.New(env.Map)
+    let attrNameRe = browser.New(env.RegExp, "^[A-Za-z_][-A-Za-z0-9_.]*$")
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let activePointer = browser.Object.{ target: null }
+    if browser.Get(doc, "addEventListener") {
+        let evOpts = browser.Object.{ passive: true, signal: sig }
+        doc.addEventListener("pointerdown", |ev: browser.Value| {
+            activePointer.target = ev.target
+        }, evOpts)
+        doc.addEventListener("pointerup", |ignoredPu: browser.Value| {
+            activePointer.target = null
+        }, evOpts)
+        doc.addEventListener("pointercancel", |ignoredPc: browser.Value| {
+            activePointer.target = null
+        }, evOpts)
+    }
+    let isPollBlocked = |el: browser.Value| {
+        if browser.Get(doc, "hidden") {
+            return true
+        }
+        let active = browser.Get(doc, "activeElement")
+        if active && active != browser.Get(doc, "body") && (active == el || browser.Invoke(el, "contains", active)) {
+            return true
+        }
+        if activePointer.target && (activePointer.target == el || browser.Invoke(el, "contains", activePointer.target)) {
+            return true
+        }
+        return false
+    }
+    let applyHtml = |el: browser.Value, html: str, mode: str, keyAttr: str| {
+        let prevTop = el.scrollTop ?? 0
+        let prevLeft = el.scrollLeft ?? 0
+        if mode == "append" || mode == "prepend" {
+            let tpl = doc.createElement("template")
+            tpl.innerHTML = html
+            let existingKeys = browser.New(env.Set)
+            if keyAttr && attrNameRe.test(keyAttr) {
+                let kids = browser.Invoke(el, "querySelectorAll", "[" + keyAttr + "]")
+                if kids {
+                    for k in env.Array.from(kids) {
+                        let kv = browser.Invoke(k, "getAttribute", keyAttr)
+                        if kv {
+                            existingKeys.add(kv)
+                        }
+                    }
+                }
+            }
+            let incoming = env.Array.from(browser.Get(browser.Get(tpl, "content"), "childNodes") || [])
+            let kept = incoming.filter(|n: browser.Value| {
+                if !keyAttr || n.nodeType != 1 {
+                    return true
+                }
+                let kv = browser.Invoke(n, "getAttribute", keyAttr)
+                if kv && existingKeys.has(kv) {
+                    return false
+                }
+                if kv {
+                    existingKeys.add(kv)
+                }
+                return true
+            })
+            if mode == "prepend" {
+                let first = el.firstChild
+                for n in kept {
+                    el.insertBefore(n, first)
+                }
+            } else {
+                for n in kept {
+                    el.append(n)
+                }
+            }
+        } else {
+            el.innerHTML = html
+        }
+        el.scrollTop = prevTop
+        el.scrollLeft = prevLeft
+    }
+    let refresh = |el: browser.Value| {
+        let rec = bindings.get(el)
+        if !rec {
+            return env.Promise.resolve(false)
+        }
+        let p = browser.TryAsync(|runRf: browser.Value| {
+            var rawUrl = rec.url
+            if rawUrl.includes(env.String.fromCharCode(123) + "value" + env.String.fromCharCode(125)) {
+                let sv = env.String(signals.get(rec.signalName, "") ?? "")
+                if !sv {
+                    return false
+                }
+                rawUrl = rawUrl.replace(env.String.fromCharCode(123) + "value" + env.String.fromCharCode(125), env.encodeURIComponent(sv))
+            }
+            if rec.cursor && rec.cursorAttr {
+                let sep = if rawUrl.includes("?") {
+                    "&"
+                } else {
+                    "?"
+                }
+                rawUrl = rawUrl + sep + "cursor=" + env.encodeURIComponent(rec.cursor)
+            }
+            if !isSameOrigin(env, win, rawUrl) {
+                return false
+            }
+            browser.Invoke(rec.reqAbort, "abort")
+            let ab = browser.New(env.AbortController)
+            rec.reqAbort = ab
+            let hdrs = browser.Object.{ Accept: "application/vnd.shimu.kdb1, text/html, application/json" }
+            if rec.etag {
+                hdrs["If-None-Match"] = rec.etag
+            }
+            let resp = browser.Await(fetchFn(resolveUrl(env, win, rawUrl), browser.Object.{ headers: hdrs, signal: ab.signal, credentials: "same-origin" }))
+            if resp.status == 304 {
+                return false
+            }
+            if !resp.ok {
+                return false
+            }
+            let nextEtag = browser.Invoke(resp.headers, "get", "ETag")
+            if nextEtag {
+                rec.etag = nextEtag
+            }
+            let nextCursor = browser.Invoke(resp.headers, "get", "X-Shimu-Cursor")
+            if nextCursor {
+                rec.cursor = nextCursor
+            }
+            let ct = env.String(browser.Invoke(resp.headers, "get", "content-type") || "").toLowerCase()
+            if ct.includes("kdb") {
+                let u8 = browser.New(env.Uint8Array, browser.Await(resp.arrayBuffer()))
+                if isKdbBytes(env, u8) {
+                    kdbFn(u8, el)
+                }
+            } else {
+                var html = ""
+                if rec.field {
+                    let data = browser.Await(resp.json())
+                    html = env.String(browser.Get(data, rec.field) ?? "")
+                } else {
+                    html = browser.Await(resp.text())
+                }
+                applyHtml(el, html, rec.mode, rec.keyAttr)
+            }
+            browser.Invoke(el, "dispatchEvent", browser.New(env.CustomEvent, "shimu:region:after", browser.Object.{ bubbles: true, detail: browser.Object.{ url: rawUrl, etag: rec.etag, cursor: rec.cursor } }))
+            return true
+        }, |errRf: browser.Value| {
+            return false
+        })
+        return p
+    }
+    let bindOne = |el: browser.Value| {
+        if bindings.has(el) {
+            return
+        }
+        let url = browser.Invoke(el, "getAttribute", "data-shimu-region-url") || ""
+        let signalName = browser.Invoke(el, "getAttribute", "data-shimu-region-signal") || ""
+        let mode = browser.Invoke(el, "getAttribute", "data-shimu-region-mode") || "swap"
+        let field = browser.Invoke(el, "getAttribute", "data-shimu-region-field") || ""
+        let rawKey = browser.Invoke(el, "getAttribute", "data-shimu-region-key") || ""
+        let keyAttr = if attrNameRe.test(rawKey) {
+            rawKey
+        } else {
+            ""
+        }
+        let cursorAttr = browser.Invoke(el, "getAttribute", "data-shimu-region-cursor") || ""
+        let intervalMs = parseDurationMs(env, browser.Invoke(el, "getAttribute", "data-shimu-region-interval"))
+        let sseUrl = browser.Invoke(el, "getAttribute", "data-shimu-region-sse") || ""
+        let rec = browser.Object.{
+            url: url, signalName: signalName, mode: mode, field: field,
+            keyAttr: keyAttr, cursorAttr: cursorAttr, cursor: cursorAttr,
+            etag: "", reqAbort: null, timer: null, unsub: null, es: null,
+        }
+        bindings.set(el, rec)
+        if signalName {
+            rec.unsub = signals.subscribe(signalName, |ignoredSv: browser.Value| {
+                refresh(el)
+            }, false)
+        }
+        if intervalMs >= 1000 {
+            rec.timer = env.setInterval(|ignoredTick: browser.Value| {
+                if !isPollBlocked(el) {
+                    refresh(el)
+                }
+            }, intervalMs)
+        }
+        if sseUrl && isSameOrigin(env, win, sseUrl) && browser.Type(env.EventSource) == "function" {
+            let es = browser.New(env.EventSource, resolveUrl(env, win, sseUrl))
+            rec.es = es
+            es.addEventListener("message", |ignoredMsg: browser.Value| {
+                refresh(el)
+            })
+        }
+    }
+    let scan = |ignoredSc: browser.Value| {
+        let els = browser.Invoke(doc, "querySelectorAll", "[data-shimu-region]")
+        if els {
+            for el in env.Array.from(els) {
+                bindOne(el)
+            }
+        }
+    }
+    let dispose = |ignoredDisp: browser.Value| {
+        abort.abort()
+        for rec in bindings.values() {
+            browser.Invoke(rec.reqAbort, "abort")
+            if rec.timer != null {
+                env.clearInterval(rec.timer)
+            }
+            if rec.unsub {
+                rec.unsub()
+            }
+            browser.Invoke(rec.es, "close")
+        }
+        bindings.clear()
+    }
+    scan()
+    return browser.Object.{ scan: scan, refresh: refresh, dispose: dispose }
+}
+
+// ---------- Reorder & Transfer ([data-shimu-reorder], [data-shimu-transfer]) ----------
+
+@export("createReorder")
+func CreateReorder(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let win = if opts.win == browser.Undefined() {
+        env.window
+    } else {
+        opts.win
+    }
+    let fetchFn = if opts.fetch == browser.Undefined() {
+        browser.Get(win, "fetch") || env.fetch
+    } else {
+        opts.fetch
+    }
+    let toast = opts.toast ?? null
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let active = browser.Object.{ item: null, container: null, handle: null, origParent: null, origIdx: -1 }
+    let itemsOf = |container: browser.Value| {
+        let list = browser.Invoke(container, "querySelectorAll", "[data-shimu-reorder-item]")
+        if !list {
+            return browser.Array()
+        }
+        return env.Array.from(list).filter(|it: browser.Value| {
+            return it.parentNode == container
+        })
+    }
+    let prepareHandles = |ignoredPh: browser.Value| {
+        let containers = browser.Invoke(doc, "querySelectorAll", "[data-shimu-reorder]")
+        if !containers {
+            return
+        }
+        for c in env.Array.from(containers) {
+            for it in itemsOf(c) {
+                let h = browser.Invoke(it, "querySelector", "[data-shimu-reorder-handle]") || it
+                if !browser.Invoke(h, "hasAttribute", "tabindex") {
+                    h.setAttribute("tabindex", "0")
+                }
+                if !browser.Invoke(h, "hasAttribute", "role") {
+                    h.setAttribute("role", "button")
+                }
+                h.setAttribute("aria-roledescription", "Sortable item")
+                h.setAttribute("aria-grabbed", "false")
+            }
+        }
+    }
+    let restorePosition = |item: browser.Value, parent: browser.Value, idx: f64| {
+        if !item || !parent {
+            return
+        }
+        let sibs = env.Array.from(parent.childNodes || []).filter(|n: browser.Value| {
+            return n != item
+        })
+        if idx >= 0 && idx < sibs.length {
+            parent.insertBefore(item, sibs[idx])
+        } else {
+            parent.appendChild(item)
+        }
+    }
+    let commit = |container: browser.Value, item: browser.Value, origParent: browser.Value, origIdx: f64| {
+        let spec = parseActionSpec(browser.Invoke(container, "getAttribute", "data-shimu-reorder-action"), "POST")
+        if !spec.url || !isSameOrigin(env, win, spec.url) {
+            restorePosition(item, origParent, origIdx)
+            return env.Promise.resolve(false)
+        }
+        let items = itemsOf(container)
+        let newIdx = items.indexOf(item)
+        let itemId = browser.Invoke(item, "getAttribute", "data-shimu-reorder-item") || ""
+        let itemField = browser.Invoke(container, "getAttribute", "data-shimu-reorder-item-field") || "item_id"
+        let indexField = browser.Invoke(container, "getAttribute", "data-shimu-reorder-index-field") || "index"
+        let body = browser.New(env.URLSearchParams)
+        body.append(itemField, itemId)
+        body.append(indexField, env.String(newIdx))
+        let hdrs = browser.Object.{ Accept: "application/json" }
+        hdrs["X-Requested-With"] = "XMLHttpRequest"
+        let token = csrfFrom(doc, container)
+        if token != "" {
+            hdrs["X-CSRF-Token"] = token
+        }
+        browser.Invoke(container, "setAttribute", "data-shimu-pending", "true")
+        let p = browser.TryAsync(|runCm: browser.Value| {
+            defer {
+                browser.Invoke(container, "removeAttribute", "data-shimu-pending")
+            }
+            let resp = browser.Await(fetchFn(resolveUrl(env, win, spec.url), browser.Object.{ method: spec.method, headers: hdrs, body: body, credentials: "same-origin" }))
+            if !resp.ok {
+                restorePosition(item, origParent, origIdx)
+                browser.Invoke(container, "setAttribute", "data-shimu-form-state", "error")
+                if toast {
+                    toast.show(browser.Object.{ message: "Reorder failed. Order restored.", tone: "error" })
+                }
+                browser.Invoke(container, "dispatchEvent", browser.New(env.CustomEvent, "shimu:reorder:error", browser.Object.{ bubbles: true, detail: browser.Object.{ itemId: itemId, index: newIdx, status: resp.status } }))
+                return false
+            }
+            browser.Invoke(container, "setAttribute", "data-shimu-form-state", "success")
+            browser.Invoke(container, "dispatchEvent", browser.New(env.CustomEvent, "shimu:reorder:result", browser.Object.{ bubbles: true, detail: browser.Object.{ itemId: itemId, index: newIdx } }))
+            return true
+        }, |errCm: browser.Value| {
+            restorePosition(item, origParent, origIdx)
+            browser.Invoke(container, "setAttribute", "data-shimu-form-state", "error")
+            if toast {
+                toast.show(browser.Object.{ message: "Reorder failed. Order restored.", tone: "error" })
+            }
+            return false
+        })
+        return p
+    }
+    let finishGrab = |shouldCommit: bool| {
+        if !active.item {
+            return env.Promise.resolve(false)
+        }
+        let item = active.item
+        let container = active.container
+        let handle = active.handle
+        let origParent = active.origParent
+        let origIdx = active.origIdx
+        active.item = null
+        active.container = null
+        active.handle = null
+        active.origParent = null
+        active.origIdx = -1
+        browser.Invoke(handle, "setAttribute", "aria-grabbed", "false")
+        if !shouldCommit {
+            restorePosition(item, origParent, origIdx)
+            return env.Promise.resolve(false)
+        }
+        return commit(container, item, origParent, origIdx)
+    }
+    if browser.Get(doc, "addEventListener") {
+        let evOpts = browser.Object.{ signal: sig }
+        doc.addEventListener("keydown", |ev: browser.Value| {
+            let key = ev.key
+            if active.item {
+                if key == "Escape" {
+                    browser.Invoke(ev, "preventDefault")
+                    finishGrab(false)
+                } else if key == " " || key == "Enter" {
+                    browser.Invoke(ev, "preventDefault")
+                    finishGrab(true)
+                } else if key == "ArrowUp" || key == "ArrowDown" {
+                    browser.Invoke(ev, "preventDefault")
+                    let items = itemsOf(active.container)
+                    let idx = items.indexOf(active.item)
+                    let step = if key == "ArrowUp" {
+                        -1
+                    } else {
+                        1
+                    }
+                    let target = idx + step
+                    if target >= 0 && target < items.length {
+                        if step < 0 {
+                            active.container.insertBefore(active.item, items[target])
+                        } else if target + 1 < items.length {
+                            active.container.insertBefore(active.item, items[target + 1])
+                        } else {
+                            active.container.appendChild(active.item)
+                        }
+                    }
+                }
+                return
+            }
+            if key != " " && key != "Enter" {
+                return
+            }
+            let item = browser.Invoke(ev.target, "closest", "[data-shimu-reorder-item]")
+            let container = browser.Invoke(item, "closest", "[data-shimu-reorder]")
+            if !item || !container || browser.Invoke(container, "getAttribute", "data-shimu-pending") == "true" {
+                return
+            }
+            browser.Invoke(ev, "preventDefault")
+            let h = browser.Invoke(ev.target, "closest", "[data-shimu-reorder-handle]") || item
+            let parent = item.parentNode
+            active.item = item
+            active.container = container
+            active.handle = h
+            active.origParent = parent
+            active.origIdx = env.Array.from(browser.Get(parent, "childNodes") || []).indexOf(item)
+            browser.Invoke(h, "setAttribute", "aria-grabbed", "true")
+        }, evOpts)
+    }
+    prepareHandles()
+    return browser.Object.{
+        scan: prepareHandles,
+        commit: commit,
+        active: |ignoredAct: browser.Value| {
+            return active.item != null
+        },
+        cancel: |ignoredCan: browser.Value| {
+            finishGrab(false)
+        },
+        dispose: |ignoredDisp: browser.Value| {
+            abort.abort()
+            finishGrab(false)
+        },
+    }
+}
+
+@export("createTransfer")
+func CreateTransfer(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let win = if opts.win == browser.Undefined() {
+        env.window
+    } else {
+        opts.win
+    }
+    let fetchFn = if opts.fetch == browser.Undefined() {
+        browser.Get(win, "fetch") || env.fetch
+    } else {
+        opts.fetch
+    }
+    let toast = opts.toast ?? null
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let active = browser.Object.{ root: null, source: null, target: null, handle: null }
+    let submit = |root: browser.Value, source: browser.Value, target: browser.Value| {
+        let spec = parseActionSpec(browser.Invoke(root, "getAttribute", "data-shimu-transfer-action"), "POST")
+        if !spec.url || spec.method != "POST" || !isSameOrigin(env, win, spec.url) {
+            browser.Invoke(root, "setAttribute", "data-shimu-form-state", "error")
+            return env.Promise.resolve(false)
+        }
+        let srcField = browser.Invoke(root, "getAttribute", "data-shimu-transfer-source-field") || "source_id"
+        let dstField = browser.Invoke(root, "getAttribute", "data-shimu-transfer-target-field") || "target_id"
+        let srcId = browser.Invoke(source, "getAttribute", "data-shimu-transfer-source") || ""
+        let dstId = browser.Invoke(target, "getAttribute", "data-shimu-transfer-target") || ""
+        let body = browser.New(env.URLSearchParams)
+        body.append(srcField, srcId)
+        body.append(dstField, dstId)
+        let hdrs = browser.Object.{ Accept: "application/json" }
+        hdrs["X-Requested-With"] = "XMLHttpRequest"
+        let token = csrfFrom(doc, root)
+        if token != "" {
+            hdrs["X-CSRF-Token"] = token
+        }
+        let p = browser.TryAsync(|runTr: browser.Value| {
+            let resp = browser.Await(fetchFn(resolveUrl(env, win, spec.url), browser.Object.{ method: "POST", headers: hdrs, body: body, credentials: "same-origin" }))
+            if !resp.ok {
+                browser.Invoke(root, "setAttribute", "data-shimu-form-state", "error")
+                if toast {
+                    toast.show(browser.Object.{ message: "Transfer failed. Nothing changed.", tone: "error" })
+                }
+                browser.Invoke(root, "dispatchEvent", browser.New(env.CustomEvent, "shimu:transfer:error", browser.Object.{ bubbles: true, detail: browser.Object.{ sourceId: srcId, targetId: dstId, status: resp.status } }))
+                return false
+            }
+            browser.Invoke(root, "setAttribute", "data-shimu-form-state", "success")
+            browser.Invoke(root, "dispatchEvent", browser.New(env.CustomEvent, "shimu:transfer:result", browser.Object.{ bubbles: true, detail: browser.Object.{ sourceId: srcId, targetId: dstId } }))
+            return true
+        }, |errTr: browser.Value| {
+            browser.Invoke(root, "setAttribute", "data-shimu-form-state", "error")
+            if toast {
+                toast.show(browser.Object.{ message: "Transfer failed. Nothing changed.", tone: "error" })
+            }
+            return false
+        })
+        return p
+    }
+    let clear = |ignoredClr: browser.Value| {
+        if active.handle {
+            browser.Invoke(active.handle, "setAttribute", "aria-grabbed", "false")
+        }
+        active.root = null
+        active.source = null
+        active.target = null
+        active.handle = null
+    }
+    if browser.Get(doc, "addEventListener") {
+        doc.addEventListener("keydown", |ev: browser.Value| {
+            if active.source {
+                if ev.key == "Escape" {
+                    browser.Invoke(ev, "preventDefault")
+                    clear()
+                    return
+                }
+                if ev.key == "ArrowDown" || ev.key == "ArrowRight" || ev.key == "ArrowUp" || ev.key == "ArrowLeft" {
+                    let targets = env.Array.from(browser.Invoke(active.root, "querySelectorAll", "[data-shimu-transfer-target]") || [])
+                    if targets.length == 0 {
+                        return
+                    }
+                    browser.Invoke(ev, "preventDefault")
+                    let step = if ev.key == "ArrowUp" || ev.key == "ArrowLeft" {
+                        -1
+                    } else {
+                        1
+                    }
+                    var idx = targets.indexOf(active.target)
+                    if idx < 0 {
+                        idx = if step > 0 {
+                            -1
+                        } else {
+                            0
+                        }
+                    }
+                    idx = (idx + step + targets.length) % targets.length
+                    active.target = targets[idx]
+                    browser.Invoke(active.target, "focus")
+                    return
+                }
+                if ev.key == " " || ev.key == "Enter" {
+                    browser.Invoke(ev, "preventDefault")
+                    let r = active.root
+                    let s = active.source
+                    let t = active.target
+                    clear()
+                    if t {
+                        submit(r, s, t)
+                    }
+                }
+                return
+            }
+            if ev.key != " " && ev.key != "Enter" {
+                return
+            }
+            let src = browser.Invoke(ev.target, "closest", "[data-shimu-transfer-source]")
+            let root = browser.Invoke(src, "closest", "[data-shimu-transfer]")
+            if !src || !root {
+                return
+            }
+            browser.Invoke(ev, "preventDefault")
+            let targets = env.Array.from(browser.Invoke(root, "querySelectorAll", "[data-shimu-transfer-target]") || [])
+            active.root = root
+            active.source = src
+            active.handle = ev.target
+            active.target = targets[0] || null
+            browser.Invoke(ev.target, "setAttribute", "aria-grabbed", "true")
+            browser.Invoke(active.target, "focus")
+        }, browser.Object.{ signal: sig })
+    }
+    return browser.Object.{
+        submit: submit,
+        active: |ignoredAct: browser.Value| {
+            return active.source != null
+        },
+        cancel: clear,
+        dispose: |ignoredDisp: browser.Value| {
+            abort.abort()
+            clear()
+        },
+    }
+}
+
+// ---------- Countdown & Watch ([data-shimu-countdown], [data-shimu-watch]) ----------
+
+@export("createCountdowns")
+func CreateCountdowns(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let nowFn = if opts.now == browser.Undefined() {
+        (|ignoredNow: browser.Value| {
+            return env.Date.now()
+        })
+    } else {
+        opts.now
+    }
+    let firedTargets = browser.New(env.Set)
+    let firedCues = browser.New(env.Set)
+    var states = browser.Array()
+    var timer: browser.Value = null
+    let pad2 = |n: f64| {
+        return env.String(n).padStart(2, "0")
+    }
+    let parseTiers = |raw: browser.Value| {
+        let s = env.String(raw ?? "").trim()
+        if !s {
+            return browser.Array()
+        }
+        let out = browser.Array()
+        for pair in s.split(",") {
+            let trimmed = pair.trim()
+            let idx = trimmed.indexOf(":")
+            if idx <= 0 || idx == trimmed.length - 1 {
+                return browser.Array()
+            }
+            let ms = parseDurationMs(env, trimmed.slice(0, idx))
+            let token = trimmed.slice(idx + 1).trim()
+            if ms <= 0 || !token {
+                return browser.Array()
+            }
+            out.push(browser.Object.{ seconds: ms / 1000, token: token })
+        }
+        return out
+    }
+    let parseTarget = |raw: browser.Value| {
+        let s = env.String(raw ?? "").trim()
+        if !s {
+            return null
+        }
+        let numRe = browser.New(env.RegExp, "^[0-9]+$")
+        if numRe.test(s) {
+            return env.Number(s)
+        }
+        let ms = env.Date.parse(s)
+        if env.Number.isFinite(ms) {
+            return ms
+        }
+        return null
+    }
+    let render = |st: browser.Value, remSec: f64| {
+        let clamped = env.Math.max(0, env.Math.floor(remSec))
+        let days = env.Math.floor(clamped / 86400)
+        let hours = env.Math.floor((clamped % 86400) / 3600)
+        let mins = env.Math.floor((clamped % 3600) / 60)
+        let secs = env.Math.floor(clamped % 60)
+        if st.segments.length > 0 {
+            for seg in st.segments {
+                let kind = seg.kind
+                seg.el.textContent = pad2(if kind == "days" {
+                    days
+                } else if kind == "hours" {
+                    hours
+                } else if kind == "minutes" {
+                    mins
+                } else {
+                    secs
+                })
+            }
+        } else if st.format == "dhms" {
+            st.root.textContent = days + "d " + pad2(hours) + ":" + pad2(mins) + ":" + pad2(secs)
+        } else if st.format == "mm:ss" {
+            st.root.textContent = env.Math.floor(clamped / 60) + ":" + pad2(secs)
+        }
+    }
+    let tick = |ignoredTk: browser.Value| {
+        let now = nowFn()
+        var allDone = true
+        for st in states {
+            let remMs = env.Math.max(0, st.targetMs - now)
+            let remSec = env.Math.floor(remMs / 1000)
+            render(st, remSec)
+            for tier in st.warnTiers {
+                let cl = browser.Get(st.root, "classList")
+                if cl {
+                    if remSec <= tier.seconds {
+                        cl.add(tier.token)
+                    } else {
+                        cl.remove(tier.token)
+                    }
+                }
+            }
+            for cue in st.cueTiers {
+                if remSec <= cue.seconds {
+                    let ck = st.targetMs + "|" + cue.seconds + "|" + cue.token
+                    if !firedCues.has(ck) {
+                        firedCues.add(ck)
+                        browser.Invoke(st.root, "dispatchEvent", browser.New(env.CustomEvent, "shimu:cue", browser.Object.{ bubbles: true, detail: browser.Object.{ cue: cue.token, targetMs: st.targetMs } }))
+                    }
+                }
+            }
+            if st.thenReval && remMs <= 0 && !firedTargets.has(st.targetMs) {
+                firedTargets.add(st.targetMs)
+                browser.Invoke(doc, "dispatchEvent", browser.New(env.CustomEvent, "shimu:revalidate", browser.Object.{ bubbles: true, detail: browser.Object.{ targetMs: st.targetMs } }))
+            }
+            if remMs > 0 {
+                allDone = false
+            }
+        }
+        if allDone && timer != null {
+            env.clearInterval(timer)
+            timer = null
+        }
+    }
+    let scan = |ignoredSc: browser.Value| {
+        let next = browser.Array()
+        let roots = browser.Invoke(doc, "querySelectorAll", "[data-shimu-countdown]")
+        if roots {
+            for r in env.Array.from(roots) {
+                let targetMs = parseTarget(browser.Invoke(r, "getAttribute", "data-shimu-countdown"))
+                if targetMs == null {
+                    continue
+                }
+                let segEls = browser.Invoke(r, "querySelectorAll", "[data-shimu-countdown-segment]")
+                let segs = if segEls {
+                    env.Array.from(segEls).map(|el: browser.Value| {
+                        return browser.Object.{ el: el, kind: browser.Invoke(el, "getAttribute", "data-shimu-countdown-segment") }
+                    })
+                } else {
+                    browser.Array()
+                }
+                next.push(browser.Object.{
+                    root: r,
+                    targetMs: targetMs,
+                    format: browser.Invoke(r, "getAttribute", "data-shimu-countdown-format") || "",
+                    segments: segs,
+                    warnTiers: parseTiers(browser.Invoke(r, "getAttribute", "data-shimu-countdown-warn")),
+                    cueTiers: parseTiers(browser.Invoke(r, "getAttribute", "data-shimu-countdown-cue")),
+                    thenReval: browser.Invoke(r, "getAttribute", "data-shimu-countdown-then") == "revalidate",
+                })
+            }
+        }
+        states = next
+        if states.length > 0 && timer == null {
+            timer = env.setInterval(tick, 1000)
+        } else if states.length == 0 && timer != null {
+            env.clearInterval(timer)
+            timer = null
+        }
+    }
+    scan()
+    return browser.Object.{
+        scan: scan,
+        tick: tick,
+        count: |ignoredCnt: browser.Value| {
+            return states.length
+        },
+        dispose: |ignoredDisp: browser.Value| {
+            if timer != null {
+                env.clearInterval(timer)
+                timer = null
+            }
+            states = browser.Array()
+        },
+    }
+}
+
+@export("createWatches")
+func CreateWatches(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let signals = opts.signals ?? createSignals()
+    let cleanups = browser.Array()
+    let scan = |ignoredSc: browser.Value| {
+        let els = browser.Invoke(doc, "querySelectorAll", "[data-shimu-watch]")
+        if !els {
+            return
+        }
+        for el in env.Array.from(els) {
+            let sigName = browser.Invoke(el, "getAttribute", "data-shimu-watch") || ""
+            let once = browser.Invoke(el, "hasAttribute", "data-shimu-watch-once")
+            if browser.Type(env.IntersectionObserver) == "function" {
+                let obsBox = browser.Object.{ o: null }
+                let obs = browser.New(env.IntersectionObserver, |entries: browser.Value| {
+                    for entry in entries {
+                        let visible = !(!entry.isIntersecting)
+                        if sigName {
+                            signals.set(sigName, visible)
+                        }
+                        browser.Invoke(el, "dispatchEvent", browser.New(env.CustomEvent, "shimu:watch", browser.Object.{ bubbles: true, detail: browser.Object.{ visible: visible, signal: sigName } }))
+                        if once && visible {
+                            browser.Invoke(obsBox.o, "disconnect")
+                        }
+                    }
+                })
+                obsBox.o = obs
+                obs.observe(el)
+                cleanups.push(|ignoredDc: browser.Value| {
+                    obs.disconnect()
+                })
+            }
+        }
+    }
+    scan()
+    return browser.Object.{
+        scan: scan,
+        dispose: |ignoredDisp: browser.Value| {
+            for fn in cleanups {
+                fn()
+            }
+            cleanups.length = 0
+        },
+    }
+}
+
+// ---------- Command Palette & Registry ([data-shimu-command]) ----------
+
+@export("createCommands")
+func CreateCommands(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let signals = opts.signals ?? createSignals()
+    let disclosure = opts.disclosure ?? null
+    let platform = opts.platform ?? browser.Undefined()
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    var entries = browser.Array()
+    let isAvailable = |cmd: browser.Value| {
+        if !cmd || cmd.reserved {
+            return false
+        }
+        let conds = cmd.when
+        if !conds {
+            return true
+        }
+        for k in env.Object.keys(conds) {
+            if env.JSON.stringify(signals.get(k, browser.Undefined())) != env.JSON.stringify(conds[k]) {
+                return false
+            }
+        }
+        return true
+    }
+    let runCmd = |cmd: browser.Value| {
+        if !isAvailable(cmd) {
+            return false
+        }
+        let detail = browser.Object.{ id: cmd.id, at: env.Date.now() }
+        browser.Invoke(doc, "dispatchEvent", browser.New(env.CustomEvent, "shimu:command", browser.Object.{ detail: detail }))
+        let act = cmd.action ?? browser.Object.{  }
+        if act.signal {
+            signals.set(act.signal, act.value ?? detail)
+        }
+        if act.open && disclosure {
+            let openEl = browser.Invoke(doc, "querySelector", act.open)
+            if openEl {
+                disclosure.open(openEl)
+            }
+        }
+        if act.close && disclosure {
+            let closeEl = browser.Invoke(doc, "querySelector", act.close)
+            if closeEl {
+                disclosure.close(closeEl, browser.Undefined())
+            }
+        }
+        if act.submit {
+            let subEl = browser.Invoke(doc, "querySelector", act.submit)
+            let form = if browser.Get(subEl, "tagName") == "FORM" {
+                subEl
+            } else {
+                browser.Get(subEl, "form")
+            }
+            if browser.Type(browser.Get(form, "requestSubmit")) == "function" {
+                if subEl != form {
+                    form.requestSubmit(subEl)
+                } else {
+                    form.requestSubmit()
+                }
+            }
+        }
+        return true
+    }
+    let decorate = |ignoredDec: browser.Value| {
+        let els = browser.Invoke(doc, "querySelectorAll", "[data-shimu-command]")
+        if !els {
+            return
+        }
+        for el in env.Array.from(els) {
+            let id = browser.Invoke(el, "getAttribute", "data-shimu-command")
+            let entry = entries.find(|e: browser.Value| {
+                return e.command.id == id
+            })
+            if !entry {
+                continue
+            }
+            let shortcuts = entry.chords.map(FormatAriaKeyshortcuts).join(" ")
+            if shortcuts {
+                browser.Invoke(el, "setAttribute", "aria-keyshortcuts", shortcuts)
+            } else {
+                browser.Invoke(el, "removeAttribute", "aria-keyshortcuts")
+            }
+            if entry.command.reserved {
+                browser.Invoke(el, "setAttribute", "aria-disabled", "true")
+            } else {
+                browser.Invoke(el, "removeAttribute", "aria-disabled")
+            }
+        }
+    }
+    let bind = |list: browser.Value| {
+        entries = list.map(|cmd: browser.Value| {
+            let chords = (cmd.keys || []).map(|k: str| {
+                return ParseChord(k, platform)
+            }).filter(|ch: browser.Value| {
+                return ch != null
+            })
+            return browser.Object.{ command: cmd, chords: chords }
+        })
+        decorate()
+    }
+    if browser.Get(doc, "addEventListener") {
+        let evOpts = browser.Object.{ signal: sig }
+        doc.addEventListener("keydown", |ev: browser.Value| {
+            if ev.defaultPrevented {
+                return
+            }
+            for entry in entries {
+                let cmd = entry.command
+                if isEditable(ev.target) && !cmd.allowEditable {
+                    continue
+                }
+                let hit = entry.chords.some(|ch: browser.Value| {
+                    return chordMatches(ch, ev)
+                })
+                if !hit {
+                    continue
+                }
+                if cmd.reserved {
+                    browser.Invoke(ev, "preventDefault")
+                    browser.Invoke(doc, "dispatchEvent", browser.New(env.CustomEvent, "shimu:command:unavailable", browser.Object.{ detail: browser.Object.{ id: cmd.id, at: env.Date.now() } }))
+                    return
+                }
+                if !isAvailable(cmd) {
+                    continue
+                }
+                browser.Invoke(ev, "preventDefault")
+                runCmd(cmd)
+                return
+            }
+        }, evOpts)
+        doc.addEventListener("click", |evClk: browser.Value| {
+            if evClk.defaultPrevented {
+                return
+            }
+            let el = browser.Invoke(evClk.target, "closest", "[data-shimu-command]")
+            if !el {
+                return
+            }
+            let id = browser.Invoke(el, "getAttribute", "data-shimu-command")
+            let entry = entries.find(|e: browser.Value| {
+                return e.command.id == id
+            })
+            if entry {
+                browser.Invoke(evClk, "preventDefault")
+                runCmd(entry.command)
+            }
+        }, evOpts)
+    }
+    return browser.Object.{
+        bind: bind,
+        decorate: decorate,
+        list: |ignoredLs: browser.Value| {
+            return entries.map(|e: browser.Value| {
+                let c = e.command
+                return browser.Object.{ id: c.id, title: c.title, keys: c.keys || [], group: c.group, reserved: !(!c.reserved), available: isAvailable(c) }
+            })
+        },
+        run: |id: str| {
+            let entry = entries.find(|e: browser.Value| {
+                return e.command.id == id
+            })
+            return if entry {
+                runCmd(entry.command)
+            } else {
+                false
+            }
+        },
+        available: |id: str| {
+            let entry = entries.find(|e: browser.Value| {
+                return e.command.id == id
+            })
+            return if entry {
+                isAvailable(entry.command)
+            } else {
+                false
+            }
+        },
+        dispose: |ignoredDisp: browser.Value| {
+            abort.abort()
+            entries = browser.Array()
+        },
+    }
+}
+
+// ---------- Headless Declarative Controller ([data-shimu-controller]) ----------
+
+@export("createController")
+func CreateController(cfg: browser.Value, givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let win = if opts.win == browser.Undefined() {
+        env.window
+    } else {
+        opts.win
+    }
+    let fetchFn = if opts.fetch == browser.Undefined() {
+        browser.Get(win, "fetch") || env.fetch
+    } else {
+        opts.fetch
+    }
+    let signals = opts.signals ?? createSignals()
+    let root = if cfg.root {
+        browser.Invoke(doc, "querySelector", cfg.root) || doc
+    } else {
+        doc
+    }
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let timers = browser.Array()
+    let unsubs = browser.Array()
+    let emitOutput = |name: str, payload: browser.Value| {
+        let outputs = cfg.outputs || []
+        let out = outputs.find(|o: browser.Value| {
+            return o.name == name || o.signal == name || o.event == name
+        })
+        if out {
+            if out.signal {
+                signals.set(out.signal, payload)
+            }
+            if out.event {
+                browser.Invoke(root, "dispatchEvent", browser.New(env.CustomEvent, out.event, browser.Object.{ bubbles: true, detail: payload }))
+            }
+        } else {
+            signals.set(name, payload)
+        }
+    }
+    for inp in cfg.inputs || [] {
+        let u = signals.subscribe(inp.signal, |val: browser.Value| {
+            if inp.output {
+                emitOutput(inp.output, val)
+            }
+        }, inp.immediate != false)
+        unsubs.push(u)
+    }
+    for evSpec in cfg.events || [] {
+        if browser.Get(root, "addEventListener") {
+            root.addEventListener(evSpec.type, |ev: browser.Value| {
+                if evSpec.target && !browser.Invoke(ev.target, "closest", evSpec.target) {
+                    return
+                }
+                if evSpec.preventDefault {
+                    browser.Invoke(ev, "preventDefault")
+                }
+                if evSpec.stopPropagation {
+                    browser.Invoke(ev, "stopPropagation")
+                }
+                emitOutput(evSpec.output, browser.Object.{ type: evSpec.type, value: browser.Get(ev.target, "value") })
+            }, browser.Object.{ capture: !(!evSpec.capture), signal: sig })
+        }
+    }
+    for tm in cfg.timers || [] {
+        if tm.everyMs > 0 {
+            let fire = |ignoredFire: browser.Value| {
+                emitOutput(tm.output, tm.payload ?? browser.Object.{ at: env.Date.now() })
+            }
+            if tm.immediate {
+                fire()
+            }
+            timers.push(env.setInterval(fire, tm.everyMs))
+        }
+    }
+    for resSpec in cfg.resources || [] {
+        if isSameOrigin(env, win, resSpec.url) {
+            let loadRes = |ignoredLr: browser.Value| {
+                browser.TryAsync(|runLr: browser.Value| {
+                    let resp = browser.Await(fetchFn(resolveUrl(env, win, resSpec.url), browser.Object.{ method: resSpec.method || "GET", signal: sig, credentials: "same-origin" }))
+                    if resp.ok {
+                        let data = browser.Await(resp.json())
+                        emitOutput(resSpec.output, data)
+                    } else if resSpec.errorOutput {
+                        emitOutput(resSpec.errorOutput, browser.Object.{ status: resp.status })
+                    }
+                }, |errLr: browser.Value| {
+                    if resSpec.errorOutput {
+                        emitOutput(resSpec.errorOutput, errLr)
+                    }
+                })
+            }
+            if resSpec.immediate != false {
+                loadRes()
+            }
+            if resSpec.refreshSignal {
+                unsubs.push(signals.subscribe(resSpec.refreshSignal, loadRes, false))
+            }
+            if resSpec.pollMs >= 1000 {
+                timers.push(env.setInterval(loadRes, resSpec.pollMs))
+            }
+        }
+    }
+    return browser.Object.{
+        emit: emitOutput,
+        signals: signals,
+        dispose: |ignoredDisp: browser.Value| {
+            abort.abort()
+            for tid in timers {
+                env.clearInterval(tid)
+            }
+            timers.length = 0
+            for fn in unsubs {
+                fn()
+            }
+            unsubs.length = 0
+        },
+    }
+}
+
+// ---------- Unified bootstrap ----------
+
+@export("initPrimitives")
+func InitPrimitives(givenOpts: browser.Value) -> browser.Value {
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let env = browser.Global()
+    let doc = if opts.doc == browser.Undefined() {
+        env.document
+    } else {
+        opts.doc
+    }
+    let win = if opts.win == browser.Undefined() {
+        env.window
+    } else {
+        opts.win
+    }
+    let signals = opts.signals ?? createSignals()
+    let toast = CreateToastHost(browser.Object.{ doc: doc, maxVisible: opts.maxToasts, durationMs: opts.toastDurationMs })
+    let disclosure = CreateDisclosure(browser.Object.{ doc: doc })
+    let draftGuard = CreateDraftGuard(browser.Object.{ doc: doc, win: win, confirm: opts.confirm })
+    let forms = CreateManagedForms(browser.Object.{ doc: doc, win: win, fetch: opts.fetch, toast: toast, draftGuard: draftGuard, kdbFn: opts.kdbFn })
+    let regions = CreateRegions(browser.Object.{ doc: doc, win: win, fetch: opts.fetch, signals: signals, kdbFn: opts.kdbFn })
+    let reorder = CreateReorder(browser.Object.{ doc: doc, win: win, fetch: opts.fetch, toast: toast })
+    let transfer = CreateTransfer(browser.Object.{ doc: doc, win: win, fetch: opts.fetch, toast: toast })
+    let countdowns = CreateCountdowns(browser.Object.{ doc: doc, now: opts.now })
+    let watches = CreateWatches(browser.Object.{ doc: doc, signals: signals })
+    let commands = CreateCommands(browser.Object.{ doc: doc, signals: signals, disclosure: disclosure, platform: opts.platform })
+    return browser.Object.{
+        signals: signals,
+        toast: toast,
+        disclosure: disclosure,
+        draftGuard: draftGuard,
+        forms: forms,
+        regions: regions,
+        reorder: reorder,
+        transfer: transfer,
+        countdowns: countdowns,
+        watches: watches,
+        commands: commands,
+        dispose: |ignoredDisp: browser.Value| {
+            commands.dispose()
+            watches.dispose()
+            countdowns.dispose()
+            transfer.dispose()
+            reorder.dispose()
+            regions.dispose()
+            forms.dispose()
+            draftGuard.dispose()
+            disclosure.dispose()
+            toast.dispose()
+        },
+    }
+}
