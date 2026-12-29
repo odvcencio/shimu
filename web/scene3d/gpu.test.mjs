@@ -143,6 +143,7 @@ function createMockGPU() {
     pipelines: [],
     bindGroups: [],
     passes: [],
+    computePasses: [],
     draws: [],
     submits: 0,
     destroyed: 0,
@@ -192,6 +193,14 @@ function createMockGPU() {
       log.pipelines.push(pipe);
       return pipe;
     },
+    createComputePipeline: (desc) => {
+      const pipe = {
+        ...desc,
+        getBindGroupLayout: (idx) => desc.layout.bindGroupLayouts[idx],
+      };
+      log.pipelines.push(pipe);
+      return pipe;
+    },
     createBindGroup: (desc) => {
       log.bindGroups.push(desc);
       return desc;
@@ -212,6 +221,23 @@ function createMockGPU() {
       },
     },
     createCommandEncoder: (desc) => ({
+      beginComputePass: (cDesc) => {
+        const passRec = { label: cDesc.label, pipelines: [], dispatches: [] };
+        let activePipe = null;
+        log.computePasses.push(passRec);
+        return {
+          setPipeline: (p) => { activePipe = p; passRec.pipelines.push(p.label); },
+          setBindGroup: (slot, bg) => {
+            if (!activePipe) throw new Error(`compute setBindGroup(${slot}) with no active pipeline`);
+            const expected = activePipe.getBindGroupLayout(slot);
+            if (bg.layout !== expected) {
+              throw new Error(`Compute BindGroupLayout mismatch in '${cDesc.label}' slot ${slot}`);
+            }
+          },
+          dispatchWorkgroups: (x, y = 1, z = 1) => passRec.dispatches.push([x, y, z]),
+          end: () => {},
+        };
+      },
       beginRenderPass: (pDesc) => {
         const passRec = { label: pDesc.label, draws: [], pipelines: [] };
         let activePipe = null;
@@ -263,7 +289,11 @@ function createMockGPU() {
 // Tests
 // ---------------------------------------------------------------------------
 test('WGSL shader modules are complete, balanced, and obey strict uniform control flow', () => {
-  const expectedKeys = ['shadow', 'pbr', 'foundrySteel', 'surgeVfx', 'ribbon', 'particle', 'decal', 'bloom', 'post'];
+  const expectedKeys = [
+    'shadow', 'pbr', 'foundrySteel', 'surgeVfx',
+    'contactShadow', 'contactInk', 'emberCompute', 'emberRender',
+    'ribbon', 'particle', 'decal', 'bloom', 'post',
+  ];
   assert.deepEqual(Object.keys(SHADERS), expectedKeys);
 
   const nonUniformForbidden = /\b(textureSample|textureSampleLevel|textureSampleCompare|textureSampleCompareLevel|fwidth|dpdx|dpdy)\s*\(/;
@@ -669,8 +699,8 @@ test('Mock-device renderer wires shadow/main/bloom/post passes, KTX2 upload, and
   );
   assert.equal(log.submits, 1);
 
-  // Expected draws: 2 shadow * 2 casters (4) + main (3 opaque + 1 decal + 1 vortex + 1 ribbon + 2 particle = 8) + 3 bloom + 1 post = 16
-  assert.equal(diag.drawCalls, 16);
+  // Expected draws: 2 shadow * 2 casters (4) + main (3 opaque + 1 decal + 1 vortex + 1 ember + 1 ribbon + 2 particle = 9) + 3 bloom + 1 post = 17
+  assert.equal(diag.drawCalls, 17);
   assert.equal(diag.frameCount, 1);
   assert.equal(diag.tick, 7);
   assert.equal(diag.activeModels, 4);
@@ -681,10 +711,12 @@ test('Mock-device renderer wires shadow/main/bloom/post passes, KTX2 upload, and
   assert.equal(diag.lastError, null);
   assert.deepEqual(win.__shimuStage, diag);
   assert.equal(mockCanvas.dataset.shimuFrameCount, '1');
-  assert.equal(mockCanvas.dataset.shimuDrawCalls, '16');
+  assert.equal(mockCanvas.dataset.shimuDrawCalls, '17');
   assert.equal(mockCanvas.dataset.shimuActiveModels, '4');
   assert.equal(mockCanvas.dataset.shimuActiveLights, '1');
   assert.equal(mockCanvas.dataset.shimuActiveParticles, '4');
+  assert.equal(mockCanvas.dataset.shimuActiveContactInks, '0');
+  assert.equal(mockCanvas.dataset.shimuComputeEmbers, '256');
   assert.equal(mockCanvas.dataset.shimuLastError, '');
 
   // Verify joint buffer was written at offset 0 for numeric hash key
@@ -761,13 +793,13 @@ test('uint8x4 JOINTS_0 (glTF 5121) and multi-primitive submeshes wire to u8 pipe
 
   const diag = renderer.render({ stageBytes });
   assert.equal(diag.activeModels, 1);
-  // 2 submeshes * (shadow-0 + shadow-1 + main-hdr) = 6 + 3 bloom + 1 post = 10
-  assert.equal(diag.drawCalls, 10);
+  // 2 submeshes * (shadow-0 + shadow-1 + main-hdr) = 6 + 1 ember + 3 bloom + 1 post = 11
+  assert.equal(diag.drawCalls, 11);
 
   const shadow0 = log.passes.find((p) => p.label === 'shadow-0');
   const mainHdr = log.passes.find((p) => p.label === 'main-hdr');
   assert.deepEqual(shadow0.pipelines, ['pipe-shadow-skinned-u8', 'pipe-shadow-skinned-u8']);
-  assert.deepEqual(mainHdr.pipelines, ['pipe-pbr-skinned-u8', 'pipe-pbr-skinned-u8']);
+  assert.deepEqual(mainHdr.pipelines, ['pipe-pbr-skinned-u8', 'pipe-pbr-skinned-u8', 'pipe-ember-render']);
 
   // Verify u8 pipeline stride is 4 bytes (uint8x4).
   const u8Pipe = log.pipelines.find((p) => p.label === 'pipe-pbr-skinned-u8');
@@ -915,11 +947,99 @@ test('packLookAt handles collinear up vectors and shadowVP0 picks first directio
   const d2 = { ...renderer.render({ stageBytes: stageZero }) };
   assert.equal(d1.activeModels, 1);
   assert.equal(d2.activeModels, 0);
-  // 0 models: 3 bloom + 1 post = 4 draw calls (no stale reused visibleModels slot drawn!)
-  assert.equal(d2.drawCalls, 4);
+  // 0 models: 1 ember + 3 bloom + 1 post = 5 draw calls (no stale reused visibleModels slot drawn!)
+  assert.equal(d2.drawCalls, 5);
 });
 
-test('All 9 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {
+test('Wave 3: GPU compute embers, contactShadow ordering, and ContactInk instanced draws', async () => {
+  const { device, context, log } = createMockGPU();
+  const win = {};
+  const mockCanvas = { width: 1280, height: 720, dataset: {} };
+  const renderer = await createStageRenderer({
+    canvas: mockCanvas,
+    device,
+    context,
+    format: 'bgra8unorm',
+    width: 1280,
+    height: 720,
+    targetWindow: win,
+  });
+
+  // Verify 256-ember storage buffer seeded once at init (256 * 32B = 8192B)
+  assert.ok(log.writes.some((w) => w.label === 'ember-storage' && w.size === 256 * 32));
+
+  const floorId = renderer.registerMesh('floor', {
+    vertexCount: 3, indexCount: 3,
+    positions: new Float32Array([-5, 0, -5, 5, 0, -5, 0, 0, 5]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'steel' },
+  });
+  const shadowId = renderer.registerMesh('contact-shadow-p1', {
+    vertexCount: 4, indexCount: 6, castShadow: false,
+    positions: new Float32Array([-1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1]),
+    indices: new Uint16Array([0, 2, 1, 0, 3, 2]),
+    material: { kind: 'contactShadow', extra: 0.62 },
+  });
+  const vortexId = renderer.registerMesh('surge-vortex-p1', {
+    vertexCount: 3, indexCount: 3, castShadow: false,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 2, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'surgeVortex' },
+  });
+
+  const mkM = (h) => makePayload(84, (dv) => {
+    dv.setUint32(0, h, true); dv.setUint32(4, 1, true);
+    dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true);
+    dv.setFloat32(44, 0.65, true);
+  });
+  const stageBytes = buildKst1Frame(12, [
+    { kind: KIND_MODEL, payload: mkM(floorId) },
+    { kind: KIND_MODEL, payload: mkM(shadowId) },
+    { kind: KIND_MODEL, payload: mkM(vortexId) },
+  ]);
+
+  const contactInks = new Float32Array(3 * SHADER_STRIDES.CONTACT_INK_FLOATS);
+  // Sprite 0: hit slash motif 0
+  contactInks.set([0, 1.2, 0, 120, 1, 0.9, 0.4, 1, 0, 0, 0, 0], 0);
+  // Sprite 1: guard ring motif 1
+  contactInks.set([0.4, 1.1, 0, 96, 0.4, 0.85, 1, 0.9, 1, 0, 0, 0], 12);
+  // Sprite 2: surge diamond motif 5
+  contactInks.set([-0.2, 1.0, 0, 140, 1, 0.5, 0.15, 0.95, 5, 0, 0, 0], 24);
+
+  const diag = renderer.render({
+    stageBytes,
+    decals: new Float32Array(8),
+    contactInks,
+    emberHeat: 0.82,
+    dt: 1 / 60,
+  });
+
+  // Compute pass ran with 4 workgroups (64 * 4 = 256)
+  assert.equal(log.computePasses.length, 1);
+  assert.deepEqual(log.computePasses[0].pipelines, ['pipe-ember-compute']);
+  assert.deepEqual(log.computePasses[0].dispatches, [[4, 1, 1]]);
+
+  // Verify exact main-hdr draw ordering: steel -> decal -> contactShadow -> surgeVortex -> ember -> contactInk
+  const mainPass = log.passes.find((p) => p.label === 'main-hdr');
+  assert.deepEqual(mainPass.pipelines, [
+    'pipe-steel',
+    'pipe-decal',
+    'pipe-contact-shadow',
+    'pipe-surge-vortex',
+    'pipe-ember-render',
+    'pipe-contact-ink',
+  ]);
+  // Ember draw has 256 instances; ContactInk draw has 3 instances
+  assert.equal(mainPass.draws[4].instCount, 256);
+  assert.equal(mainPass.draws[5].instCount, 3);
+
+  assert.equal(diag.activeContactInks, 3);
+  assert.equal(diag.computeEmbers, 256);
+  assert.equal(mockCanvas.dataset.shimuActiveContactInks, '3');
+  assert.equal(mockCanvas.dataset.shimuComputeEmbers, '256');
+});
+
+test('All 13 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shimu-naga-'));
   try {
     for (const [name, code] of Object.entries(SHADERS)) {

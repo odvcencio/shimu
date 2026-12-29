@@ -508,6 +508,7 @@ const TEX_USAGE = {
 const SHADER_STAGE = {
   VERTEX: globalThis.GPUShaderStage?.VERTEX ?? 0x1,
   FRAGMENT: globalThis.GPUShaderStage?.FRAGMENT ?? 0x2,
+  COMPUTE: globalThis.GPUShaderStage?.COMPUTE ?? 0x4,
 };
 
 function makeEmptyDiagnostics(width, height) {
@@ -521,6 +522,8 @@ function makeEmptyDiagnostics(width, height) {
     activeParticles: 0,
     activeRibbonVerts: 0,
     activeDecals: 0,
+    activeContactInks: 0,
+    computeEmbers: SHADER_STRIDES.EMBER_COUNT,
     width,
     height,
     lastError: null,
@@ -553,6 +556,8 @@ export async function createStageRenderer(options = {}) {
       canvas.dataset.shimuActiveModels = String(diag.activeModels);
       canvas.dataset.shimuActiveLights = String(diag.activeLights);
       canvas.dataset.shimuActiveParticles = String(diag.activeParticles);
+      canvas.dataset.shimuActiveContactInks = String(diag.activeContactInks);
+      canvas.dataset.shimuComputeEmbers = String(diag.computeEmbers);
       canvas.dataset.shimuLastError = diag.lastError ? String(diag.lastError) : '';
     }
   };
@@ -774,6 +779,12 @@ export async function createStageRenderer(options = {}) {
   const modPbr = compileMod('shimu-pbr', SHADERS.pbr);
   const modSteel = compileMod('shimu-steel', SHADERS.foundrySteel);
   const modSurge = compileMod('shimu-surge', SHADERS.surgeVfx);
+  const modContactShadow = compileMod('shimu-contact-shadow', SHADERS.contactShadow);
+  const modContactInk = compileMod('shimu-contact-ink', SHADERS.contactInk);
+  const modEmberCompute = typeof device.createComputePipeline === 'function'
+    ? compileMod('shimu-ember-compute', SHADERS.emberCompute)
+    : null;
+  const modEmberRender = compileMod('shimu-ember-render', SHADERS.emberRender);
   const modRibbon = compileMod('shimu-ribbon', SHADERS.ribbon);
   const modParticle = compileMod('shimu-particle', SHADERS.particle);
   const modDecal = compileMod('shimu-decal', SHADERS.decal);
@@ -876,6 +887,26 @@ export async function createStageRenderer(options = {}) {
     label: 'bgl-surge',
     entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
   });
+  const bglContactInk = device.createBindGroupLayout({
+    label: 'bgl-contact-ink',
+    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
+  });
+  const bglEmberCompute = typeof device.createComputePipeline === 'function'
+    ? device.createBindGroupLayout({
+        label: 'bgl-ember-compute',
+        entries: [
+          { binding: 0, visibility: SHADER_STAGE.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: SHADER_STAGE.COMPUTE, buffer: { type: 'storage' } },
+        ],
+      })
+    : null;
+  const bglEmberRender = device.createBindGroupLayout({
+    label: 'bgl-ember-render',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'read-only-storage' } },
+    ],
+  });
   const bglRibbon = device.createBindGroupLayout({
     label: 'bgl-ribbon',
     entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
@@ -917,6 +948,11 @@ export async function createStageRenderer(options = {}) {
   const plPbrSkinned = device.createPipelineLayout({ label: 'pl-pbr-skinned', bindGroupLayouts: [bglPbrFrame, bglPbrModelSkinned] });
   const plSteel = device.createPipelineLayout({ label: 'pl-steel', bindGroupLayouts: [bglSteelFrame, bglSteelModel] });
   const plSurge = device.createPipelineLayout({ label: 'pl-surge', bindGroupLayouts: [bglSurge] });
+  const plContactInk = device.createPipelineLayout({ label: 'pl-contact-ink', bindGroupLayouts: [bglContactInk] });
+  const plEmberCompute = bglEmberCompute
+    ? device.createPipelineLayout({ label: 'pl-ember-compute', bindGroupLayouts: [bglEmberCompute] })
+    : null;
+  const plEmberRender = device.createPipelineLayout({ label: 'pl-ember-render', bindGroupLayouts: [bglEmberRender] });
   const plRibbon = device.createPipelineLayout({ label: 'pl-ribbon', bindGroupLayouts: [bglRibbon] });
   const plParticle = device.createPipelineLayout({ label: 'pl-particle', bindGroupLayouts: [bglParticle] });
   const plDecal = device.createPipelineLayout({ label: 'pl-decal', bindGroupLayouts: [bglDecal] });
@@ -1007,6 +1043,53 @@ export async function createStageRenderer(options = {}) {
   const pipeSurgeVortex = makeSurgePipe('pipe-surge-vortex', 'fs_surge_vortex');
   const pipeSurgeRing = makeSurgePipe('pipe-surge-ring', 'fs_surge_ring');
   const pipeFurnaceShaft = makeSurgePipe('pipe-furnace-shaft', 'fs_furnace_shaft');
+
+  const pipeContactShadow = device.createRenderPipeline({
+    label: 'pipe-contact-shadow',
+    layout: plSurge,
+    vertex: { module: modContactShadow, entryPoint: 'vs_contact_shadow', buffers: pbrStaticBuffers },
+    fragment: { module: modContactShadow, entryPoint: 'fs_contact_shadow', targets: [{ format: 'rgba16float', blend: alphaBlend }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+  });
+
+  const pipeContactInk = device.createRenderPipeline({
+    label: 'pipe-contact-ink',
+    layout: plContactInk,
+    vertex: {
+      module: modContactInk,
+      entryPoint: 'vs_contact_ink',
+      buffers: [{
+        arrayStride: SHADER_STRIDES.CONTACT_INK_BYTES,
+        stepMode: 'instance',
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x4' },
+          { shaderLocation: 1, offset: 16, format: 'float32x4' },
+          { shaderLocation: 2, offset: 32, format: 'float32x4' },
+        ],
+      }],
+    },
+    fragment: { module: modContactInk, entryPoint: 'fs_contact_ink', targets: [{ format: 'rgba16float', blend: addBlend }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+  });
+
+  const pipeEmberCompute = (typeof device.createComputePipeline === 'function' && modEmberCompute && plEmberCompute)
+    ? device.createComputePipeline({
+        label: 'pipe-ember-compute',
+        layout: plEmberCompute,
+        compute: { module: modEmberCompute, entryPoint: 'simulateEmbers' },
+      })
+    : null;
+
+  const pipeEmberRender = device.createRenderPipeline({
+    label: 'pipe-ember-render',
+    layout: plEmberRender,
+    vertex: { module: modEmberRender, entryPoint: 'vs_ember' },
+    fragment: { module: modEmberRender, entryPoint: 'fs_ember', targets: [{ format: 'rgba16float', blend: addBlend }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+  });
 
   const pipeRibbon = device.createRenderPipeline({
     label: 'pipe-ribbon',
@@ -1105,10 +1188,36 @@ export async function createStageRenderer(options = {}) {
   const particleFrameAddBuf = createBuf(96, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'particle-frame-add');
   const decalBuf = createBuf(maxDecals * SHADER_STRIDES.DECAL_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'decals');
   const decalFrameBuf = createBuf(80, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'decal-frame');
+  const contactInkBuf = createBuf(SHADER_STRIDES.MAX_CONTACT_INKS * SHADER_STRIDES.CONTACT_INK_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'contact-inks');
+  const contactInkFrameBuf = createBuf(SHADER_STRIDES.CONTACT_INK_FRAME_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'contact-ink-frame');
+  const emberUniformBuf = createBuf(SHADER_STRIDES.EMBER_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'ember-uniforms');
+  const emberBuf = createBuf(SHADER_STRIDES.EMBER_COUNT * SHADER_STRIDES.EMBER_BYTES, BUF_USAGE.STORAGE | BUF_USAGE.COPY_DST, 'ember-storage');
+  const emberRenderFrameBuf = createBuf(96, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'ember-render-frame');
   const bloomThreshBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-thresh-u');
   const bloomBlurHBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-h-u');
   const bloomBlurVBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-v-u');
   const postBuf = createBuf(SHADER_STRIDES.POST_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'post-u');
+
+  // Seed 256 GPU-resident Foundry floating embers once at init (zero per-frame CPU uploads).
+  {
+    const seed = new Float32Array(SHADER_STRIDES.EMBER_COUNT * 8);
+    const phi = 0.61803398875;
+    for (let i = 0; i < SHADER_STRIDES.EMBER_COUNT; i++) {
+      const f1 = (i * phi) % 1;
+      const f2 = (i * 0.38196601125 + 0.173) % 1;
+      const f3 = (i * 0.75487766625 + 0.419) % 1;
+      const b = i * 8;
+      seed[b + 0] = -6.0 + f1 * 12.0;          // x in [-6, 6]
+      seed[b + 1] = 0.1 + f2 * 4.7;            // y in [0.1, 4.8]
+      seed[b + 2] = -3.5 + f3 * 5.0;           // z in [-3.5, 1.5]
+      seed[b + 3] = f3;                        // life in [0, 1)
+      seed[b + 4] = (f2 - 0.5) * 0.18;         // vx
+      seed[b + 5] = 0.12 + f1 * 0.28;          // vy
+      seed[b + 6] = (f1 - 0.5) * 0.10;         // vz
+      seed[b + 7] = 0.6 + f2 * 0.8;            // initial heat intensity
+    }
+    uploadBuf(emberBuf, seed);
+  }
 
   // Seed identity joint palette so skinned meshes never read uninitialized memory.
   const identityJoints = new Float32Array(maxJoints * 4 * 16);
@@ -1129,7 +1238,12 @@ export async function createStageRenderer(options = {}) {
   const modelUniformU32 = new Uint32Array(modelUniformScratch.buffer);
   const surgeScratch = new Float32Array(SHADER_STRIDES.SURGE_UNIFORM_BYTES / 4); // 3*mat4 + 4*vec4 = 64 floats = 256B
   const particleFrameData = new Float32Array(24);
+  const contactInkFrameData = new Float32Array(24);
+  const emberUniformData = new Float32Array(SHADER_STRIDES.EMBER_UNIFORM_BYTES / 4);
+  const emberUniformU32 = new Uint32Array(emberUniformData.buffer);
+  const emberRenderFrameData = new Float32Array(24);
   const decalFrameData = new Float32Array(20);
+  let emberTime = 0;
   const bloomData = new Float32Array(4);
   const postData = new Float32Array(SHADER_STRIDES.POST_UNIFORM_BYTES / 4);
   const filmState = new Float32Array([
@@ -1217,6 +1331,26 @@ export async function createStageRenderer(options = {}) {
   const bgParticleAdd = device.createBindGroup({
     layout: bglParticle,
     entries: [{ binding: 0, resource: { buffer: particleFrameAddBuf } }],
+  });
+  const bgContactInk = device.createBindGroup({
+    layout: bglContactInk,
+    entries: [{ binding: 0, resource: { buffer: contactInkFrameBuf } }],
+  });
+  const bgEmberCompute = (bglEmberCompute && pipeEmberCompute)
+    ? device.createBindGroup({
+        layout: bglEmberCompute,
+        entries: [
+          { binding: 0, resource: { buffer: emberUniformBuf } },
+          { binding: 1, resource: { buffer: emberBuf } },
+        ],
+      })
+    : null;
+  const bgEmberRender = device.createBindGroup({
+    layout: bglEmberRender,
+    entries: [
+      { binding: 0, resource: { buffer: emberRenderFrameBuf } },
+      { binding: 1, resource: { buffer: emberBuf } },
+    ],
   });
   const makeDecalBG = () => device.createBindGroup({
     layout: bglDecal,
@@ -1314,7 +1448,7 @@ export async function createStageRenderer(options = {}) {
     }
 
     const uBuf = createBuf(
-      kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft'
+      kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft' || kind === 'contactShadow'
         ? SHADER_STRIDES.SURGE_UNIFORM_BYTES
         : SHADER_STRIDES.MODEL_UNIFORM_BYTES,
       BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST,
@@ -1370,7 +1504,7 @@ export async function createStageRenderer(options = {}) {
       mainBG: null,
     };
 
-    if (kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft') {
+    if (kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft' || kind === 'contactShadow') {
       entry.mainBG = device.createBindGroup({
         layout: bglSurge,
         entries: [{ binding: 0, resource: { buffer: uBuf } }],
@@ -1658,6 +1792,28 @@ export async function createStageRenderer(options = {}) {
         uploadBuf(decalBuf, decalFloats.subarray(0, decalCount * SHADER_STRIDES.DECAL_FLOATS));
       }
 
+      const contactInkFloats = input.contactInks || null;
+      const contactInkCount = contactInkFloats
+        ? Math.min(input.contactInkCount ?? Math.floor(contactInkFloats.length / SHADER_STRIDES.CONTACT_INK_FLOATS), SHADER_STRIDES.MAX_CONTACT_INKS)
+        : 0;
+      if (contactInkCount > 0) {
+        uploadBuf(contactInkBuf, contactInkFloats.subarray(0, contactInkCount * SHADER_STRIDES.CONTACT_INK_FLOATS));
+      }
+
+      const emberDt = Math.min(Math.max(input.dt ?? (1 / 60), 0.001), 0.05);
+      emberTime += emberDt;
+      const emberHeat = Math.min(Math.max(input.emberHeat ?? 0.35, 0), 1);
+      const surgeBoost = Math.min(Math.max(filmState[5], 0), 1);
+      emberUniformData[0] = emberDt;
+      emberUniformData[1] = emberTime;
+      emberUniformData[2] = emberHeat;
+      emberUniformData[3] = surgeBoost;
+      emberUniformU32[4] = SHADER_STRIDES.EMBER_COUNT;
+      emberUniformU32[5] = 0;
+      emberUniformU32[6] = 0;
+      emberUniformU32[7] = 0;
+      uploadBuf(emberUniformBuf, emberUniformData);
+
       // Prepare active models list (reuses hoisted visibleModels slots, zero per-frame allocations)
       let visibleCount = 0;
       let activeModelCount = 0;
@@ -1681,14 +1837,18 @@ export async function createStageRenderer(options = {}) {
           slot.mesh = mesh;
           visibleCount++;
 
-          if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft') {
+          if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft' || mesh.kind === 'contactShadow') {
             const ov = objectUniforms.get(m.idHash) || (mesh.kind === 'furnaceShaft' ? objectUniforms.get(0x249c8dea) : null);
             surgeScratch.fill(0);
             surgeScratch.set(viewProj, 0);
             packModelTRS(tmpPos, m.rot, m.scale, surgeScratch, 16);
             packModelTRS(tmpZeroPos, m.rot, tmpUnitScale, surgeScratch, 32);
             surgeScratch[48] = cam.pos[0]; surgeScratch[49] = cam.pos[1]; surgeScratch[50] = cam.pos[2]; surgeScratch[51] = 0;
-            if (mesh.kind === 'furnaceShaft' && ov && ov.length === 6) {
+            if (mesh.kind === 'contactShadow') {
+              surgeScratch[55] = ov && ov.length >= 1 ? ov[0] : m.opacity; // baseColor.w = opacity
+              surgeScratch[59] = m.opacity;
+              surgeScratch[60] = ov && ov.length >= 2 ? ov[1] : (mesh.mat.extra || 0.62); // extra.x = softness
+            } else if (mesh.kind === 'furnaceShaft' && ov && ov.length === 6) {
               // Matches kd/fight/vfx.kd (0x249c8dea): [archIntensity, shaftIntensity, phase, glowR, glowG, glowB]
               surgeScratch[52] = ov[3];
               surgeScratch[53] = ov[4];
@@ -1753,6 +1913,18 @@ export async function createStageRenderer(options = {}) {
       decalFrameData[16] = 2; decalFrameData[17] = 2; decalFrameData[18] = 2.8; decalFrameData[19] = 0;
       uploadBuf(decalFrameBuf, decalFrameData);
 
+      contactInkFrameData.set(viewProj, 0);
+      contactInkFrameData[16] = basis.right[0]; contactInkFrameData[17] = basis.right[1]; contactInkFrameData[18] = basis.right[2];
+      contactInkFrameData[19] = width;
+      contactInkFrameData[20] = basis.up[0]; contactInkFrameData[21] = basis.up[1]; contactInkFrameData[22] = basis.up[2];
+      contactInkFrameData[23] = height;
+      uploadBuf(contactInkFrameBuf, contactInkFrameData);
+
+      emberRenderFrameData.set(viewProj, 0);
+      emberRenderFrameData[16] = basis.right[0]; emberRenderFrameData[17] = basis.right[1]; emberRenderFrameData[18] = basis.right[2]; emberRenderFrameData[19] = 0;
+      emberRenderFrameData[20] = basis.up[0]; emberRenderFrameData[21] = basis.up[1]; emberRenderFrameData[22] = basis.up[2]; emberRenderFrameData[23] = 0;
+      uploadBuf(emberRenderFrameBuf, emberRenderFrameData);
+
       const fx = decodedFrame.postfx || defaultFx;
       bloomData[0] = 1 / bloomW; bloomData[1] = 1 / bloomH; bloomData[2] = fx.bloomThresh; bloomData[3] = 0.22;
       uploadBuf(bloomThreshBuf, bloomData);
@@ -1784,6 +1956,15 @@ export async function createStageRenderer(options = {}) {
       uploadBuf(postBuf, postData);
 
       const encoder = device.createCommandEncoder({ label: `shimu-frame-${decodedFrame.tick}` });
+
+      // Pass 0: GPU Compute Embers (4 workgroups × 64 = 256 embers, zero CPU uploads)
+      if (pipeEmberCompute && bgEmberCompute && typeof encoder.beginComputePass === 'function') {
+        const cPass = encoder.beginComputePass({ label: 'ember-compute' });
+        cPass.setPipeline(pipeEmberCompute);
+        cPass.setBindGroup(0, bgEmberCompute);
+        cPass.dispatchWorkgroups(SHADER_STRIDES.EMBER_COUNT / SHADER_STRIDES.EMBER_WORKGROUP_SIZE);
+        cPass.end();
+      }
 
       // Pass 1: Shadow passes (slot 0 + slot 1)
       const runShadowPass = (label, view, bgFrame) => {
@@ -1837,7 +2018,7 @@ export async function createStageRenderer(options = {}) {
       // Opaque meshes
       for (let i = 0; i < visibleCount; i++) {
         const { mesh } = visibleModels[i];
-        if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft') continue;
+        if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft' || mesh.kind === 'contactShadow') continue;
         if (mesh.kind === 'steel') {
           mainPass.setPipeline(pipeSteel);
           mainPass.setBindGroup(0, bgSteelFrame);
@@ -1862,6 +2043,16 @@ export async function createStageRenderer(options = {}) {
         drawCalls++;
       }
 
+      // Grounded contact shadows (alpha blend, after opaque/decals, before additive VFX)
+      for (let i = 0; i < visibleCount; i++) {
+        const { mesh } = visibleModels[i];
+        if (mesh.kind !== 'contactShadow') continue;
+        mainPass.setPipeline(pipeContactShadow);
+        mainPass.setBindGroup(0, mesh.mainBG);
+        drawMeshGeom(mainPass, mesh);
+        drawCalls++;
+      }
+
       // Procedural additive Surge/Furnace meshes
       for (let i = 0; i < visibleCount; i++) {
         const { mesh } = visibleModels[i];
@@ -1872,6 +2063,12 @@ export async function createStageRenderer(options = {}) {
         drawMeshGeom(mainPass, mesh);
         drawCalls++;
       }
+
+      // GPU-resident Foundry compute embers (reads compute storage buffer directly)
+      mainPass.setPipeline(pipeEmberRender);
+      mainPass.setBindGroup(0, bgEmberRender);
+      mainPass.draw(6, SHADER_STRIDES.EMBER_COUNT);
+      drawCalls++;
 
       // Ribbons
       if (ribbonVertCount >= 3) {
@@ -1892,6 +2089,15 @@ export async function createStageRenderer(options = {}) {
         mainPass.setPipeline(pipeParticleAdd);
         mainPass.setBindGroup(0, bgParticleAdd);
         mainPass.draw(6, particleCount);
+        drawCalls++;
+      }
+
+      // Instanced ContactInk motifs (depthCompare: 'always' so hit/guard/surge motifs pop crisply)
+      if (contactInkCount > 0) {
+        mainPass.setPipeline(pipeContactInk);
+        mainPass.setBindGroup(0, bgContactInk);
+        mainPass.setVertexBuffer(0, contactInkBuf);
+        mainPass.draw(6, contactInkCount);
         drawCalls++;
       }
       mainPass.end();
@@ -1952,6 +2158,8 @@ export async function createStageRenderer(options = {}) {
       diag.activeParticles = particleCount;
       diag.activeRibbonVerts = ribbonVertCount;
       diag.activeDecals = decalCount;
+      diag.activeContactInks = contactInkCount;
+      diag.computeEmbers = SHADER_STRIDES.EMBER_COUNT;
       diag.lastError = null;
       publishDiag();
       return diag;

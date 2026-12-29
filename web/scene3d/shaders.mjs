@@ -21,6 +21,17 @@ export const SHADER_STRIDES = Object.freeze({
   MAX_RIBBON_PTS: 16,
   MAX_RIBBON_VERTS: 360,
   MAX_DECALS: 32,
+  // ContactInk instanced point-sprite stride (12 f32 = 48B):
+  // vec4(x, y, z, pixelSize), vec4(r, g, b, alpha), vec4(motif, 0, 0, 0)
+  CONTACT_INK_FLOATS: 12,
+  CONTACT_INK_BYTES: 48,
+  MAX_CONTACT_INKS: 64,
+  CONTACT_INK_FRAME_BYTES: 96,
+  // GPU-resident Foundry compute embers (256 instances, zero per-frame CPU uploads)
+  EMBER_COUNT: 256,
+  EMBER_BYTES: 32,
+  EMBER_WORKGROUP_SIZE: 64,
+  EMBER_UNIFORM_BYTES: 32,
   // FoundryFilm uniform packing order (12 floats = 48 bytes):
   // [strength, shockCenterX, shockCenterY, shockRadius, shockStrength,
   //  beastPulse, beastTintR, beastTintG, beastTintB, speedLines, impactFlash, heatTime]
@@ -1106,11 +1117,315 @@ fn fs_post(in : FSOut) -> @location(0) vec4<f32> {
 }
 `;
 
+// ---------------------------------------------------------------------------
+// 10. Grounded Contact Shadow disc (from vfx-selena.sel ContactShadow)
+// ---------------------------------------------------------------------------
+export const CONTACT_SHADOW_WGSL = /* wgsl */ `
+struct SurgeUniforms {
+  viewProj  : mat4x4<f32>,
+  model     : mat4x4<f32>,
+  normalMat : mat4x4<f32>,
+  cameraPos : vec4<f32>,
+  baseColor : vec4<f32>, // w = opacity
+  coreColor : vec4<f32>, // w = fallback opacity
+  extra     : vec4<f32>, // x = softness (0..1)
+};
+@group(0) @binding(0) var<uniform> u : SurgeUniforms;
+
+struct VSIn {
+  @location(0) pos    : vec3<f32>,
+  @location(1) normal : vec3<f32>,
+  @location(2) uv     : vec2<f32>,
+};
+struct VSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) uv        : vec2<f32>,
+};
+
+@vertex
+fn vs_contact_shadow(in : VSIn) -> VSOut {
+  var out : VSOut;
+  let wp = u.model * vec4<f32>(in.pos, 1.0);
+  out.pos = u.viewProj * wp;
+  out.uv = in.uv;
+  return out;
+}
+
+fn csSafeLen2(p : vec2<f32>) -> f32 {
+  let m = max(abs(p.x), abs(p.y));
+  let s = p / select(1.0, m, m > 0.0);
+  return m * sqrt(dot(s, s));
+}
+
+@fragment
+fn fs_contact_shadow(in : VSOut) -> @location(0) vec4<f32> {
+  let opacity = clamp(u.baseColor.w, 0.0, 1.0);
+  let softness = clamp(u.extra.x, 0.0, 1.0);
+  let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+  let dist = csSafeLen2(p);
+  let inner = clamp(0.18 + (1.0 - softness) * 0.42, 0.05, 0.75);
+  let core = 1.0 - smoothstep(inner, 0.98, dist);
+  let alpha = clamp(core * core * opacity, 0.0, 0.88);
+  return vec4<f32>(0.02, 0.02, 0.03, alpha);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 11. ContactInk instanced combat motif billboards (from contact.sel)
+// Stride 12 f32 (48B): vec4(x,y,z,pixelSize), vec4(r,g,b,alpha), vec4(motif,0,0,0)
+// ---------------------------------------------------------------------------
+export const CONTACT_INK_WGSL = /* wgsl */ `
+struct ContactInkFrame {
+  viewProj : mat4x4<f32>,
+  camRight : vec4<f32>, // xyz = right, w = viewportWidth
+  camUp    : vec4<f32>, // xyz = up, w = viewportHeight
+};
+@group(0) @binding(0) var<uniform> uFrame : ContactInkFrame;
+
+struct InstIn {
+  @builtin(vertex_index) vid : u32,
+  @location(0) posSize       : vec4<f32>, // xyz = world pos, w = pixelSize
+  @location(1) rgba          : vec4<f32>, // rgb = color, a = alpha
+  @location(2) motifPad      : vec4<f32>, // x = motif (0..11)
+};
+struct VSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) uv        : vec2<f32>,
+  @location(1) color     : vec4<f32>,
+  @location(2) params    : vec2<f32>, // x = motif, y = pixelSize
+};
+
+const INK_CORNERS = array<vec2<f32>, 6>(
+  vec2<f32>(-0.5, -0.5),
+  vec2<f32>( 0.5, -0.5),
+  vec2<f32>( 0.5,  0.5),
+  vec2<f32>(-0.5, -0.5),
+  vec2<f32>( 0.5,  0.5),
+  vec2<f32>(-0.5,  0.5),
+);
+
+@vertex
+fn vs_contact_ink(in : InstIn) -> VSOut {
+  var out : VSOut;
+  let corner = INK_CORNERS[in.vid];
+  let centerClip = uFrame.viewProj * vec4<f32>(in.posSize.xyz, 1.0);
+  let vp = vec2<f32>(max(uFrame.camRight.w, 1.0), max(uFrame.camUp.w, 1.0));
+  let pxSize = max(in.posSize.w, 0.0);
+  let ndcOff = (corner * pxSize * 2.0) / vp;
+  out.pos = vec4<f32>(centerClip.xy + ndcOff * max(centerClip.w, 0.001), centerClip.z, centerClip.w);
+  out.uv = corner + vec2<f32>(0.5, 0.5);
+  out.color = in.rgba;
+  out.params = vec2<f32>(in.motifPad.x, pxSize);
+  return out;
+}
+
+@fragment
+fn fs_contact_ink(in : VSOut) -> @location(0) vec4<f32> {
+  let motif = in.params.x;
+  let pointSize = in.params.y;
+  let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+  let radius = length(p);
+  let feather = clamp(1.5 / max(pointSize, 1.0), 0.025, 0.16);
+  let axis = vec2<f32>(p.x * 0.90 + p.y * 0.43, p.y * 0.90 - p.x * 0.43);
+  let blade = abs(axis.x) + 5.4 * abs(axis.y);
+  let barb = 2.3 * abs(axis.y) + 6.0 * abs(axis.x);
+  let strike = 1.0 - smoothstep(0.86 - feather, 0.86 + feather, min(blade, barb));
+
+  let ring = abs(radius - 0.66);
+  let guardBand = 1.0 - smoothstep(0.08, 0.08 + feather, ring);
+  let inner = 1.0 - smoothstep(0.06, 0.06 + feather, abs(radius - 0.37));
+  let diamond = 1.0 - smoothstep(0.09, 0.09 + feather, abs(abs(p.x) + abs(p.y) - 0.73));
+  let split = smoothstep(0.14, 0.26, abs(axis.y));
+  let throwMark = guardBand * split;
+  let surge = max(diamond * smoothstep(0.08, 0.24, abs(p.x)), inner);
+
+  let guarded = mix(strike, guardBand, step(0.5, motif));
+  let parried = mix(guarded, max(guardBand, inner), step(1.5, motif));
+  let plated = mix(parried, diamond, step(2.5, motif));
+  let grappled = mix(plated, throwMark, step(3.5, motif));
+  let mark = mix(grappled, surge, step(4.5, motif));
+
+  let glow = 1.0 - smoothstep(0.12, 0.98, radius);
+  let core = 1.0 - smoothstep(0.12, 0.29 + feather, radius);
+  let shock = guardBand * smoothstep(0.08, 0.32, abs(p.y));
+  let sphere = max(core, max(shock * 0.83, glow * 0.76));
+  let charge = max(sphere, strike * 0.92);
+  let moon = abs(length(vec2<f32>(p.x * 0.72, p.y * 1.38)) - 0.61);
+  let crescent = max(1.0 - smoothstep(0.09, 0.15 + feather, moon), glow * 0.48);
+  let column = abs(p.x) * 1.8 + abs(p.y) * 0.74;
+  let quake = max(1.0 - smoothstep(0.48, 0.56 + feather, column), glow * 0.58);
+  let strip = 1.0 - smoothstep(0.14, 0.26 + feather, abs(p.y));
+  let taper = 1.0 - smoothstep(0.26, 0.98, abs(p.x));
+  let fringe = 1.0 - smoothstep(0.1, 0.91, abs(p.y));
+  let ray = taper * max(strip, fringe * 0.68);
+  let dart = 1.0 - smoothstep(0.78, 0.88 + feather, abs(p.x) + abs(p.y) * 3.7);
+  let wave = mix(mix(charge, sphere, step(6.5, motif)), crescent, step(7.5, motif));
+  let ground = mix(wave, quake, step(8.5, motif));
+  let stream = mix(mix(ground, ray, step(9.5, motif)), dart, step(10.5, motif));
+  let energy = step(5.5, motif);
+  let filament = step(9.5, motif) * (1.0 - step(10.5, motif));
+  let mote = 1.0 - smoothstep(13.0, 24.0, pointSize);
+  let sparks = mix(strike, dart, step(6.5, motif));
+  let ink = mix(max(mark, glow * 0.27), mix(stream, sparks, mote), energy);
+  let hot = (1.0 - smoothstep(0.0, 0.38, radius)) * (1.0 - step(0.5, motif));
+  let line = 1.0 - smoothstep(0.055, 0.15 + feather, abs(p.y));
+  let white = mix(core, line * taper, filament);
+  let tint = mix(in.color.rgb, in.color.rgb * in.color.rgb * in.color.rgb, energy);
+  let color = mix(tint, vec3<f32>(1.0, 0.98, 0.87), max(hot, white * energy * 0.86));
+  let alpha = clamp(ink * in.color.a, 0.0, 1.0);
+  return vec4<f32>(color * (alpha * 1.45), alpha);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 12. GPU Compute Embers (verbatim Selena compute emit wgsl from embers.sel)
+// ---------------------------------------------------------------------------
+export const EMBER_COMPUTE_WGSL = /* wgsl */ `
+struct EmberUniforms {
+  dt : f32,
+  time : f32,
+  emberHeat : f32,
+  surgeBoost : f32,
+  count : u32,
+  _pad0 : u32,
+  _pad1 : u32,
+  _pad2 : u32,
+};
+
+struct Ember {
+  posLife : vec4<f32>,
+  velHeat : vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uEmbers : EmberUniforms;
+@group(0) @binding(1) var<storage, read_write> embers : array<Ember>;
+
+@compute @workgroup_size(64)
+fn simulateEmbers(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let i = gid.x;
+  if ((i >= uEmbers.count)) {
+    return;
+  }
+  let fi = f32(i);
+  let seedA = fract((sin(((fi * 12.9898) + 1.37)) * 43758.5453));
+  let seedB = fract((sin(((fi * 78.2330) + 2.91)) * 43758.5453));
+  let seedC = fract((sin(((fi * 39.4250) + 5.13)) * 43758.5453));
+  var e = embers[i];
+  let dt = clamp(uEmbers.dt, 0.001, 0.05);
+  let heat = clamp(uEmbers.emberHeat, 0.0, 1.0);
+  let boost = ((1.0 + (heat * 1.15)) + (clamp(uEmbers.surgeBoost, 0.0, 1.0) * 0.85));
+  let t = uEmbers.time;
+  let curlX = (sin((((e.posLife.y * 1.7) + (t * 1.4)) + (seedA * 6.2831853))) * (0.28 + (0.34 * seedB)));
+  let curlZ = (cos((((e.posLife.x * 0.9) - (t * 1.1)) + (seedC * 6.2831853))) * (0.14 + (0.18 * seedA)));
+  var px = (e.posLife.x + (((e.velHeat.x + curlX) * dt) * boost));
+  var py = (e.posLife.y + ((((e.velHeat.y + 0.42) + (heat * 0.55)) * dt) * boost));
+  var pz = (e.posLife.z + ((e.velHeat.z + curlZ) * dt));
+  var life = (e.posLife.w + (dt * (0.16 + (0.22 * seedC))));
+  if ((px < -6.0)) {
+    px = 6.0;
+  }
+  if ((px > 6.0)) {
+    px = -6.0;
+  }
+  if ((pz < -3.5)) {
+    pz = 1.5;
+  }
+  if ((pz > 1.5)) {
+    pz = -3.5;
+  }
+  var respawn : u32 = 0u;
+  if ((py > 4.8)) {
+    respawn = 1u;
+  }
+  if ((life >= 1.0)) {
+    respawn = 1u;
+  }
+  if ((respawn == 1u)) {
+    px = (-6.0 + (fract(((seedA + (t * 0.071)) + (fi * 0.017))) * 12.0));
+    py = (0.1 + (seedB * 0.45));
+    pz = (-3.5 + (fract((seedC + (t * 0.043))) * 5.0));
+    life = 0.0;
+  }
+  let shimmer = (0.72 + (0.28 * sin(((t * (6.0 + (seedA * 8.0))) + (fi * 1.9)))));
+  let intensity = clamp((((0.55 + (0.95 * heat)) + (0.55 * uEmbers.surgeBoost)) * shimmer), 0.2, 2.4);
+  e.posLife = vec4<f32>(px, py, pz, life);
+  e.velHeat = vec4<f32>(e.velHeat.x, e.velHeat.y, e.velHeat.z, intensity);
+  embers[i] = e;
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 13. GPU Compute Ember Billboard Render (reads compute storage buffer directly)
+// ---------------------------------------------------------------------------
+export const EMBER_RENDER_WGSL = /* wgsl */ `
+struct EmberRenderFrame {
+  viewProj : mat4x4<f32>,
+  camRight : vec4<f32>,
+  camUp    : vec4<f32>,
+};
+struct Ember {
+  posLife : vec4<f32>,
+  velHeat : vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> uFrame : EmberRenderFrame;
+@group(0) @binding(1) var<storage, read> embers : array<Ember>;
+
+struct VSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) uv        : vec2<f32>,
+  @location(1) color     : vec4<f32>,
+};
+
+const EMBER_CORNERS = array<vec2<f32>, 6>(
+  vec2<f32>(-0.5, -0.5),
+  vec2<f32>( 0.5, -0.5),
+  vec2<f32>( 0.5,  0.5),
+  vec2<f32>(-0.5, -0.5),
+  vec2<f32>( 0.5,  0.5),
+  vec2<f32>(-0.5,  0.5),
+);
+
+@vertex
+fn vs_ember(@builtin(vertex_index) vid : u32, @builtin(instance_index) iid : u32) -> VSOut {
+  var out : VSOut;
+  let e = embers[iid];
+  let corner = EMBER_CORNERS[vid];
+  let life = clamp(e.posLife.w, 0.0, 1.0);
+  let fadeIn = smoothstep(0.0, 0.12, life);
+  let fadeOut = 1.0 - smoothstep(0.68, 1.0, life);
+  let sz = mix(0.055, 0.022, life) * (0.75 + 0.35 * clamp(e.velHeat.w, 0.0, 1.5));
+  let wp = e.posLife.xyz + uFrame.camRight.xyz * (corner.x * sz) + uFrame.camUp.xyz * (corner.y * sz);
+  out.pos = uFrame.viewProj * vec4<f32>(wp, 1.0);
+  out.uv = corner + vec2<f32>(0.5, 0.5);
+  let hotCol = vec3<f32>(1.0, 0.88, 0.42);
+  let coolCol = vec3<f32>(0.96, 0.24, 0.06);
+  let col = mix(hotCol, coolCol, smoothstep(0.15, 0.92, life));
+  let alpha = clamp(fadeIn * fadeOut * e.velHeat.w * 0.58, 0.0, 1.0);
+  out.color = vec4<f32>(col, alpha);
+  return out;
+}
+
+@fragment
+fn fs_ember(in : VSOut) -> @location(0) vec4<f32> {
+  let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+  let r = length(p);
+  let glow = 1.0 - smoothstep(0.06, 1.0, r);
+  let core = 1.0 - smoothstep(0.0, 0.30, r);
+  let rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.97, 0.85), core * 0.6);
+  let alpha = clamp(glow * in.color.a, 0.0, 1.0);
+  return vec4<f32>(rgb * (alpha * 1.65), alpha);
+}
+`;
+
 export const SHADERS = Object.freeze({
   shadow: SHADOW_WGSL,
   pbr: PBR_WGSL,
   foundrySteel: FOUNDRY_STEEL_WGSL,
   surgeVfx: SURGE_VFX_WGSL,
+  contactShadow: CONTACT_SHADOW_WGSL,
+  contactInk: CONTACT_INK_WGSL,
+  emberCompute: EMBER_COMPUTE_WGSL,
+  emberRender: EMBER_RENDER_WGSL,
   ribbon: RIBBON_WGSL,
   particle: PARTICLE_WGSL,
   decal: DECAL_WGSL,
