@@ -256,7 +256,7 @@ fn sampleShadowPCF(tex : texture_depth_2d, vp : mat4x4<f32>, wp : vec3<f32>, bia
 }
 
 @fragment
-fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
+fn fs_main(in : VSOut, @builtin(front_facing) frontFacing : bool) -> @location(0) vec4<f32> {
   // ALL texture samples remain strictly at top-level uniform control flow.
   let texBase = textureSample(tBaseColor, sLinear, in.uv);
   let texMR   = textureSample(tMetalRough, sLinear, in.uv);
@@ -281,7 +281,7 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
   let dp2 = dpdy(in.worldPos);
   let duv1 = dpdx(in.uv);
   let duv2 = dpdy(in.uv);
-  let nGeom = safeNormalize3(in.worldNrm);
+  let nGeom = safeNormalize3(select(-in.worldNrm, in.worldNrm, frontFacing));
   let dp2perp = cross(dp2, nGeom);
   let dp1perp = cross(nGeom, dp1);
   let tVec = dp2perp * duv1.x + dp1perp * duv2.x;
@@ -394,11 +394,13 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
   let veinField = 0.5 + 0.5 * sin(in.worldPos.y * 14.0 + sin(in.worldPos.x * 19.0 + uFrame.cameraPos.w * 4.5) * 1.8);
   let veinNoise = 0.5 + 0.5 * cos(in.worldPos.z * 16.0 - in.worldPos.y * 9.0 + uFrame.cameraPos.w * 2.8);
   let veinVal = veinField * 0.55 + veinNoise * 0.45;
-  let veinMask = smoothstep(0.62, 0.94, veinVal);
-  let moltenVein = vec3<f32>(1.0, 0.36, 0.08) * (veinMask * (morphPulse * 1.35 + morphDissolve * 0.9));
+  let veinMask = smoothstep(0.74, 0.96, veinVal);
+  let rimLuma = max(uModel.rimColorFlags.r, max(uModel.rimColorFlags.g, uModel.rimColorFlags.b));
+  let veinTint = select(vec3<f32>(1.0, 0.36, 0.08), uModel.rimColorFlags.rgb, rimLuma > 0.04);
+  let morphVein = veinTint * (veinMask * (morphPulse * 1.35 + morphDissolve * 0.9));
   let dissolveEdge = smoothstep(morphDissolve - 0.14, morphDissolve + 0.06, veinVal);
   let dissolveRim = 1.0 - smoothstep(0.0, 0.10, abs(veinVal - morphDissolve));
-  color += (moltenVein + vec3<f32>(1.0, 0.72, 0.24) * (dissolveRim * morphDissolve * 1.8)) * morphActive;
+  color += (morphVein + vec3<f32>(1.0, 0.72, 0.24) * (dissolveRim * morphDissolve * 1.8)) * morphActive;
   if (morphDissolve > 0.001 && veinVal < morphDissolve) {
     discard;
   }
