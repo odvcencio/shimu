@@ -1565,6 +1565,22 @@ test('Wave 11: arenaFloor pipeline, KIND_UNIFORMS floor packing, setFxaa toggle,
   renderer.render({ stageBytes: frame });
   const fxuResized = captured.get('fxaa-u');
   assert.ok(Math.abs(fxuResized[0] - 1 / 640) < 1e-7 && Math.abs(fxuResized[1] - 1 / 360) < 1e-7);
+
+  const plainId = renderer.registerMesh('plain-floor', {
+    vertexCount: 3, positions: new Float32Array(9), material: { kind: 'arenaFloor' },
+  });
+  renderer.render({ stageBytes: buildKst1Frame(32, [{
+    kind: KIND_MODEL,
+    payload: makePayload(84, (dv) => {
+      dv.setUint32(0, plainId, true); dv.setUint32(4, 1, true);
+      for (const offset of [32, 36, 40, 44]) dv.setFloat32(offset, 1, true);
+    }),
+  }]) });
+  const plain = captured.get(`mesh-${plainId}-0-u`);
+  assert.equal(plain[33], Math.fround(0.42));
+  assert.deepEqual(plain.slice(44, 47), new Float32Array([0.085, 0.105, 0.120]));
+  assert.deepEqual(plain.slice(52, 55), new Float32Array([0.32, 0.66, 1.0]));
+  assert.match(SHADERS.arenaFloor, /for .*i < lCount;/);
   renderer.dispose();
   assert.ok(log.textures.every((t) => t.destroyed), 'dispose must destroy every texture incl. ldr-color');
   assert.ok(log.buffers.every((b) => b.destroyed), 'dispose must destroy every buffer incl. fxaa-u');

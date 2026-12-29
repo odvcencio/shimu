@@ -1699,17 +1699,17 @@ fn fs_arena_floor(in : VSOut) -> @location(0) vec4<f32> {
 
   var lit = uFrame.ambientEnv.rgb * albedo * 1.10;
   let lCount = min(uFrame.lightCounts.x, 8u);
-  for (var i = 0u; i < 8u; i = i + 1u) {
-    let isActive = f32(i < lCount);
+  for (var i = 0u; i < lCount; i = i + 1u) {
     let L = uFrame.lights[i];
     let isDir = f32(u32(L.posKind.w + 0.5) == 0u);
     let toL = L.posKind.xyz - wp;
     let d = max(length(toL), 0.001);
-    let ld = normalize(mix(toL / d, -L.dirRange.xyz, isDir));
+    let delta = mix(toL / d, -L.dirRange.xyz, isDir);
+    let ld = delta * inverseSqrt(max(dot(delta, delta), 1e-8));
     let rf = clamp(1.0 - d / max(L.dirRange.w, 0.001), 0.0, 1.0);
     let att = mix(rf * rf, 1.0, isDir);
     let sh = select(select(1.0, sh1, i == uFrame.lightCounts.w), sh0, i == uFrame.lightCounts.z);
-    lit += albedo * L.colorIntensity.rgb * (L.colorIntensity.w * max(dot(n, ld), 0.0) * att * sh * isActive);
+    lit += albedo * L.colorIntensity.rgb * (L.colorIntensity.w * max(dot(n, ld), 0.0) * att * sh);
   }
 
   let keyDir = normalize(vec3<f32>(-0.36, 0.86, 0.35));
