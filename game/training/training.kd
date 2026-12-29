@@ -1,0 +1,604 @@
+// Training-mode toolkit: 60-frame rolling FrameMeter, 4-slot DummyRecorder,
+// 3D wireframe box packer, and combo TrialRunner.
+// Pure Kuda, zero alloc, zero std.math/OS deps (0-import freestanding wasm32-safe).
+pkg shimu.game.training
+
+const METER_FRAMES: usize = 60
+
+const PHASE_IDLE: u8 = 0u8
+
+const PHASE_STARTUP: u8 = 1u8
+
+const PHASE_ACTIVE: u8 = 2u8
+
+const PHASE_RECOVERY: u8 = 3u8
+
+const PHASE_HITSTUN: u8 = 4u8
+
+const PHASE_BLOCKSTUN: u8 = 5u8
+
+const PHASE_INVULN: u8 = 6u8
+
+const PHASE_ARMOR: u8 = 7u8
+
+const PHASE_GUARD_IMPACT: u8 = 8u8
+
+const DUMMY_SLOTS: usize = 4
+
+const DUMMY_MAX_FRAMES: usize = 180
+
+const TRIG_MANUAL: u8 = 0u8
+
+const TRIG_WAKEUP: u8 = 1u8
+
+const TRIG_BLOCK_REVERSAL: u8 = 2u8
+
+const TRIG_GUARD_IMPACT: u8 = 3u8
+
+const BOX_HURT: u8 = 0u8
+
+const BOX_HIT: u8 = 1u8
+
+const BOX_THROW: u8 = 2u8
+
+const BOX_PUSH: u8 = 3u8
+
+const VERTS_PER_BOX: usize = 24
+
+const FLOATS_PER_VERT: usize = 7
+
+const FLOATS_PER_BOX: usize = 168
+
+const TRIAL_MAX_STEPS: usize = 16
+
+const TRIAL_IDLE: u8 = 0u8
+
+const TRIAL_ACTIVE: u8 = 1u8
+
+const TRIAL_CLEARED: u8 = 2u8
+
+const TRIAL_DROPPED: u8 = 3u8
+
+const DROP_NONE: u8 = 0u8
+
+const DROP_WRONG_MOVE: u8 = 1u8
+
+const DROP_TIMEOUT: u8 = 2u8
+
+const DROP_MISSING_BEAST: u8 = 3u8
+
+const DROP_LOW_DAMAGE: u8 = 4u8
+
+const DROP_CANCEL_REQUIRED: u8 = 5u8
+
+struct FrameMeter {
+    head: u8,
+    count: u8,
+    p1: [60]u8,
+    p2: [60]u8,
+    startup: u16,
+    active: u16,
+    recovery: u16,
+    total: u16,
+    advantage: i32,
+    p1_in_move: bool,
+    tracking_contact: bool,
+    p1_rem_busy: u16,
+    p2_rem_busy: u16,
+}
+
+struct DummyInput {
+    dir: u8,
+    btn: u16,
+}
+
+struct DummyRecorder {
+    recording: bool,
+    rec_slot: u8,
+    rec_len: [4]u16,
+    slot_weight: [4]u16,
+    playing: bool,
+    play_slot: u8,
+    play_frame: u16,
+    trigger_mode: u8,
+    loop_play: bool,
+    rng_state: u64,
+    data: [720]DummyInput,
+}
+
+struct DebugBox3D {
+    kind: u8,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+}
+
+struct TrialStep {
+    move_id: u8,
+    require_beast: bool,
+    cancel_allowed: bool,
+    max_gap_frames: u16,
+    min_damage: i32,
+}
+
+struct TrialRunner {
+    state: u8,
+    step_count: u8,
+    current_step: u8,
+    dropped_reason: u8,
+    frames_since_step: u16,
+    total_damage: i32,
+    attempts: u32,
+    clears: u32,
+    steps: [16]TrialStep,
+}
+
+func splitMixNext(mut dr: []mut DummyRecorder) -> u64 {
+    var z = dr[0].rng_state + 0x9e3779b97f4a7c15u64
+    dr[0].rng_state = z
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    return z ^ (z >> 31u64)
+}
+
+func isMovePhase(p: u8) -> bool {
+    return p == PHASE_STARTUP || p == PHASE_ACTIVE || p == PHASE_RECOVERY
+}
+
+func isStunPhase(p: u8) -> bool {
+    return p == PHASE_HITSTUN || p == PHASE_BLOCKSTUN
+}
+
+// --- FrameMeter (60-frame rolling P1/P2 phase timeline & advantage tracker) ---
+func FrameMeterInit(mut fm: []mut FrameMeter) {
+    guard fm.len >= 1 else {
+        return
+    }
+    var m = FrameMeter.{  }
+    var i: usize = 0
+    while i < METER_FRAMES {
+        m.p1[i] = PHASE_IDLE
+        m.p2[i] = PHASE_IDLE
+        i += 1
+    }
+    fm[0] = m
+}
+
+func FrameMeterPush(mut fm: []mut FrameMeter, p1_phase: u8, p2_phase: u8) {
+    guard fm.len >= 1 else {
+        return
+    }
+    var m = fm[0]
+    let idx = m.head as usize
+    m.p1[idx] = p1_phase
+    m.p2[idx] = p2_phase
+    var next_head = idx + 1
+    if next_head >= METER_FRAMES {
+        next_head = 0
+    }
+    m.head = next_head as u8
+    if (m.count as usize) < METER_FRAMES {
+        m.count += 1u8
+    }
+    // Track P1 startup / active / recovery / total for the current or latest move.
+    if isMovePhase(p1_phase) {
+        // A cancel can enter startup directly from active or recovery.
+        if !m.p1_in_move || (p1_phase == PHASE_STARTUP && (m.active > 0u16 || m.recovery > 0u16)) {
+            m.tracking_contact = false
+            m.p1_in_move = true
+            m.startup = 0u16
+            m.active = 0u16
+            m.recovery = 0u16
+            m.total = 0u16
+            m.p1_rem_busy = 0u16
+            m.p2_rem_busy = 0u16
+            m.advantage = 0i32
+        }
+        if p1_phase == PHASE_STARTUP {
+            m.startup += 1u16
+        } else if p1_phase == PHASE_ACTIVE {
+            m.active += 1u16
+        } else {
+            m.recovery += 1u16
+        }
+        m.total = m.startup + m.active + m.recovery
+    } else if m.p1_in_move {
+        m.p1_in_move = false
+    }
+    // Only the overlap of the attack with hitstun or blockstun starts
+    // an exchange. Startup and unrelated later moves do not affect it.
+    let attacking = p1_phase == PHASE_ACTIVE || p1_phase == PHASE_RECOVERY
+    let stunned = isStunPhase(p2_phase)
+    if attacking && stunned {
+        m.tracking_contact = true
+        m.p1_rem_busy = 0u16
+        m.p2_rem_busy = 0u16
+        m.advantage = 0i32
+    } else if m.tracking_contact {
+        if attacking {
+            m.p1_rem_busy += 1u16
+            m.advantage = -(m.p1_rem_busy as i32)
+        } else if stunned {
+            m.p2_rem_busy += 1u16
+            m.advantage = m.p2_rem_busy as i32
+        } else {
+            m.tracking_contact = false
+        }
+    }
+    fm[0] = m
+}
+
+func FrameMeterGetP1(fm: []FrameMeter, age_from_latest: usize) -> u8 {
+    guard fm.len >= 1 && age_from_latest < (fm[0].count as usize) else {
+        return PHASE_IDLE
+    }
+    let back = age_from_latest + 1
+    var idx = (fm[0].head as i32) - (back as i32)
+    if idx < 0 {
+        idx += METER_FRAMES as i32
+    }
+    return fm[0].p1[idx as usize]
+}
+
+func FrameMeterGetP2(fm: []FrameMeter, age_from_latest: usize) -> u8 {
+    guard fm.len >= 1 && age_from_latest < (fm[0].count as usize) else {
+        return PHASE_IDLE
+    }
+    let back = age_from_latest + 1
+    var idx = (fm[0].head as i32) - (back as i32)
+    if idx < 0 {
+        idx += METER_FRAMES as i32
+    }
+    return fm[0].p2[idx as usize]
+}
+
+// --- DummyRecorder (4 slots x 180 frames, deterministic weighted playback) ---
+func DummyInit(mut dr: []mut DummyRecorder, seed: u64) {
+    guard dr.len >= 1 else {
+        return
+    }
+    var r = DummyRecorder.{  }
+    var s = seed
+    if s == 0u64 {
+        s = 0x51a7f391c0ffee11u64
+    }
+    r.rng_state = s
+    var i: usize = 0
+    while i < DUMMY_SLOTS {
+        r.rec_len[i] = 0u16
+        r.slot_weight[i] = 100u16
+        i += 1
+    }
+    i = 0
+    while i < 720 {
+        r.data[i] = DummyInput.{ dir: 5u8, btn: 0u16 }
+        i += 1
+    }
+    dr[0] = r
+}
+
+func DummySetWeight(mut dr: []mut DummyRecorder, slot: usize, weight: u16) {
+    guard dr.len >= 1 && slot < DUMMY_SLOTS else {
+        return
+    }
+    dr[0].slot_weight[slot] = weight
+}
+
+func DummySetTrigger(mut dr: []mut DummyRecorder, mode: u8, loop_play: bool) {
+    guard dr.len >= 1 else {
+        return
+    }
+    dr[0].trigger_mode = mode
+    dr[0].loop_play = loop_play
+}
+
+func DummyStartRecord(mut dr: []mut DummyRecorder, slot: usize) -> bool {
+    guard dr.len >= 1 && slot < DUMMY_SLOTS else {
+        return false
+    }
+    dr[0].recording = true
+    dr[0].playing = false
+    dr[0].rec_slot = slot as u8
+    dr[0].rec_len[slot] = 0u16
+    return true
+}
+
+func DummyRecordFrame(mut dr: []mut DummyRecorder, dir: u8, btn: u16) -> bool {
+    guard dr.len >= 1 && dr[0].recording else {
+        return false
+    }
+    let slot = dr[0].rec_slot as usize
+    let cur = dr[0].rec_len[slot] as usize
+    if cur >= DUMMY_MAX_FRAMES {
+        dr[0].recording = false
+        return false
+    }
+    let base = slot * DUMMY_MAX_FRAMES + cur
+    dr[0].data[base] = DummyInput.{ dir: dir, btn: btn }
+    dr[0].rec_len[slot] = (cur as u16) + 1u16
+    if cur + 1 >= DUMMY_MAX_FRAMES {
+        dr[0].recording = false
+    }
+    return true
+}
+
+func DummyStopRecord(mut dr: []mut DummyRecorder) {
+    guard dr.len >= 1 else {
+        return
+    }
+    dr[0].recording = false
+}
+
+// DummyStartPlayback starts playback on forced_slot (>= 0) or chooses a
+// recorded slot via deterministic weighted random (< 0). Returns slot or -1.
+func DummyStartPlayback(mut dr: []mut DummyRecorder, forced_slot: i32) -> i32 {
+    guard dr.len >= 1 else {
+        return -1i32
+    }
+    if forced_slot >= 0i32 {
+        let fs = forced_slot as usize
+        if fs >= DUMMY_SLOTS || dr[0].rec_len[fs] == 0u16 {
+            return -1i32
+        }
+        dr[0].recording = false
+        dr[0].playing = true
+        dr[0].play_slot = fs as u8
+        dr[0].play_frame = 0u16
+        return forced_slot
+    }
+    var total_w: u32 = 0u32
+    var i: usize = 0
+    while i < DUMMY_SLOTS {
+        if dr[0].rec_len[i] > 0u16 && dr[0].slot_weight[i] > 0u16 {
+            total_w += dr[0].slot_weight[i] as u32
+        }
+        i += 1
+    }
+    if total_w == 0u32 {
+        return -1i32
+    }
+    let pick = (splitMixNext(dr) % (total_w as u64)) as u32
+    var acc: u32 = 0u32
+    var chosen: i32 = -1i32
+    i = 0
+    while i < DUMMY_SLOTS {
+        if dr[0].rec_len[i] > 0u16 && dr[0].slot_weight[i] > 0u16 {
+            acc += dr[0].slot_weight[i] as u32
+            if pick < acc {
+                chosen = i as i32
+                break
+            }
+        }
+        i += 1
+    }
+    if chosen < 0i32 {
+        return -1i32
+    }
+    dr[0].recording = false
+    dr[0].playing = true
+    dr[0].play_slot = chosen as u8
+    dr[0].play_frame = 0u16
+    return chosen
+}
+
+func DummyTriggerEvent(mut dr: []mut DummyRecorder, event_mode: u8) -> i32 {
+    guard dr.len >= 1 else {
+        return -1i32
+    }
+    if dr[0].trigger_mode != event_mode {
+        return -1i32
+    }
+    return DummyStartPlayback(dr, -1i32)
+}
+
+func DummyPollFrame(mut dr: []mut DummyRecorder) -> DummyInput {
+    guard dr.len >= 1 && dr[0].playing else {
+        return DummyInput.{ dir: 5u8, btn: 0u16 }
+    }
+    let slot = dr[0].play_slot as usize
+    let len = dr[0].rec_len[slot] as usize
+    let frame = dr[0].play_frame as usize
+    if len == 0 || frame >= len {
+        dr[0].playing = false
+        return DummyInput.{ dir: 5u8, btn: 0u16 }
+    }
+    let inp = dr[0].data[slot * DUMMY_MAX_FRAMES + frame]
+    if frame + 1 >= len {
+        if dr[0].loop_play {
+            dr[0].play_frame = 0u16
+        } else {
+            dr[0].playing = false
+            dr[0].play_frame = 0u16
+        }
+    } else {
+        dr[0].play_frame = (frame as u16) + 1u16
+    }
+    return inp
+}
+
+// --- 3D Wireframe Box Packer (12 edges x 2 verts x 7 floats: x,y,z,r,g,b,a) ---
+func boxColor(kind: u8) -> [4]f32 {
+    if kind == BOX_HIT {
+        return [0.95f32, 0.22f32, 0.18f32, 0.95f32]
+    }
+    if kind == BOX_THROW {
+        return [0.96f32, 0.72f32, 0.16f32, 0.92f32]
+    }
+    if kind == BOX_PUSH {
+        return [0.22f32, 0.74f32, 0.96f32, 0.80f32]
+    }
+    return [0.20f32, 0.90f32, 0.45f32, 0.85f32]
+}
+
+func emitEdge(mut out: []mut f32, off: usize, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, c: [4]f32) -> usize {
+    out[off + 0] = x0
+    out[off + 1] = y0
+    out[off + 2] = z0
+    out[off + 3] = c[0]
+    out[off + 4] = c[1]
+    out[off + 5] = c[2]
+    out[off + 6] = c[3]
+    out[off + 7] = x1
+    out[off + 8] = y1
+    out[off + 9] = z1
+    out[off + 10] = c[0]
+    out[off + 11] = c[1]
+    out[off + 12] = c[2]
+    out[off + 13] = c[3]
+    return off + 14
+}
+
+func PackBoxWireframesF32(boxes: []DebugBox3D, count: usize, mut out: []mut f32) -> usize {
+    var n = count
+    if n > boxes.len {
+        n = boxes.len
+    }
+    var off: usize = 0
+    var i: usize = 0
+    while i < n && out.len - off >= FLOATS_PER_BOX {
+        let b = boxes[i]
+        let c = boxColor(b.kind)
+        let x0 = b.cx - b.hx
+        let x1 = b.cx + b.hx
+        let y0 = b.cy - b.hy
+        let y1 = b.cy + b.hy
+        let z0 = b.cz - b.hz
+        let z1 = b.cz + b.hz
+        // Bottom loop
+        off = emitEdge(out, off, x0, y0, z0, x1, y0, z0, c)
+        off = emitEdge(out, off, x1, y0, z0, x1, y0, z1, c)
+        off = emitEdge(out, off, x1, y0, z1, x0, y0, z1, c)
+        off = emitEdge(out, off, x0, y0, z1, x0, y0, z0, c)
+        // Top loop
+        off = emitEdge(out, off, x0, y1, z0, x1, y1, z0, c)
+        off = emitEdge(out, off, x1, y1, z0, x1, y1, z1, c)
+        off = emitEdge(out, off, x1, y1, z1, x0, y1, z1, c)
+        off = emitEdge(out, off, x0, y1, z1, x0, y1, z0, c)
+        // Vertical pillars
+        off = emitEdge(out, off, x0, y0, z0, x0, y1, z0, c)
+        off = emitEdge(out, off, x1, y0, z0, x1, y1, z0, c)
+        off = emitEdge(out, off, x1, y0, z1, x1, y1, z1, c)
+        off = emitEdge(out, off, x0, y0, z1, x0, y1, z1, c)
+        i += 1
+    }
+    return off
+}
+
+// --- TrialRunner (ordered combo-trial steps, cancel check, reset-on-drop) ---
+func TrialInit(mut tr: []mut TrialRunner) {
+    guard tr.len >= 1 else {
+        return
+    }
+    tr[0] = TrialRunner.{ state: TRIAL_IDLE }
+}
+
+func TrialAddStep(mut tr: []mut TrialRunner, move_id: u8, require_beast: bool, max_gap_frames: u16, min_damage: i32, cancel_allowed: bool) -> bool {
+    guard tr.len >= 1 && (tr[0].step_count as usize) < TRIAL_MAX_STEPS else {
+        return false
+    }
+    let idx = tr[0].step_count as usize
+    tr[0].steps[idx] = TrialStep.{ move_id: move_id, require_beast: require_beast, cancel_allowed: cancel_allowed, max_gap_frames: max_gap_frames, min_damage: min_damage }
+    tr[0].step_count = (idx as u8) + 1u8
+    return true
+}
+
+func TrialReset(mut tr: []mut TrialRunner) {
+    guard tr.len >= 1 else {
+        return
+    }
+    tr[0].state = TRIAL_IDLE
+    tr[0].current_step = 0u8
+    tr[0].frames_since_step = 0u16
+    tr[0].total_damage = 0i32
+    tr[0].dropped_reason = DROP_NONE
+}
+
+func dropTrial(mut tr: []mut TrialRunner, reason: u8) {
+    tr[0].state = TRIAL_DROPPED
+    tr[0].current_step = 0u8
+    tr[0].frames_since_step = 0u16
+    tr[0].total_damage = 0i32
+    tr[0].dropped_reason = reason
+}
+
+func TrialTick(mut tr: []mut TrialRunner, opponent_idle: bool) {
+    guard tr.len >= 1 && tr[0].state == TRIAL_ACTIVE else {
+        return
+    }
+    tr[0].frames_since_step += 1u16
+    let idx = tr[0].current_step as usize
+    if idx >= (tr[0].step_count as usize) {
+        return
+    }
+    let limit = tr[0].steps[idx].max_gap_frames
+    if opponent_idle || (limit > 0u16 && tr[0].frames_since_step > limit) {
+        dropTrial(tr, DROP_TIMEOUT)
+    }
+}
+
+func TrialOnMoveHit(mut tr: []mut TrialRunner, move_id: u8, damage: i32, is_beast: bool, was_cancel: bool) -> u8 {
+    guard tr.len >= 1 && tr[0].step_count > 0u8 else {
+        return TRIAL_IDLE
+    }
+    if tr[0].state == TRIAL_IDLE || tr[0].state == TRIAL_DROPPED || tr[0].state == TRIAL_CLEARED {
+        // Start fresh attempt if matching step 0.
+        let s0 = tr[0].steps[0]
+        if move_id != s0.move_id {
+            return tr[0].state
+        }
+        if s0.require_beast && !is_beast {
+            dropTrial(tr, DROP_MISSING_BEAST)
+            return TRIAL_DROPPED
+        }
+        if damage < s0.min_damage {
+            dropTrial(tr, DROP_LOW_DAMAGE)
+            return TRIAL_DROPPED
+        }
+        if !s0.cancel_allowed && was_cancel {
+            dropTrial(tr, DROP_CANCEL_REQUIRED)
+            return TRIAL_DROPPED
+        }
+        tr[0].attempts += 1u32
+        tr[0].dropped_reason = DROP_NONE
+        tr[0].total_damage = damage
+        tr[0].frames_since_step = 0u16
+        if tr[0].step_count == 1u8 {
+            tr[0].state = TRIAL_CLEARED
+            tr[0].current_step = 1u8
+            tr[0].clears += 1u32
+        } else {
+            tr[0].state = TRIAL_ACTIVE
+            tr[0].current_step = 1u8
+        }
+        return tr[0].state
+    }
+    let idx = tr[0].current_step as usize
+    let step = tr[0].steps[idx]
+    if move_id != step.move_id {
+        dropTrial(tr, DROP_WRONG_MOVE)
+        return TRIAL_DROPPED
+    }
+    if step.require_beast && !is_beast {
+        dropTrial(tr, DROP_MISSING_BEAST)
+        return TRIAL_DROPPED
+    }
+    if damage < step.min_damage {
+        dropTrial(tr, DROP_LOW_DAMAGE)
+        return TRIAL_DROPPED
+    }
+    if !step.cancel_allowed && was_cancel {
+        dropTrial(tr, DROP_CANCEL_REQUIRED)
+        return TRIAL_DROPPED
+    }
+    tr[0].total_damage += damage
+    tr[0].frames_since_step = 0u16
+    tr[0].current_step += 1u8
+    if tr[0].current_step >= tr[0].step_count {
+        tr[0].state = TRIAL_CLEARED
+        tr[0].clears += 1u32
+    }
+    return tr[0].state
+}
