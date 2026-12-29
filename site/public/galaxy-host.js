@@ -29,7 +29,7 @@ import { engine } from "./engine.js";
   let wasm;
   let importCount = 0;
   try {
-    const res = await fetch("/galaxy.wasm");
+    const res = await fetch("/galaxy.wasm", { cache: "no-cache" });
     if (!res.ok) throw new Error("wasm fetch failed: " + res.status);
     const bytes = await res.arrayBuffer();
     const mod = await WebAssembly.compile(bytes);
@@ -46,25 +46,17 @@ import { engine } from "./engine.js";
   if (hudCount) hudCount.textContent = String(count);
   if (hudImports) hudImports.textContent = String(importCount);
 
-  const readAll = () => {
-    const out = new Float32Array(count * 4);
-    for (let i = 0; i < count; i++) {
-      const base = i * 20;
-      out[i * 4 + 0] = wasm.galaxy_read(base + 12);
-      out[i * 4 + 1] = wasm.galaxy_read(base + 13);
-      out[i * 4 + 2] = wasm.galaxy_read(base + 14);
-      out[i * 4 + 3] = wasm.galaxy_read(base + 0);
-    }
-    return out;
+  // One call writes the complete instance stream for either renderer.
+  const lanes = count * 4;
+  const bytes = lanes * Float32Array.BYTES_PER_ELEMENT;
+  const base = wasm.memory.grow(Math.ceil(2 * bytes / 65536)) * 65536;
+  const points = new Float32Array(wasm.memory.buffer, base, lanes);
+  const colors = new Float32Array(wasm.memory.buffer, base + bytes, lanes);
+  if (wasm.galaxy_colors(colors.byteOffset, lanes) !== count) throw new Error("Galaxy colors failed");
+  const frameAt = t => {
+    if (wasm.galaxy_frame(t, base, lanes) !== count) throw new Error("Galaxy frame failed");
+    return points;
   };
-  const colors = new Float32Array(count * 4);
-  for (let i = 0; i < count; i++) {
-    const base = i * 20;
-    colors[i * 4 + 0] = wasm.galaxy_read(base + 16);
-    colors[i * 4 + 1] = wasm.galaxy_read(base + 17);
-    colors[i * 4 + 2] = wasm.galaxy_read(base + 18);
-    colors[i * 4 + 3] = wasm.galaxy_read(base + 19);
-  }
 
   const resize = (el) => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -96,8 +88,7 @@ import { engine } from "./engine.js";
     const frame = (now, dt, simT) => {
       tickHud(dt);
       const { w, h } = resize(el);
-      wasm.galaxy_step(simT);
-      const pts = readAll();
+      const pts = frameAt(simT);
 
       const bg = ctx.createRadialGradient(w * 0.5, h * 0.44, 0, w * 0.5, h * 0.48, Math.max(w, h) * 0.65);
       bg.addColorStop(0, "#121a3a");
@@ -217,9 +208,8 @@ import { engine } from "./engine.js";
           const frame = (now, dt, simT) => {
             tickHud(dt);
             const { w, h } = resize(canvas);
-            wasm.galaxy_step(simT);
             device.queue.writeBuffer(uBuf, 0, new Float32Array([w / h, 0, 0, 0]));
-            device.queue.writeBuffer(pBuf, 0, readAll());
+            device.queue.writeBuffer(pBuf, 0, frameAt(simT));
             const enc = device.createCommandEncoder();
             const pass = enc.beginRenderPass({
               colorAttachments: [{
