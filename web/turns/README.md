@@ -10,3 +10,13 @@ Use `shimu.web.turns` to run a game or another interactive scene on a Linux serv
 6. Finish with `Send` to set the cookie on the first visit, disable caching and send the rendered page.
 
 The room table and the application state live in one process. Restarting that process clears the visits. Run `kuda test web/turns` from the Shimu root.
+
+## Continuous scenes and recordings
+
+Build the native compiler with [Kuda PR 322](https://github.com/odvcencio/kuda/pull/322). The module uses its nonblocking TCP reads and seekable file responses.
+
+- Use `Accept` and `Read` with a bounded table of clients. Pass monotonic milliseconds to both. A positive result means the buffer holds a complete HTTP request. Zero means wait. A negative result means close the descriptor.
+- Give each `Stream` a dedicated output buffer. Call `Connect` to start a multipart image response, `Flush` to send the pending bytes, and `Publish` only when `Due` returns true. Keep a separate clock for simulation. While the network is slow, skip intermediate images. Reuse the PNG scratch buffer across streams. Call `Disconnect` to release the socket.
+- An image element can display this stream. Use `StreamForm` for controls that post to `/play/input` without navigating away from the image. Bind both endpoints to the room cookie and the current revision.
+- Serve a recording with `BeginMedia` on a path chosen by your application. Call `PumpMedia` while active. It takes responsibility for closing the socket and file on completion, failure or stalled playback.
+- `Embedded` allows same-origin framing so the parent page can keep an audio player running while the scene changes. `Send` keeps the default framing denial.
