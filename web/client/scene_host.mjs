@@ -123,13 +123,7 @@ export function createSceneHost(options = {}) {
     if (disposed) return;
     if (frame.stageBytes && renderer && typeof renderer.render === 'function') {
       try {
-        renderer.render(frame.stageBytes, {
-          jointPalettes: frame.jointPalettes,
-          particles: frame.particles,
-          ribbons: frame.ribbons,
-          decals: frame.decals,
-          dt: frame.dt ?? stepDt,
-        });
+        renderer.render({ ...frame, dt: frame.dt ?? stepDt });
       } catch (err) {
         safeError(err);
       }
@@ -147,7 +141,8 @@ export function createSceneHost(options = {}) {
         const fresh = [];
         for (const cue of decoded) {
           const seq = cue.seq >>> 0;
-          if (seq > lastAudioSeq || lastAudioSeq < 0) {
+          const delta = (seq - lastAudioSeq) >>> 0;
+          if (lastAudioSeq < 0 || (delta > 0 && delta < 0x80000000)) {
             fresh.push(cue);
             lastAudioSeq = seq;
           }
@@ -181,6 +176,7 @@ export function createSceneHost(options = {}) {
           }
         }
       }
+      if (accumulator >= stepDt) accumulator %= stepDt;
       if (typeof onRender === 'function') {
         try {
           const out = onRender({ dt: clampedDt, alpha: accumulator / stepDt, modules });
@@ -248,7 +244,7 @@ export function createSceneHost(options = {}) {
 
   function start() {
     if (running || disposed) return;
-    attachListeners();
+    if (cleanups.length === 0) attachListeners();
     syncCanvasSize();
     running = true;
     paused = !!doc?.hidden;
@@ -262,6 +258,7 @@ export function createSceneHost(options = {}) {
   function stop() {
     if (!running) return;
     running = false;
+    clearInput();
     if (rafId && typeof cafFn === 'function') {
       cafFn(rafId);
       rafId = 0;

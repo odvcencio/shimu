@@ -18,27 +18,27 @@ function makePrimDescBytes(overrides = {}) {
   dv.setUint32(0, overrides.vertCount ?? 4, true);
   dv.setUint32(4, overrides.indexCount ?? 6, true);
   dv.setUint32(8, overrides.flags ?? (PRIM_FLAG_SKINNED | PRIM_FLAG_DOUBLE_SIDED | PRIM_FLAG_EMBEDDED_BASE_TEX), true);
-  dv.setUint32(12, overrides.slotHash ?? 0x12345678, true);
-  dv.setUint32(16, overrides.posPtr ?? 0, true);
-  dv.setUint32(20, overrides.normPtr ?? 0, true);
-  dv.setUint32(24, overrides.uvPtr ?? 0, true);
-  dv.setUint32(28, overrides.idxPtr ?? 0, true);
-  dv.setUint32(32, overrides.jointsPtr ?? 0, true);
-  dv.setUint32(36, overrides.weightsPtr ?? 0, true);
-  dv.setUint32(40, overrides.tangentPtr ?? 0, true);
-  dv.setUint32(44, overrides.matKind ?? 2, true);
-  dv.setFloat32(48, 0.5, true);
-  dv.setFloat32(52, 0.25, true);
-  dv.setFloat32(56, 0.75, true);
-  dv.setFloat32(60, 1.0, true);
-  dv.setFloat32(64, 0.8, true);
-  dv.setFloat32(68, 0.35, true);
-  dv.setFloat32(72, 0.1, true);
-  dv.setFloat32(76, 0.2, true);
-  dv.setFloat32(80, 0.3, true);
-  dv.setFloat32(84, 1.25, true);
-  dv.setUint32(88, overrides.baseTexPtr ?? 0, true);
-  dv.setUint32(92, overrides.baseTexLen ?? 0, true);
+  dv.setUint32(104, overrides.slotHash ?? 0x12345678, true);
+  dv.setUint32(12, overrides.posPtr ?? 0, true);
+  dv.setUint32(16, overrides.normPtr ?? 0, true);
+  dv.setUint32(20, overrides.uvPtr ?? 0, true);
+  dv.setUint32(32, overrides.idxPtr ?? 0, true);
+  dv.setUint32(24, overrides.jointsPtr ?? 0, true);
+  dv.setUint32(28, overrides.weightsPtr ?? 0, true);
+  dv.setUint32(112, overrides.tangentPtr ?? 0, true);
+  dv.setUint32(108, overrides.matKind ?? 2, true);
+  dv.setFloat32(36, 0.5, true);
+  dv.setFloat32(40, 0.25, true);
+  dv.setFloat32(44, 0.75, true);
+  dv.setFloat32(48, 1.0, true);
+  dv.setFloat32(52, 0.8, true);
+  dv.setFloat32(56, 0.35, true);
+  dv.setFloat32(60, 0.1, true);
+  dv.setFloat32(64, 0.2, true);
+  dv.setFloat32(68, 0.3, true);
+  dv.setFloat32(116, 1.25, true);
+  dv.setUint32(72, overrides.baseTexPtr ?? 0, true);
+  dv.setUint32(76, overrides.baseTexLen ?? 0, true);
   return buf;
 }
 
@@ -167,7 +167,7 @@ test('createSceneHost handles input, resize, submitFrame routing, WS, and dispos
     root,
     renderer: {
       resize: (w, h) => { resized = [w, h]; },
-      render: (stageBytes, opts) => rendered.push({ stageBytes, opts }),
+      render: input => rendered.push(input),
     },
     audioSink: (cues) => audioOut.push(...cues),
     applyKdbFn: (bytes, r) => kdbApplied.push({ bytes, r }),
@@ -206,6 +206,8 @@ test('createSceneHost handles input, resize, submitFrame routing, WS, and dispos
     audioBytes: cues,
   });
   assert.equal(rendered.length, 1);
+  assert.deepEqual(rendered[0].stageBytes, new Uint8Array([1, 2, 3]));
+  assert.ok(rendered[0].dt > 0);
   assert.equal(kdbApplied.length, 1);
   assert.equal(audioOut.length, 2);
   assert.equal(audioOut[0].seq, 1);
@@ -215,6 +217,9 @@ test('createSceneHost handles input, resize, submitFrame routing, WS, and dispos
   assert.equal(wsEvents.length, 1);
   resizeObsCb?.();
 
+  host.stop();
+  host.start();
+  assert.equal(wsClosed, false);
   host.dispose();
   assert.equal(wsClosed, true);
   assert.equal(host.getState().disposed, true);
