@@ -98,14 +98,29 @@ func cue_edit(ui: browser.Value, bank: browser.Value) {
     }
 }
 
+func cue_close(path: browser.Value) {
+    if path.audio {
+        path.audio.onerror = null
+        path.audio.onloadedmetadata = null
+        path.audio.pause()
+        path.audio.removeAttribute("src")
+        path.audio.load()
+    }
+    if path.source {
+        path.source.disconnect()
+        path.gain.disconnect()
+    }
+    if path.context && path.context.state != "closed" {
+        path.context.close()
+    }
+}
+
 func cue_unpair(ui: browser.Value) {
-    let audio = ui.other
+    let path = ui.other
     ui.other = null
     ui.player.shimuCompanion = null
-    if audio {
-        audio.pause()
-        audio.removeAttribute("src")
-        audio.load()
+    if path {
+        cue_close(path)
     }
 }
 
@@ -122,8 +137,13 @@ func cue_lost(ui: browser.Value) {
 
 func cue_volume(ui: browser.Value) {
     if ui.other {
-        ui.other.volume = ui.player.volume * ui.gain.valueAsNumber / 100
-        ui.other.muted = ui.player.muted || ui.mute.checked
+        ui.other.audio.volume = ui.player.volume
+        ui.other.audio.muted = ui.player.muted
+        var level = ui.gain.valueAsNumber / 100
+        if ui.mute.checked {
+            level = 0
+        }
+        ui.other.gain.gain.value = level
     }
 }
 
@@ -131,11 +151,12 @@ func cue_volume(ui: browser.Value) {
 // stalls and seeks. Scheduled recording uses two buffers on one clock.
 func cue_follow(ui: browser.Value) {
     let player = ui.player
-    let audio = ui.other
-    if !audio {
+    let path = ui.other
+    if !path {
         return
     }
-    if audio.sinkId != player.shimuCompanion.sink {
+    let audio = path.audio
+    if path.context.sinkId != player.shimuCompanion.sink {
         cue_lost(ui)
         return
     }
@@ -152,12 +173,17 @@ func cue_follow(ui: browser.Value) {
         }
         return
     }
-    if audio.readyState >= 1 && !audio.seeking && distance > 0.04 {
+    // A seek restarts the media pipeline. React to a real discontinuity,
+    // not a small difference in the devices' reported playback times.
+    if distance < 0.1 {
+        path.resynced = false
+    } else if audio.readyState >= 1 && !audio.seeking && !path.resynced {
         audio.currentTime = player.currentTime
+        path.resynced = true
     }
-    if audio.paused {
-        audio.play().catch(| error: browser.Value | {
-            if ui.other == audio && error.name != "AbortError" {
+    if audio.paused && !audio.ended {
+        env.Promise.all(browser.Array(path.context.resume(), audio.play())).catch(| error: browser.Value | {
+            if ui.other == path && error.name != "AbortError" {
                 cue_lost(ui)
             }
         })
@@ -231,7 +257,7 @@ func cue_route(ui: browser.Value, primary: browser.Value, partner: browser.Value
     cue_lock(ui)
     player.pause()
     if ui.other {
-        ui.other.pause()
+        ui.other.audio.pause()
     }
     // Check the secondary before switching the primary. Never start
     // either stream on the system output as a fallback for a failed pair.
@@ -247,16 +273,25 @@ func cue_route(ui: browser.Value, primary: browser.Value, partner: browser.Value
             return
         }
         plan.url = url.href
+        // Match A's interactive Web Audio path. Only give the media
+        // element a URL after verifying B and connecting its source.
+        let rate = ui.context.sampleRate
+        let ctx = browser.New(env.AudioContext, browser.Object.{ latencyHint: "interactive", sampleRate: rate, sinkId: partner.sink })
+        plan.context = ctx
+        if ctx.sinkId != partner.sink || ctx.sampleRate != rate {
+            reject()
+            return
+        }
         plan.audio = browser.New(env.Audio)
-        plan.audio.setSinkId(partner.sink).then(| result: browser.Value | {
-            if plan.audio.sinkId != partner.sink {
-                reject()
-                return
-            }
-            resolve()
-        }).catch(reject)
+        plan.gain = ctx.createGain()
+        plan.source = ctx.createMediaElementSource(plan.audio)
+        plan.source.connect(plan.gain)
+        plan.gain.connect(ctx.destination)
+        plan.timer = env.setTimeout(reject, 5000)
+        ctx.resume().then(resolve, reject)
     })
     route.then(| result: browser.Value | {
+        env.clearTimeout(plan.timer)
         if ui.context && ui.context.sinkId != primary.sink {
             ui.routing = true
             return ui.context.setSinkId(primary.sink)
@@ -267,16 +302,24 @@ func cue_route(ui: browser.Value, primary: browser.Value, partner: browser.Value
         if (ui.context && ui.context.sinkId != primary.sink) || (!ui.context && primary.sink) {
             return env.Promise.reject()
         }
+        if partner && plan.context.sinkId != partner.sink {
+            return env.Promise.reject()
+        }
         cue_unpair(ui)
         ui.blocked = false
         player.dataset.shimuSink = primary.sink
         ui.label = primary.label
         if partner {
             ui.label = "Cues A + B"
-            ui.other = plan.audio
+            ui.other = plan
+            plan.context.addEventListener("sinkchange", | event: browser.Value | {
+                if ui.other == plan && plan.context.sinkId != partner.sink {
+                    cue_lost(ui)
+                }
+            })
             player.shimuCompanion = browser.Object.{ url: plan.url, sink: partner.sink }
             plan.audio.onerror = | event: browser.Value | {
-                if ui.other == plan.audio {
+                if ui.other == plan {
                     cue_lost(ui)
                 }
             }
@@ -294,6 +337,12 @@ func cue_route(ui: browser.Value, primary: browser.Value, partner: browser.Value
             player.load()
         }
     }).catch(| error: browser.Value | {
+        env.clearTimeout(plan.timer)
+        if ui.other == plan {
+            cue_unpair(ui)
+        } else {
+            cue_close(plan)
+        }
         ui.routing = false
         ui.pending = false
         if ui.context && ui.context.sinkId != (player.dataset.shimuSink || "") {
