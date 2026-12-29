@@ -315,6 +315,14 @@ func Cube(mut row: []mut f32) -> bool {
 
 `scene3d/stage` encodes a frame as bytes, and [`web/scene3d/gpu.mjs`](web/scene3d/gpu.mjs) draws those bytes in the browser. `scene3d/gltf` reads models, with skins, morph targets and animation. [The 3D chapter](site/pages/content/scene3d-webgpu.md) walks through a scene.
 
+To check a KST1 frame before drawing it, build the codec directly from the checkout.
+
+```sh
+kuda build --target=wasm32 scene3d/stage/stage.kd stage.wasm
+```
+
+Copy exactly one frame into the module’s memory. Call `RenderableFrame(offset, length)` with the byte offset and byte length. It returns 1 when the entire frame passes the renderer’s checks. It returns 0 for malformed frames, non-finite float fields, invalid cameras or too many film uniforms. Native code can import `shimu.scene3d.stage` and use `StageWriter` and `StageReader` with the same wire format.
+
 Three packages prepare data for [Selena](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_BVH.md) shaders: `scene3d/bvh` builds and refits a bounding-volume hierarchy and traces rays against it, `scene3d/fur` grows hair strands and bends them as a character moves, and `scene3d/volumetrics` describes fog and light shafts.
 
 ## Play over the network: `netplay/`
