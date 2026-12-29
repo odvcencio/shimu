@@ -78,6 +78,25 @@ function allFinite(arr) {
   return true;
 }
 
+function allFiniteF32(arr, count = arr.length) {
+  for (let i = 0; i < count; i++) {
+    const v = Math.fround(arr[i]);
+    if (!Number.isFinite(v)) return false;
+  }
+  return true;
+}
+
+function toF32Slice(arr, count, staging) {
+  if (arr instanceof Float32Array) return arr.subarray(0, count);
+  if (staging && count <= staging.length) {
+    for (let i = 0; i < count; i++) staging[i] = Math.fround(arr[i]);
+    return staging.subarray(0, count);
+  }
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) out[i] = Math.fround(arr[i]);
+  return out;
+}
+
 function clampRowCount(arr, floatsPerRow, requested, capacity) {
   if (!arr || !arr.length) return 0;
   const available = Math.floor(arr.length / floatsPerRow);
@@ -180,10 +199,12 @@ export function decodeStageFrame(input, out = null) {
         cam.near = dv.getFloat32(p + 28, true);
         cam.far = dv.getFloat32(p + 32, true);
         if (
-          !allFinite(cam.pos) || !allFinite(cam.target) ||
-          !Number.isFinite(cam.fov) || cam.fov <= 0 || cam.fov >= 180 ||
+          !allFiniteF32(cam.pos) || !allFiniteF32(cam.target) ||
+          !Number.isFinite(cam.fov) || cam.fov < 1 || cam.fov >= 179 ||
           !Number.isFinite(cam.near) || !Number.isFinite(cam.far) ||
-          cam.near <= 0 || cam.far <= cam.near ||
+          cam.near < 1e-4 || cam.far <= cam.near ||
+          !Number.isFinite(Math.fround(1 / Math.tan((cam.fov * Math.PI) / 360))) ||
+          !Number.isFinite(Math.fround(1 / (cam.near - cam.far))) ||
           Math.hypot(cam.target[0] - cam.pos[0], cam.target[1] - cam.pos[1], cam.target[2] - cam.pos[2]) <= 1e-6
         ) {
           frame.error = 'Invalid CAMERA parameters';
@@ -441,14 +462,15 @@ export function parseKtx2Header(input) {
   const height = Math.max(dv.getUint32(24, true), 1);
   const depth = Math.max(dv.getUint32(28, true), 1);
   const layers = Math.max(dv.getUint32(32, true), 1);
-  const faces = Math.max(dv.getUint32(36, true), 1);
+  const faceCount = dv.getUint32(36, true);
   const levelCount = Math.max(dv.getUint32(40, true), 1);
   const supercompression = dv.getUint32(44, true);
 
   if (width === 0) throw new Error('KTX2 width must be > 0');
-  if (depth !== 1 || layers !== 1 || (faces !== 1 && faces !== 6)) {
-    throw new Error(`Unsupported KTX2 dimensions depth=${depth} layers=${layers} faces=${faces}`);
+  if (depth !== 1 || layers !== 1 || (faceCount !== 1 && faceCount !== 6)) {
+    throw new Error(`Unsupported KTX2 dimensions depth=${depth} layers=${layers} faces=${faceCount}`);
   }
+  const faces = faceCount;
   if (levelCount > MAX_KTX2_LEVELS) {
     throw new Error(`KTX2 levelCount=${levelCount} exceeds limit ${MAX_KTX2_LEVELS}`);
   }
@@ -514,8 +536,9 @@ export async function decodeKtx2(input) {
 
   for (let i = 0; i < header.levels.length; i++) {
     const lv = header.levels[i];
-    const mw = Math.max(1, header.width >> i);
-    const mh = Math.max(1, header.height >> i);
+    const scale = 2 ** i;
+    const mw = Math.max(1, Math.floor(header.width / scale));
+    const mh = Math.max(1, Math.floor(header.height / scale));
     const expected = mw * mh * header.depth * header.layers * header.faces * bytesPerPixel;
     if (!Number.isSafeInteger(expected) || expected <= 0 || expected > MAX_KTX2_UNCOMPRESSED_BYTES) {
       throw new Error(`KTX2 level ${i} expected size=${expected} invalid`);
@@ -637,11 +660,14 @@ export function packLookAt(eye, target, out) {
 }
 
 function packPerspectiveZO(fovDeg, aspect, near, far, out) {
-  if (!Number.isFinite(fovDeg) || fovDeg <= 0 || fovDeg >= 180 || !Number.isFinite(near) || !Number.isFinite(far) || near <= 0 || far <= near) {
+  if (!Number.isFinite(fovDeg) || fovDeg < 1 || fovDeg >= 179 || !Number.isFinite(near) || !Number.isFinite(far) || near < 1e-4 || far <= near) {
     throw new RangeError('Invalid perspective camera parameters');
   }
   const f = 1 / Math.tan((fovDeg * Math.PI) / 360);
   const nf = 1 / (near - far);
+  if (!Number.isFinite(Math.fround(f)) || !Number.isFinite(Math.fround(nf))) {
+    throw new RangeError('Perspective camera projection overflow');
+  }
   out.fill(0);
   out[0] = f / Math.max(aspect, 0.01);
   out[5] = f;
@@ -776,6 +802,7 @@ export async function createStageRenderer(options = {}) {
   }
 
   // Track resources for clean destroy/dispose.
+  let disposed = false;
   const meshes = new Map();
   const textures = new Map();
   const dynamicBuffers = new Set();
@@ -819,11 +846,14 @@ export async function createStageRenderer(options = {}) {
 
   const uploadBuf = (buf, data, offset = 0) => {
     const byteLength = data.byteLength;
+    const aligned = (byteLength & 3) === 0 ? byteLength : Math.ceil(byteLength / 4) * 4;
+    if (offset < 0 || aligned > buf.size - offset) {
+      throw new RangeError(`GPU buffer write overflow label=${buf.label} offset=${offset} size=${aligned} cap=${buf.size}`);
+    }
     if ((byteLength & 3) === 0) {
       device.queue.writeBuffer(buf, offset, data.buffer || data, data.byteOffset || 0, byteLength);
       return;
     }
-    const aligned = Math.ceil(byteLength / 4) * 4;
     const padded = new Uint8Array(aligned);
     padded.set(new Uint8Array(data.buffer || data, data.byteOffset || 0, byteLength));
     device.queue.writeBuffer(buf, offset, padded.buffer, 0, aligned);
@@ -1461,6 +1491,10 @@ export async function createStageRenderer(options = {}) {
     0.0,        // 10 impactFlash
     0.0,        // 11 heatTime
   ]);
+  const particleStaging = new Float32Array(maxParticles * SHADER_STRIDES.PARTICLE_FLOATS);
+  const ribbonStaging = new Float32Array(maxRibbonVerts * SHADER_STRIDES.RIBBON_VERT_FLOATS);
+  const decalStaging = new Float32Array(maxDecals * SHADER_STRIDES.DECAL_FLOATS);
+  const contactInkStaging = new Float32Array(SHADER_STRIDES.MAX_CONTACT_INKS * SHADER_STRIDES.CONTACT_INK_FLOATS);
   const objectUniforms = new Map();
   // Hoisted per-frame containers & scratch vectors (zero-allocation render() hot loop).
   const jointOffsets = new Map();
@@ -1696,6 +1730,16 @@ export async function createStageRenderer(options = {}) {
         texFlags,
         extra: mat.extra ?? 0,
       },
+      matRefs: {
+        baseTex: typeof mat.baseTex === 'string' ? mat.baseTex : null,
+        mrTex: typeof mat.mrTex === 'string' ? mat.mrTex : null,
+        normalTex: typeof mat.normalTex === 'string' ? mat.normalTex : null,
+        emissiveTex: typeof mat.emissiveTex === 'string' ? mat.emissiveTex : null,
+        rawBase: mat.baseTex || null,
+        rawMr: mat.mrTex || null,
+        rawNormal: mat.normalTex || null,
+        rawEmis: mat.emissiveTex || null,
+      },
       shadowBG: device.createBindGroup({
         layout: skinned ? bglShadowModelSkinned : bglShadowModelStatic,
         entries: skinned
@@ -1708,30 +1752,38 @@ export async function createStageRenderer(options = {}) {
       mainBG: null,
     };
 
-    if (kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft' || kind === 'contactShadow') {
-      entry.mainBG = device.createBindGroup({
-        layout: bglSurge,
-        entries: [{ binding: 0, resource: { buffer: uBuf } }],
-      });
-    } else if (kind === 'steel') {
-      entry.mainBG = device.createBindGroup({
-        layout: bglSteelModel,
-        entries: [{ binding: 0, resource: { buffer: uBuf } }],
-      });
-    } else {
-      const pbrEntries = [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 2, resource: baseTex.view },
-        { binding: 3, resource: mrTex.view },
-        { binding: 4, resource: nrmTex.view },
-        { binding: 5, resource: emisTex.view },
-      ];
-      if (skinned) pbrEntries.splice(1, 0, { binding: 1, resource: { buffer: jointBuf } });
-      entry.mainBG = device.createBindGroup({
-        layout: skinned ? bglPbrModelSkinned : bglPbrModelStatic,
-        entries: pbrEntries,
-      });
-    }
+    const buildMainBG = () => {
+      if (kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft' || kind === 'contactShadow') {
+        entry.mainBG = device.createBindGroup({
+          layout: bglSurge,
+          entries: [{ binding: 0, resource: { buffer: uBuf } }],
+        });
+      } else if (kind === 'steel') {
+        entry.mainBG = device.createBindGroup({
+          layout: bglSteelModel,
+          entries: [{ binding: 0, resource: { buffer: uBuf } }],
+        });
+      } else {
+        const bT = resolveTex(entry.matRefs.rawBase, fallbackWhite);
+        const mT = resolveTex(entry.matRefs.rawMr, fallbackWhite);
+        const nT = resolveTex(entry.matRefs.rawNormal, fallbackNormal);
+        const eT = resolveTex(entry.matRefs.rawEmis, fallbackBlack);
+        const pbrEntries = [
+          { binding: 0, resource: { buffer: uBuf } },
+          { binding: 2, resource: bT.view },
+          { binding: 3, resource: mT.view },
+          { binding: 4, resource: nT.view },
+          { binding: 5, resource: eT.view },
+        ];
+        if (skinned) pbrEntries.splice(1, 0, { binding: 1, resource: { buffer: jointBuf } });
+        entry.mainBG = device.createBindGroup({
+          layout: skinned ? bglPbrModelSkinned : bglPbrModelStatic,
+          entries: pbrEntries,
+        });
+      }
+    };
+    entry.rebuildMainBG = buildMainBG;
+    buildMainBG();
     return entry;
   }
 
@@ -1761,7 +1813,19 @@ export async function createStageRenderer(options = {}) {
     }
   }
 
+  const rebuildMeshesForTexture = (key) => {
+    for (const list of meshes.values()) {
+      for (const entry of list) {
+        const r = entry.matRefs;
+        if (r && (r.baseTex === key || r.mrTex === key || r.normalTex === key || r.emissiveTex === key)) {
+          entry.rebuildMainBG?.();
+        }
+      }
+    }
+  };
+
   async function uploadTexture(key, source) {
+    if (disposed) return null;
     let record;
     if (source && source.data && source.width && source.height) {
       const fmt = source.format || 'rgba8unorm';
@@ -1786,6 +1850,7 @@ export async function createStageRenderer(options = {}) {
         const blob = new Blob([source], { type: 'image/png' });
         bitmap = await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
       }
+      if (disposed) return null;
       const w = bitmap.width || 1;
       const h = bitmap.height || 1;
       const tex = trackTex(device.createTexture({
@@ -1798,16 +1863,22 @@ export async function createStageRenderer(options = {}) {
       record = { tex, view: tex.createView() };
     }
     const prev = textures.get(key);
-    if (prev && prev !== record) destroyTex(prev.tex);
     textures.set(key, record);
+    // Rebuild live bind groups before destroying the previous texture.
+    rebuildMeshesForTexture(key);
+    if (key === 'decal-albedo') { decalAlbedo = record; bgDecal = makeDecalBG(); }
+    if (key === 'decal-emissive') { decalEmissive = record; bgDecal = makeDecalBG(); }
+    if (prev && prev !== record) destroyTex(prev.tex);
     return record;
   }
 
   async function uploadKtx2(slot, bytes) {
+    if (disposed) return null;
     if (slot !== 'brdf' && slot !== 'irradiance' && slot !== 'radiance') {
       throw new Error(`Unknown KTX2 IBL slot=${slot}`);
     }
     const decoded = await decodeKtx2(bytes);
+    if (disposed) return null;
     const isCube = decoded.faces === 6;
     const depthOrLayers = isCube ? 6 : 1;
     const tex = trackTex(device.createTexture({
@@ -1818,8 +1889,9 @@ export async function createStageRenderer(options = {}) {
       usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
     }));
     for (let lv = 0; lv < decoded.mips.length; lv++) {
-      const mw = Math.max(1, decoded.width >> lv);
-      const mh = Math.max(1, decoded.height >> lv);
+      const scale = 2 ** lv;
+      const mw = Math.max(1, Math.floor(decoded.width / scale));
+      const mh = Math.max(1, Math.floor(decoded.height / scale));
       const bpr = mw * decoded.bytesPerPixel;
       device.queue.writeTexture(
         { texture: tex, mipLevel: lv },
@@ -1832,24 +1904,28 @@ export async function createStageRenderer(options = {}) {
       tex,
       view: tex.createView(isCube ? { dimension: 'cube' } : undefined),
     };
+    let prevTex = null;
     if (slot === 'brdf') {
-      destroyTex(iblBrdf?.tex);
+      prevTex = iblBrdf?.tex;
       iblBrdf = record;
     } else if (slot === 'irradiance') {
-      destroyTex(iblIrr?.tex);
+      prevTex = iblIrr?.tex;
       iblIrr = record;
     } else {
-      destroyTex(iblRad?.tex);
+      prevTex = iblRad?.tex;
       iblRad = record;
     }
+    // Rebuild IBL bind groups before destroying the previous texture.
     rebuildIblBindGroups();
+    destroyTex(prevTex);
     return record;
   }
 
   async function uploadDecalAtlas(albedoSource, emissiveSource) {
-    if (albedoSource) decalAlbedo = await uploadTexture('decal-albedo', albedoSource);
-    if (emissiveSource) decalEmissive = await uploadTexture('decal-emissive', emissiveSource);
-    bgDecal = makeDecalBG();
+    if (disposed) return;
+    if (albedoSource) await uploadTexture('decal-albedo', albedoSource);
+    if (disposed) return;
+    if (emissiveSource) await uploadTexture('decal-emissive', emissiveSource);
   }
 
   function resize(w, h) {
@@ -1895,19 +1971,27 @@ export async function createStageRenderer(options = {}) {
       if (decodedFrame.error) throw new Error(decodedFrame.error);
 
       const setObjectUniform = (key, vals) => {
-        if (!vals || vals.length === 0 || !allFinite(vals)) {
+        if (!vals || vals.length === 0 || !allFiniteF32(vals)) {
           throw new Error(`Invalid object uniform override for key=${key}`);
         }
-        if (!objectUniforms.has(key) && objectUniforms.size >= MAX_OBJECT_UNIFORMS) {
-          objectUniforms.delete(objectUniforms.keys().next().value);
+        let owned = objectUniforms.get(key);
+        if (!owned) {
+          if (objectUniforms.size >= MAX_OBJECT_UNIFORMS) {
+            objectUniforms.delete(objectUniforms.keys().next().value);
+          }
+          owned = new Float32Array(vals.length);
+          objectUniforms.set(key, owned);
+        } else if (owned.length !== vals.length) {
+          owned = new Float32Array(vals.length);
+          objectUniforms.set(key, owned);
         }
-        objectUniforms.set(key, vals);
+        for (let j = 0; j < vals.length; j++) owned[j] = Math.fround(vals[j]);
       };
 
       // Validate overrides before mutating retained state.
       if (input.uniformOverrides) {
         for (const [k, v] of Object.entries(input.uniformOverrides)) {
-          if (!v || v.length === 0 || !allFinite(v)) {
+          if (!v || v.length === 0 || !allFiniteF32(v)) {
             throw new Error(`Invalid uniform override for key=${k}`);
           }
         }
@@ -2023,30 +2107,43 @@ export async function createStageRenderer(options = {}) {
       const particleFloats = input.particles || null;
       const particleCount = clampRowCount(particleFloats, SHADER_STRIDES.PARTICLE_FLOATS, input.particleCount, maxParticles);
       if (particleCount > 0) {
-        uploadBuf(particleBuf, particleFloats.subarray(0, particleCount * SHADER_STRIDES.PARTICLE_FLOATS));
+        const pSlice = toF32Slice(particleFloats, particleCount * SHADER_STRIDES.PARTICLE_FLOATS, particleStaging);
+        if (!allFiniteF32(pSlice)) throw new Error('Invalid non-finite particle data');
+        uploadBuf(particleBuf, pSlice);
       }
 
       const ribbonFloats = input.ribbons || null;
       const ribbonVertCount = clampRowCount(ribbonFloats, SHADER_STRIDES.RIBBON_VERT_FLOATS, input.ribbonVertexCount, maxRibbonVerts);
       if (ribbonVertCount > 0) {
-        uploadBuf(ribbonBuf, ribbonFloats.subarray(0, ribbonVertCount * SHADER_STRIDES.RIBBON_VERT_FLOATS));
+        const rSlice = toF32Slice(ribbonFloats, ribbonVertCount * SHADER_STRIDES.RIBBON_VERT_FLOATS, ribbonStaging);
+        if (!allFiniteF32(rSlice)) throw new Error('Invalid non-finite ribbon data');
+        uploadBuf(ribbonBuf, rSlice);
       }
 
       const decalFloats = input.decals || null;
       const decalCount = clampRowCount(decalFloats, SHADER_STRIDES.DECAL_FLOATS, input.decalCount, maxDecals);
       if (decalCount > 0) {
-        uploadBuf(decalBuf, decalFloats.subarray(0, decalCount * SHADER_STRIDES.DECAL_FLOATS));
+        const dSlice = toF32Slice(decalFloats, decalCount * SHADER_STRIDES.DECAL_FLOATS, decalStaging);
+        if (!allFiniteF32(dSlice)) throw new Error('Invalid non-finite decal data');
+        uploadBuf(decalBuf, dSlice);
       }
 
       const contactInkFloats = input.contactInks || null;
       const contactInkCount = clampRowCount(contactInkFloats, SHADER_STRIDES.CONTACT_INK_FLOATS, input.contactInkCount, SHADER_STRIDES.MAX_CONTACT_INKS);
       if (contactInkCount > 0) {
-        uploadBuf(contactInkBuf, contactInkFloats.subarray(0, contactInkCount * SHADER_STRIDES.CONTACT_INK_FLOATS));
+        const cSlice = toF32Slice(contactInkFloats, contactInkCount * SHADER_STRIDES.CONTACT_INK_FLOATS, contactInkStaging);
+        if (!allFiniteF32(cSlice)) throw new Error('Invalid non-finite contactInk data');
+        uploadBuf(contactInkBuf, cSlice);
       }
 
-      const emberDt = Math.min(Math.max(input.dt ?? (1 / 60), 0.001), 0.05);
+      const rawDt = input.dt ?? (1 / 60);
+      const rawHeat = input.emberHeat ?? 0.35;
+      if (!Number.isFinite(rawDt) || !Number.isFinite(rawHeat)) {
+        throw new Error('Invalid non-finite ember dt or emberHeat');
+      }
+      const emberDt = Math.min(Math.max(rawDt, 0.001), 0.05);
       emberTime += emberDt;
-      const emberHeat = Math.min(Math.max(input.emberHeat ?? 0.35, 0), 1);
+      const emberHeat = Math.min(Math.max(rawHeat, 0), 1);
       const surgeBoost = Math.min(Math.max(filmState[5], 0), 1);
       emberUniformData[0] = emberDt;
       emberUniformData[1] = emberTime;
@@ -2104,6 +2201,9 @@ export async function createStageRenderer(options = {}) {
               surgeScratch[59] = mesh.mat.extra > 0.2 ? ov[1] : ov[0]; // shaft vs arch intensity
               surgeScratch[60] = mesh.mat.extra; // shaftSeed
             } else {
+              if (ov && ov.length < 3) {
+                throw new Error(`Invalid ${mesh.kind} uniform length=${ov.length} (need >= 3)`);
+              }
               surgeScratch[52] = ov ? ov[0] : mesh.mat.baseColor[0];
               surgeScratch[53] = ov ? ov[1] : mesh.mat.baseColor[1];
               surgeScratch[54] = ov ? ov[2] : mesh.mat.baseColor[2];
@@ -2416,6 +2516,7 @@ export async function createStageRenderer(options = {}) {
   }
 
   function destroy() {
+    disposed = true;
     if (typeof device.removeEventListener === 'function') {
       device.removeEventListener('uncapturederror', onUncapturedError);
     }

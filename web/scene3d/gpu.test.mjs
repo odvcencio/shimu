@@ -1152,6 +1152,124 @@ test('Hardening: KTX2 validation, NaN/camera guards, resource disposal, and clam
   assert.ok(log.textures.every((t) => t.destroyed), 'dispose must destroy every texture');
 });
 
+test('Hardening round 2: KTX2 high-bit width & zero faces, uniform aliasing, surge/f32/fov, tex replace & Float64Array', async () => {
+  // 1. KTX2 high-bit width (2^31) and faceCount === 0 rejected.
+  const badKtx = new Uint8Array(120);
+  badKtx.set([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  const bdv = new DataView(badKtx.buffer);
+  bdv.setUint32(12, 37, true);
+  bdv.setUint32(16, 1, true);
+  bdv.setUint32(20, 2147483648, true); // 2^31
+  bdv.setUint32(24, 1, true);
+  bdv.setUint32(28, 1, true);
+  bdv.setUint32(32, 1, true);
+  bdv.setUint32(36, 1, true);
+  bdv.setUint32(40, 1, true);
+  bdv.setUint32(44, 0, true);
+  bdv.setBigUint64(80, 104n, true);
+  bdv.setBigUint64(88, 4n, true);
+  bdv.setBigUint64(96, 4n, true);
+  await assert.rejects(() => decodeKtx2(badKtx));
+  bdv.setUint32(20, 1, true);
+  bdv.setUint32(36, 0, true); // zero faces
+  assert.throws(() => parseKtx2Header(badKtx));
+
+  // 2. Tiny FOV rejected.
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [{
+    kind: KIND_CAMERA,
+    payload: makePayload(36, (dv) => {
+      dv.setFloat32(8, 5, true); dv.setFloat32(24, 1e-38, true);
+      dv.setFloat32(28, 0.1, true); dv.setFloat32(32, 100, true);
+    }),
+  }])).error);
+
+  const { device, context, log } = createMockGPU();
+  const captured = new Map();
+  const origWrite = device.queue.writeBuffer;
+  device.queue.writeBuffer = (buf, offset, data, dataOffset, size) => {
+    if ((size & 3) === 0 && buf.label.endsWith('-u')) {
+      captured.set(buf.label, new Float32Array(data.slice(dataOffset, dataOffset + size)));
+    }
+    origWrite(buf, offset, data, dataOffset, size);
+  };
+  const renderer = await createStageRenderer({ device, context, format: 'bgra8unorm', width: 320, height: 180, targetWindow: {} });
+
+  // 3. Retained object uniforms A and B must NOT alias pooled decoder slots.
+  const idA = renderer.registerMesh('obj-a', {
+    vertexCount: 3, indexCount: 3,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'surgeVortex' },
+  });
+  const idB = renderer.registerMesh('obj-b', {
+    vertexCount: 3, indexCount: 3,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'surgeVortex' },
+  });
+  const mkModel = (id) => ({
+    kind: KIND_MODEL,
+    payload: makePayload(84, (dv) => {
+      dv.setUint32(0, id, true); dv.setUint32(4, 1, true);
+      dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true); dv.setFloat32(44, 1, true);
+    }),
+  });
+  const mkUniform = (id, r, g, b) => ({
+    kind: KIND_UNIFORMS,
+    payload: makePayload(8 + 12, (dv) => {
+      dv.setUint32(0, 0, true); dv.setUint32(4, id, true);
+      dv.setFloat32(8, r, true); dv.setFloat32(12, g, true); dv.setFloat32(16, b, true);
+    }),
+  });
+  renderer.render({ stageBytes: buildKst1Frame(1, [mkModel(idA), mkUniform(idA, 0.2, 0.4, 0.6)]) });
+  renderer.render({ stageBytes: buildKst1Frame(2, [mkModel(idA), mkModel(idB), mkUniform(idB, 0.9, 0.1, 0.3)]) });
+  const uA = captured.get(`mesh-${idA}-0-u`);
+  assert.ok(Math.abs(uA[52] - 0.2) < 1e-5 && Math.abs(uA[53] - 0.4) < 1e-5 && Math.abs(uA[54] - 0.6) < 1e-5, 'obj-a uniform must not be overwritten by obj-b');
+
+  // 4. 1-float surge override and 1e100 f32-overflow override rejected.
+  assert.throws(() => renderer.render({
+    stageBytes: buildKst1Frame(3, [mkModel(idA)]),
+    uniformOverrides: { 'obj-a': [0.5] },
+  }));
+  assert.throws(() => renderer.render({
+    stageBytes: buildKst1Frame(4, [mkModel(idA)]),
+    uniformOverrides: { 'obj-a': [1e100, 0, 0] },
+  }));
+
+  // 5. Texture replacement rebuilds live mesh bind group before destroying old texture.
+  const texData = { width: 1, height: 1, data: new Uint8Array([255, 0, 0, 255]) };
+  await renderer.uploadTexture('shared-albedo', texData);
+  const firstTex = log.textures.at(-1);
+  renderer.registerMesh('textured-obj', {
+    vertexCount: 3, indexCount: 3,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'pbr', baseTex: 'shared-albedo' },
+  });
+  const bgBefore = log.bindGroups.length;
+  await renderer.uploadTexture('shared-albedo', texData);
+  assert.ok(log.bindGroups.length > bgBefore, 'replacing texture must rebuild referencing mesh bind groups');
+  assert.equal(firstTex.destroyed, true);
+
+  // 6. NaN dt / emberHeat / contactInks rejected; Float64Array safely converted within 3072B cap.
+  assert.throws(() => renderer.render({ stageBytes: buildKst1Frame(5, []), dt: NaN }));
+  assert.throws(() => renderer.render({ stageBytes: buildKst1Frame(6, []), emberHeat: NaN }));
+  const badInk = new Float32Array(12);
+  badInk[4] = NaN;
+  assert.throws(() => renderer.render({ stageBytes: buildKst1Frame(7, []), contactInks: badInk }));
+  const f64Ink = new Float64Array(12 * 64);
+  const inkDiag = renderer.render({ stageBytes: buildKst1Frame(8, []), contactInks: f64Ink });
+  assert.equal(inkDiag.activeContactInks, 64);
+  assert.ok(log.writes.some((w) => w.label === 'contact-inks' && w.size === 3072));
+
+  // Post-dispose uploadKtx2 bails cleanly without creating a GPU texture.
+  const texCountBeforeDispose = log.textures.length;
+  renderer.dispose();
+  const pendingRes = await renderer.uploadKtx2('brdf', loadOrBuildKtx2Fixtures().brdf);
+  assert.equal(pendingRes, null);
+  assert.equal(log.textures.length, texCountBeforeDispose);
+});
+
 test('All 13 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shimu-naga-'));
   try {
