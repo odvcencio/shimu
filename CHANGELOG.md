@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- `client/islands.kd` opts into the Kuda island runtime. Each root owns a separate WebAssembly instance and publishes one KDB packet per event. `shimu build` installs the browser modules.
+
 ### Fixed
 - The galaxy and KDB demos build from their package directories with native Kuda. The KDB encoder exports `kdb_hash` under the name the browser uses.
 - `shimu new` writes `shimu@v0.7.0` into a new app's `kuda.toml`. It wrote `v0.6.1`, and apps from the `api`, `game` and `fullstack` templates do not pass `kuda check` against that tag.

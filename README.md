@@ -107,6 +107,46 @@ For data, write `{{name}}` in the HTML and give `Data` in `pages/data.kd` a fiel
 
 [The command reference](site/pages/content/cli-templates.md) lists every command, option and environment variable.
 
+## Interactive Kuda components
+
+Use `client/islands.kd` to opt in. `shimu build` compiles the client package to `public/client.wasm` and installs the browser modules under `public/_shimu/`. Set `SHIMU_PATH` to the Shimu checkout and serve the public directory. Use a native Kuda compiler with WebAssembly record methods.
+
+```html
+<section data-shimu-island="/client.wasm" data-shimu-load="visible" data-shimu-initial="7">
+  <output data-kdb="count">7</output>
+  <button type="button" data-shimu-click="1">Add one</button>
+</section>
+<script type="module" src="/_shimu/runtime/boot.js"></script>
+```
+
+```kuda
+pkg client
+
+import shimu.web.island
+
+var frame: island.Frame
+var count: u32
+
+func shimu_dispatch(action: u32, value: u32) -> u32 {
+    frame.Begin()
+    if action == 0u32 {
+        count = value
+    } else if action == 1u32 {
+        count += 1u32
+    }
+    frame.SetNumber(b"count", count)
+    return frame.End()
+}
+
+func shimu_byte(i: u32) -> u32 {
+    return frame.Byte(i)
+}
+```
+
+Action zero receives the initial value. Positive action numbers come from `data-shimu-click`, `data-shimu-input`, `data-shimu-change` or `data-shimu-submit`. Values are unsigned 32-bit integers from `data-shimu-value`, a control's value, or a checkbox's checked state. An empty value means zero. Return zero for no update. Each event can publish up to 16 KiB of KDB operations with `SetNumber`, `SetText`, `SetClass` and `SetAttr`. Use trusted attribute names and validate URL values in the application.
+
+Each element gets a separate instance of a shared, same-origin module. Loading starts immediately unless you choose `visible` or `idle`. The server HTML stays visible if loading fails. Listen for `shimu:ready` and `shimu:error` on the root. The runtime also mounts new roots and releases listeners on removed roots.
+
 ## Use the packages
 
 Everything a template does comes from ordinary Kuda packages, and you can use each one on its own. Add Shimu to `kuda.toml`, with a replacement that points at your checkout:
