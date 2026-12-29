@@ -25,7 +25,7 @@ The same language also reaches the browser as WebAssembly, so games, 3D scenes a
 
 ## Build your first app
 
-You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) 0.18.0 or newer on your `PATH`, and a checkout of this repository. The steps take you to Nightwatch, a small observing log with a sky chart, a form and a guide page.
+You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) with [ES module support](https://github.com/odvcencio/kuda/commit/eb62b67bda4fb3b4a4cfee1bfd110a877aa4ef78) on your `PATH`, and a checkout of this repository. The steps take you to Nightwatch, a small observing log with a sky chart, a form and a guide page.
 
 1. In the checkout, fetch the one dependency (the DeltaDB client) and build the `shimu` command.
 
@@ -69,6 +69,12 @@ You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) 0.18.0 or ne
 ![Nightwatch sky chart and observing list](assets/nightwatch.png)
 
 [See the mobile layout](assets/nightwatch-mobile.png).
+
+### Write browser modules in Kuda
+
+Edit `browser/chart.kd` in the dashboard or `browser/flight.kd` in Air Mail. Run `shimu build` to compile each top-level `browser/*.kd` file to `public/<name>.js`. The browser resolves imports from the output URL. For example, `import "./island.js" as island` uses the module served beside the page script. A library can publish functions with `@export("name")`.
+
+`shimu check`, `shimu test` and `shimu deploy check` compile these files too. Files ending in `_test.kd` are excluded. Keep the source in `browser/` and treat the matching script in `public/` as build output. Move handwritten files with the same name before building. A failed compilation keeps the previous script. Existing apps without `browser/` keep their scripts unchanged.
 
 ### Watch changes and measure a local build
 
