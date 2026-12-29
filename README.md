@@ -286,14 +286,15 @@ so that a normal GET still sends the complete file.
 ## Monitor browser playback
 
 Add gain, mute and stereo meters to an existing `<audio controls>` player.
-The player still works before the listener enables the monitor.
+The player still works before the listener enables the monitor. You can
+also [record a local WAV](#record-a-local-wav) independently of playback.
 
-Build the [playback kernel](audio/playback/playback.kd),
-[player controls](web/audio/host/main.kd) and
-[worklet](web/audio/processor/main.kd) from the Shimu root. Use the
-self-hosted Kuda compiler with `browser` in `kuda targets`. The browser
-target generates two JavaScript modules from Kuda. The audio thread runs
-the playback kernel in WebAssembly.
+From the Shimu root, use a self-hosted Kuda compiler with `browser` in
+`kuda targets`. Build the [playback kernel](audio/playback/playback.kd)
+for WebAssembly and compile the [playback controls](web/audio/host/main.kd),
+[playback worklet](web/audio/processor/main.kd),
+[recorder](web/audio/record/main.kd) and [capture worklet](web/audio/capture/main.kd)
+from Kuda to JavaScript.
 
 ```sh
 out=$(mktemp -d)
@@ -301,6 +302,8 @@ kuda check audio/playback/playback.kd
 kuda build --target=wasm32 audio/playback/playback.kd "$out/playback.wasm"
 kuda build --target=browser web/audio/host/main.kd "$out/monitor.js"
 kuda build --target=browser web/audio/processor/main.kd "$out/processor.js"
+kuda build --target=browser web/audio/record/main.kd "$out/record.js"
+kuda build --target=browser web/audio/capture/main.kd "$out/capture.js"
 ```
 
 The audio modules have no package dependencies and request no capabilities.
@@ -312,12 +315,14 @@ kuda verify audio/playback/tests
 kuda run audio/playback/tests
 set -- --embed "playback.wasm=$out/playback.wasm" \
        --embed "monitor.js=$out/monitor.js" \
-       --embed "processor.js=$out/processor.js"
+       --embed "processor.js=$out/processor.js" \
+       --embed "record.js=$out/record.js" \
+       --embed "capture.js=$out/capture.js"
 kuda verify "$@" web/audio/tests
 kuda run "$@" web/audio/tests
 ```
 
-Import `shimu.web.audio` in your server. Pass the same three `--embed`
+Import `shimu.web.audio` in your server. Pass the same five `--embed`
 arguments to its native build.
 Serve the bytes returned by each function at the matching URL.
 
@@ -326,6 +331,8 @@ Serve the bytes returned by each function at the matching URL.
 | `/monitor.js` | [`audio.Host()`](web/audio/host.kd) | `text/javascript` |
 | `/processor.js` | [`audio.Processor()`](web/audio/processor.kd) | `text/javascript` |
 | `/playback.wasm` | [`audio.Module()`](web/audio/module.kd) | `application/wasm` |
+| `/record.js` | [`audio.Recorder()`](web/audio/record.kd) | `text/javascript` |
+| `/capture.js` | [`audio.Capture()`](web/audio/record.kd) | `text/javascript` |
 
 Serve the page over HTTPS or on localhost. Set `data-shimu-audio` to the
 player's ID. A gain of 100% leaves the level unchanged. Keep the meters in
@@ -342,6 +349,8 @@ the order shown.
   <span role="status"></span>
   <fieldset disabled>
     <legend>Playback monitor</legend>
+    <p>Base latency <span data-base-latency>Unknown</span>
+       Output latency <span data-output-latency>Unknown</span></p>
     <label>Gain <input type="range" min="0" max="200" value="100"></label>
     <output>100%</output>
     <label><input type="checkbox"> Mute</label>
@@ -360,6 +369,13 @@ that it is ready. If loading fails, ordinary playback remains available and
 the listener can retry. If the processor fails after connection, the host
 pauses playback and disables the monitor controls. Reload to reconnect.
 
+The monitor requests interactive latency. The two optional latency fields
+show the browser's estimates in milliseconds when the monitor connects
+and when playback starts. Base latency covers Web Audio processing and
+output latency covers delivery to the device. Each field shows `Unknown`
+if its estimate is unavailable. These estimates do not measure round-trip
+latency.
+
 To follow playback on a timeline, set `data-shimu-timeline` to the
 player's ID on the timeline container. Set `data-frames` to its total
 frame count and `data-start` and `data-stop` to the player's range in
@@ -374,6 +390,43 @@ Keep native playback controls available for keyboard users.
 The `shimu-playback` worklet sends mono input to both output channels and
 produces silence without input. It reports the current block's four
 levels about 30 times per second.
+
+### Record a local WAV
+
+Serve the recorder and capture worklet from the page's origin over HTTPS
+or on localhost. The panel stays hidden when recording is unavailable.
+The browser requests microphone access when the user chooses **Record**.
+Device names may appear only after permission is granted.
+
+```html
+<section hidden data-shimu-record data-capture="/capture.js" data-max-seconds="60">
+  <label>Input <select data-device><option value="">Default microphone</option></select></label>
+  <button type="button" data-start>Record</button>
+  <button type="button" data-stop disabled>Stop</button>
+  <button type="button" data-cancel disabled>Cancel</button>
+  <span role="status"></span>
+  <label>Peak <meter data-peak min="0" max="1" value="0"></meter></label>
+  <p>Time <output data-elapsed></output> Frames <output data-frames></output>
+     Rate <output data-rate></output> Dropped frames <output data-dropped></output>
+     Input latency <output data-latency></output></p>
+  <audio hidden controls data-review></audio>
+  <a hidden data-save download="take.wav">Download WAV</a>
+</section>
+<script defer src="/record.js"></script>
+```
+
+**Stop** makes a mono PCM16 WAV at the audio context's sample rate.
+**Cancel** abandons a recording. The worklet has no speaker output and
+the take stays in the browser. Allow `blob:` in `media-src` if the page
+sets a content security policy. Download the take before leaving the page
+or choosing **Discard take** to record again.
+
+Set `data-max-seconds` to a positive whole number for a shorter limit.
+Recording stops automatically at that limit, five minutes or 16 million
+frames, whichever comes first. The dropped count includes gaps in the
+worklet clock and nonfinite samples, which the recorder replaces with
+silence. Input latency comes from the microphone track settings in
+milliseconds, or shows `Unknown` if unavailable.
 
 ### Process a block in Kuda
 
