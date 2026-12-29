@@ -1,20 +1,16 @@
 # Compiler gaps
 
-Shimu is written in Kuda, and a few parts of it need something the native Kuda compiler does not do yet. This page lists those gaps for people who work on Shimu. Each one has the smallest program that shows it, the command to run and the exact message, so you can check whether the gap is still there.
+The [documentation site](site/README.md), `examples/kdm_app` and `examples/markup` build with native Kuda including [package support for Kuda Markup](https://github.com/odvcencio/kuda/pull/398). The compiler embeds Markdown at build time. The site uses streaming components to write into the active response. Run these checks from the project root.
 
-The messages come from `kuda 0.18.0 (pure-Kuda native compiler, linux/amd64)`. To try a program, save it in an empty folder and run the command from there.
+```sh
+kuda check site/pages
+kuda test examples/kdm_app
+kuda run examples/markup
+```
 
-| Gap | What waits for it in Shimu |
-| --- | --- |
-| [Kuda Markup components](#kuda-markup-components) | The documentation site in `site/`, and `examples/markup` |
-| [Markdown at compile time](#markdown-at-compile-time) | The documentation site in `site/`, and `examples/markup` |
-| [Language features on WebAssembly](#language-features-on-webassembly) | `web/kdb`, `scene3d/galaxy`, `scene3d/kgpu` and `det/rng` in the browser |
-| [Browser runtime files](#browser-runtime-files) | `boot.js` and `gpu.js` of the Facet example |
-| [`as_bytes` on a fixed array](#as_bytes-on-a-fixed-array) | Nothing: `buf[..]` does the same |
+The older Facet example still uses [browser runtime files](#browser-runtime-files). The compiler messages below document the behavior of `kuda 0.18.0` on Linux amd64. Use them to diagnose an older toolchain.
 
-Until the first four close, those parts are built with the Go-based compiler, the retired predecessor of `kuda`. [The site's README](site/README.md) says how.
-
-## Kuda Markup components
+## Kuda Markup components in 0.18.0
 
 A `.kdm` file holds HTML components that compile to Kuda functions. The native compiler finds the file and stops.
 
@@ -46,7 +42,7 @@ KD2415 not supported by the native compiler yet: the .kdm component ./hello.kdm
 
 New apps do not need this. `shimu new` makes HTML files with `{{name}}` fields, and the `shimu` command turns those into Kuda.
 
-## Markdown at compile time
+## Markdown at compile time in 0.18.0
 
 `@mdpp` turns a Markdown literal into HTML bytes while the program compiles, and `@mdpp_file` does the same with a file. Save this as `note.kd`.
 
