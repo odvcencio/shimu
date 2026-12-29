@@ -2,6 +2,17 @@
 
 `shimu.web.turns` runs a game or another interactive scene on your server. The browser gets HTML with one PNG picture in it, and needs no script. Each move is an ordinary form.
 
+## Optional live keyboard and controller input
+
+For a server-rendered game, keep a `turns.Companion` beside each live stream. A separate Windows application calls `shimu.input.sender.Run("example.org", "/controller")` with window, network and clock rights. Build it for `windows/amd64` with a Kuda compiler that supports `net.wss_dial` and `window.caption`. The browser continues to display the stream without scripts.
+
+1. Call `turns.Invite(&mut companion, now)` on the server. Show the twelve digits in `companion.code` only to that visitor. The invitation lasts 90 seconds. Pass monotonic milliseconds to all calls.
+2. Forward WebSocket upgrades and the authorization header over HTTPS on port 443. Use `turns.Match` to find the invitation and `turns.Pair` to accept it. On success the companion owns the socket. Skip the HTTP response and socket close in the normal request handler.
+3. Call `turns.PollCompanion` in your event loop. Call `turns.ReadCompanion` once per simulation tick with a 269-element `i32` buffer. It uses the same keyboard and controller slots as `window.poll`. The receiver queues short taps, combines stick motion and clears held input on focus loss or after 350 ms without a sample.
+4. Call `turns.Unpair` when the visit ends or the player disconnects. Reconnecting needs a fresh invitation. Keep codes out of URLs and logs.
+
+The sender reads only its focused window. It sends game keys, printable characters, buttons, triggers and both sticks. Click its window to resume input or press F12 to quit.
+
 ## Build one page
 
 This page shows a lamp with a switch. `rooms` and `lamps` are two arrays of the same length: one entry per visitor.
