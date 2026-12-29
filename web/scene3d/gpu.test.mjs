@@ -299,9 +299,9 @@ function createMockGPU() {
 // ---------------------------------------------------------------------------
 test('WGSL shader modules are complete, balanced, and obey strict uniform control flow', () => {
   const expectedKeys = [
-    'shadow', 'pbr', 'foundrySteel', 'surgeVfx',
+    'shadow', 'pbr', 'foundrySteel', 'arenaFloor', 'surgeVfx',
     'contactShadow', 'contactInk', 'emberCompute', 'emberRender',
-    'ribbon', 'particle', 'decal', 'bloom', 'post',
+    'ribbon', 'particle', 'decal', 'bloom', 'post', 'fxaaPost',
   ];
   assert.deepEqual(Object.keys(SHADERS), expectedKeys);
 
@@ -701,15 +701,15 @@ test('Mock-device renderer wires shadow/main/bloom/post passes, KTX2 upload, and
     decals,
   });
 
-  // Verify pass order
+  // Verify pass order (FXAA enabled by default)
   assert.deepEqual(
     log.passes.map((p) => p.label),
-    ['shadow-0', 'shadow-1', 'main-hdr', 'bloom-thresh', 'bloom-h', 'bloom-v', 'post-composite'],
+    ['shadow-0', 'shadow-1', 'main-hdr', 'bloom-thresh', 'bloom-h', 'bloom-v', 'post-composite', 'fxaa-post'],
   );
   assert.equal(log.submits, 1);
 
-  // Expected draws: 2 shadow * 2 casters (4) + main (3 opaque + 1 decal + 1 vortex + 1 ember + 1 ribbon + 2 particle = 9) + 3 bloom + 1 post = 17
-  assert.equal(diag.drawCalls, 17);
+  // Expected draws: 2 shadow * 2 casters (4) + main (3 opaque + 1 decal + 1 vortex + 1 ember + 1 ribbon + 2 particle = 9) + 3 bloom + 1 post + 1 fxaa = 18
+  assert.equal(diag.drawCalls, 18);
   assert.equal(diag.frameCount, 1);
   assert.equal(diag.tick, 7);
   assert.equal(diag.activeModels, 4);
@@ -717,14 +717,16 @@ test('Mock-device renderer wires shadow/main/bloom/post passes, KTX2 upload, and
   assert.equal(diag.activeParticles, 4);
   assert.equal(diag.activeRibbonVerts, 6);
   assert.equal(diag.activeDecals, 2);
+  assert.equal(diag.fxaaEnabled, true);
   assert.equal(diag.lastError, null);
   assert.deepEqual(win.__shimuStage, diag);
   assert.equal(mockCanvas.dataset.shimuFrameCount, '1');
-  assert.equal(mockCanvas.dataset.shimuDrawCalls, '17');
+  assert.equal(mockCanvas.dataset.shimuDrawCalls, '18');
   assert.equal(mockCanvas.dataset.shimuActiveModels, '4');
   assert.equal(mockCanvas.dataset.shimuActiveLights, '1');
   assert.equal(mockCanvas.dataset.shimuActiveParticles, '4');
   assert.equal(mockCanvas.dataset.shimuActiveContactInks, '0');
+  assert.equal(mockCanvas.dataset.shimuFxaa, 'true');
   assert.equal(mockCanvas.dataset.shimuComputeEmbers, '256');
   assert.equal(mockCanvas.dataset.shimuLastError, '');
 
@@ -802,8 +804,8 @@ test('uint8x4 JOINTS_0 (glTF 5121) and multi-primitive submeshes wire to u8 pipe
 
   const diag = renderer.render({ stageBytes });
   assert.equal(diag.activeModels, 1);
-  // 2 submeshes * (shadow-0 + shadow-1 + main-hdr) = 6 + 1 ember + 3 bloom + 1 post = 11
-  assert.equal(diag.drawCalls, 11);
+  // 2 submeshes * (shadow-0 + shadow-1 + main-hdr) = 6 + 1 ember + 3 bloom + 1 post + 1 fxaa = 12
+  assert.equal(diag.drawCalls, 12);
 
   const shadow0 = log.passes.find((p) => p.label === 'shadow-0');
   const mainHdr = log.passes.find((p) => p.label === 'main-hdr');
@@ -965,8 +967,8 @@ test('packLookAt handles collinear up vectors and shadowVP0 picks first directio
   const d2 = { ...renderer.render({ stageBytes: stageZero }) };
   assert.equal(d1.activeModels, 1);
   assert.equal(d2.activeModels, 0);
-  // 0 models: 1 ember + 3 bloom + 1 post = 5 draw calls (no stale reused visibleModels slot drawn!)
-  assert.equal(d2.drawCalls, 5);
+  // 0 models: 1 ember + 3 bloom + 1 post + 1 fxaa = 6 draw calls (no stale reused visibleModels slot drawn!)
+  assert.equal(d2.drawCalls, 6);
 });
 
 test('Wave 3: GPU compute embers, contactShadow ordering, and ContactInk instanced draws', async () => {
@@ -1477,7 +1479,114 @@ test('Wave 8: KIND_ATMOSPHERE decode/wiring, procedural IBL fallback, Vogel shad
   renderer.dispose();
 });
 
-test('All 13 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {
+test('Wave 11: arenaFloor pipeline, KIND_UNIFORMS floor packing, setFxaa toggle, resize & destroy', async () => {
+  assert.equal(SHADER_STRIDES.FXAA_UNIFORM_BYTES, 32);
+  assert.equal(SHADER_STRIDES.ARENA_FLOOR_UNIFORM_BYTES, 224);
+  assert.ok(SHADERS.fxaaPost.includes('fn fs_fxaa') && SHADERS.fxaaPost.includes('fxaaLuma'));
+  assert.ok(SHADERS.arenaFloor.includes('fn fs_arena_floor') && SHADERS.arenaFloor.includes('chevron'));
+
+  const { device, context, log } = createMockGPU();
+  const captured = new Map();
+  const origWrite = device.queue.writeBuffer;
+  device.queue.writeBuffer = (buf, offset, data, dataOffset, size) => {
+    if ((size & 3) === 0 && (buf.label.endsWith('-u') || buf.label === 'fxaa-u')) {
+      captured.set(buf.label, new Float32Array(data.slice(dataOffset, dataOffset + size)));
+    }
+    origWrite(buf, offset, data, dataOffset, size);
+  };
+  const win = {};
+  const mockCanvas = { width: 1280, height: 720, dataset: {} };
+  const renderer = await createStageRenderer({
+    canvas: mockCanvas, device, context, format: 'bgra8unorm', width: 1280, height: 720, targetWindow: win,
+  });
+
+  // Confirm ZERO pipelines use layout: 'auto' (including pipe-arena-floor, pipe-post-ldr, pipe-fxaa).
+  assert.equal(log.pipelines.some((p) => p.layout === 'auto'), false);
+  assert.ok(log.pipelines.some((p) => p.label === 'pipe-arena-floor'));
+  assert.ok(log.pipelines.some((p) => p.label === 'pipe-post-ldr'));
+  assert.ok(log.pipelines.some((p) => p.label === 'pipe-fxaa'));
+
+  const floorId = renderer.registerMesh('arena-floor', {
+    vertexCount: 4, indexCount: 6, castShadow: false,
+    positions: new Float32Array([-10, 0, -10, 10, 0, -10, 10, 0, 10, -10, 0, 10]),
+    indices: new Uint16Array([0, 2, 1, 0, 3, 2]),
+    material: { kind: 'arenaFloor', baseColor: [0.09, 0.11, 0.13], rimColor: [0.3, 0.65, 1.0] },
+  });
+  const floorVals = [8.5, 0.64, 0.92, 1.25, 2.5, 1.0, 0.42, 0.11, 1.0, 0.22, 0.05];
+  const frame = buildKst1Frame(31, [
+    {
+      kind: KIND_MODEL,
+      payload: makePayload(84, (dv) => {
+        dv.setUint32(0, floorId, true); dv.setUint32(4, 1, true);
+        dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true);
+        dv.setFloat32(44, 1, true);
+      }),
+    },
+    {
+      kind: KIND_UNIFORMS,
+      payload: makePayload(8 + floorVals.length * 4, (dv) => {
+        dv.setUint32(0, 0, true); dv.setUint32(4, floorId, true);
+        floorVals.forEach((v, i) => dv.setFloat32(8 + i * 4, v, true));
+      }),
+    },
+  ]);
+
+  const dOn = renderer.render({ stageBytes: frame });
+  const dOnDraws = dOn.drawCalls;
+  assert.equal(dOn.fxaaEnabled, true);
+  assert.equal(mockCanvas.dataset.shimuFxaa, 'true');
+  assert.ok(log.passes.some((p) => p.label === 'fxaa-post'));
+  const fu = captured.get(`mesh-${floorId}-0-u`);
+  assert.ok(fu);
+  assert.ok(Math.abs(fu[32] - 8.5) < 1e-5, 'ringRadius');
+  assert.ok(Math.abs(fu[33] - 0.64) < 1e-5, 'wetness');
+  assert.ok(Math.abs(fu[34] - 0.92) < 1e-5, 'crackGlow');
+  assert.ok(Math.abs(fu[35] - 1.25) < 1e-5, 'hazardPulse');
+  assert.ok(Math.abs(fu[39] - 2.5) < 1e-5, 'time');
+  assert.ok(Math.abs(fu[36] - 1.0) < 1e-5 && Math.abs(fu[37] - 0.42) < 1e-5 && Math.abs(fu[38] - 0.11) < 1e-5, 'furnaceGlow');
+  assert.ok(Math.abs(fu[40] - 1.0) < 1e-5 && Math.abs(fu[41] - 0.22) < 1e-5 && Math.abs(fu[42] - 0.05) < 1e-5, 'hazardColor');
+  const fxu = captured.get('fxaa-u');
+  assert.ok(fxu && Math.abs(fxu[0] - 1 / 1280) < 1e-7 && Math.abs(fxu[1] - 1 / 720) < 1e-7);
+
+  // Toggle FXAA off -> drops fxaa-post pass (-1 draw call)
+  log.passes.length = 0;
+  renderer.setFxaa(false);
+  const dOff = renderer.render({ stageBytes: frame });
+  assert.equal(dOff.fxaaEnabled, false);
+  assert.equal(mockCanvas.dataset.shimuFxaa, 'false');
+  assert.equal(dOff.drawCalls, dOnDraws - 1);
+  assert.equal(log.passes.some((p) => p.label === 'fxaa-post'), false);
+
+  // Resize recreates ldr-color; dispose destroys every texture & buffer
+  const firstLdr = log.textures.find((t) => t.label === 'ldr-color');
+  renderer.resize(640, 360);
+  assert.equal(firstLdr.destroyed, true, 'resize must destroy old ldr-color');
+  renderer.setFxaa(true);
+  renderer.render({ stageBytes: frame });
+  const fxuResized = captured.get('fxaa-u');
+  assert.ok(Math.abs(fxuResized[0] - 1 / 640) < 1e-7 && Math.abs(fxuResized[1] - 1 / 360) < 1e-7);
+
+  const plainId = renderer.registerMesh('plain-floor', {
+    vertexCount: 3, positions: new Float32Array(9), material: { kind: 'arenaFloor' },
+  });
+  renderer.render({ stageBytes: buildKst1Frame(32, [{
+    kind: KIND_MODEL,
+    payload: makePayload(84, (dv) => {
+      dv.setUint32(0, plainId, true); dv.setUint32(4, 1, true);
+      for (const offset of [32, 36, 40, 44]) dv.setFloat32(offset, 1, true);
+    }),
+  }]) });
+  const plain = captured.get(`mesh-${plainId}-0-u`);
+  assert.equal(plain[33], Math.fround(0.42));
+  assert.deepEqual(plain.slice(44, 47), new Float32Array([0.085, 0.105, 0.120]));
+  assert.deepEqual(plain.slice(52, 55), new Float32Array([0.32, 0.66, 1.0]));
+  assert.match(SHADERS.arenaFloor, /for .*i < lCount;/);
+  renderer.dispose();
+  assert.ok(log.textures.every((t) => t.destroyed), 'dispose must destroy every texture incl. ldr-color');
+  assert.ok(log.buffers.every((b) => b.destroyed), 'dispose must destroy every buffer incl. fxaa-u');
+});
+
+test('All 15 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shimu-naga-'));
   try {
     for (const [name, code] of Object.entries(SHADERS)) {

@@ -936,6 +936,7 @@ function makeEmptyDiagnostics(width, height) {
     activeDecals: 0,
     activeContactInks: 0,
     activeMorphs: 0,
+    fxaaEnabled: true,
     computeEmbers: SHADER_STRIDES.EMBER_COUNT,
     width,
     height,
@@ -959,7 +960,9 @@ export async function createStageRenderer(options = {}) {
 
   let width = Math.max(1, options.width ?? canvas?.width ?? 1280);
   let height = Math.max(1, options.height ?? canvas?.height ?? 720);
+  let fxaaEnabled = options.fxaa ?? true;
   const diag = makeEmptyDiagnostics(width, height);
+  diag.fxaaEnabled = Boolean(fxaaEnabled);
   const publishDiag = () => {
     if (targetWindow) targetWindow.__shimuStage = { ...diag };
     if (canvas?.dataset) {
@@ -971,6 +974,7 @@ export async function createStageRenderer(options = {}) {
       canvas.dataset.shimuActiveParticles = String(diag.activeParticles);
       canvas.dataset.shimuActiveContactInks = String(diag.activeContactInks);
       canvas.dataset.shimuActiveMorphs = String(diag.activeMorphs);
+      canvas.dataset.shimuFxaa = String(Boolean(diag.fxaaEnabled));
       canvas.dataset.shimuComputeEmbers = String(diag.computeEmbers);
       canvas.dataset.shimuLastError = diag.lastError ? String(diag.lastError) : '';
     }
@@ -1179,11 +1183,12 @@ export async function createStageRenderer(options = {}) {
   const shadow0 = makeShadowTarget('shadow-map-0');
   const shadow1 = makeShadowTarget('shadow-map-1');
 
-  // Resizable HDR + depth + bloom targets
+  // Resizable HDR + depth + bloom + LDR (FXAA input) targets
   let hdrTarget = null;
   let depthTarget = null;
   let bloomA = null;
   let bloomB = null;
+  let ldrTarget = null;
   let bloomW = 1;
   let bloomH = 1;
 
@@ -1192,6 +1197,7 @@ export async function createStageRenderer(options = {}) {
     depthTarget?.tex?.destroy?.();
     bloomA?.tex?.destroy?.();
     bloomB?.tex?.destroy?.();
+    ldrTarget?.tex?.destroy?.();
 
     const hdrTex = device.createTexture({
       label: 'hdr-color',
@@ -1225,6 +1231,14 @@ export async function createStageRenderer(options = {}) {
     });
     bloomA = { tex: bATex, view: bATex.createView() };
     bloomB = { tex: bBTex, view: bBTex.createView() };
+
+    const ldrTex = device.createTexture({
+      label: 'ldr-color',
+      size: [w, h, 1],
+      format: 'rgba8unorm',
+      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
+    });
+    ldrTarget = { tex: ldrTex, view: ldrTex.createView() };
   };
   createRenderTargets(width, height);
 
@@ -1249,6 +1263,7 @@ export async function createStageRenderer(options = {}) {
   const modShadow = compileMod('shimu-shadow', SHADERS.shadow);
   const modPbr = compileMod('shimu-pbr', SHADERS.pbr);
   const modSteel = compileMod('shimu-steel', SHADERS.foundrySteel);
+  const modArenaFloor = compileMod('shimu-arena-floor', SHADERS.arenaFloor);
   const modSurge = compileMod('shimu-surge', SHADERS.surgeVfx);
   const modContactShadow = compileMod('shimu-contact-shadow', SHADERS.contactShadow);
   const modContactInk = compileMod('shimu-contact-ink', SHADERS.contactInk);
@@ -1261,6 +1276,7 @@ export async function createStageRenderer(options = {}) {
   const modDecal = compileMod('shimu-decal', SHADERS.decal);
   const modBloom = compileMod('shimu-bloom', SHADERS.bloom);
   const modPost = compileMod('shimu-post', SHADERS.post);
+  const modFxaa = compileMod('shimu-fxaa', SHADERS.fxaaPost);
 
   // Pipelines
   const addBlend = {
@@ -1354,6 +1370,10 @@ export async function createStageRenderer(options = {}) {
     label: 'bgl-steel-model',
     entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
   });
+  const bglArenaFloorModel = device.createBindGroupLayout({
+    label: 'bgl-arena-floor-model',
+    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
+  });
   const bglSurge = device.createBindGroupLayout({
     label: 'bgl-surge',
     entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
@@ -1412,12 +1432,21 @@ export async function createStageRenderer(options = {}) {
       { binding: 3, visibility: SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
     ],
   });
+  const bglFxaa = device.createBindGroupLayout({
+    label: 'bgl-fxaa',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
+    ],
+  });
 
   const plShadowStatic = device.createPipelineLayout({ label: 'pl-shadow-static', bindGroupLayouts: [bglShadowFrame, bglShadowModelStatic] });
   const plShadowSkinned = device.createPipelineLayout({ label: 'pl-shadow-skinned', bindGroupLayouts: [bglShadowFrame, bglShadowModelSkinned] });
   const plPbrStatic = device.createPipelineLayout({ label: 'pl-pbr-static', bindGroupLayouts: [bglPbrFrame, bglPbrModelStatic] });
   const plPbrSkinned = device.createPipelineLayout({ label: 'pl-pbr-skinned', bindGroupLayouts: [bglPbrFrame, bglPbrModelSkinned] });
   const plSteel = device.createPipelineLayout({ label: 'pl-steel', bindGroupLayouts: [bglSteelFrame, bglSteelModel] });
+  const plArenaFloor = device.createPipelineLayout({ label: 'pl-arena-floor', bindGroupLayouts: [bglSteelFrame, bglArenaFloorModel] });
   const plSurge = device.createPipelineLayout({ label: 'pl-surge', bindGroupLayouts: [bglSurge] });
   const plContactInk = device.createPipelineLayout({ label: 'pl-contact-ink', bindGroupLayouts: [bglContactInk] });
   const plEmberCompute = bglEmberCompute
@@ -1429,6 +1458,7 @@ export async function createStageRenderer(options = {}) {
   const plDecal = device.createPipelineLayout({ label: 'pl-decal', bindGroupLayouts: [bglDecal] });
   const plBloom = device.createPipelineLayout({ label: 'pl-bloom', bindGroupLayouts: [bglBloom] });
   const plPost = device.createPipelineLayout({ label: 'pl-post', bindGroupLayouts: [bglPost] });
+  const plFxaa = device.createPipelineLayout({ label: 'pl-fxaa', bindGroupLayouts: [bglFxaa] });
 
   const pipeShadowStatic = device.createRenderPipeline({
     label: 'pipe-shadow-static',
@@ -1500,6 +1530,14 @@ export async function createStageRenderer(options = {}) {
     layout: plSteel,
     vertex: { module: modSteel, entryPoint: 'vs_steel', buffers: pbrStaticBuffers },
     fragment: { module: modSteel, entryPoint: 'fs_steel', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipeArenaFloor = device.createRenderPipeline({
+    label: 'pipe-arena-floor',
+    layout: plArenaFloor,
+    vertex: { module: modArenaFloor, entryPoint: 'vs_arena_floor', buffers: pbrStaticBuffers },
+    fragment: { module: modArenaFloor, entryPoint: 'fs_arena_floor', targets: [{ format: 'rgba16float' }] },
     primitive: { topology: 'triangle-list', cullMode: 'back' },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
   });
@@ -1646,6 +1684,20 @@ export async function createStageRenderer(options = {}) {
     fragment: { module: modPost, entryPoint: 'fs_post', targets: [{ format }] },
     primitive: { topology: 'triangle-list' },
   });
+  const pipePostLdr = device.createRenderPipeline({
+    label: 'pipe-post-ldr',
+    layout: plPost,
+    vertex: { module: modPost, entryPoint: 'vs_full' },
+    fragment: { module: modPost, entryPoint: 'fs_post', targets: [{ format: 'rgba8unorm' }] },
+    primitive: { topology: 'triangle-list' },
+  });
+  const pipeFxaa = device.createRenderPipeline({
+    label: 'pipe-fxaa',
+    layout: plFxaa,
+    vertex: { module: modFxaa, entryPoint: 'vs_fxaa' },
+    fragment: { module: modFxaa, entryPoint: 'fs_fxaa', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
 
   // Shared GPU buffers
   const shadowFrameBuf0 = createBuf(64, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'shadow-vp-0');
@@ -1668,6 +1720,7 @@ export async function createStageRenderer(options = {}) {
   const bloomBlurHBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-h-u');
   const bloomBlurVBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-v-u');
   const postBuf = createBuf(SHADER_STRIDES.POST_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'post-u');
+  const fxaaBuf = createBuf(SHADER_STRIDES.FXAA_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'fxaa-u');
 
   // Seed 256 GPU-resident Foundry floating embers once at init (zero per-frame CPU uploads).
   {
@@ -1717,6 +1770,7 @@ export async function createStageRenderer(options = {}) {
   let emberTime = 0;
   const bloomData = new Float32Array(4);
   const postData = new Float32Array(SHADER_STRIDES.POST_UNIFORM_BYTES / 4);
+  const fxaaData = new Float32Array(SHADER_STRIDES.FXAA_UNIFORM_BYTES / 4);
   const filmState = new Float32Array([
     0.62,       // 0 strength
     0.5, 0.5,   // 1,2 shockCenter
@@ -1844,6 +1898,7 @@ export async function createStageRenderer(options = {}) {
   let bgBloomH = null;
   let bgBloomV = null;
   let bgPost = null;
+  let bgFxaa = null;
   const rebuildPostBindGroups = () => {
     bgBloomThresh = device.createBindGroup({
       layout: bglBloom,
@@ -1876,6 +1931,14 @@ export async function createStageRenderer(options = {}) {
         { binding: 1, resource: bloomA.view },
         { binding: 2, resource: clampSampler },
         { binding: 3, resource: { buffer: postBuf } },
+      ],
+    });
+    bgFxaa = device.createBindGroup({
+      layout: bglFxaa,
+      entries: [
+        { binding: 0, resource: ldrTarget.view },
+        { binding: 1, resource: clampSampler },
+        { binding: 2, resource: { buffer: fxaaBuf } },
       ],
     });
   };
@@ -1959,12 +2022,12 @@ export async function createStageRenderer(options = {}) {
       vertexCount: desc.vertexCount || 0,
       uBuf,
       mat: {
-        baseColor: mat.baseColor || [1, 1, 1, 1],
+        baseColor: mat.baseColor || (kind === 'arenaFloor' ? [] : [1, 1, 1, 1]),
         coreColor: mat.coreColor || [1, 0.95, 0.8],
         emissive: mat.emissive || [0, 0, 0],
         metallic: mat.metallic ?? 0.2,
-        roughness: mat.roughness ?? 0.65,
-        rimColor: mat.rimColor || [0.4, 0.85, 1.0],
+        roughness: mat.roughness ?? (kind === 'arenaFloor' ? undefined : 0.65),
+        rimColor: mat.rimColor || (kind === 'arenaFloor' ? [] : [0.4, 0.85, 1.0]),
         rimGain: mat.rimGain ?? 0.28,
         texFlags,
         extra: mat.extra ?? 0,
@@ -2000,6 +2063,11 @@ export async function createStageRenderer(options = {}) {
       } else if (kind === 'steel') {
         entry.mainBG = device.createBindGroup({
           layout: bglSteelModel,
+          entries: [{ binding: 0, resource: { buffer: uBuf } }],
+        });
+      } else if (kind === 'arenaFloor') {
+        entry.mainBG = device.createBindGroup({
+          layout: bglArenaFloorModel,
           entries: [{ binding: 0, resource: { buffer: uBuf } }],
         });
       } else {
@@ -2176,6 +2244,12 @@ export async function createStageRenderer(options = {}) {
     if (albedoSource) await uploadTexture('decal-albedo', albedoSource);
     if (disposed) return;
     if (emissiveSource) await uploadTexture('decal-emissive', emissiveSource);
+  }
+
+  function setFxaa(enabled) {
+    fxaaEnabled = Boolean(enabled);
+    diag.fxaaEnabled = fxaaEnabled;
+    publishDiag();
   }
 
   function resize(w, h) {
@@ -2474,7 +2548,36 @@ export async function createStageRenderer(options = {}) {
           slot.mesh = mesh;
           visibleCount++;
 
-          if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft' || mesh.kind === 'contactShadow') {
+          if (mesh.kind === 'arenaFloor') {
+            const ov = objectUniforms.get(m.idHash);
+            modelUniformScratch.fill(0);
+            packModelTRS(tmpPos, m.rot, m.scale, modelUniformScratch, 0);
+            packModelTRS(tmpZeroPos, m.rot, tmpUnitScale, modelUniformScratch, 16);
+            // Matches shimu.scene3d.post.PostPackFloorUniforms:
+            // [ringRadius, wetness, crackGlow, hazardPulse, time, furnaceR, furnaceG, furnaceB, hazardR, hazardG, hazardB]
+            modelUniformScratch[32] = ov && ov.length >= 1 ? ov[0] : (mesh.mat.extra || 9.0);
+            modelUniformScratch[33] = ov && ov.length >= 2 ? ov[1] : (mesh.mat.roughness ?? 0.42);
+            modelUniformScratch[34] = ov && ov.length >= 3 ? ov[2] : 0.55;
+            modelUniformScratch[35] = ov && ov.length >= 4 ? ov[3] : 0.35;
+            modelUniformScratch[36] = ov && ov.length >= 8 ? ov[5] : 1.0;
+            modelUniformScratch[37] = ov && ov.length >= 8 ? ov[6] : 0.38;
+            modelUniformScratch[38] = ov && ov.length >= 8 ? ov[7] : 0.08;
+            modelUniformScratch[39] = ov && ov.length >= 5 ? ov[4] : filmState[11];
+            modelUniformScratch[40] = ov && ov.length >= 11 ? ov[8] : 1.0;
+            modelUniformScratch[41] = ov && ov.length >= 11 ? ov[9] : 0.28;
+            modelUniformScratch[42] = ov && ov.length >= 11 ? ov[10] : 0.06;
+            modelUniformScratch[43] = 0;
+            modelUniformScratch[44] = mesh.mat.baseColor[0] ?? 0.085;
+            modelUniformScratch[45] = mesh.mat.baseColor[1] ?? 0.105;
+            modelUniformScratch[46] = mesh.mat.baseColor[2] ?? 0.120;
+            modelUniformScratch[48] = 0.048;
+            modelUniformScratch[49] = 0.056;
+            modelUniformScratch[50] = 0.068;
+            modelUniformScratch[52] = mesh.mat.rimColor[0] ?? 0.32;
+            modelUniformScratch[53] = mesh.mat.rimColor[1] ?? 0.66;
+            modelUniformScratch[54] = mesh.mat.rimColor[2] ?? 1.0;
+            uploadBuf(mesh.uBuf, modelUniformScratch);
+          } else if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft' || mesh.kind === 'contactShadow') {
             const ov = objectUniforms.get(m.idHash) || (mesh.kind === 'furnaceShaft' ? objectUniforms.get(0x249c8dea) : null);
             surgeScratch.fill(0);
             surgeScratch.set(viewProj, 0);
@@ -2598,6 +2701,16 @@ export async function createStageRenderer(options = {}) {
       postData[19] = fx.bloomThresh;
       uploadBuf(postBuf, postData);
 
+      fxaaData[0] = 1 / width;
+      fxaaData[1] = 1 / height;
+      fxaaData[2] = 0.75;   // subpix
+      fxaaData[3] = 0.125;  // edgeThresh
+      fxaaData[4] = 0.0625; // edgeMin
+      fxaaData[5] = 0.008;  // subtle 8-bit dither finish
+      fxaaData[6] = 0;
+      fxaaData[7] = 0;
+      uploadBuf(fxaaBuf, fxaaData);
+
       const encoder = device.createCommandEncoder({ label: `shimu-frame-${decodedFrame.tick}` });
 
       // Pass 0: GPU Compute Embers (4 workgroups × 64 = 256 embers, zero CPU uploads)
@@ -2664,6 +2777,9 @@ export async function createStageRenderer(options = {}) {
         if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft' || mesh.kind === 'contactShadow') continue;
         if (mesh.kind === 'steel') {
           mainPass.setPipeline(pipeSteel);
+          mainPass.setBindGroup(0, bgSteelFrame);
+        } else if (mesh.kind === 'arenaFloor') {
+          mainPass.setPipeline(pipeArenaFloor);
           mainPass.setBindGroup(0, bgSteelFrame);
         } else if (mesh.skinned) {
           mainPass.setPipeline(mesh.jointsU8 ? pipePbrSkinnedU8 : pipePbrSkinned);
@@ -2776,18 +2892,40 @@ export async function createStageRenderer(options = {}) {
       bloomPassV.end();
       drawCalls++;
 
-      // Pass 4: Post-FX composite to swapchain
+      // Pass 4: Post-FX composite (+ optional FXAA 3.11 edge smoothing pass)
       const swapTex = context ? context.getCurrentTexture() : null;
       if (swapTex) {
-        const postPass = encoder.beginRenderPass({
-          label: 'post-composite',
-          colorAttachments: [{ view: swapTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-        });
-        postPass.setPipeline(pipePost);
-        postPass.setBindGroup(0, bgPost);
-        postPass.draw(3);
-        postPass.end();
-        drawCalls++;
+        if (fxaaEnabled) {
+          const postPass = encoder.beginRenderPass({
+            label: 'post-composite',
+            colorAttachments: [{ view: ldrTarget.view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+          });
+          postPass.setPipeline(pipePostLdr);
+          postPass.setBindGroup(0, bgPost);
+          postPass.draw(3);
+          postPass.end();
+          drawCalls++;
+
+          const fxaaPass = encoder.beginRenderPass({
+            label: 'fxaa-post',
+            colorAttachments: [{ view: swapTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+          });
+          fxaaPass.setPipeline(pipeFxaa);
+          fxaaPass.setBindGroup(0, bgFxaa);
+          fxaaPass.draw(3);
+          fxaaPass.end();
+          drawCalls++;
+        } else {
+          const postPass = encoder.beginRenderPass({
+            label: 'post-composite',
+            colorAttachments: [{ view: swapTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+          });
+          postPass.setPipeline(pipePost);
+          postPass.setBindGroup(0, bgPost);
+          postPass.draw(3);
+          postPass.end();
+          drawCalls++;
+        }
       }
 
       device.queue.submit([encoder.finish()]);
@@ -2826,6 +2964,7 @@ export async function createStageRenderer(options = {}) {
     depthTarget?.tex?.destroy?.();
     bloomA?.tex?.destroy?.();
     bloomB?.tex?.destroy?.();
+    ldrTarget?.tex?.destroy?.();
     shadow0?.tex?.destroy?.();
     shadow1?.tex?.destroy?.();
     for (const tex of ownedTextures) tex?.destroy?.();
@@ -2848,6 +2987,7 @@ export async function createStageRenderer(options = {}) {
     device,
     format,
     resize,
+    setFxaa,
     registerMesh,
     unregisterMesh,
     uploadTexture,
