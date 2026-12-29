@@ -1,0 +1,253 @@
+// Caller-backed BufferCache: removes the fixed 256-byte value ceiling of
+// Cache for multi-KB HTML/JSON page caches while staying 100% zero-alloc.
+pkg shimu.web.query
+
+const BUF_CACHE_SLOTS: usize = 64
+
+struct BufferSlot {
+    rev: u64,
+    created_ms: u64,
+    stale_ms: u64,
+    expire_ms: u64,
+    key_off: usize,
+    key_len: usize,
+    val_off: usize,
+    val_len: usize,
+    val_cap: usize,
+    used: bool,
+}
+
+struct BufferView {
+    key: []u8,
+    val: []u8,
+    rev: u64,
+    created_ms: u64,
+    stale_ms: u64,
+    expire_ms: u64,
+    stale: bool,
+}
+
+// BufferCache stores variable-length keys and values inside a caller-owned
+// arena slice. Overwriting an existing key reuses its value region when the
+// new value fits; otherwise a new region is appended (or compacted when needed).
+struct BufferCache {
+    slots: [64]BufferSlot,
+    arena: []mut u8,
+    used_bytes: usize,
+    revision: u64,
+}
+
+func NewBufferCache(mut arena: []mut u8) -> BufferCache {
+    var empty: [64]BufferSlot
+    return BufferCache.{ slots: empty, arena: arena, used_bytes: 0, revision: 0u64 }
+}
+
+func (c: &mut BufferCache) bumpRev() -> u64 {
+    c.revision += 1u64
+    if c.revision == 0u64 {
+        c.revision = 1u64
+    }
+    return c.revision
+}
+
+func (c: &BufferCache) find(key: []u8) -> ?usize {
+    for i in 0..BUF_CACHE_SLOTS {
+        let s = &c.slots[i]
+        if s.used && bytesEq(c.arena[s.key_off..s.key_off + s.key_len], key) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (c: &mut BufferCache) copyIntoArena(dst_off: usize, src: []u8) {
+    for i, b in src {
+        c.arena[dst_off + i] = b
+    }
+}
+
+// Compact slides all live keys and values densely to offset 0, reclaiming
+// space left by invalidated or grown entries.
+func (c: &mut BufferCache) Compact() {
+    var order: [64]usize
+    var count: usize = 0
+    for i in 0..BUF_CACHE_SLOTS {
+        if c.slots[i].used {
+            order[count] = i
+            count += 1
+        }
+    }
+    // Sort by key_off ascending so forward moves never overlap uncopied data.
+    var i: usize = 1
+    while i < count {
+        let cur = order[i]
+        var j = i
+        while j > 0 && c.slots[cur].key_off < c.slots[order[j - 1]].key_off {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = cur
+        i += 1
+    }
+    var write_pos: usize = 0
+    for k in 0..count {
+        let idx = order[k]
+        let k_off = c.slots[idx].key_off
+        let k_len = c.slots[idx].key_len
+        let v_off = c.slots[idx].val_off
+        let v_len = c.slots[idx].val_len
+        for m in 0..k_len {
+            c.arena[write_pos + m] = c.arena[k_off + m]
+        }
+        c.slots[idx].key_off = write_pos
+        write_pos += k_len
+        for m in 0..v_len {
+            c.arena[write_pos + m] = c.arena[v_off + m]
+        }
+        c.slots[idx].val_off = write_pos
+        c.slots[idx].val_cap = v_len
+        write_pos += v_len
+    }
+    c.used_bytes = write_pos
+}
+
+func (c: &mut BufferCache) purgeExpired(now_ms: u64) {
+    for i in 0..BUF_CACHE_SLOTS {
+        let s = &c.slots[i]
+        if s.used && s.expire_ms > 0u64 && now_ms >= satAdd(s.created_ms, s.expire_ms) {
+            c.slots[i].used = false
+        }
+    }
+}
+
+func (c: &mut BufferCache) Set(key: []u8, val: []u8, now_ms: u64, stale_ms: u64, expire_ms: u64) -> u64 {
+    guard key.len > 0 && key.len + val.len <= c.arena.len else {
+        return 0u64
+    }
+    let existing = c.find(key)
+    if existing.is_some() {
+        let idx = existing.val
+        if val.len <= c.slots[idx].val_cap {
+            c.copyIntoArena(c.slots[idx].val_off, val)
+            c.slots[idx].val_len = val.len
+            c.slots[idx].created_ms = now_ms
+            c.slots[idx].stale_ms = stale_ms
+            c.slots[idx].expire_ms = expire_ms
+            c.slots[idx].rev = c.bumpRev()
+            return c.slots[idx].rev
+        }
+        // Temporarily mark unused so compaction reclaims its old region.
+        c.slots[idx].used = false
+        if c.used_bytes + key.len + val.len > c.arena.len {
+            c.purgeExpired(now_ms)
+            c.Compact()
+        }
+        guard c.used_bytes + key.len + val.len <= c.arena.len else {
+            return 0u64
+        }
+        let k_off = c.used_bytes
+        c.copyIntoArena(k_off, key)
+        c.used_bytes += key.len
+        let v_off = c.used_bytes
+        c.copyIntoArena(v_off, val)
+        c.used_bytes += val.len
+        let rev = c.bumpRev()
+        c.slots[idx] = BufferSlot.{ rev: rev, created_ms: now_ms, stale_ms: stale_ms, expire_ms: expire_ms, key_off: k_off, key_len: key.len, val_off: v_off, val_len: val.len, val_cap: val.len, used: true }
+        return rev
+    }
+    var slot: usize = BUF_CACHE_SLOTS
+    for i in 0..BUF_CACHE_SLOTS {
+        if !c.slots[i].used {
+            slot = i
+            break
+        }
+    }
+    if slot == BUF_CACHE_SLOTS {
+        c.purgeExpired(now_ms)
+        for i in 0..BUF_CACHE_SLOTS {
+            if !c.slots[i].used {
+                slot = i
+                break
+            }
+        }
+    }
+    guard slot < BUF_CACHE_SLOTS else {
+        return 0u64
+    }
+    if c.used_bytes + key.len + val.len > c.arena.len {
+        c.purgeExpired(now_ms)
+        c.Compact()
+    }
+    guard c.used_bytes + key.len + val.len <= c.arena.len else {
+        return 0u64
+    }
+    let k_off = c.used_bytes
+    c.copyIntoArena(k_off, key)
+    c.used_bytes += key.len
+    let v_off = c.used_bytes
+    c.copyIntoArena(v_off, val)
+    c.used_bytes += val.len
+    let rev = c.bumpRev()
+    c.slots[slot] = BufferSlot.{ rev: rev, created_ms: now_ms, stale_ms: stale_ms, expire_ms: expire_ms, key_off: k_off, key_len: key.len, val_off: v_off, val_len: val.len, val_cap: val.len, used: true }
+    return rev
+}
+
+func (c: &BufferCache) Get(key: []u8, now_ms: u64) -> ?BufferView {
+    let idx = c.find(key)
+    guard idx.is_some() else {
+        return none
+    }
+    let s = &c.slots[idx.val]
+    if s.expire_ms > 0u64 && now_ms >= satAdd(s.created_ms, s.expire_ms) {
+        return none
+    }
+    let stale = s.stale_ms > 0u64 && now_ms >= satAdd(s.created_ms, s.stale_ms)
+    return some(BufferView.{ key: c.arena[s.key_off..s.key_off + s.key_len], val: c.arena[s.val_off..s.val_off + s.val_len], rev: s.rev, created_ms: s.created_ms, stale_ms: s.stale_ms, expire_ms: s.expire_ms, stale: stale })
+}
+
+func (c: &mut BufferCache) Invalidate(key: []u8) -> bool {
+    let idx = c.find(key)
+    guard idx.is_some() else {
+        return false
+    }
+    c.slots[idx.val].used = false
+    c.bumpRev()
+    return true
+}
+
+func (c: &mut BufferCache) InvalidatePrefix(prefix: []u8) -> usize {
+    var removed: usize = 0
+    for i in 0..BUF_CACHE_SLOTS {
+        let s = &c.slots[i]
+        if s.used && hasPrefix(c.arena[s.key_off..s.key_off + s.key_len], prefix) {
+            c.slots[i].used = false
+            removed += 1
+        }
+    }
+    if removed > 0 {
+        c.bumpRev()
+    }
+    return removed
+}
+
+func (c: &mut BufferCache) Clear() {
+    for i in 0..BUF_CACHE_SLOTS {
+        c.slots[i].used = false
+    }
+    c.used_bytes = 0
+    c.bumpRev()
+}
+
+func (c: &BufferCache) Count() -> usize {
+    var n: usize = 0
+    for i in 0..BUF_CACHE_SLOTS {
+        if c.slots[i].used {
+            n += 1
+        }
+    }
+    return n
+}
+
+func (c: &BufferCache) UsedBytes() -> usize {
+    return c.used_bytes
+}

@@ -1,0 +1,291 @@
+// Typed URL query parameter encoder/decoder with deterministic percent-encoded
+// output and zero heap allocations.
+pkg shimu.web.query
+
+import (
+    std.text
+    std.url
+)
+
+enum ParamErr {
+    InvalidBool,
+    InvalidInt,
+    InvalidUint,
+    Malformed,
+    BufferFull,
+}
+
+struct QueryParam {
+    key: []u8,
+    val: []u8,
+}
+
+// QueryParams holds up to entries.len decoded key/value pairs in caller-owned
+// storage. Values and keys slice into a caller-owned scratch buffer.
+struct QueryParams {
+    entries: []mut QueryParam,
+    count: usize,
+}
+
+func NewQueryParams(entries: []mut QueryParam) -> QueryParams {
+    return QueryParams.{ entries: entries, count: 0 }
+}
+
+func (q: &QueryParams) find(key: []u8) -> ?usize {
+    for i in 0..q.count {
+        if bytesEq(q.entries[i].key, key) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (q: &QueryParams) Has(key: []u8) -> bool {
+    return q.find(key).is_some()
+}
+
+func (q: &QueryParams) Str(key: []u8, def: []u8) -> []u8 {
+    let idx = q.find(key)
+    guard idx.is_some() else {
+        return def
+    }
+    return q.entries[idx.val].val
+}
+
+func (q: &QueryParams) Bool(key: []u8, def: bool) -> bool ! ParamErr {
+    let idx = q.find(key)
+    guard idx.is_some() else {
+        return def
+    }
+    let v = text.TrimAscii(q.entries[idx.val].val)
+    if text.EqIgnoreAsciiCase(v, b"true") || text.Equal(v, b"1") || text.EqIgnoreAsciiCase(v, b"yes") || text.EqIgnoreAsciiCase(v, b"on") {
+        return true
+    }
+    if text.EqIgnoreAsciiCase(v, b"false") || text.Equal(v, b"0") || text.EqIgnoreAsciiCase(v, b"no") || text.EqIgnoreAsciiCase(v, b"off") {
+        return false
+    }
+    fail ParamErr.InvalidBool
+}
+
+func (q: &QueryParams) I64(key: []u8, def: i64) -> i64 ! ParamErr {
+    let idx = q.find(key)
+    guard idx.is_some() else {
+        return def
+    }
+    let v = text.TrimAscii(q.entries[idx.val].val)
+    return match text.ParseInt(v) {
+        Result.Ok(n) => n,
+        _ => {
+            fail ParamErr.InvalidInt
+        },
+    }
+}
+
+func (q: &QueryParams) U64(key: []u8, def: u64) -> u64 ! ParamErr {
+    let idx = q.find(key)
+    guard idx.is_some() else {
+        return def
+    }
+    let v = text.TrimAscii(q.entries[idx.val].val)
+    return match text.ParseUint(v) {
+        Result.Ok(n) => n,
+        _ => {
+            fail ParamErr.InvalidUint
+        },
+    }
+}
+
+// Set inserts or replaces key with val. Returns false when full.
+func (q: &mut QueryParams) Set(key: []u8, val: []u8) -> bool {
+    guard key.len > 0 else {
+        return false
+    }
+    let idx = q.find(key)
+    if idx.is_some() {
+        q.entries[idx.val].val = val
+        return true
+    }
+    guard q.count < q.entries.len else {
+        return false
+    }
+    q.entries[q.count] = QueryParam.{ key: key, val: val }
+    q.count += 1
+    return true
+}
+
+func (q: &mut QueryParams) SetBool(key: []u8, val: bool) -> bool {
+    return q.Set(key, if val { b"true" } else { b"false" })
+}
+
+func (q: &mut QueryParams) SetI64(key: []u8, val: i64, mut scratch: []mut u8) -> bool {
+    guard scratch.len >= 24 else {
+        return false
+    }
+    let n = fmtI64(val, scratch)
+    return q.Set(key, scratch[0..n])
+}
+
+func (q: &mut QueryParams) SetU64(key: []u8, val: u64, mut scratch: []mut u8) -> bool {
+    guard scratch.len >= 24 else {
+        return false
+    }
+    let n = fmtU64(val, scratch)
+    return q.Set(key, scratch[0..n])
+}
+
+func fmtU64(v: u64, mut out: []mut u8) -> usize {
+    if v == 0u64 {
+        out[0] = 48u8
+        return 1
+    }
+    var x = v
+    var tmp: [24]u8
+    var k: usize = 0
+    while x > 0u64 {
+        tmp[k] = (48u64 + (x % 10u64)) as u8
+        x = x / 10u64
+        k += 1
+    }
+    var pos: usize = 0
+    while k > 0 {
+        k -= 1
+        out[pos] = tmp[k]
+        pos += 1
+    }
+    return pos
+}
+
+func fmtI64(v: i64, mut out: []mut u8) -> usize {
+    if v < 0 {
+        out[0] = 45u8
+        let mag = (-(v + 1)) as u64 + 1u64
+        return 1 + fmtU64(mag, out[1..out.len])
+    }
+    return fmtU64(v as u64, out)
+}
+
+func lexLess(a: []u8, b: []u8) -> bool {
+    var i: usize = 0
+    while i < a.len && i < b.len {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i += 1
+    }
+    return a.len < b.len
+}
+
+// ParseQueryParams decodes a raw query string (optional leading '?') into
+// params using scratch for decoded bytes. Plus signs decode as spaces (form
+// semantics). Fails closed on malformed percent escapes or buffer overflow.
+func ParseQueryParams(raw: []u8, params: &mut QueryParams, mut scratch: []mut u8) -> void ! ParamErr {
+    params.count = 0
+    let s = text.TrimPrefix(raw, b"?")
+    if s.len == 0 {
+        return
+    }
+    var pos: usize = 0
+    var s_off: usize = 0
+    while pos < s.len {
+        let amp_rel = text.IndexOfByte(s[pos..s.len], 38u8)
+        var pair_end = s.len
+        var next_pos = s.len
+        if amp_rel >= 0 {
+            pair_end = pos + (amp_rel as usize)
+            next_pos = pair_end + 1
+        }
+        let pair = s[pos..pair_end]
+        if pair.len > 0 {
+            let eq_rel = text.IndexOfByte(pair, 61u8)
+            var raw_k = pair
+            var raw_v = pair[pair.len..pair.len]
+            if eq_rel >= 0 {
+                raw_k = pair[0..eq_rel as usize]
+                raw_v = pair[(eq_rel as usize) + 1..pair.len]
+            }
+            let k_res = text.FromForm(raw_k, scratch[s_off..scratch.len])
+            let k_slice = match k_res {
+                Result.Ok(d) => d,
+                _ => {
+                    fail ParamErr.Malformed
+                },
+            }
+            let k_start = s_off
+            let k_end = s_off + k_slice.len
+            s_off = k_end
+            let v_res = text.FromForm(raw_v, scratch[s_off..scratch.len])
+            let v_slice = match v_res {
+                Result.Ok(d) => d,
+                _ => {
+                    fail ParamErr.Malformed
+                },
+            }
+            let v_start = s_off
+            let v_end = s_off + v_slice.len
+            s_off = v_end
+            guard k_end > k_start else {
+                fail ParamErr.Malformed
+            }
+            if !params.Set(scratch[k_start..k_end], scratch[v_start..v_end]) {
+                fail ParamErr.BufferFull
+            }
+        }
+        pos = next_pos
+    }
+}
+
+// Encode writes deterministically sorted (ASCII byte order), percent-encoded
+// query parameters into out (without leading '?'). Returns text.Bad() on overflow.
+func (q: &QueryParams) Encode(mut out: []mut u8) -> usize {
+    if q.count == 0 {
+        return 0
+    }
+    var order: [64]usize
+    guard q.count <= 64 else {
+        return text.Bad()
+    }
+    for i in 0..q.count {
+        order[i] = i
+    }
+    // Insertion sort by key for deterministic canonical URLs.
+    var i: usize = 1
+    while i < q.count {
+        let cur = order[i]
+        var j = i
+        while j > 0 && lexLess(q.entries[cur].key, q.entries[order[j - 1]].key) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = cur
+        i += 1
+    }
+    var pos: usize = 0
+    for idx_i in 0..q.count {
+        let entry = q.entries[order[idx_i]]
+        if idx_i > 0 {
+            pos = text.Byte(out, pos, 38u8)
+            guard pos <= out.len else {
+                return text.Bad()
+            }
+        }
+        let kn = match url.PercentEncode(entry.key, out[pos..out.len]) {
+            Result.Ok(n) => n,
+            _ => {
+                return text.Bad()
+            },
+        }
+        pos += kn
+        pos = text.Byte(out, pos, 61u8)
+        guard pos <= out.len else {
+            return text.Bad()
+        }
+        let vn = match url.PercentEncode(entry.val, out[pos..out.len]) {
+            Result.Ok(n) => n,
+            _ => {
+                return text.Bad()
+            },
+        }
+        pos += vn
+    }
+    return pos
+}

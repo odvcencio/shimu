@@ -1,0 +1,363 @@
+// shimu.net.server — CSP {nonce} injection, fail-closed shared-cache CSP
+// downgrade, FrameAncestors validation, and CHIPS partitioned cookie helpers.
+pkg shimu.net.server
+
+import (
+    std.base64
+    std.text
+)
+
+const (
+    NONCE_MIN_BYTES: usize = 16
+    NONCE_DEFAULT_BYTES: usize = 16
+    NONCE_MAX_LEN: usize = 64
+)
+
+const (
+    BYTE_SPACE: u8 = 32u8
+    BYTE_TAB: u8 = 9u8
+    BYTE_LF: u8 = 10u8
+    BYTE_CR: u8 = 13u8
+    BYTE_SQUOTE: u8 = 39u8
+    BYTE_COMMA: u8 = 44u8
+    BYTE_SEMI: u8 = 59u8
+    BYTE_EQ: u8 = 61u8
+    BYTE_DEL: u8 = 127u8
+)
+
+// CSPPolicy mirrors GoSX's fail-closed security policy configuration.
+struct CSPPolicy {
+    csp: []u8,
+    shared_csp: []u8,
+    frame_ancestors: [][]u8,
+}
+
+func isWS(b: u8) -> bool {
+    return b == BYTE_SPACE || b == BYTE_TAB
+}
+
+func hasControlOrSemi(s: []u8) -> bool {
+    for b in s {
+        if b < BYTE_SPACE || b == BYTE_DEL || b == BYTE_SEMI || b == BYTE_COMMA {
+            return true
+        }
+    }
+    return false
+}
+
+// GenerateNonce writes a base64url-encoded cryptographic nonce (>= 16 random
+// bytes) into out. Returns written length or 0 on RNG/buffer failure.
+func GenerateNonce(random_bytes: usize, mut out: []mut u8) -> usize uses /rand:ro {
+    var nbytes = random_bytes
+    if nbytes < NONCE_MIN_BYTES {
+        nbytes = NONCE_DEFAULT_BYTES
+    }
+    guard nbytes <= 48 else {
+        return 0
+    }
+    var raw: [48]u8
+    let r = os.random(raw[0..nbytes])
+    guard r.err == 0 else {
+        return 0
+    }
+    let enc = base64.EncodeURLRaw(raw[0..nbytes], out)
+    guard enc.err == 0 else {
+        return 0
+    }
+    return enc.val
+}
+
+// InjectNonce replaces every `{nonce}` placeholder in policy with nonce.
+// Rejects empty/unsafe nonces (control chars, quotes, semicolons, whitespace).
+func InjectNonce(policy: []u8, nonce: []u8, mut out: []mut u8) -> usize {
+    guard nonce.len > 0 && nonce.len <= NONCE_MAX_LEN else {
+        return text.Bad()
+    }
+    for b in nonce {
+        if b <= BYTE_SPACE || b == BYTE_DEL || b == BYTE_SQUOTE || b == 34u8 || b == BYTE_SEMI {
+            return text.Bad()
+        }
+    }
+    let needle = b"{nonce}"
+    var i: usize = 0
+    var pos: usize = 0
+    while i < policy.len {
+        if i + needle.len <= policy.len && text.Equal(policy[i..i + needle.len], needle) {
+            pos = text.Put(out, pos, nonce)
+            guard pos <= out.len else {
+                return text.Bad()
+            }
+            i += needle.len
+        } else {
+            pos = text.Byte(out, pos, policy[i])
+            guard pos <= out.len else {
+                return text.Bad()
+            }
+            i += 1
+        }
+    }
+    return pos
+}
+
+func isNonceToken(tok: []u8) -> bool {
+    let prefix = b"'nonce-"
+    return tok.len >= prefix.len && text.EqIgnoreCaseASCII(tok[0..prefix.len], prefix)
+}
+
+func isSafeAncestor(src: []u8) -> bool {
+    let s = text.TrimAscii(src)
+    guard s.len > 0 && !hasControlOrSemi(s) else {
+        return false
+    }
+    for b in s {
+        if isWS(b) {
+            return false
+        }
+    }
+    if text.EqIgnoreCaseASCII(s, b"'none'") || text.EqIgnoreCaseASCII(s, b"'self'") {
+        return true
+    }
+    if s.len >= 8 && text.EqIgnoreCaseASCII(s[0..8], b"https://") {
+        return true
+    }
+    if s.len >= 7 && text.EqIgnoreCaseASCII(s[0..7], b"http://") {
+        return true
+    }
+    return false
+}
+
+// WriteFrameAncestors writes a validated `frame-ancestors ...` directive.
+// Any invalid ancestor entry fails closed to `frame-ancestors 'none'`.
+func WriteFrameAncestors(ancestors: [][]u8, mut out: []mut u8) -> usize {
+    guard ancestors.len > 0 else {
+        return text.Put(out, 0, b"frame-ancestors 'none'")
+    }
+    for entry in ancestors {
+        if !isSafeAncestor(entry) {
+            return text.Put(out, 0, b"frame-ancestors 'none'")
+        }
+    }
+    var pos = text.Put(out, 0, b"frame-ancestors")
+    for entry in ancestors {
+        pos = text.Byte(out, pos, BYTE_SPACE)
+        pos = text.Put(out, pos, text.TrimAscii(entry))
+        guard pos <= out.len else {
+            return text.Bad()
+        }
+    }
+    return pos
+}
+
+// StripNonceSources removes every `'nonce-...` source token from a CSP value.
+// If removing nonce sources empties a directive's source list, that directive
+// degrades fail-closed to `<name> 'none'`. If nothing remains, writes
+// `default-src 'none'`.
+func StripNonceSources(policy: []u8, mut out: []mut u8) -> usize {
+    let trimmed = text.TrimAscii(policy)
+    if trimmed.len == 0 {
+        return text.Put(out, 0, b"default-src 'none'")
+    }
+    var pos: usize = 0
+    var dir_count: usize = 0
+    var start: usize = 0
+    while start <= trimmed.len {
+        var end = start
+        while end < trimmed.len && trimmed[end] != BYTE_SEMI {
+            end += 1
+        }
+        let dir = text.TrimAscii(trimmed[start..end])
+        if dir.len > 0 {
+            var p: usize = 0
+            while p < dir.len && isWS(dir[p]) {
+                p += 1
+            }
+            let name_start = p
+            while p < dir.len && !isWS(dir[p]) {
+                p += 1
+            }
+            let dir_name = dir[name_start..p]
+            if dir_name.len > 0 {
+                if dir_count > 0 {
+                    pos = text.Put(out, pos, b"; ")
+                    guard pos <= out.len else {
+                        return text.Bad()
+                    }
+                }
+                pos = text.Put(out, pos, dir_name)
+                guard pos <= out.len else {
+                    return text.Bad()
+                }
+                var kept: usize = 0
+                var stripped_any = false
+                while p < dir.len {
+                    while p < dir.len && isWS(dir[p]) {
+                        p += 1
+                    }
+                    let tok_start = p
+                    while p < dir.len && !isWS(dir[p]) {
+                        p += 1
+                    }
+                    if p > tok_start {
+                        let tok = dir[tok_start..p]
+                        if isNonceToken(tok) {
+                            stripped_any = true
+                        } else {
+                            pos = text.Byte(out, pos, BYTE_SPACE)
+                            pos = text.Put(out, pos, tok)
+                            guard pos <= out.len else {
+                                return text.Bad()
+                            }
+                            kept += 1
+                        }
+                    }
+                }
+                if stripped_any && kept == 0 {
+                    pos = text.Put(out, pos, b" 'none'")
+                    guard pos <= out.len else {
+                        return text.Bad()
+                    }
+                }
+                dir_count += 1
+            }
+        }
+        if end == trimmed.len {
+            break
+        }
+        start = end + 1
+    }
+    if dir_count == 0 {
+        return text.Put(out, 0, b"default-src 'none'")
+    }
+    return pos
+}
+
+// WithFrameAncestors replaces any existing `frame-ancestors` directive in
+// policy with the validated directive derived from ancestors.
+func WithFrameAncestors(policy: []u8, ancestors: [][]u8, mut out: []mut u8) -> usize {
+    var fa_buf: [512]u8
+    let fa_len = WriteFrameAncestors(ancestors, fa_buf[..])
+    guard fa_len <= fa_buf.len else {
+        return text.Bad()
+    }
+    let fa = fa_buf[0..fa_len]
+    let trimmed = text.TrimAscii(policy)
+    var pos: usize = 0
+    var dir_count: usize = 0
+    var start: usize = 0
+    while start <= trimmed.len {
+        var end = start
+        while end < trimmed.len && trimmed[end] != BYTE_SEMI {
+            end += 1
+        }
+        let dir = text.TrimAscii(trimmed[start..end])
+        if dir.len > 0 {
+            let is_fa = dir.len >= 15 && text.EqIgnoreCaseASCII(dir[0..15], b"frame-ancestors") && (dir.len == 15 || isWS(dir[15]))
+            if !is_fa {
+                if dir_count > 0 {
+                    pos = text.Put(out, pos, b"; ")
+                    guard pos <= out.len else {
+                        return text.Bad()
+                    }
+                }
+                pos = text.Put(out, pos, dir)
+                guard pos <= out.len else {
+                    return text.Bad()
+                }
+                dir_count += 1
+            }
+        }
+        if end == trimmed.len {
+            break
+        }
+        start = end + 1
+    }
+    if dir_count > 0 {
+        pos = text.Put(out, pos, b"; ")
+    }
+    pos = text.Put(out, pos, fa)
+    guard pos <= out.len else {
+        return text.Bad()
+    }
+    return pos
+}
+
+// SharedContentSecurityPolicy resolves the CSP emitted for shared-cacheable
+// responses: uses policy.shared_csp when provided, otherwise downgrades
+// policy.csp by stripping all `'nonce-...` sources (failing closed to
+// `default-src 'none'` if empty or invalid). Applies frame_ancestors if set.
+func SharedContentSecurityPolicy(policy: &CSPPolicy, mut out: []mut u8) -> usize {
+    var base: [1024]u8
+    var base_len: usize = 0
+    let explicit = text.TrimAscii(policy.shared_csp)
+    if explicit.len > 0 {
+        base_len = text.Put(base[..], 0, explicit)
+    } else {
+        base_len = StripNonceSources(policy.csp, base[..])
+    }
+    if base_len > base.len {
+        return text.Put(out, 0, b"default-src 'none'")
+    }
+    if policy.frame_ancestors.len > 0 {
+        return WithFrameAncestors(base[0..base_len], policy.frame_ancestors, out)
+    }
+    return text.Put(out, 0, base[0..base_len])
+}
+
+// RequestContentSecurityPolicy resolves the per-request CSP header value with
+// nonce injection and optional frame-ancestors enforcement.
+func RequestContentSecurityPolicy(policy: &CSPPolicy, nonce: []u8, mut out: []mut u8) -> usize {
+    var tmp: [1024]u8
+    let n = InjectNonce(policy.csp, nonce, tmp[..])
+    guard n <= tmp.len else {
+        return text.Put(out, 0, b"default-src 'none'")
+    }
+    if policy.frame_ancestors.len > 0 {
+        return WithFrameAncestors(tmp[0..n], policy.frame_ancestors, out)
+    }
+    return text.Put(out, 0, tmp[0..n])
+}
+
+// WriteCHIPSCookie writes a `Set-Cookie:` header for a CHIPS partitioned
+// cross-site cookie (`Secure; HttpOnly; SameSite=None; Partitioned`).
+// Rejects unsafe cookie names or values containing CTLs, `;`, or whitespace.
+func WriteCHIPSCookie(mut out: []mut u8, pos: usize, name: []u8, value: []u8, path: []u8, max_age_sec: i64) -> usize {
+    guard name.len > 0 else {
+        return text.Bad()
+    }
+    for b in name {
+        if b <= BYTE_SPACE || b >= BYTE_DEL || b == BYTE_SEMI || b == BYTE_EQ {
+            return text.Bad()
+        }
+    }
+    for b in value {
+        if b <= BYTE_SPACE || b >= BYTE_DEL || b == BYTE_SEMI {
+            return text.Bad()
+        }
+    }
+    var p = path
+    if p.len == 0 {
+        p = b"/"
+    }
+    for b in p {
+        if b <= BYTE_SPACE || b >= BYTE_DEL || b == BYTE_SEMI {
+            return text.Bad()
+        }
+    }
+    var n = text.Put(out, pos, b"Set-Cookie: ")
+    n = text.Put(out, n, name)
+    n = text.Byte(out, n, BYTE_EQ)
+    n = text.Put(out, n, value)
+    n = text.Put(out, n, b"; Path=")
+    n = text.Put(out, n, p)
+    if max_age_sec >= 0 {
+        var digits: [20]u8
+        let d = text.FmtU64(max_age_sec as u64, digits[..])
+        n = text.Put(out, n, b"; Max-Age=")
+        n = text.Put(out, n, digits[0..d])
+    }
+    n = text.Put(out, n, b"; Secure; HttpOnly; SameSite=None; Partitioned\r\n")
+    guard n <= out.len else {
+        return text.Bad()
+    }
+    return n
+}
