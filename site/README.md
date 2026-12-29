@@ -39,12 +39,15 @@ After you change a chapter, build again and restart. The text is part of the pro
 
 ## Update the demos
 
+Use the native compiler with WebAssembly record methods and `std.math` linking for both demos. Build the package directory so Kuda resolves imports. The tests build fresh modules and run them without a JavaScript host.
+
 `public/` holds copies of two scripts and two compiled modules. Refresh them after a change in `../web/kdb/`, `../web/runtime/engine.js`, `../scene3d/galaxy/` or `scene/`:
 
 ```sh
 cp ../web/kdb/kdb.js ../web/runtime/engine.js public/
-"$KUDA_MARKUP_BIN" build --no-cache --target=wasm32 -o public/kdb_demo.wasm scene/kdb/kdb_demo.kd
-"$KUDA_MARKUP_BIN" build --no-cache --target=wasm32 -o public/galaxy.wasm scene/galaxy/galaxy_client.kd
+"${KUDA_BIN:-kuda}" build --target=wasm32 scene/kdb public/kdb_demo.wasm
+"${KUDA_BIN:-kuda}" build --target=wasm32 scene/galaxy public/galaxy.wasm
+node --test scene/wasm.test.mjs
 ```
 
 ## Deploy
