@@ -1,0 +1,170 @@
+pkg shimu.scene3d.gltf
+
+// The sparse table is separate from the much larger animation accessor table.
+// All byte offsets below are relative to their views. A missing base view
+// means a zero delta at every vertex that has no override.
+struct GltfSparse {
+    count: usize,
+    index_view: usize,
+    index_type: usize,
+    index_offset: usize,
+    value_view: usize,
+    value_offset: usize,
+}
+
+struct GltfTarget {
+    pos: i32,
+    norm: i32,
+    tangent: i32,
+}
+
+func parseSparse(g: []u8, mut c: &mut JsonCursor, mut asset: &mut GltfAsset) -> usize {
+    if asset.sparse_count >= MAX_SPARSE {
+        failJson(c, GLB_LIMIT)
+        return 0
+    }
+    var s: GltfSparse
+    s.index_view = MAX_VIEWS
+    s.value_view = MAX_VIEWS
+    expectJson(g, c, 123u8)
+    while fieldJson(g, c) {
+        if c.key == KEY_count {
+            s.count = uintJson(g, c)
+        } else if c.key == KEY_indices {
+            expectJson(g, c, 123u8)
+            while fieldJson(g, c) {
+                if c.key == KEY_bufferView {
+                    s.index_view = uintJson(g, c)
+                } else if c.key == KEY_byteOffset {
+                    s.index_offset = uintJson(g, c)
+                } else if c.key == KEY_componentType {
+                    s.index_type = uintJson(g, c)
+                } else {
+                    skipJson(g, c)
+                }
+            }
+        } else if c.key == KEY_values {
+            expectJson(g, c, 123u8)
+            while fieldJson(g, c) {
+                if c.key == KEY_bufferView {
+                    s.value_view = uintJson(g, c)
+                } else if c.key == KEY_byteOffset {
+                    s.value_offset = uintJson(g, c)
+                } else {
+                    skipJson(g, c)
+                }
+            }
+        } else {
+            skipJson(g, c)
+        }
+    }
+    asset.sparse[asset.sparse_count] = s
+    asset.sparse_count += 1
+    return asset.sparse_count
+}
+
+func parseTarget(g: []u8, mut c: &mut JsonCursor, mut asset: &mut GltfAsset) {
+    if asset.target_count >= MAX_TARGETS {
+        failJson(c, GLB_LIMIT)
+        return
+    }
+    var t: GltfTarget
+    t.pos = -1
+    t.norm = -1
+    t.tangent = -1
+    expectJson(g, c, 123u8)
+    while fieldJson(g, c) {
+        if c.key == KEY_POSITION {
+            t.pos = uintJson(g, c) as i32
+        } else if c.key == KEY_NORMAL {
+            t.norm = uintJson(g, c) as i32
+        } else if c.key == KEY_TANGENT {
+            t.tangent = uintJson(g, c) as i32
+        } else {
+            skipJson(g, c)
+        }
+    }
+    asset.targets[asset.target_count] = t
+    asset.target_count += 1
+}
+
+func sparseIndex(g: []u8, off: usize, width: usize) -> usize {
+    if width == 1 {
+        return g[off] as usize
+    }
+    if width == 2 {
+        return (g[off] as usize) | ((g[off + 1] as usize) << 8)
+    }
+    return readWord(g, off) as usize
+}
+
+func fitsPacked(v: GltfView, off: usize, size: usize, align: usize, count: usize) -> bool {
+    guard size > 0 && align > 0 else {
+        return false
+    }
+    return !v.has_stride && v.byte_stride == 0 && v.target == 0 && v.byte_offset % align == 0 && off % align == 0 && off <= v.byte_length && count <= (v.byte_length - off) / size
+}
+
+// Sparse support is limited to floating-point VEC3 morph deltas. Never hand
+// a sparse channel to a consumer that reads raw dense bytes.
+func resolveSparse(g: []u8, asset: &GltfAsset, a: GltfAccessor) -> bool {
+    if a.components != 3 || a.component_type != 5126 || a.normalized {
+        return false
+    }
+    let s = asset.sparse[a.sparse_slot - 1]
+    if s.count == 0 || s.count > a.count || s.index_view >= asset.view_count || s.value_view >= asset.view_count {
+        return false
+    }
+    if s.index_type != 5121 && s.index_type != 5123 && s.index_type != 5125 {
+        return false
+    }
+    let width = componentBytes(s.index_type)
+    let iv = asset.views[s.index_view]
+    let vv = asset.views[s.value_view]
+    if !fitsPacked(iv, s.index_offset, width, width, s.count) || !fitsPacked(vv, s.value_offset, 12, 4, s.count) {
+        return false
+    }
+    let ids = asset.bin_offset + iv.byte_offset + s.index_offset
+    let values = asset.bin_offset + vv.byte_offset + s.value_offset
+    var last: usize = 0
+    for i in 0..s.count {
+        let id = sparseIndex(g, ids + i * width, width)
+        if id >= a.count || (i != 0 && id <= last) {
+            return false
+        }
+        last = id
+        for k in 0..3 {
+            if !skinFinite(readFloat(g, values + i * 12 + k * 4)) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func validDelta(asset: &GltfAsset, idx: i32, count: usize) -> bool {
+    if idx == -1 {
+        return true
+    }
+    if idx < 0 || (idx as usize) >= asset.accessor_count {
+        return false
+    }
+    let a = asset.accessors[idx as usize]
+    return a.count == count && a.components == 3 && a.component_type == 5126
+}
+
+func validTargets(asset: &GltfAsset, p: GltfPrimitive, count: usize) -> bool {
+    for i in 0..p.target_count {
+        let t = asset.targets[p.first_target + i]
+        if t.pos < 0 && t.norm < 0 && t.tangent < 0 {
+            return false
+        }
+        if (t.norm >= 0 && p.norm < 0) || (t.tangent >= 0 && p.tangent < 0) {
+            return false
+        }
+        if !validDelta(asset, t.pos, count) || !validDelta(asset, t.norm, count) || !validDelta(asset, t.tangent, count) {
+            return false
+        }
+    }
+    return true
+}
