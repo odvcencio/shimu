@@ -8,6 +8,8 @@ const GRAPH_MAX_SLOTS: u32 = 64u32
 
 const GRAPH_MAX_BUFFER_BYTES: u64 = 16777216u64
 
+const GRAPH_U64_MAX: u64 = 0xffffffffffffffffu64
+
 const GRAPH_HEADER_BYTES: usize = 32usize
 
 const GRAPH_WIRE_VERSION: u32 = 1u32
@@ -138,10 +140,35 @@ func GraphTextureFormatBPP(format: u32) -> u64 {
     return 0u64
 }
 
-func EstimateTextureSlotBytes(format: u32, width: u32, height: u32, max_side: u32) -> u64 {
+struct CheckedU64 {
+    ok: bool,
+    val: u64,
+}
+
+func resolveTexDims(desc: GraphTextureDesc, surface_w: u32, surface_h: u32, max_side: u32) -> [2]u32 {
+    var w = desc.width
+    var h = desc.height
+    if w == 0u32 {
+        w = surface_w
+    }
+    if h == 0u32 {
+        h = surface_h
+    }
+    if max_side > 0u32 {
+        if w > max_side {
+            w = max_side
+        }
+        if h > max_side {
+            h = max_side
+        }
+    }
+    return [w, h]
+}
+
+func checkedTextureSlotBytes(format: u32, width: u32, height: u32, max_side: u32) -> CheckedU64 {
     let bpp = GraphTextureFormatBPP(format)
     if bpp == 0u64 || width == 0u32 || height == 0u32 {
-        return 0u64
+        return CheckedU64.{ ok: true, val: 0u64 }
     }
     var w = width
     var h = height
@@ -153,7 +180,16 @@ func EstimateTextureSlotBytes(format: u32, width: u32, height: u32, max_side: u3
             h = max_side
         }
     }
-    return (w as u64) * (h as u64) * bpp
+    // u32 * u32 fits in u64 without overflow; guard only the multiply by bpp.
+    let pixels = (w as u64) * (h as u64)
+    if pixels > GRAPH_U64_MAX / bpp {
+        return CheckedU64.{ ok: false, val: GRAPH_U64_MAX }
+    }
+    return CheckedU64.{ ok: true, val: pixels * bpp }
+}
+
+func EstimateTextureSlotBytes(format: u32, width: u32, height: u32, max_side: u32) -> u64 {
+    return checkedTextureSlotBytes(format, width, height, max_side).val
 }
 
 // Texture target metadata for VRAM estimation. width/height == 0 follow surface size.
@@ -165,32 +201,36 @@ struct GraphTextureDesc {
     external: u32,
 }
 
-func resolveTexBytes(desc: GraphTextureDesc, surface_w: u32, surface_h: u32, max_side: u32) -> u64 {
+func resolveTexBytesChecked(desc: GraphTextureDesc, surface_w: u32, surface_h: u32, max_side: u32) -> CheckedU64 {
     if desc.external != 0u32 {
-        return 0u64
+        return CheckedU64.{ ok: true, val: 0u64 }
     }
-    var w = desc.width
-    var h = desc.height
-    if w == 0u32 {
-        w = surface_w
+    let dims = resolveTexDims(desc, surface_w, surface_h, max_side)
+    return checkedTextureSlotBytes(desc.format, dims[0], dims[1], 0u32)
+}
+
+func ghAddSat(a: u64, b: u64) -> u64 {
+    if b > GRAPH_U64_MAX - a {
+        return GRAPH_U64_MAX
     }
-    if h == 0u32 {
-        h = surface_h
-    }
-    return EstimateTextureSlotBytes(desc.format, w, h, max_side)
+    return a + b
 }
 
 // Estimates total graph VRAM accounting for physical slot aliasing and excluding external targets.
+// Saturates to GRAPH_U64_MAX on overflow.
 func EstimateGraphVRAM(textures: []GraphTextureDesc, buffer_bytes: []u64, surface_w: u32, surface_h: u32, max_side: u32) -> u64 {
     var slot_bytes: [64]u64
     var i: usize = 0usize
     while i < textures.len {
         let tex = textures[i]
         if tex.external == 0u32 && tex.slot < GRAPH_MAX_SLOTS {
-            let bytes = resolveTexBytes(tex, surface_w, surface_h, max_side)
+            let r = resolveTexBytesChecked(tex, surface_w, surface_h, max_side)
+            if !r.ok {
+                return GRAPH_U64_MAX
+            }
             let s = tex.slot as usize
-            if bytes > slot_bytes[s] {
-                slot_bytes[s] = bytes
+            if r.val > slot_bytes[s] {
+                slot_bytes[s] = r.val
             }
         }
         i += 1usize
@@ -198,18 +238,19 @@ func EstimateGraphVRAM(textures: []GraphTextureDesc, buffer_bytes: []u64, surfac
     var total: u64 = 0u64
     var s: usize = 0usize
     while s < 64usize {
-        total += slot_bytes[s]
+        total = ghAddSat(total, slot_bytes[s])
         s += 1usize
     }
     var b: usize = 0usize
     while b < buffer_bytes.len {
-        total += buffer_bytes[b]
+        total = ghAddSat(total, buffer_bytes[b])
         b += 1usize
     }
     return total
 }
 
-// Checks per-buffer 16 MiB cap, valid texture formats/slots, and total VRAM budget.
+// Checks per-buffer 16 MiB cap, valid texture formats/slots, compatible slot aliases,
+// overflow-safe byte sizes, and total VRAM budget.
 func CheckGraphBudget(textures: []GraphTextureDesc, buffer_bytes: []u64, surface_w: u32, surface_h: u32, max_side: u32, vram_budget: u64) -> bool {
     var b: usize = 0usize
     while b < buffer_bytes.len {
@@ -218,6 +259,11 @@ func CheckGraphBudget(textures: []GraphTextureDesc, buffer_bytes: []u64, surface
         }
         b += 1usize
     }
+    var slot_seen: [64]bool
+    var slot_fmt: [64]u32
+    var slot_w: [64]u32
+    var slot_h: [64]u32
+    var slot_bytes: [64]u64
     var i: usize = 0usize
     while i < textures.len {
         let tex = textures[i]
@@ -228,18 +274,24 @@ func CheckGraphBudget(textures: []GraphTextureDesc, buffer_bytes: []u64, surface
             if GraphTextureFormatBPP(tex.format) == 0u64 {
                 return false
             }
-        }
-        i += 1usize
-    }
-    var slot_bytes: [64]u64
-    i = 0usize
-    while i < textures.len {
-        let tex = textures[i]
-        if tex.external == 0u32 {
-            let bytes = resolveTexBytes(tex, surface_w, surface_h, max_side)
+            let dims = resolveTexDims(tex, surface_w, surface_h, max_side)
+            let r = checkedTextureSlotBytes(tex.format, dims[0], dims[1], 0u32)
+            if !r.ok {
+                return false
+            }
             let s = tex.slot as usize
-            if bytes > slot_bytes[s] {
-                slot_bytes[s] = bytes
+            if slot_seen[s] {
+                if slot_fmt[s] != tex.format || slot_w[s] != dims[0] || slot_h[s] != dims[1] {
+                    return false
+                }
+            } else {
+                slot_seen[s] = true
+                slot_fmt[s] = tex.format
+                slot_w[s] = dims[0]
+                slot_h[s] = dims[1]
+            }
+            if r.val > slot_bytes[s] {
+                slot_bytes[s] = r.val
             }
         }
         i += 1usize
