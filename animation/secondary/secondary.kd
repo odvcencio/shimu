@@ -1,0 +1,758 @@
+// shimu.animation.secondary — Zero-alloc secondary motion, directional hit recoil,
+// Verlet/spring chains with capsule push-out, and biological fighter motion curves.
+// Pure Kuda, zero std.math/OS deps, freestanding 0-import wasm32 ready.
+pkg shimu.animation.secondary
+
+const RECOIL_ZONE_HEAD: usize = 0
+
+const RECOIL_ZONE_TORSO: usize = 1
+
+const RECOIL_ZONE_ARM_L: usize = 2
+
+const RECOIL_ZONE_ARM_R: usize = 3
+
+const RECOIL_ZONE_LEG_L: usize = 4
+
+const RECOIL_ZONE_LEG_R: usize = 5
+
+const RECOIL_ZONE_COUNT: usize = 6
+
+const CHAIN_MAX_CHAINS: usize = 8
+
+const CHAIN_MAX_LINKS: usize = 8
+
+const CHAIN_MAX_CAPSULES: usize = 4
+
+const BEAST_TRANSFORM_FRAMES: u32 = 36u32
+
+const SEC_PI: f32 = 3.14159265f32
+
+const SEC_TWO_PI: f32 = 6.28318530f32
+
+const SEC_HALF_PI: f32 = 1.57079632f32
+
+// ── Self-contained freestanding f32 math ────────────────────────────────────
+func secAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func secClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func secLerp(a: f32, b: f32, t: f32) -> f32 {
+    return a + (b - a) * t
+}
+
+func secSmoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0
+    if secAbs(span) < 0.000001f32 {
+        if x >= edge1 {
+            return 1.0f32
+        }
+        return 0.0f32
+    }
+    let t = secClamp((x - edge0) / span, 0.0f32, 1.0f32)
+    return t * t * (3.0f32 - 2.0f32 * t)
+}
+
+func secFloor(x: f32) -> f32 {
+    let i = x as i32
+    let f = i as f32
+    if x < f {
+        return f - 1.0f32
+    }
+    return f
+}
+
+func secSqrt(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    var val = x
+    var scale: f32 = 1.0f32
+    while val < 0.25f32 {
+        val *= 4.0f32
+        scale *= 0.5f32
+    }
+    while val > 4.0f32 {
+        val *= 0.25f32
+        scale *= 2.0f32
+    }
+    var g = 0.5f32 * (val + 1.0f32)
+    var i: usize = 0
+    while i < 8 {
+        g = 0.5f32 * (g + val / g)
+        i += 1
+    }
+    return g * scale
+}
+
+func secSin(a: f32) -> f32 {
+    let k = secFloor((a + SEC_PI) / SEC_TWO_PI)
+    var x = a - k * SEC_TWO_PI
+    if x > SEC_HALF_PI {
+        x = SEC_PI - x
+    } else if x < -SEC_HALF_PI {
+        x = -SEC_PI - x
+    }
+    let x2 = x * x
+    return x * (1.0f32 - x2 * (0.16666667f32 - x2 * (0.00833333f32 - x2 * 0.00019841f32)))
+}
+
+func secCos(a: f32) -> f32 {
+    return secSin(a + SEC_HALF_PI)
+}
+
+func secNorm3(x: f32, y: f32, z: f32) -> [3]f32 {
+    let l = secSqrt(x * x + y * y + z * z)
+    if l < 0.0000001f32 {
+        return [0.0f32, 0.0f32, 1.0f32]
+    }
+    return [x / l, y / l, z / l]
+}
+
+// ── 1. HitRecoilRig (Zone-Specific Damped Spring Recoil + Hitstop Shudder) ──
+struct RecoilZone {
+    rot_x: f32,
+    rot_y: f32,
+    rot_z: f32,
+    vel_x: f32,
+    vel_y: f32,
+    vel_z: f32,
+    stiffness: f32,
+    damping: f32,
+    max_angle: f32,
+    mass: f32,
+}
+
+struct HitRecoilRig {
+    zones: [6]RecoilZone,
+    hitstop_rem: f32,
+    hitstop_total: f32,
+    hitstop_amp: f32,
+    hitstop_dir_x: f32,
+    hitstop_dir_y: f32,
+    hitstop_dir_z: f32,
+    hitstop_freq: f32,
+    hitstop_phase: f32,
+    shudder_x: f32,
+    shudder_y: f32,
+    shudder_z: f32,
+}
+
+func makeZone(stiffness: f32, damping: f32, max_angle: f32, mass: f32) -> RecoilZone {
+    return RecoilZone.{ rot_x: 0.0f32, rot_y: 0.0f32, rot_z: 0.0f32, vel_x: 0.0f32, vel_y: 0.0f32, vel_z: 0.0f32, stiffness: stiffness, damping: damping, max_angle: max_angle, mass: mass }
+}
+
+func DefaultHitRecoilRig() -> HitRecoilRig {
+    var rig: HitRecoilRig
+    // Light, snappy head; heavier torso; expressive limbs.
+    rig.zones[RECOIL_ZONE_HEAD] = makeZone(190.0f32, 16.0f32, 0.72f32, 0.75f32)
+    rig.zones[RECOIL_ZONE_TORSO] = makeZone(140.0f32, 15.0f32, 0.52f32, 1.45f32)
+    rig.zones[RECOIL_ZONE_ARM_L] = makeZone(165.0f32, 14.0f32, 0.65f32, 0.85f32)
+    rig.zones[RECOIL_ZONE_ARM_R] = makeZone(165.0f32, 14.0f32, 0.65f32, 0.85f32)
+    rig.zones[RECOIL_ZONE_LEG_L] = makeZone(175.0f32, 16.0f32, 0.50f32, 1.15f32)
+    rig.zones[RECOIL_ZONE_LEG_R] = makeZone(175.0f32, 16.0f32, 0.50f32, 1.15f32)
+    rig.hitstop_freq = 165.0f32
+    return rig
+}
+
+func applyZoneImpulse(mut rig: []mut HitRecoilRig, zone: usize, ix: f32, iy: f32, iz: f32) {
+    var m = rig[0].zones[zone].mass
+    if m < 0.05f32 {
+        m = 0.05f32
+    }
+    rig[0].zones[zone].vel_x += ix / m
+    rig[0].zones[zone].vel_y += iy / m
+    rig[0].zones[zone].vel_z += iz / m
+}
+
+// Applies a directional strike impulse along 3D strike normal (nx, ny, nz).
+// Right-handed convention: a strike moving toward +Z (front hit pushing back)
+// pitches backward (+X), moving toward +X rolls right (-Z) and twists (+Y).
+func RecoilApplyHit(mut rig: []mut HitRecoilRig, zone: usize, nx: f32, ny: f32, nz: f32, strength: f32, hitstop_sec: f32, shudder_amp: f32) {
+    guard rig.len > 0 && zone < RECOIL_ZONE_COUNT else {
+        return
+    }
+    let dir = secNorm3(nx, ny, nz)
+    let pitch = dir[2] * strength
+    let yaw = (dir[0] * 0.45f32 - dir[1] * 0.15f32) * strength
+    let roll = -dir[0] * strength
+    applyZoneImpulse(rig, zone, pitch, yaw, roll)
+    // Secondary anatomical coupling between head and torso.
+    if zone == RECOIL_ZONE_HEAD {
+        applyZoneImpulse(rig, RECOIL_ZONE_TORSO, pitch * 0.35f32, yaw * 0.30f32, roll * 0.30f32)
+    } else if zone == RECOIL_ZONE_TORSO {
+        applyZoneImpulse(rig, RECOIL_ZONE_HEAD, pitch * 0.40f32, yaw * 0.25f32, roll * 0.25f32)
+    }
+    if hitstop_sec > 0.0f32 && shudder_amp > 0.0f32 {
+        rig[0].hitstop_rem = hitstop_sec
+        rig[0].hitstop_total = hitstop_sec
+        rig[0].hitstop_amp = shudder_amp
+        rig[0].hitstop_dir_x = dir[0]
+        rig[0].hitstop_dir_y = dir[1]
+        rig[0].hitstop_dir_z = dir[2]
+        rig[0].hitstop_phase = 0.0f32
+    }
+}
+
+func stepZone(mut rig: []mut HitRecoilRig, zone: usize, dt: f32) {
+    let rx = rig[0].zones[zone].rot_x
+    let ry = rig[0].zones[zone].rot_y
+    let rz = rig[0].zones[zone].rot_z
+    let vx_in = rig[0].zones[zone].vel_x
+    let vy_in = rig[0].zones[zone].vel_y
+    let vz_in = rig[0].zones[zone].vel_z
+    let stiff = rig[0].zones[zone].stiffness
+    let damp = rig[0].zones[zone].damping
+    let max_a = rig[0].zones[zone].max_angle
+    var vx = vx_in + (-stiff * rx - damp * vx_in) * dt
+    var vy = vy_in + (-stiff * ry - damp * vy_in) * dt
+    var vz = vz_in + (-stiff * rz - damp * vz_in) * dt
+    var nrx = secClamp(rx + vx * dt, -max_a, max_a)
+    var nry = secClamp(ry + vy * dt, -max_a, max_a)
+    var nrz = secClamp(rz + vz * dt, -max_a, max_a)
+    // Snap negligible residual noise cleanly to zero.
+    let eps = 0.00001f32
+    if secAbs(nrx) < eps && secAbs(vx) < eps {
+        nrx = 0.0f32
+        vx = 0.0f32
+    }
+    if secAbs(nry) < eps && secAbs(vy) < eps {
+        nry = 0.0f32
+        vy = 0.0f32
+    }
+    if secAbs(nrz) < eps && secAbs(vz) < eps {
+        nrz = 0.0f32
+        vz = 0.0f32
+    }
+    rig[0].zones[zone].rot_x = nrx
+    rig[0].zones[zone].rot_y = nry
+    rig[0].zones[zone].rot_z = nrz
+    rig[0].zones[zone].vel_x = vx
+    rig[0].zones[zone].vel_y = vy
+    rig[0].zones[zone].vel_z = vz
+}
+
+func RecoilStep(mut rig: []mut HitRecoilRig, dt_in: f32) {
+    guard rig.len > 0 && dt_in > 0.0f32 else {
+        return
+    }
+    let dt = secClamp(dt_in, 0.0f32, 0.05f32)
+    // Update hitstop micro-shudder first; zero cleanly when expired.
+    if rig[0].hitstop_rem > 0.0f32 {
+        rig[0].hitstop_rem -= dt
+        if rig[0].hitstop_rem <= 0.0f32 {
+            rig[0].hitstop_rem = 0.0f32
+            rig[0].shudder_x = 0.0f32
+            rig[0].shudder_y = 0.0f32
+            rig[0].shudder_z = 0.0f32
+        } else {
+            var total = rig[0].hitstop_total
+            if total < 0.0001f32 {
+                total = 0.0001f32
+            }
+            let decay = secClamp(rig[0].hitstop_rem / total, 0.0f32, 1.0f32)
+            rig[0].hitstop_phase += dt * rig[0].hitstop_freq
+            let wave = secSin(rig[0].hitstop_phase) * decay * rig[0].hitstop_amp
+            rig[0].shudder_x = rig[0].hitstop_dir_x * wave
+            rig[0].shudder_y = rig[0].hitstop_dir_y * wave
+            rig[0].shudder_z = rig[0].hitstop_dir_z * wave
+        }
+    } else {
+        rig[0].shudder_x = 0.0f32
+        rig[0].shudder_y = 0.0f32
+        rig[0].shudder_z = 0.0f32
+    }
+    // Step springs with 2 sub-steps for rock-solid damping stability.
+    let sub_dt = dt * 0.5f32
+    var s: usize = 0
+    while s < 2 {
+        var i: usize = 0
+        while i < RECOIL_ZONE_COUNT {
+            stepZone(rig, i, sub_dt)
+            i += 1
+        }
+        s += 1
+    }
+}
+
+func RecoilGetZoneRot(rig: []HitRecoilRig, zone: usize) -> [3]f32 {
+    if rig.len == 0 || zone >= RECOIL_ZONE_COUNT {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let z = rig[0].zones[zone]
+    return [z.rot_x, z.rot_y, z.rot_z]
+}
+
+func RecoilIsSettled(rig: []HitRecoilRig, eps: f32) -> bool {
+    guard rig.len > 0 else {
+        return true
+    }
+    if rig[0].hitstop_rem > 0.0f32 || secAbs(rig[0].shudder_x) > eps || secAbs(rig[0].shudder_y) > eps || secAbs(rig[0].shudder_z) > eps {
+        return false
+    }
+    var i: usize = 0
+    while i < RECOIL_ZONE_COUNT {
+        let z = rig[0].zones[i]
+        if secAbs(z.rot_x) > eps || secAbs(z.rot_y) > eps || secAbs(z.rot_z) > eps || secAbs(z.vel_x) > eps || secAbs(z.vel_y) > eps || secAbs(z.vel_z) > eps {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// ── 2. ChainSim (Verlet Secondary Chains + Inertia + Wind + Capsule Push-Out)
+struct ChainLink {
+    px: f32,
+    py: f32,
+    pz: f32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    pinned: u8,
+}
+
+struct ChainDesc {
+    links: [8]ChainLink,
+    link_count: usize,
+    seg_len: f32,
+    damping: f32,
+    gravity_y: f32,
+    radius: f32,
+    wind_scale: f32,
+    anchor_x: f32,
+    anchor_y: f32,
+    anchor_z: f32,
+    prev_anchor_x: f32,
+    prev_anchor_y: f32,
+    prev_anchor_z: f32,
+    has_prev_anchor: u8,
+    active: u8,
+}
+
+struct CollisionCapsule {
+    ax: f32,
+    ay: f32,
+    az: f32,
+    bx: f32,
+    by: f32,
+    bz: f32,
+    radius: f32,
+    active: u8,
+}
+
+struct ChainSim {
+    chains: [8]ChainDesc,
+    capsules: [4]CollisionCapsule,
+    chain_count: usize,
+    capsule_count: usize,
+    wind_x: f32,
+    wind_y: f32,
+    wind_z: f32,
+    inertia_scale: f32,
+    constraint_iters: usize,
+}
+
+func DefaultChainSim() -> ChainSim {
+    var sim: ChainSim
+    sim.inertia_scale = 0.65f32
+    sim.constraint_iters = 4
+    return sim
+}
+
+func ChainAdd(mut sim: []mut ChainSim, ax: f32, ay: f32, az: f32, dx: f32, dy: f32, dz: f32, link_count: usize, seg_len: f32, radius: f32, damping: f32, gravity_y: f32, wind_scale: f32) -> i32 {
+    guard sim.len > 0 && sim[0].chain_count < CHAIN_MAX_CHAINS else {
+        return -1
+    }
+    guard link_count >= 2 && link_count <= CHAIN_MAX_LINKS && seg_len > 0.0001f32 else {
+        return -1
+    }
+    let idx = sim[0].chain_count
+    let dir = secNorm3(dx, dy, dz)
+    var c: ChainDesc
+    c.link_count = link_count
+    c.seg_len = seg_len
+    c.damping = secClamp(damping, 0.0f32, 1.0f32)
+    c.gravity_y = gravity_y
+    c.radius = radius
+    c.wind_scale = wind_scale
+    c.anchor_x = ax
+    c.anchor_y = ay
+    c.anchor_z = az
+    c.prev_anchor_x = ax
+    c.prev_anchor_y = ay
+    c.prev_anchor_z = az
+    c.has_prev_anchor = 1u8
+    c.active = 1u8
+    var i: usize = 0
+    while i < link_count {
+        let px = ax + dir[0] * seg_len * (i as f32)
+        let py = ay + dir[1] * seg_len * (i as f32)
+        let pz = az + dir[2] * seg_len * (i as f32)
+        var pin: u8 = 0u8
+        if i == 0 {
+            pin = 1u8
+        }
+        c.links[i] = ChainLink.{ px: px, py: py, pz: pz, ox: px, oy: py, oz: pz, pinned: pin }
+        i += 1
+    }
+    sim[0].chains[idx] = c
+    sim[0].chain_count += 1
+    return idx as i32
+}
+
+func ChainSetCapsule(mut sim: []mut ChainSim, idx: usize, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, radius: f32) -> bool {
+    guard sim.len > 0 && idx < CHAIN_MAX_CAPSULES && radius > 0.0f32 else {
+        return false
+    }
+    sim[0].capsules[idx] = CollisionCapsule.{ ax: ax, ay: ay, az: az, bx: bx, by: by, bz: bz, radius: radius, active: 1u8 }
+    if idx + 1 > sim[0].capsule_count {
+        sim[0].capsule_count = idx + 1
+    }
+    return true
+}
+
+func ChainSetWind(mut sim: []mut ChainSim, wx: f32, wy: f32, wz: f32) {
+    guard sim.len > 0 else {
+        return
+    }
+    sim[0].wind_x = wx
+    sim[0].wind_y = wy
+    sim[0].wind_z = wz
+}
+
+func ChainSetAnchor(mut sim: []mut ChainSim, idx: usize, ax: f32, ay: f32, az: f32) {
+    guard sim.len > 0 && idx < sim[0].chain_count else {
+        return
+    }
+    sim[0].chains[idx].anchor_x = ax
+    sim[0].chains[idx].anchor_y = ay
+    sim[0].chains[idx].anchor_z = az
+}
+
+func pushOutCapsule(mut sim: []mut ChainSim, ci: usize, li: usize, link_radius: f32, cap: CollisionCapsule) {
+    let abx = cap.bx - cap.ax
+    let aby = cap.by - cap.ay
+    let abz = cap.bz - cap.az
+    let ab2 = abx * abx + aby * aby + abz * abz
+    let px = sim[0].chains[ci].links[li].px
+    let py = sim[0].chains[ci].links[li].py
+    let pz = sim[0].chains[ci].links[li].pz
+    var t: f32 = 0.0f32
+    if ab2 > 0.0000001f32 {
+        t = ((px - cap.ax) * abx + (py - cap.ay) * aby + (pz - cap.az) * abz) / ab2
+        t = secClamp(t, 0.0f32, 1.0f32)
+    }
+    let cx = cap.ax + abx * t
+    let cy = cap.ay + aby * t
+    let cz = cap.az + abz * t
+    let dx = px - cx
+    let dy = py - cy
+    let dz = pz - cz
+    let dist = secSqrt(dx * dx + dy * dy + dz * dz)
+    let min_dist = cap.radius + link_radius
+    if dist < min_dist {
+        if dist > 0.000001f32 {
+            let push = (min_dist - dist) / dist
+            sim[0].chains[ci].links[li].px = px + dx * push
+            sim[0].chains[ci].links[li].py = py + dy * push
+            sim[0].chains[ci].links[li].pz = pz + dz * push
+        } else {
+            sim[0].chains[ci].links[li].pz = pz + min_dist
+        }
+    }
+}
+
+func ChainStep(mut sim: []mut ChainSim, dt_in: f32) {
+    guard sim.len > 0 && dt_in > 0.0f32 else {
+        return
+    }
+    let dt = secClamp(dt_in, 0.0f32, 0.05f32)
+    let dt2 = dt * dt
+    var iters = sim[0].constraint_iters
+    if iters == 0 {
+        iters = 4
+    }
+    let wx = sim[0].wind_x
+    let wy = sim[0].wind_y
+    let wz = sim[0].wind_z
+    let inert = sim[0].inertia_scale
+    let n_chains = sim[0].chain_count
+    let n_caps = sim[0].capsule_count
+    var ci: usize = 0
+    while ci < n_chains {
+        if sim[0].chains[ci].active != 0u8 {
+            let ax = sim[0].chains[ci].anchor_x
+            let ay = sim[0].chains[ci].anchor_y
+            let az = sim[0].chains[ci].anchor_z
+            var shift_x: f32 = 0.0f32
+            var shift_y: f32 = 0.0f32
+            var shift_z: f32 = 0.0f32
+            if sim[0].chains[ci].has_prev_anchor != 0u8 {
+                shift_x = (ax - sim[0].chains[ci].prev_anchor_x) * (1.0f32 - inert)
+                shift_y = (ay - sim[0].chains[ci].prev_anchor_y) * (1.0f32 - inert)
+                shift_z = (az - sim[0].chains[ci].prev_anchor_z) * (1.0f32 - inert)
+            }
+            sim[0].chains[ci].prev_anchor_x = ax
+            sim[0].chains[ci].prev_anchor_y = ay
+            sim[0].chains[ci].prev_anchor_z = az
+            sim[0].chains[ci].has_prev_anchor = 1u8
+            let damp = 1.0f32 - sim[0].chains[ci].damping
+            let gy = sim[0].chains[ci].gravity_y
+            let ws = sim[0].chains[ci].wind_scale
+            let lc = sim[0].chains[ci].link_count
+            let seg = sim[0].chains[ci].seg_len
+            let lrad = sim[0].chains[ci].radius
+            // Pin root link directly to anchor.
+            sim[0].chains[ci].links[0].px = ax
+            sim[0].chains[ci].links[0].py = ay
+            sim[0].chains[ci].links[0].pz = az
+            sim[0].chains[ci].links[0].ox = ax
+            sim[0].chains[ci].links[0].oy = ay
+            sim[0].chains[ci].links[0].oz = az
+            var li: usize = 1
+            while li < lc {
+                let lx = sim[0].chains[ci].links[li].px
+                let ly = sim[0].chains[ci].links[li].py
+                let lz = sim[0].chains[ci].links[li].pz
+                let vx = (lx - sim[0].chains[ci].links[li].ox) * damp
+                let vy = (ly - sim[0].chains[ci].links[li].oy) * damp
+                let vz = (lz - sim[0].chains[ci].links[li].oz) * damp
+                sim[0].chains[ci].links[li].ox = lx + shift_x
+                sim[0].chains[ci].links[li].oy = ly + shift_y
+                sim[0].chains[ci].links[li].oz = lz + shift_z
+                sim[0].chains[ci].links[li].px = lx + shift_x + vx + (wx * ws) * dt2
+                sim[0].chains[ci].links[li].py = ly + shift_y + vy + (gy + wy * ws) * dt2
+                sim[0].chains[ci].links[li].pz = lz + shift_z + vz + (wz * ws) * dt2
+                li += 1
+            }
+            // Distance constraints + capsule collision push-out.
+            var it: usize = 0
+            while it < iters {
+                sim[0].chains[ci].links[0].px = ax
+                sim[0].chains[ci].links[0].py = ay
+                sim[0].chains[ci].links[0].pz = az
+                li = 1
+                while li < lc {
+                    let px0 = sim[0].chains[ci].links[li - 1].px
+                    let py0 = sim[0].chains[ci].links[li - 1].py
+                    let pz0 = sim[0].chains[ci].links[li - 1].pz
+                    let px1 = sim[0].chains[ci].links[li].px
+                    let py1 = sim[0].chains[ci].links[li].py
+                    let pz1 = sim[0].chains[ci].links[li].pz
+                    let dx = px1 - px0
+                    let dy = py1 - py0
+                    let dz = pz1 - pz0
+                    let dist = secSqrt(dx * dx + dy * dy + dz * dz)
+                    if dist > 0.000001f32 {
+                        let diff = (dist - seg) / dist
+                        if li == 1 {
+                            sim[0].chains[ci].links[li].px = px1 - dx * diff
+                            sim[0].chains[ci].links[li].py = py1 - dy * diff
+                            sim[0].chains[ci].links[li].pz = pz1 - dz * diff
+                        } else {
+                            let half = diff * 0.5f32
+                            sim[0].chains[ci].links[li - 1].px = px0 + dx * half
+                            sim[0].chains[ci].links[li - 1].py = py0 + dy * half
+                            sim[0].chains[ci].links[li - 1].pz = pz0 + dz * half
+                            sim[0].chains[ci].links[li].px = px1 - dx * half
+                            sim[0].chains[ci].links[li].py = py1 - dy * half
+                            sim[0].chains[ci].links[li].pz = pz1 - dz * half
+                        }
+                    }
+                    var k: usize = 0
+                    while k < n_caps {
+                        if sim[0].capsules[k].active != 0u8 {
+                            pushOutCapsule(sim, ci, li, lrad, sim[0].capsules[k])
+                        }
+                        k += 1
+                    }
+                    li += 1
+                }
+                it += 1
+            }
+        }
+        ci += 1
+    }
+}
+
+func ChainGetLinkPos(sim: []ChainSim, chain_idx: usize, link_idx: usize) -> [3]f32 {
+    if sim.len == 0 || chain_idx >= sim[0].chain_count || link_idx >= sim[0].chains[chain_idx].link_count {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let l = sim[0].chains[chain_idx].links[link_idx]
+    return [l.px, l.py, l.pz]
+}
+
+func ChainSegmentError(sim: []ChainSim, chain_idx: usize) -> f32 {
+    if sim.len == 0 || chain_idx >= sim[0].chain_count {
+        return 0.0f32
+    }
+    let lc = sim[0].chains[chain_idx].link_count
+    let seg = sim[0].chains[chain_idx].seg_len
+    var max_err: f32 = 0.0f32
+    var i: usize = 1
+    while i < lc {
+        let a = sim[0].chains[chain_idx].links[i - 1]
+        let b = sim[0].chains[chain_idx].links[i]
+        let dx = b.px - a.px
+        let dy = b.py - a.py
+        let dz = b.pz - a.pz
+        let err = secAbs(secSqrt(dx * dx + dy * dy + dz * dz) - seg)
+        if err > max_err {
+            max_err = err
+        }
+        i += 1
+    }
+    return max_err
+}
+
+// ── 3. BioMotion (Breathing, Claw/Jaw Twitch, Anticipation, 36f Beast Shift) ─
+struct BioState {
+    phase: f32,
+    exertion: f32,
+    attack_phase: f32,
+    attack_weight: f32,
+    transform_frame: u32,
+    twitch_seed: u32,
+    beast_active: u8,
+    transform_active: u8,
+}
+
+struct BioSample {
+    chest_heave: f32,
+    shoulder_lift: f32,
+    jaw_open: f32,
+    claw_twitch: f32,
+    squash_y: f32,
+    squash_xz: f32,
+    spine_arch: f32,
+    shoulder_flare: f32,
+    roar_jaw: f32,
+}
+
+func DefaultBioState() -> BioState {
+    var st: BioState
+    st.twitch_seed = 0x13579bdfu32
+    return st
+}
+
+func BioTriggerTransform(mut st: []mut BioState) {
+    guard st.len > 0 else {
+        return
+    }
+    st[0].transform_active = 1u8
+    st[0].transform_frame = 0u32
+}
+
+func BioSetAttackPhase(mut st: []mut BioState, phase: f32, weight: f32) {
+    guard st.len > 0 else {
+        return
+    }
+    st[0].attack_phase = secClamp(phase, 0.0f32, 1.0f32)
+    st[0].attack_weight = secClamp(weight, 0.0f32, 1.0f32)
+}
+
+// Evaluates the 36-frame Bloody-Roar-style Beast Transformation curve:
+//   frames  0..8 : crouch/coil inward (spine flexes slightly, shoulders compress)
+//   frames  9..26: explosive spine arch, shoulder flare, full roar jaw
+//   frames 27..36: settle cleanly back to 0 into Beast stance
+// Returns [spine_arch, shoulder_flare, roar_jaw].
+func EvalBeastTransformCurve(frame: u32) -> [3]f32 {
+    if frame > BEAST_TRANSFORM_FRAMES {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let f = frame as f32
+    let coil = secSmoothstep(0.0f32, 7.0f32, f) * (1.0f32 - secSmoothstep(7.0f32, 11.0f32, f))
+    let burst = secSmoothstep(8.0f32, 14.0f32, f) * (1.0f32 - secSmoothstep(24.0f32, 36.0f32, f))
+    let roar = secSmoothstep(9.0f32, 15.0f32, f) * (1.0f32 - secSmoothstep(22.0f32, 34.0f32, f))
+    let spine_arch = secClamp(burst * 0.46f32 - coil * 0.14f32, -0.18f32, 0.48f32)
+    let shoulder_flare = secClamp(burst * 0.34f32 - coil * 0.06f32, -0.08f32, 0.36f32)
+    let roar_jaw = secClamp(roar, 0.0f32, 1.0f32)
+    return [spine_arch, shoulder_flare, roar_jaw]
+}
+
+func bioNextNoise(mut st: []mut BioState) -> f32 {
+    st[0].twitch_seed = st[0].twitch_seed * 1664525u32 + 1013904223u32
+    let top = (st[0].twitch_seed >> 16u32) & 0xffffu32
+    return ((top as f32) / 32767.5f32) - 1.0f32
+}
+
+func BioStep(mut st: []mut BioState, dt_in: f32, exertion_in: f32, beast_active: u8) -> BioSample {
+    var out: BioSample
+    out.squash_y = 1.0f32
+    out.squash_xz = 1.0f32
+    guard st.len > 0 else {
+        return out
+    }
+    let dt = secClamp(dt_in, 0.0f32, 0.05f32)
+    st[0].exertion = secClamp(exertion_in, 0.0f32, 1.0f32)
+    st[0].beast_active = beast_active
+    // Breathing accelerates with exertion and Beast adrenaline.
+    var freq = 1.8f32 + st[0].exertion * 2.2f32
+    if beast_active != 0u8 {
+        freq += 1.0f32
+    }
+    st[0].phase += dt * freq
+    if st[0].phase > SEC_TWO_PI * 100.0f32 {
+        st[0].phase -= SEC_TWO_PI * 100.0f32
+    }
+    let breath = secSin(st[0].phase)
+    let amp = 0.025f32 + st[0].exertion * 0.045f32
+    out.chest_heave = breath * amp
+    out.shoulder_lift = (breath * 0.5f32 + 0.5f32) * (amp * 0.8f32)
+    // Subtle beast claw & jaw micro-twitch.
+    var twitch_gain: f32 = 0.04f32 + st[0].exertion * 0.06f32
+    if beast_active != 0u8 {
+        twitch_gain += 0.14f32
+    }
+    out.claw_twitch = bioNextNoise(st) * twitch_gain
+    out.jaw_open = secClamp((breath * 0.5f32 + 0.5f32) * twitch_gain * 0.5f32, 0.0f32, 1.0f32)
+    // Attack anticipation squash -> strike stretch -> settle.
+    let w = st[0].attack_weight
+    if w > 0.001f32 {
+        let p = st[0].attack_phase
+        var delta: f32 = 0.0f32
+        if p < 0.30f32 {
+            // Anticipation squash
+            delta = -0.10f32 * secSmoothstep(0.0f32, 0.30f32, p)
+        } else if p < 0.60f32 {
+            // Explosive strike stretch
+            delta = secLerp(-0.10f32, 0.12f32, secSmoothstep(0.30f32, 0.60f32, p))
+        } else {
+            // Follow-through settle
+            delta = secLerp(0.12f32, 0.0f32, secSmoothstep(0.60f32, 1.0f32, p))
+        }
+        out.squash_y = secClamp(1.0f32 + delta * w, 0.85f32, 1.20f32)
+        // Volume-preserving horizontal compensation.
+        out.squash_xz = 1.0f32 / secSqrt(out.squash_y)
+    }
+    // 36-frame Beast Transformation curve.
+    if st[0].transform_active != 0u8 {
+        let c = EvalBeastTransformCurve(st[0].transform_frame)
+        out.spine_arch = c[0]
+        out.shoulder_flare = c[1]
+        out.roar_jaw = c[2]
+        if c[2] > out.jaw_open {
+            out.jaw_open = c[2]
+        }
+        st[0].transform_frame += 1u32
+        if st[0].transform_frame > BEAST_TRANSFORM_FRAMES {
+            st[0].transform_active = 0u8
+            st[0].transform_frame = 0u32
+        }
+    }
+    return out
+}
