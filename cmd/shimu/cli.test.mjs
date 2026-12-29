@@ -158,6 +158,93 @@ test("nested layouts, typed fields, static export, and a signed form round trip"
   assert.throws(() => run(dir, "routes"), error => error.stdout.includes("Conflicting routes"))
 })
 
+test("build installs isolated Kuda islands and releases stale instances", async () => {
+  const dir = join(tmp, "islands app")
+  run(root, "new", dir, "--template", "api", "--name", "islandtest")
+  mkdirSync(join(dir, "client"))
+  writeFileSync(join(dir, "client/islands.kd"), readFileSync(join(root, "site/client/islands.kd")))
+  run(dir, "build")
+  const dirJS = join(dir, "public/_shimu/runtime")
+  const { hydrate } = await import(join(dirJS, "islands.js"))
+  const module = new WebAssembly.Module(readFileSync(join(dir, "public/client.wasm")))
+  assert.deepEqual(WebAssembly.Module.imports(module), [])
+  assert.ok(existsSync(join(dirJS, "boot.js")))
+  const load = async () => module
+  class Root extends EventTarget {
+    dataset = { shimuInitial: "7" }
+    output = { dataset: { kdb: "count" }, closest: () => this, classList: { add() {}, remove() {} } }
+    nested = { dataset: { kdb: "count" }, closest: () => ({}), textContent: "child" }
+    control = { dataset: {}, getAttribute: () => "1", closest: () => this }
+    contains(el) { return el === this.control }
+    querySelectorAll() { return [this.output, this.nested] }
+    closest() { return this.control }
+    setAttribute(key) { this.ready = key === "data-shimu-ready" }
+    removeAttribute() { this.ready = false }
+  }
+  const a = new Root(), b = new Root()
+  const remove = hydrate(a, load)
+  const removeB = hydrate(b, load)
+  await Promise.resolve()
+  assert.equal(a.ready, true)
+  assert.equal(a.output.textContent, "7")
+  a.dispatchEvent(new Event("click"))
+  assert.equal(a.output.textContent, "8")
+  assert.equal(a.nested.textContent, "child")
+  assert.equal(b.output.textContent, "7")
+  remove()
+  removeB()
+  a.dispatchEvent(new Event("click"))
+  assert.equal(a.output.textContent, "8")
+  assert.equal(a.ready, false)
+  const pending = hydrate(a, load)
+  pending()
+  await Promise.resolve()
+  assert.equal(a.ready, false)
+  const failure = once(a, "shimu:error")
+  const stop = hydrate(a, async () => { throw new Error("offline") })
+  assert.equal((await failure)[0].detail.message, "offline")
+  assert.equal(a.output.textContent, "8")
+  stop()
+  const previous = globalThis.IntersectionObserver
+  let observe, disconnected = 0
+  try {
+    globalThis.IntersectionObserver = class {
+      constructor(fn) { observe = fn }
+      observe() {}
+      disconnect() { disconnected++ }
+    }
+    a.dataset.shimuLoad = "visible"
+    let loads = 0
+    const lazy = hydrate(a, async () => { loads++; return module })
+    observe([{ isIntersecting: false }])
+    assert.equal(loads, 0)
+    observe([{ isIntersecting: true }])
+    observe([{ isIntersecting: true }])
+    await Promise.resolve()
+    assert.equal(loads, 1)
+    assert.equal(a.ready, true)
+    lazy()
+    assert.ok(disconnected > 0)
+  } finally {
+    if (previous) globalThis.IntersectionObserver = previous
+    else delete globalThis.IntersectionObserver
+  }
+
+  delete a.dataset.shimuLoad
+  writeFileSync(join(dir, "client/islands.kd"), `pkg client
+func shimu_dispatch(action: u32, value: u32) -> u32 { return 8u32 }
+func shimu_byte(i: u32) -> u32 { return 0u32 }
+`)
+  run(dir, "check")
+  const broken = new WebAssembly.Module(readFileSync(join(dir, "public/client.wasm")))
+  const rejected = once(a, "shimu:error")
+  const release = hydrate(a, async () => broken)
+  assert.match((await rejected)[0].detail.message, /KDB1/)
+  assert.equal(a.ready, false)
+  assert.equal(a.output.textContent, "7")
+  release()
+})
+
 test("game ships the tested Kuda package as a freestanding browser client", async () => {
   const dir = scaffold("game", "--name", "airmail")
   assert.match(run(dir, "test"), /PASS a pilot/)
