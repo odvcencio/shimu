@@ -931,6 +931,9 @@ test('packLookAt handles collinear up vectors and shadowVP0 picks first directio
   for (let i = 0; i < 16; i++) {
     assert.ok(Math.abs(vpMixed[i] - vpDirOnly[i]) < 1e-6, `shadowVP0[${i}] must match directional key light`);
   }
+  // Confirm PBR_WGSL and FOUNDRY_STEEL_WGSL bind shadows via explicit lightCounts.z/w indices (never hardcoded 0u/1u).
+  assert.ok(SHADERS.pbr.includes('i == uFrame.lightCounts.z') && SHADERS.pbr.includes('i == uFrame.lightCounts.w'));
+  assert.ok(SHADERS.foundrySteel.includes('i == uFrame.lightCounts.z') && SHADERS.foundrySteel.includes('i == uFrame.lightCounts.w'));
   // Confirm PBR_WGSL uses cotangent normal-map derivatives
   assert.ok(SHADERS.pbr.includes('dpdx(in.worldPos)'));
   assert.ok(SHADERS.pbr.includes('dpdy(in.uv)'));

@@ -119,7 +119,7 @@ struct FrameUniforms {
   cameraPos     : vec4<f32>, // xyz = pos, w = time
   ambientEnv    : vec4<f32>, // rgb = ambient, w = envIntensity
   fogParams     : vec4<f32>, // rgb = fogColor, w = fogDensity
-  lightCounts   : vec4<u32>, // x = count (<=8), y = shadowCount, z = flags, w = pad
+  lightCounts   : vec4<u32>, // x = count (<=8), y = shadowCount, z = shadowIdx0, w = shadowIdx1
   lights        : array<LightData, 8>,
 };
 
@@ -331,7 +331,7 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
     let spotAtt = smoothstep(cosCone - 0.15, cosCone + 0.05, cosTheta);
 
     let att = mix(mix(distAtt, distAtt * spotAtt, isSpot), 1.0, isDir);
-    let shadowVis = select(select(1.0, sh1, i == 1u), sh0, i == 0u);
+    let shadowVis = select(select(1.0, sh1, i == uFrame.lightCounts.w), sh0, i == uFrame.lightCounts.z);
 
     let ndl = max(dot(n, lDir), 0.0);
     let h = safeNormalize3(v + lDir);
@@ -472,7 +472,7 @@ fn fs_steel(in : VSOut) -> @location(0) vec4<f32> {
     let ld = normalize(mix(toL / d, -L.dirRange.xyz, isDir));
     let rf = clamp(1.0 - d / max(L.dirRange.w, 0.001), 0.0, 1.0);
     let att = mix(rf * rf, 1.0, isDir);
-    let sh = select(select(1.0, sh1, i == 1u), sh0, i == 0u);
+    let sh = select(select(1.0, sh1, i == uFrame.lightCounts.w), sh0, i == uFrame.lightCounts.z);
     lit += albedo * L.colorIntensity.rgb * (L.colorIntensity.w * max(dot(n, ld), 0.0) * att * sh * isActive);
   }
 
