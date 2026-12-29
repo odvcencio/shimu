@@ -1,0 +1,240 @@
+pkg main
+
+import (
+    std.http
+    std.json
+    std.text
+)
+
+const (
+    DevScript = "<script defer src=\"/_shimu/dev/client.js\"></script>"
+    DevCache = "Cache-Control: no-store\r\n"
+    DevConnections: usize = 32
+    DevBodyBytes: usize = 1048576
+)
+
+enum DevMode {
+    Free,
+    Incoming,
+    Events,
+    Proxy,
+}
+
+struct DevConnection {
+    mode: DevMode,
+    client: i32,
+    upstream: i32,
+    worker: i32,
+    get: bool,
+    html: bool,
+    chunked: bool,
+    sent: bool,
+    header: [HeaderBytes]u8,
+    used: usize,
+    tail: [5]u8,
+    held: usize,
+}
+
+func devEvent(fd: i32, mode: str, message: []u8) -> !void uses /net:rw {
+    var data: [98368]u8
+    var event = json.JsonInit(data.len)
+    json.ObjBegin(&mut event, data[..])
+    json.Key(&mut event, data[..], b"mode")
+    json.StrVal(&mut event, data[..], mode.bytes())
+    json.Key(&mut event, data[..], b"message")
+    json.StrVal(&mut event, data[..], message)
+    json.ObjEnd(&mut event, data[..])
+    let line = match json.JsonText(&event, data[..]) {
+        Result.Ok(value) => value,
+        _ => b"{\"mode\":\"error\",\"message\":\"Build failed\"}",
+    }
+    writeLocal(fd, b"data: ")?
+    writeLocal(fd, line)?
+    writeLocal(fd, b"\n\n")?
+}
+
+func omitHeader(key: []u8, request: bool, html: bool) -> bool {
+    if text.EqIgnoreAsciiCase(key, b"connection") || text.EqIgnoreAsciiCase(key, b"keep-alive") {
+        return true
+    }
+    if request {
+        return text.EqIgnoreAsciiCase(key, b"accept-encoding") || text.EqIgnoreAsciiCase(key, b"if-none-match") || text.EqIgnoreAsciiCase(key, b"if-modified-since")
+    }
+    return text.EqIgnoreAsciiCase(key, b"cache-control") || (html && (text.EqIgnoreAsciiCase(key, b"content-length") || text.EqIgnoreAsciiCase(key, b"etag")))
+}
+
+// Preserve repeated headers such as Set-Cookie. Both legs close after one
+// response. Ask for identity so the overlay never modifies compressed bytes.
+func relayHeaders(fd: i32, raw: []u8, start: usize, request: bool, html: bool) -> !void uses /net:rw {
+    var output: [HeaderBytes + 128]u8
+    var n = text.Put(output[..], 0, raw[..start])
+    var pos = start
+    while pos < raw.len {
+        let len = text.Find(raw[pos..], b"\r\n")
+        guard !len.is_none() else {
+            fail ERR_PROTO
+        }
+        if len.val == 0 {
+            break
+        }
+        let end = pos + len.val
+        let colon = text.FindByte(raw[pos..end], BYTE_COLON)
+        guard !colon.is_none() else {
+            fail ERR_PROTO
+        }
+        if !omitHeader(raw[pos..pos + colon.val], request, html) {
+            n = text.Put(output[..], n, raw[pos..end + 2])
+        }
+        pos = end + 2
+    }
+    if request {
+        n = text.Put(output[..], n, b"Accept-Encoding: identity\r\n")
+    } else {
+        n = text.Put(output[..], n, DevCache.bytes())
+    }
+    n = text.Put(output[..], n, b"Connection: close\r\n\r\n")
+    guard n <= output.len else {
+        fail ERR_NOSPC
+    }
+    writeLocal(fd, output[..n])?
+}
+
+func localHost(value: []u8) -> bool {
+    if text.Equal(value, b"127.0.0.1") {
+        return true
+    }
+    if !value.as_str().starts_with(Loopback) || value.len <= Loopback.len {
+        return false
+    }
+    for byte in value[Loopback.len..] {
+        if byte < BYTE_DIGIT_0 || byte > BYTE_DIGIT_9 {
+            return false
+        }
+    }
+    return true
+}
+
+func (c: &mut DevConnection) Request(app: LocalApp, overlay: []u8, failure: []u8) -> !bool uses /net:rw {
+    var input: [DevBodyBytes]u8
+    let fd = c.client
+    let req = match http.ReceiveLimit(fd, input[..], 2000, input.len) {
+        Result.Ok(value) => value,
+        _ => {
+            http.SendPlain(fd, 400, b"", b"Invalid local HTTP request")
+            return false
+        },
+    }
+    if !localHost(req.Header(b"host")) {
+        http.SendPlain(fd, 403, DevCache.bytes(), b"Expected a loopback Host")
+        return false
+    }
+    if text.Equal(req.target, b"/_shimu/dev/client.js") {
+        http.SendBytes(fd, 200, b"text/javascript", DevCache.bytes(), overlay)
+        return false
+    }
+    if text.Equal(req.target, b"/_shimu/dev/events") {
+        writeLocal(fd, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?
+        if failure.len == 0 {
+            writeLocal(fd, b": connected\n\n")?
+        } else {
+            devEvent(fd, "error", failure)?
+        }
+        c.mode = DevMode.Events
+        return true
+    }
+    if app.pid == 0 {
+        http.SendBytes(fd, 503, b"text/html", DevCache.bytes(), b"<!doctype html><body><script defer src=\"/_shimu/dev/client.js\"></script>")
+        return false
+    }
+    var addr: [32]u8
+    c.upstream = net.dial_timeout(localAddress(app.port, addr[..]), 2000)?
+    c.worker = app.pid
+    c.mode = DevMode.Proxy
+    c.get = req.IsGet() && !req.headOnly
+    c.sent = false
+    c.held = 0
+    c.used = 0
+    relayHeaders(c.upstream, req.raw, req.headersOff, true, false)?
+    writeLocal(c.upstream, req.body)?
+    return true
+}
+
+// Delay just the terminal chunk, even when it spans reads. Non-HTML
+// responses, including event streams, pass through without buffering.
+func (c: &mut DevConnection) Body(bytes: []u8) -> !void uses /net:rw {
+    if !c.html || !c.chunked {
+        writeLocal(c.client, bytes)?
+        return
+    }
+    let keep = c.tail.len
+    if bytes.len >= keep {
+        writeLocal(c.client, c.tail[..c.held])?
+        writeLocal(c.client, bytes[..bytes.len - keep])?
+        c.held = text.Put(c.tail[..], 0, bytes[bytes.len - keep..])
+    } else {
+        if c.held + bytes.len > keep {
+            let send = c.held + bytes.len - keep
+            writeLocal(c.client, c.tail[..send])?
+            for i in send..c.held {
+                c.tail[i - send] = c.tail[i]
+            }
+            c.held -= send
+        }
+        c.held = text.Put(c.tail[..], c.held, bytes)
+    }
+}
+
+func (c: &DevConnection) Finish() -> !void uses /net:rw {
+    guard c.sent else {
+        fail ERR_PROTO
+    }
+    if !c.html {
+        return
+    }
+    if !c.chunked {
+        writeLocal(c.client, DevScript.bytes())?
+    } else {
+        if text.Equal(c.tail[..c.held], b"0\r\n\r\n") {
+            guard http.SendChunk(c.client, DevScript.bytes()) else {
+                fail ERR_IO
+            }
+        }
+        writeLocal(c.client, c.tail[..c.held])?
+    }
+}
+
+func (c: &mut DevConnection) Response() -> !bool uses /net:rw {
+    var buf: [HeaderBytes]u8
+    let n = net.read_timeout(c.upstream, buf[..], 2000)?
+    if n == 0 {
+        c.Finish()?
+        return false
+    }
+    if c.sent {
+        c.Body(buf[..n])?
+        return true
+    }
+    let copied = min(n, c.header.len - c.used)
+    c.used = text.Put(c.header[..], c.used, buf[..copied])
+    let header = c.header[..c.used]
+    let end = text.Find(header, b"\r\n\r\n")
+    if end.is_none() {
+        guard c.used < c.header.len else {
+            fail ERR_NOSPC
+        }
+        return true
+    }
+    let first = text.Find(header, b"\r\n") ?? 0
+    guard first >= 12 else {
+        fail ERR_PROTO
+    }
+    let start = first + 2
+    let mime = http.Header(header, start, b"content-type")
+    c.html = c.get && mime.as_str().starts_with("text/html") && http.Header(header, start, b"content-encoding").len == 0
+    c.chunked = text.EqIgnoreAsciiCase(http.Header(header, start, b"transfer-encoding"), b"chunked")
+    relayHeaders(c.client, header, start, false, c.html)?
+    c.sent = true
+    c.Body(header[end.val + 4..])?
+    c.Body(buf[copied..n])?
+    return true
+}

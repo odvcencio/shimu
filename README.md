@@ -78,9 +78,9 @@ Edit `browser/chart.kd` in the dashboard or `browser/flight.kd` in Air Mail. Run
 
 ### Watch changes and measure a local build
 
-With Node 22 or later installed and `SHIMU_PATH` pointing to this checkout, run `PORT=8080 shimu dev --watch`. The loopback server rebuilds when a source file changes. It switches to the next process when the app reports its listening port. An unsuccessful build keeps the last good process and shows the compiler message in the browser. Editing public CSS refreshes styles in place. Other public files trigger a reload without a server build.
+With `SHIMU_PATH` pointing to this checkout, run `PORT=8080 shimu dev --watch`. The loopback server rebuilds when a source file changes. It switches to the next process when the app reports its listening port. An unsuccessful build keeps the last good process and shows the compiler message in the browser. Editing public CSS refreshes styles in place. Other public files trigger a reload without a server build.
 
-The CLI compiles the reload client from `cmd/shimu/browser/overlay.kd` to `bin/shimu-overlay.js` at startup. Only the development proxy serves this script. The optional watcher handles HTTP for apps that accept `--addr 127.0.0.1:0` and print `Listening on port N`. Use `shimu dev` for a direct connection to the app, including WebSocket upgrades. The plain command and production applications have no Node dependency.
+The CLI compiles the reload client from `cmd/shimu/browser/overlay.kd` to `bin/shimu-overlay.js` at startup. Only the development proxy serves this script. The optional watcher handles HTTP for apps that accept `--addr 127.0.0.1:0` and print `Listening on port N`. Use `shimu dev` for a direct connection to the app, including WebSocket upgrades. The watcher, benchmark and app all run in Kuda. The watcher compares file contents every 200 ms. The local proxy accepts 32 connections and requests up to 1 MiB, including headers. Use the direct connection for larger uploads.
 
 ```sh
 shimu bench /healthz 100 4 250
@@ -568,6 +568,7 @@ Run these from the root of the checkout. `kuda test` takes one package folder, a
 ```sh
 kuda check .
 kuda test game/runtime
+kuda test cmd/shimu
 kuda run examples/netplay
 node --test cmd/shimu/cli.test.mjs web/runtime/runtime.test.mjs
 ```

@@ -1,0 +1,192 @@
+pkg main
+
+import std.text
+
+const (
+    StartTimeoutMs: u32 = 10000
+    BuildTimeoutMs: u32 = 120000
+    DevLogBytes: usize = 16384
+    NanosPerMs: u64 = 1000000
+    Loopback = "127.0.0.1:"
+)
+
+// proc.start and proc.spawn take a file path. A CLI started by its
+// installed name can receive just "shimu" as argv[0].
+func localCLI(mut path: []mut u8) -> !str uses /env:ro, /fs:ro {
+    let name = os.argv(0)
+    if name.contains("/") {
+        return name
+    }
+    let n = binary(path, name.bytes())
+    guard n > 0 && n <= path.len else {
+        fail ERR_NOENT
+    }
+    return path[..n].as_str()
+}
+
+func localAddress(port: u16, mut dst: []mut u8) -> str {
+    let n = text.Put(dst, 0, Loopback.bytes())
+    let digits = text.FormatU64(port as u64, dst[n..]) ?? b""
+    return dst[..n + digits.len].as_str()
+}
+
+func devPath(ext: str, mut path: []mut u8) -> str {
+    var n = text.Put(path, 0, b"bin/.shimu-dev-")
+    let pid = text.FormatU64(os.pid() as u64, path[n..]) ?? b""
+    n = text.Put(path, n + pid.len, ext.bytes())
+    return path[..n].as_str()
+}
+
+// Do not signal an already reaped child. Allow graceful shutdown first.
+func stopChild(pid: i32) uses /proc:exec, /clock:ro {
+    if pid <= 0 {
+        return
+    }
+    var status: i32
+    for attempt in 0..60 {
+        let done = proc.wait_nb(pid, &mut status)
+        if done.err != 0 || done.val {
+            return
+        }
+        if attempt == 0 {
+            proc.kill(pid, 15)
+        }
+        if attempt == 40 {
+            proc.kill(pid, 9)
+        }
+        clock.sleep_ms(5)
+    }
+}
+
+struct LocalApp {
+    pid: i32,
+    port: u16,
+}
+
+enum BuildPhase {
+    Idle,
+    Compiling,
+    Starting,
+}
+
+struct LocalBuild {
+    phase: BuildPhase,
+    child: i32,
+    deadline: u64,
+    log: [DevLogBytes]u8,
+    used: usize,
+}
+
+func (b: &mut LocalBuild) Start() -> !void uses /env:ro, /fs:rw, /proc:exec, /clock:ro {
+    fs.mkdir_all("bin")?
+    var path: [96]u8
+    let log = devPath(".log", path[..])
+    fs.unlink(log)
+    let args = ["build"]
+    var env: [0]str
+    b.used = 0
+    var pathCLI: [4096]u8
+    let cli = localCLI(pathCLI[..])?
+    b.child = proc.start(cli, args[..], env[..], "", "", log, log)?
+    b.phase = BuildPhase.Compiling
+    b.deadline = clock.mono_ns() + (BuildTimeoutMs as u64) * NanosPerMs
+}
+
+func (b: &mut LocalBuild) ReadLog() uses /fs:ro {
+    var path: [96]u8
+    let log = devPath(".log", path[..])
+    let file = fs.open_ro(log)
+    if file.err != 0 {
+        return
+    }
+    defer fs.close(file.val)
+    let size = fs.fsize(file.val)
+    if size.err != 0 {
+        return
+    }
+    var offset: u64 = 0
+    if size.val > DevLogBytes as u64 {
+        offset = size.val - DevLogBytes as u64
+    }
+    let got = fs.pread(file.val, offset, b.log[..])
+    if got.err == 0 {
+        b.used = got.val
+    }
+}
+
+func (b: &mut LocalBuild) Launch() -> !void uses /fs:rw, /proc:exec, /clock:ro {
+    // Rebuilding bin/app cannot replace a running executable on every host.
+    let program = fs.mmap_ro("bin/app")?
+    defer fs.munmap(program)
+    var name: [96]u8
+    let exe = devPath(".app", name[..])
+    guard fs.create_executable(exe, program)? == program.len else {
+        fail ERR_IO
+    }
+    var path: [96]u8
+    let log = devPath(".log", path[..])
+    fs.unlink(log)
+    let args = ["--addr", "127.0.0.1:0"]
+    var env: [0]str
+    b.child = proc.start(exe, args[..], env[..], "", "", log, log)?
+    b.phase = BuildPhase.Starting
+    b.deadline = clock.mono_ns() + (StartTimeoutMs as u64) * NanosPerMs
+}
+
+func (b: &mut LocalBuild) Cleanup() uses /fs:rw, /proc:exec, /clock:ro {
+    stopChild(b.child)
+    b.child = 0
+    b.phase = BuildPhase.Idle
+    var path: [96]u8
+    fs.unlink(devPath(".log", path[..]))
+    fs.unlink(devPath(".app", path[..]))
+}
+
+// Poll between accepts so a failed or slow rebuild never takes the old app
+// out of service. Transfer ownership only after the new app announces itself.
+func (b: &mut LocalBuild) Ready(next: &mut LocalApp) -> !bool uses /fs:rw, /proc:exec, /clock:ro {
+    var code: i32
+    if proc.wait_nb(b.child, &mut code)? {
+        b.child = 0
+        if b.phase != BuildPhase.Compiling || code != 0 {
+            b.ReadLog()
+            fail ERR_PROTO
+        }
+        b.Launch()?
+        return false
+    }
+    if clock.mono_ns() >= b.deadline {
+        b.ReadLog()
+        fail ERR_IO
+    }
+    if b.phase == BuildPhase.Compiling {
+        return false
+    }
+    b.ReadLog()
+    let line = b.log[..b.used]
+    let marker = b"Listening on port "
+    let at = text.Find(line, marker)
+    if at.is_none() {
+        return false
+    }
+    let start = at.val + marker.len
+    let newline = text.FindByte(line[start..], 10)
+    if newline.is_none() {
+        return false
+    }
+    let port = match text.ParseUint(text.TrimAscii(line[start..start + newline.val])) {
+        Result.Ok(value) => value,
+        _ => {
+            fail ERR_PROTO
+        },
+    }
+    guard port > 0 && port <= 65535 else {
+        fail ERR_PROTO
+    }
+    next.pid = b.child
+    next.port = port as u16
+    b.child = 0
+    b.used = 0
+    b.Cleanup()
+    return true
+}
