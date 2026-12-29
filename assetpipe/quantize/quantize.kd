@@ -1,0 +1,483 @@
+// shimu.assetpipe.quantize — Zero-alloc octahedral normal encoding, AABB 16-bit
+// position/UV quantization, and 64-vertex / 124-triangle meshlet clustering with
+// bounding spheres and backface-cull normal cones.
+pkg shimu.assetpipe.quantize
+
+const MESHLET_MAX_VERTS: usize = 64
+
+const MESHLET_MAX_PRIMS: usize = 124
+
+struct AABB3 {
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+}
+
+struct AABB2 {
+    min_u: f32,
+    min_v: f32,
+    max_u: f32,
+    max_v: f32,
+}
+
+struct Meshlet {
+    vert_offset: u32,
+    vert_count: u32,
+    prim_offset: u32,
+    prim_count: u32,
+    center_x: f32,
+    center_y: f32,
+    center_z: f32,
+    radius: f32,
+    cone_apex_x: f32,
+    cone_apex_y: f32,
+    cone_apex_z: f32,
+    cone_axis_x: f32,
+    cone_axis_y: f32,
+    cone_axis_z: f32,
+    cone_cutoff: f32,
+    cone_degenerate: u8,
+}
+
+struct MeshletBuildResult {
+    meshlet_count: usize,
+    total_verts: usize,
+    total_prims: usize,
+    ok: bool,
+}
+
+func qAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func qClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func qSqrt(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    var val = x
+    var scale: f32 = 1.0f32
+    while val < 0.25f32 {
+        val *= 4.0f32
+        scale *= 0.5f32
+    }
+    while val > 4.0f32 {
+        val *= 0.25f32
+        scale *= 2.0f32
+    }
+    var g = 0.5f32 * (val + 1.0f32)
+    var i: usize = 0
+    while i < 8 {
+        g = 0.5f32 * (g + val / g)
+        i += 1
+    }
+    return g * scale
+}
+
+func qRoundI32(x: f32) -> i32 {
+    if x >= 0.0f32 {
+        return (x + 0.5f32) as i32
+    }
+    return (x - 0.5f32) as i32
+}
+
+func qRoundU16(x: f32) -> u16 {
+    let clamped = qClamp(x, 0.0f32, 65535.0f32)
+    return (clamped + 0.5f32) as u16
+}
+
+// ── Octahedral 16-bit Normal Codec (max angular err < 0.01 deg) ─────────────
+// Packs two signed 16-bit octahedral coordinates (range [-32767, +32767])
+// into a single u32: low 16 bits = ox, high 16 bits = oy.
+func OctEncode16(nx: f32, ny: f32, nz: f32) -> u32 {
+    let len = qSqrt(nx * nx + ny * ny + nz * nz)
+    var x: f32 = 0.0f32
+    var y: f32 = 1.0f32
+    var z: f32 = 0.0f32
+    if len > 0.0000001f32 {
+        x = nx / len
+        y = ny / len
+        z = nz / len
+    }
+    let l1 = qAbs(x) + qAbs(y) + qAbs(z)
+    var ox = x / l1
+    var oy = y / l1
+    if z < 0.0f32 {
+        var sx: f32 = 1.0f32
+        if ox < 0.0f32 {
+            sx = -1.0f32
+        }
+        var sy: f32 = 1.0f32
+        if oy < 0.0f32 {
+            sy = -1.0f32
+        }
+        let tx = (1.0f32 - qAbs(oy)) * sx
+        let ty = (1.0f32 - qAbs(ox)) * sy
+        ox = tx
+        oy = ty
+    }
+    let qx = (qRoundI32(qClamp(ox, -1.0f32, 1.0f32) * 32767.0f32) + 32767i32) as u32
+    let qy = (qRoundI32(qClamp(oy, -1.0f32, 1.0f32) * 32767.0f32) + 32767i32) as u32
+    return (qx & 0xffffu32) | ((qy & 0xffffu32) << 16u32)
+}
+
+func OctDecode16(packed: u32) -> [3]f32 {
+    let qx = (packed & 0xffffu32) as i32
+    let qy = ((packed >> 16u32) & 0xffffu32) as i32
+    var ox = ((qx - 32767i32) as f32) / 32767.0f32
+    var oy = ((qy - 32767i32) as f32) / 32767.0f32
+    ox = qClamp(ox, -1.0f32, 1.0f32)
+    oy = qClamp(oy, -1.0f32, 1.0f32)
+    var x = ox
+    var y = oy
+    let z = 1.0f32 - qAbs(ox) - qAbs(oy)
+    if z < 0.0f32 {
+        var sx: f32 = 1.0f32
+        if x < 0.0f32 {
+            sx = -1.0f32
+        }
+        var sy: f32 = 1.0f32
+        if y < 0.0f32 {
+            sy = -1.0f32
+        }
+        let tx = (1.0f32 - qAbs(y)) * sx
+        let ty = (1.0f32 - qAbs(x)) * sy
+        x = tx
+        y = ty
+    }
+    let len = qSqrt(x * x + y * y + z * z)
+    if len < 0.0000001f32 {
+        return [0.0f32, 1.0f32, 0.0f32]
+    }
+    return [x / len, y / len, z / len]
+}
+
+// ── AABB-Normalized 16-Bit Position & UV Quantization ───────────────────────
+func ComputePosAABB(positions: []f32, vert_count: usize) -> AABB3 {
+    var box: AABB3
+    if vert_count == 0 || positions.len < 3 {
+        return box
+    }
+    box.min_x = positions[0]
+    box.min_y = positions[1]
+    box.min_z = positions[2]
+    box.max_x = positions[0]
+    box.max_y = positions[1]
+    box.max_z = positions[2]
+    var i: usize = 1
+    while i < vert_count && i * 3 + 2 < positions.len {
+        let x = positions[i * 3]
+        let y = positions[i * 3 + 1]
+        let z = positions[i * 3 + 2]
+        if x < box.min_x {
+            box.min_x = x
+        }
+        if y < box.min_y {
+            box.min_y = y
+        }
+        if z < box.min_z {
+            box.min_z = z
+        }
+        if x > box.max_x {
+            box.max_x = x
+        }
+        if y > box.max_y {
+            box.max_y = y
+        }
+        if z > box.max_z {
+            box.max_z = z
+        }
+        i += 1
+    }
+    return box
+}
+
+func qNormAxis(v: f32, lo: f32, hi: f32) -> u16 {
+    let span = hi - lo
+    if span <= 0.0000001f32 {
+        return 0u16
+    }
+    return qRoundU16(qClamp((v - lo) / span, 0.0f32, 1.0f32) * 65535.0f32)
+}
+
+func qDenormAxis(q: u16, lo: f32, hi: f32) -> f32 {
+    return lo + ((q as f32) / 65535.0f32) * (hi - lo)
+}
+
+func QuantizePos16(x: f32, y: f32, z: f32, box: AABB3) -> [3]u16 {
+    return [qNormAxis(x, box.min_x, box.max_x), qNormAxis(y, box.min_y, box.max_y), qNormAxis(z, box.min_z, box.max_z)]
+}
+
+func DequantizePos16(qx: u16, qy: u16, qz: u16, box: AABB3) -> [3]f32 {
+    return [qDenormAxis(qx, box.min_x, box.max_x), qDenormAxis(qy, box.min_y, box.max_y), qDenormAxis(qz, box.min_z, box.max_z)]
+}
+
+func QuantizeUV16(u: f32, v: f32) -> [2]u16 {
+    return [qRoundU16(qClamp(u, 0.0f32, 1.0f32) * 65535.0f32), qRoundU16(qClamp(v, 0.0f32, 1.0f32) * 65535.0f32)]
+}
+
+func DequantizeUV16(qu: u16, qv: u16) -> [2]f32 {
+    return [(qu as f32) / 65535.0f32, (qv as f32) / 65535.0f32]
+}
+
+func QuantizeUV16Range(u: f32, v: f32, box: AABB2) -> [2]u16 {
+    return [qNormAxis(u, box.min_u, box.max_u), qNormAxis(v, box.min_v, box.max_v)]
+}
+
+func DequantizeUV16Range(qu: u16, qv: u16, box: AABB2) -> [2]f32 {
+    return [qDenormAxis(qu, box.min_u, box.max_u), qDenormAxis(qv, box.min_v, box.max_v)]
+}
+
+// ── Meshlet Clustering (64 verts / 124 prims + sphere + normal cone) ────────
+func qFinalizeMeshlet(positions: []f32, vert_base: usize, vert_count: usize, prim_base: usize, prim_count: usize, out_verts: []u32, out_local: []u8) -> Meshlet {
+    var m: Meshlet
+    m.vert_offset = vert_base as u32
+    m.vert_count = vert_count as u32
+    m.prim_offset = prim_base as u32
+    m.prim_count = prim_count as u32
+    if vert_count == 0 {
+        m.cone_cutoff = 1.0f32
+        m.cone_degenerate = 1u8
+        return m
+    }
+    // 1. Bounding sphere from centroid + max radius (guaranteed enclosing).
+    var cx: f32 = 0.0f32
+    var cy: f32 = 0.0f32
+    var cz: f32 = 0.0f32
+    var i: usize = 0
+    while i < vert_count {
+        let gv = out_verts[vert_base + i] as usize
+        cx += positions[gv * 3]
+        cy += positions[gv * 3 + 1]
+        cz += positions[gv * 3 + 2]
+        i += 1
+    }
+    let inv = 1.0f32 / (vert_count as f32)
+    cx *= inv
+    cy *= inv
+    cz *= inv
+    var max_r2: f32 = 0.0f32
+    i = 0
+    while i < vert_count {
+        let gv = out_verts[vert_base + i] as usize
+        let dx = positions[gv * 3] - cx
+        let dy = positions[gv * 3 + 1] - cy
+        let dz = positions[gv * 3 + 2] - cz
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 > max_r2 {
+            max_r2 = d2
+        }
+        i += 1
+    }
+    m.center_x = cx
+    m.center_y = cy
+    m.center_z = cz
+    m.radius = qSqrt(max_r2)
+    // 2. Normal cone from triangle face normals.
+    var avg_nx: f32 = 0.0f32
+    var avg_ny: f32 = 0.0f32
+    var avg_nz: f32 = 0.0f32
+    var t: usize = 0
+    while t < prim_count {
+        let g0 = out_verts[vert_base + (out_local[prim_base + t * 3] as usize)] as usize
+        let g1 = out_verts[vert_base + (out_local[prim_base + t * 3 + 1] as usize)] as usize
+        let g2 = out_verts[vert_base + (out_local[prim_base + t * 3 + 2] as usize)] as usize
+        let e1x = positions[g1 * 3] - positions[g0 * 3]
+        let e1y = positions[g1 * 3 + 1] - positions[g0 * 3 + 1]
+        let e1z = positions[g1 * 3 + 2] - positions[g0 * 3 + 2]
+        let e2x = positions[g2 * 3] - positions[g0 * 3]
+        let e2y = positions[g2 * 3 + 1] - positions[g0 * 3 + 1]
+        let e2z = positions[g2 * 3 + 2] - positions[g0 * 3 + 2]
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        let nz = e1x * e2y - e1y * e2x
+        let nl = qSqrt(nx * nx + ny * ny + nz * nz)
+        if nl > 0.0000001f32 {
+            avg_nx += nx / nl
+            avg_ny += ny / nl
+            avg_nz += nz / nl
+        }
+        t += 1
+    }
+    let al = qSqrt(avg_nx * avg_nx + avg_ny * avg_ny + avg_nz * avg_nz)
+    if al < 0.0001f32 {
+        m.cone_cutoff = 1.0f32
+        m.cone_degenerate = 1u8
+        return m
+    }
+    let ax = avg_nx / al
+    let ay = avg_ny / al
+    let az = avg_nz / al
+    var min_dot: f32 = 1.0f32
+    t = 0
+    while t < prim_count {
+        let g0 = out_verts[vert_base + (out_local[prim_base + t * 3] as usize)] as usize
+        let g1 = out_verts[vert_base + (out_local[prim_base + t * 3 + 1] as usize)] as usize
+        let g2 = out_verts[vert_base + (out_local[prim_base + t * 3 + 2] as usize)] as usize
+        let e1x = positions[g1 * 3] - positions[g0 * 3]
+        let e1y = positions[g1 * 3 + 1] - positions[g0 * 3 + 1]
+        let e1z = positions[g1 * 3 + 2] - positions[g0 * 3 + 2]
+        let e2x = positions[g2 * 3] - positions[g0 * 3]
+        let e2y = positions[g2 * 3 + 1] - positions[g0 * 3 + 1]
+        let e2z = positions[g2 * 3 + 2] - positions[g0 * 3 + 2]
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        let nz = e1x * e2y - e1y * e2x
+        let nl = qSqrt(nx * nx + ny * ny + nz * nz)
+        if nl > 0.0000001f32 {
+            let dp = (nx / nl) * ax + (ny / nl) * ay + (nz / nl) * az
+            if dp < min_dot {
+                min_dot = dp
+            }
+        }
+        t += 1
+    }
+    m.cone_apex_x = cx
+    m.cone_apex_y = cy
+    m.cone_apex_z = cz
+    m.cone_axis_x = ax
+    m.cone_axis_y = ay
+    m.cone_axis_z = az
+    if min_dot <= 0.0f32 {
+        m.cone_cutoff = 1.0f32
+        m.cone_degenerate = 1u8
+    } else {
+        // sin(halfAngle) = sqrt(1 - cos^2(halfAngle))
+        let sin_ha = qSqrt(qClamp(1.0f32 - min_dot * min_dot, 0.0f32, 1.0f32))
+        m.cone_cutoff = sin_ha
+        m.cone_degenerate = 0u8
+    }
+    return m
+}
+
+// Partitions an indexed triangle mesh into <=64-vertex / <=124-triangle meshlets.
+// Caller supplies vertex_map (len >= vert_count) and local_map (len >= vert_count).
+func BuildMeshlets(positions: []f32, vert_count: usize, indices: []u32, tri_count: usize, mut out_meshlets: []mut Meshlet, mut out_verts: []mut u32, mut out_local: []mut u8, mut visit_stamp: []mut u32, mut local_idx_map: []mut u8) -> MeshletBuildResult {
+    var res: MeshletBuildResult
+    if vert_count == 0 || tri_count == 0 || positions.len < vert_count * 3 || indices.len < tri_count * 3 || visit_stamp.len < vert_count || local_idx_map.len < vert_count {
+        res.ok = tri_count == 0
+        return res
+    }
+    var i: usize = 0
+    while i < vert_count {
+        visit_stamp[i] = 0u32
+        i += 1
+    }
+    var stamp: u32 = 1u32
+    var vert_base: usize = 0
+    var prim_base: usize = 0
+    var cur_verts: usize = 0
+    var cur_prims: usize = 0
+    var m_count: usize = 0
+    var t: usize = 0
+    while t < tri_count {
+        let i0 = indices[t * 3] as usize
+        let i1 = indices[t * 3 + 1] as usize
+        let i2 = indices[t * 3 + 2] as usize
+        if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+            return res
+        }
+        // Count how many new unique vertices this triangle needs.
+        var need: usize = 0
+        if visit_stamp[i0] != stamp {
+            need += 1
+        }
+        if i1 != i0 && visit_stamp[i1] != stamp {
+            need += 1
+        }
+        if i2 != i0 && i2 != i1 && visit_stamp[i2] != stamp {
+            need += 1
+        }
+        if cur_prims > 0 && (cur_prims >= MESHLET_MAX_PRIMS || cur_verts + need > MESHLET_MAX_VERTS) {
+            if m_count >= out_meshlets.len {
+                return res
+            }
+            out_meshlets[m_count] = qFinalizeMeshlet(positions, vert_base, cur_verts, prim_base, cur_prims, out_verts, out_local)
+            m_count += 1
+            vert_base += cur_verts
+            prim_base += cur_prims * 3
+            cur_verts = 0
+            cur_prims = 0
+            stamp += 1u32
+            if stamp == 0u32 {
+                var z: usize = 0
+                while z < vert_count {
+                    visit_stamp[z] = 0u32
+                    z += 1
+                }
+                stamp = 1u32
+            }
+        }
+        if vert_base + cur_verts + 3 > out_verts.len || prim_base + cur_prims * 3 + 3 > out_local.len {
+            return res
+        }
+        if visit_stamp[i0] != stamp {
+            visit_stamp[i0] = stamp
+            local_idx_map[i0] = cur_verts as u8
+            out_verts[vert_base + cur_verts] = i0 as u32
+            cur_verts += 1
+        }
+        if visit_stamp[i1] != stamp {
+            visit_stamp[i1] = stamp
+            local_idx_map[i1] = cur_verts as u8
+            out_verts[vert_base + cur_verts] = i1 as u32
+            cur_verts += 1
+        }
+        if visit_stamp[i2] != stamp {
+            visit_stamp[i2] = stamp
+            local_idx_map[i2] = cur_verts as u8
+            out_verts[vert_base + cur_verts] = i2 as u32
+            cur_verts += 1
+        }
+        let p_off = prim_base + cur_prims * 3
+        out_local[p_off] = local_idx_map[i0]
+        out_local[p_off + 1] = local_idx_map[i1]
+        out_local[p_off + 2] = local_idx_map[i2]
+        cur_prims += 1
+        t += 1
+    }
+    if cur_prims > 0 {
+        if m_count >= out_meshlets.len {
+            return res
+        }
+        out_meshlets[m_count] = qFinalizeMeshlet(positions, vert_base, cur_verts, prim_base, cur_prims, out_verts, out_local)
+        m_count += 1
+        vert_base += cur_verts
+        prim_base += cur_prims * 3
+    }
+    res.meshlet_count = m_count
+    res.total_verts = vert_base
+    res.total_prims = prim_base / 3
+    res.ok = true
+    return res
+}
+
+func MeshletIsBackfacing(m: Meshlet, eye_x: f32, eye_y: f32, eye_z: f32) -> bool {
+    if m.cone_degenerate != 0u8 {
+        return false
+    }
+    let dx = m.center_x - eye_x
+    let dy = m.center_y - eye_y
+    let dz = m.center_z - eye_z
+    let len = qSqrt(dx * dx + dy * dy + dz * dz)
+    if len < 0.000001f32 {
+        return false
+    }
+    let dp = (dx * m.cone_axis_x + dy * m.cone_axis_y + dz * m.cone_axis_z) / len
+    return dp >= m.cone_cutoff
+}

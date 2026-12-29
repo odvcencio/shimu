@@ -1,0 +1,655 @@
+// shimu.assetpipe.ibl — Zero-alloc procedural HDR cubemap, split-sum GGX BRDF
+// LUT baker, diffuse irradiance convolution, and roughness-binned GGX prefilter.
+// Outputs packed little-endian f16 buffers (RG16F / RGBA16F) ready for KTX2.
+pkg shimu.assetpipe.ibl
+
+const IBL_PI: f32 = 3.14159265f32
+
+const IBL_TWO_PI: f32 = 6.28318530f32
+
+const IBL_HALF_PI: f32 = 1.57079632f32
+
+struct FoundryEnvParams {
+    zenith_r: f32,
+    zenith_g: f32,
+    zenith_b: f32,
+    horizon_r: f32,
+    horizon_g: f32,
+    horizon_b: f32,
+    floor_r: f32,
+    floor_g: f32,
+    floor_b: f32,
+    key_intensity: f32,
+    rim_intensity: f32,
+    furnace_intensity: f32,
+}
+
+func DefaultFoundryEnv() -> FoundryEnvParams {
+    return FoundryEnvParams.{ zenith_r: 0.06f32, zenith_g: 0.09f32, zenith_b: 0.16f32, horizon_r: 0.24f32, horizon_g: 0.16f32, horizon_b: 0.12f32, floor_r: 0.09f32, floor_g: 0.05f32, floor_b: 0.03f32, key_intensity: 7.5f32, rim_intensity: 4.0f32, furnace_intensity: 9.0f32 }
+}
+
+// ── Self-contained freestanding f32 math ────────────────────────────────────
+func iblAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func iblClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func iblFloor(x: f32) -> f32 {
+    let i = x as i32
+    let f = i as f32
+    if x < f {
+        return f - 1.0f32
+    }
+    return f
+}
+
+func iblSqrt(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    var val = x
+    var scale: f32 = 1.0f32
+    while val < 0.25f32 {
+        val *= 4.0f32
+        scale *= 0.5f32
+    }
+    while val > 4.0f32 {
+        val *= 0.25f32
+        scale *= 2.0f32
+    }
+    var g = 0.5f32 * (val + 1.0f32)
+    var i: usize = 0
+    while i < 8 {
+        g = 0.5f32 * (g + val / g)
+        i += 1
+    }
+    return g * scale
+}
+
+func iblWrapPi(a: f32) -> f32 {
+    var x = a
+    let k = iblFloor((x + IBL_PI) / IBL_TWO_PI)
+    x -= k * IBL_TWO_PI
+    return x
+}
+
+func iblSin(a: f32) -> f32 {
+    var x = iblWrapPi(a)
+    if x > IBL_HALF_PI {
+        x = IBL_PI - x
+    } else if x < -IBL_HALF_PI {
+        x = -IBL_PI - x
+    }
+    let x2 = x * x
+    return x * (1.0f32 - x2 * (0.16666667f32 - x2 * (0.00833333f32 - x2 * 0.00019841f32)))
+}
+
+func iblCos(a: f32) -> f32 {
+    return iblSin(a + IBL_HALF_PI)
+}
+
+func iblPow5(x: f32) -> f32 {
+    let x2 = x * x
+    return x2 * x2 * x
+}
+
+func iblDot3(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    return ax * bx + ay * by + az * bz
+}
+
+func iblNorm3(x: f32, y: f32, z: f32) -> [3]f32 {
+    let l = iblSqrt(x * x + y * y + z * z)
+    if l < 0.0000001f32 {
+        return [0.0f32, 1.0f32, 0.0f32]
+    }
+    return [x / l, y / l, z / l]
+}
+
+// ── IEEE-754 f32 <-> f16 conversion (pure arithmetic, zero bit-cast intrinsics)
+func FloatToHalf(val: f32) -> u16 {
+    var sign: u16 = 0u16
+    var x = val
+    if x < 0.0f32 {
+        sign = 0x8000u16
+        x = -x
+    }
+    if x != x {
+        return sign | 0x7e00u16
+    }
+    if x == 0.0f32 {
+        return sign
+    }
+    if x >= 65520.0f32 {
+        return sign | 0x7c00u16
+    }
+    if x < 0.00006103515625f32 {
+        let sub = (x * 16777216.0f32 + 0.5f32) as u16
+        return sign | (sub & 0x03ffu16)
+    }
+    var exp: i32 = 15
+    var m = x
+    while m >= 2.0f32 && exp < 30 {
+        m *= 0.5f32
+        exp += 1
+    }
+    while m < 1.0f32 && exp > 1 {
+        m *= 2.0f32
+        exp -= 1
+    }
+    if m < 1.0f32 {
+        let sub = (x * 16777216.0f32 + 0.5f32) as u16
+        return sign | (sub & 0x03ffu16)
+    }
+    var mant = ((m - 1.0f32) * 1024.0f32 + 0.5f32) as u32
+    if mant >= 1024u32 {
+        mant = 0u32
+        exp += 1
+        if exp >= 31 {
+            return sign | 0x7c00u16
+        }
+    }
+    return sign | ((exp as u16) << 10u16) | (mant as u16)
+}
+
+func iblPow2I32(e: i32) -> f32 {
+    var r: f32 = 1.0f32
+    var i: i32 = 0
+    if e >= 0 {
+        while i < e {
+            r *= 2.0f32
+            i += 1
+        }
+    } else {
+        while i > e {
+            r *= 0.5f32
+            i -= 1
+        }
+    }
+    return r
+}
+
+func HalfToFloat(h: u16) -> f32 {
+    let neg = (h & 0x8000u16) != 0u16
+    let exp = ((h >> 10u16) & 0x1fu16) as i32
+    let mant = (h & 0x03ffu16) as f32
+    var mag: f32 = 0.0f32
+    if exp == 0 {
+        mag = (mant / 1024.0f32) * iblPow2I32(-14)
+    } else if exp == 31 {
+        if mant != 0.0f32 {
+            mag = 0.0f32 / 0.0f32
+        } else {
+            mag = 1.0f32 / 0.0f32
+        }
+    } else {
+        mag = (1.0f32 + mant / 1024.0f32) * iblPow2I32(exp - 15)
+    }
+    if neg {
+        return -mag
+    }
+    return mag
+}
+
+func iblPutU16LE(mut out: []mut u8, off: usize, v: u16) {
+    out[off] = (v & 0xffu16) as u8
+    out[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+// ── Cubemap Face Direction (+X, -X, +Y, -Y, +Z, -Z) ─────────────────────────
+func CubeFaceDir(face: usize, u: f32, v: f32) -> [3]f32 {
+    // u, v in [-1, 1] matching WebGPU / OpenGL cubemap conventions.
+    if face == 0 {
+        return iblNorm3(1.0f32, -v, -u)
+    }
+    if face == 1 {
+        return iblNorm3(-1.0f32, -v, u)
+    }
+    if face == 2 {
+        return iblNorm3(u, 1.0f32, v)
+    }
+    if face == 3 {
+        return iblNorm3(u, -1.0f32, -v)
+    }
+    if face == 4 {
+        return iblNorm3(u, -v, 1.0f32)
+    }
+    return iblNorm3(-u, -v, -1.0f32)
+}
+
+func iblDirToFaceUV(dx: f32, dy: f32, dz: f32) -> [3]f32 {
+    let ax = iblAbs(dx)
+    let ay = iblAbs(dy)
+    let az = iblAbs(dz)
+    var face: f32 = 0.0f32
+    var uc: f32 = 0.0f32
+    var vc: f32 = 0.0f32
+    var ma: f32 = 1.0f32
+    if ax >= ay && ax >= az {
+        ma = ax
+        if dx >= 0.0f32 {
+            face = 0.0f32
+            uc = -dz
+            vc = -dy
+        } else {
+            face = 1.0f32
+            uc = dz
+            vc = -dy
+        }
+    } else if ay >= ax && ay >= az {
+        ma = ay
+        if dy >= 0.0f32 {
+            face = 2.0f32
+            uc = dx
+            vc = dz
+        } else {
+            face = 3.0f32
+            uc = dx
+            vc = -dz
+        }
+    } else {
+        ma = az
+        if dz >= 0.0f32 {
+            face = 4.0f32
+            uc = dx
+            vc = -dy
+        } else {
+            face = 5.0f32
+            uc = -dx
+            vc = -dy
+        }
+    }
+    if ma < 0.0000001f32 {
+        ma = 1.0f32
+    }
+    let u = 0.5f32 * (uc / ma + 1.0f32)
+    let v = 0.5f32 * (vc / ma + 1.0f32)
+    return [face, iblClamp(u, 0.0f32, 1.0f32), iblClamp(v, 0.0f32, 1.0f32)]
+}
+
+func iblPowLobe(d: f32, exp_steps: usize) -> f32 {
+    if d <= 0.0f32 {
+        return 0.0f32
+    }
+    var r = d
+    var i: usize = 0
+    while i < exp_steps {
+        r *= r
+        i += 1
+    }
+    return r
+}
+
+func EvalProceduralEnv(dir: [3]f32, p: FoundryEnvParams) -> [3]f32 {
+    let x = dir[0]
+    let y = dir[1]
+    let z = dir[2]
+    var r: f32 = 0.0f32
+    var g: f32 = 0.0f32
+    var b: f32 = 0.0f32
+    if y >= 0.0f32 {
+        let t = iblSqrt(y)
+        r = p.horizon_r + (p.zenith_r - p.horizon_r) * t
+        g = p.horizon_g + (p.zenith_g - p.horizon_g) * t
+        b = p.horizon_b + (p.zenith_b - p.horizon_b) * t
+    } else {
+        let t = iblSqrt(-y)
+        r = p.horizon_r + (p.floor_r - p.horizon_r) * t
+        g = p.horizon_g + (p.floor_g - p.horizon_g) * t
+        b = p.horizon_b + (p.floor_b - p.horizon_b) * t
+    }
+    // Overhead warm key softbox
+    let kdir = iblNorm3(0.36f32, 0.86f32, 0.35f32)
+    let kd = iblDot3(x, y, z, kdir[0], kdir[1], kdir[2])
+    let kl = iblPowLobe(kd, 4) * p.key_intensity
+    r += kl * 1.0f32
+    g += kl * 0.92f32
+    b += kl * 0.80f32
+    // Cool back-right rim strip
+    let rdir = iblNorm3(0.75f32, 0.25f32, -0.60f32)
+    let rd = iblDot3(x, y, z, rdir[0], rdir[1], rdir[2])
+    let rl = iblPowLobe(rd, 4) * p.rim_intensity
+    r += rl * 0.42f32
+    g += rl * 0.68f32
+    b += rl * 1.0f32
+    // Molten foundry furnace glow low at -Z
+    let fdir = iblNorm3(0.0f32, -0.10f32, -1.0f32)
+    let fd = iblDot3(x, y, z, fdir[0], fdir[1], fdir[2])
+    let fl = iblPowLobe(fd, 5) * p.furnace_intensity
+    r += fl * 1.0f32
+    g += fl * 0.46f32
+    b += fl * 0.14f32
+    return [r, g, b]
+}
+
+// Writes a procedural HDR cubemap as contiguous RGBA32F (6 * size * size * 4 floats).
+func BakeProceduralCube(mut out_rgba: []mut f32, size: usize, p: FoundryEnvParams) -> usize {
+    let total = 6 * size * size * 4
+    if size == 0 || out_rgba.len < total {
+        return 0
+    }
+    var face: usize = 0
+    while face < 6 {
+        var y: usize = 0
+        while y < size {
+            let v = ((y as f32) + 0.5f32) / (size as f32) * 2.0f32 - 1.0f32
+            var x: usize = 0
+            while x < size {
+                let u = ((x as f32) + 0.5f32) / (size as f32) * 2.0f32 - 1.0f32
+                let d = CubeFaceDir(face, u, v)
+                let col = EvalProceduralEnv(d, p)
+                let idx = ((face * size + y) * size + x) * 4
+                out_rgba[idx] = col[0]
+                out_rgba[idx + 1] = col[1]
+                out_rgba[idx + 2] = col[2]
+                out_rgba[idx + 3] = 1.0f32
+                x += 1
+            }
+            y += 1
+        }
+        face += 1
+    }
+    return total
+}
+
+func SampleCube(cube_rgba: []f32, size: usize, dir: [3]f32) -> [3]f32 {
+    if size == 0 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let fuv = iblDirToFaceUV(dir[0], dir[1], dir[2])
+    let face = fuv[0] as usize
+    var fx = fuv[1] * (size as f32) - 0.5f32
+    var fy = fuv[2] * (size as f32) - 0.5f32
+    fx = iblClamp(fx, 0.0f32, (size - 1) as f32)
+    fy = iblClamp(fy, 0.0f32, (size - 1) as f32)
+    let x0 = fx as usize
+    let y0 = fy as usize
+    var x1 = x0 + 1
+    var y1 = y0 + 1
+    if x1 >= size {
+        x1 = size - 1
+    }
+    if y1 >= size {
+        y1 = size - 1
+    }
+    let tx = fx - (x0 as f32)
+    let ty = fy - (y0 as f32)
+    let i00 = ((face * size + y0) * size + x0) * 4
+    let i10 = ((face * size + y0) * size + x1) * 4
+    let i01 = ((face * size + y1) * size + x0) * 4
+    let i11 = ((face * size + y1) * size + x1) * 4
+    var out: [3]f32
+    var c: usize = 0
+    while c < 3 {
+        let top = cube_rgba[i00 + c] * (1.0f32 - tx) + cube_rgba[i10 + c] * tx
+        let bot = cube_rgba[i01 + c] * (1.0f32 - tx) + cube_rgba[i11 + c] * tx
+        out[c] = top * (1.0f32 - ty) + bot * ty
+        c += 1
+    }
+    return out
+}
+
+// ── Hammersley + GGX Split-Sum BRDF LUT ─────────────────────────────────────
+func RadicalInverseVdc(bits_in: u32) -> f32 {
+    var b = bits_in
+    b = (b << 16u32) | (b >> 16u32)
+    b = ((b & 0x55555555u32) << 1u32) | ((b & 0xaaaaaaaau32) >> 1u32)
+    b = ((b & 0x33333333u32) << 2u32) | ((b & 0xccccccccu32) >> 2u32)
+    b = ((b & 0x0f0f0f0fu32) << 4u32) | ((b & 0xf0f0f0f0u32) >> 4u32)
+    b = ((b & 0x00ff00ffu32) << 8u32) | ((b & 0xff00ff00u32) >> 8u32)
+    return (b as f32) * 2.3283064365386963e-10f32
+}
+
+func Hammersley(i: usize, n: usize) -> [2]f32 {
+    if n == 0 {
+        return [0.0f32, 0.0f32]
+    }
+    return [(i as f32) / (n as f32), RadicalInverseVdc(i as u32)]
+}
+
+func ImportanceSampleGGX(u1: f32, u2: f32, alpha: f32, n: [3]f32, tx: [3]f32, ty: [3]f32) -> [3]f32 {
+    let phi = IBL_TWO_PI * u1
+    let a2 = alpha * alpha
+    let denom = 1.0f32 + (a2 - 1.0f32) * u2
+    var cos_t = 1.0f32
+    if denom > 0.0000001f32 {
+        cos_t = iblSqrt(iblClamp((1.0f32 - u2) / denom, 0.0f32, 1.0f32))
+    }
+    let sin_t = iblSqrt(iblClamp(1.0f32 - cos_t * cos_t, 0.0f32, 1.0f32))
+    let hx = iblCos(phi) * sin_t
+    let hy = iblSin(phi) * sin_t
+    let hz = cos_t
+    let rx = tx[0] * hx + ty[0] * hy + n[0] * hz
+    let ry = tx[1] * hx + ty[1] * hy + n[1] * hz
+    let rz = tx[2] * hx + ty[2] * hy + n[2] * hz
+    return iblNorm3(rx, ry, rz)
+}
+
+func smithSchlick(ndotx: f32, k: f32) -> f32 {
+    return ndotx / (ndotx * (1.0f32 - k) + k)
+}
+
+func IntegrateBRDF(ndotv_in: f32, roughness: f32, samples: usize) -> [2]f32 {
+    var count = samples
+    if count == 0 {
+        count = 64
+    }
+    let ndotv = iblClamp(ndotv_in, 0.0001f32, 1.0f32)
+    let alpha = roughness * roughness
+    let k = alpha * 0.5f32
+    let vx = iblSqrt(iblClamp(1.0f32 - ndotv * ndotv, 0.0f32, 1.0f32))
+    let vz = ndotv
+    let n: [3]f32 = [0.0f32, 0.0f32, 1.0f32]
+    let tx: [3]f32 = [1.0f32, 0.0f32, 0.0f32]
+    let ty: [3]f32 = [0.0f32, 1.0f32, 0.0f32]
+    var scale: f32 = 0.0f32
+    var bias: f32 = 0.0f32
+    var i: usize = 0
+    while i < count {
+        let uv = Hammersley(i, count)
+        let h = ImportanceSampleGGX(uv[0], uv[1], alpha, n, tx, ty)
+        let vdoth_raw = vx * h[0] + vz * h[2]
+        let lz = 2.0f32 * vdoth_raw * h[2] - vz
+        if lz > 0.0f32 {
+            var ndoth = h[2]
+            if ndoth < 0.0f32 {
+                ndoth = 0.0f32
+            }
+            var vdoth = vdoth_raw
+            if vdoth < 0.0f32 {
+                vdoth = 0.0f32
+            }
+            let g = smithSchlick(ndotv, k) * smithSchlick(lz, k)
+            let vis = g * vdoth / (ndoth * ndotv + 0.000001f32)
+            let fc = iblPow5(1.0f32 - vdoth)
+            scale += (1.0f32 - fc) * vis
+            bias += fc * vis
+        }
+        i += 1
+    }
+    let inv = 1.0f32 / (count as f32)
+    return [iblClamp(scale * inv, 0.0f32, 1.0f32), iblClamp(bias * inv, 0.0f32, 1.0f32)]
+}
+
+// Bakes split-sum GGX BRDF LUT as packed RG16F bytes (size * size * 4 bytes).
+func BakeBrdfLUT(mut out_rg16f: []mut u8, size: usize, samples: usize) -> usize {
+    let needed = size * size * 4
+    if size == 0 || out_rg16f.len < needed {
+        return 0
+    }
+    var y: usize = 0
+    while y < size {
+        let roughness = ((y as f32) + 0.5f32) / (size as f32)
+        var x: usize = 0
+        while x < size {
+            let ndotv = ((x as f32) + 0.5f32) / (size as f32)
+            let sb = IntegrateBRDF(ndotv, roughness, samples)
+            let off = (y * size + x) * 4
+            iblPutU16LE(out_rg16f, off, FloatToHalf(sb[0]))
+            iblPutU16LE(out_rg16f, off + 2, FloatToHalf(sb[1]))
+            x += 1
+        }
+        y += 1
+    }
+    return needed
+}
+
+func tangentBasis(n: [3]f32) -> [6]f32 {
+    var ux: f32 = 0.0f32
+    var uy: f32 = 1.0f32
+    var uz: f32 = 0.0f32
+    if iblAbs(n[1]) > 0.999f32 {
+        ux = 0.0f32
+        uy = 0.0f32
+        uz = 1.0f32
+    }
+    let tx = iblNorm3(uy * n[2] - uz * n[1], uz * n[0] - ux * n[2], ux * n[1] - uy * n[0])
+    let ty = iblNorm3(n[1] * tx[2] - n[2] * tx[1], n[2] * tx[0] - n[0] * tx[2], n[0] * tx[1] - n[1] * tx[0])
+    return [tx[0], tx[1], tx[2], ty[0], ty[1], ty[2]]
+}
+
+// Cosine-weighted diffuse irradiance convolution -> packed RGBA16F cubemap bytes.
+func BakeIrradiance(src_cube: []f32, src_size: usize, mut out_rgba16f: []mut u8, dst_size: usize, phi_steps: usize, theta_steps: usize) -> usize {
+    let needed = 6 * dst_size * dst_size * 8
+    if src_size == 0 || dst_size == 0 || out_rgba16f.len < needed {
+        return 0
+    }
+    var ps = phi_steps
+    if ps == 0 {
+        ps = 16
+    }
+    var ts = theta_steps
+    if ts == 0 {
+        ts = 8
+    }
+    var face: usize = 0
+    while face < 6 {
+        var y: usize = 0
+        while y < dst_size {
+            let v = ((y as f32) + 0.5f32) / (dst_size as f32) * 2.0f32 - 1.0f32
+            var x: usize = 0
+            while x < dst_size {
+                let u = ((x as f32) + 0.5f32) / (dst_size as f32) * 2.0f32 - 1.0f32
+                let n = CubeFaceDir(face, u, v)
+                let basis = tangentBasis(n)
+                var sum_r: f32 = 0.0f32
+                var sum_g: f32 = 0.0f32
+                var sum_b: f32 = 0.0f32
+                var wsum: f32 = 0.0f32
+                var ti: usize = 0
+                while ti < ts {
+                    let theta = ((ti as f32) + 0.5f32) / (ts as f32) * IBL_HALF_PI
+                    let ct = iblCos(theta)
+                    let st = iblSin(theta)
+                    let w = ct * st
+                    var pi: usize = 0
+                    while pi < ps {
+                        let phi = ((pi as f32) + 0.5f32) / (ps as f32) * IBL_TWO_PI
+                        let lx = iblCos(phi) * st
+                        let ly = iblSin(phi) * st
+                        let lz = ct
+                        let sx = basis[0] * lx + basis[3] * ly + n[0] * lz
+                        let sy = basis[1] * lx + basis[4] * ly + n[1] * lz
+                        let sz = basis[2] * lx + basis[5] * ly + n[2] * lz
+                        let col = SampleCube(src_cube, src_size, [sx, sy, sz])
+                        sum_r += col[0] * w
+                        sum_g += col[1] * w
+                        sum_b += col[2] * w
+                        wsum += w
+                        pi += 1
+                    }
+                    ti += 1
+                }
+                if wsum > 0.000001f32 {
+                    sum_r /= wsum
+                    sum_g /= wsum
+                    sum_b /= wsum
+                }
+                let off = ((face * dst_size + y) * dst_size + x) * 8
+                iblPutU16LE(out_rgba16f, off, FloatToHalf(sum_r))
+                iblPutU16LE(out_rgba16f, off + 2, FloatToHalf(sum_g))
+                iblPutU16LE(out_rgba16f, off + 4, FloatToHalf(sum_b))
+                iblPutU16LE(out_rgba16f, off + 6, FloatToHalf(1.0f32))
+                x += 1
+            }
+            y += 1
+        }
+        face += 1
+    }
+    return needed
+}
+
+// Roughness-binned GGX specular prefilter -> packed RGBA16F cubemap bytes.
+func BakePrefilter(src_cube: []f32, src_size: usize, mut out_rgba16f: []mut u8, dst_size: usize, roughness: f32, samples: usize) -> usize {
+    let needed = 6 * dst_size * dst_size * 8
+    if src_size == 0 || dst_size == 0 || out_rgba16f.len < needed {
+        return 0
+    }
+    var count = samples
+    if count == 0 {
+        count = 32
+    }
+    let alpha = iblClamp(roughness, 0.001f32, 1.0f32) * iblClamp(roughness, 0.001f32, 1.0f32)
+    var face: usize = 0
+    while face < 6 {
+        var y: usize = 0
+        while y < dst_size {
+            let v = ((y as f32) + 0.5f32) / (dst_size as f32) * 2.0f32 - 1.0f32
+            var x: usize = 0
+            while x < dst_size {
+                let u = ((x as f32) + 0.5f32) / (dst_size as f32) * 2.0f32 - 1.0f32
+                let n = CubeFaceDir(face, u, v)
+                let basis = tangentBasis(n)
+                let tx: [3]f32 = [basis[0], basis[1], basis[2]]
+                let ty: [3]f32 = [basis[3], basis[4], basis[5]]
+                var sum_r: f32 = 0.0f32
+                var sum_g: f32 = 0.0f32
+                var sum_b: f32 = 0.0f32
+                var wsum: f32 = 0.0f32
+                var si: usize = 0
+                while si < count {
+                    let xi = Hammersley(si, count)
+                    let h = ImportanceSampleGGX(xi[0], xi[1], alpha, n, tx, ty)
+                    let vdoth = iblDot3(n[0], n[1], n[2], h[0], h[1], h[2])
+                    let lx = 2.0f32 * vdoth * h[0] - n[0]
+                    let ly = 2.0f32 * vdoth * h[1] - n[1]
+                    let lz = 2.0f32 * vdoth * h[2] - n[2]
+                    let ndotl = iblDot3(n[0], n[1], n[2], lx, ly, lz)
+                    if ndotl > 0.0f32 {
+                        let col = SampleCube(src_cube, src_size, [lx, ly, lz])
+                        sum_r += col[0] * ndotl
+                        sum_g += col[1] * ndotl
+                        sum_b += col[2] * ndotl
+                        wsum += ndotl
+                    }
+                    si += 1
+                }
+                if wsum > 0.000001f32 {
+                    sum_r /= wsum
+                    sum_g /= wsum
+                    sum_b /= wsum
+                }
+                let off = ((face * dst_size + y) * dst_size + x) * 8
+                iblPutU16LE(out_rgba16f, off, FloatToHalf(sum_r))
+                iblPutU16LE(out_rgba16f, off + 2, FloatToHalf(sum_g))
+                iblPutU16LE(out_rgba16f, off + 4, FloatToHalf(sum_b))
+                iblPutU16LE(out_rgba16f, off + 6, FloatToHalf(1.0f32))
+                x += 1
+            }
+            y += 1
+        }
+        face += 1
+    }
+    return needed
+}

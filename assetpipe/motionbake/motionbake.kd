@@ -1,0 +1,372 @@
+// shimu.assetpipe.motionbake — Zero-alloc smallest-three 64-bit quaternion
+// compression, error-bounded linear keyframe decimation, and foot-contact curve baking.
+pkg shimu.assetpipe.motionbake
+
+const MB_INV_SQRT2: f32 = 0.70710678f32
+
+const MB_SQRT2: f32 = 1.41421356f32
+
+const MB_MASK20: u64 = 0xfffffu64
+
+const MB_SCALE20: f32 = 524287.0f32 // 2^19 - 1 signed range [-524287, +524287]
+
+struct FootContactParams {
+    height_threshold: f32,
+    speed_threshold: f32,
+    sample_rate: f32,
+    blend_frames: usize,
+}
+
+func DefaultFootContactParams() -> FootContactParams {
+    return FootContactParams.{ height_threshold: 0.08f32, speed_threshold: 0.45f32, sample_rate: 30.0f32, blend_frames: 2 }
+}
+
+func mbAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func mbClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func mbSqrt(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    var val = x
+    var scale: f32 = 1.0f32
+    while val < 0.25f32 {
+        val *= 4.0f32
+        scale *= 0.5f32
+    }
+    while val > 4.0f32 {
+        val *= 0.25f32
+        scale *= 2.0f32
+    }
+    var g = 0.5f32 * (val + 1.0f32)
+    var i: usize = 0
+    while i < 8 {
+        g = 0.5f32 * (g + val / g)
+        i += 1
+    }
+    return g * scale
+}
+
+func mbRoundI32(x: f32) -> i32 {
+    if x >= 0.0f32 {
+        return (x + 0.5f32) as i32
+    }
+    return (x - 0.5f32) as i32
+}
+
+func mbNormQuat(q: [4]f32) -> [4]f32 {
+    let n = mbSqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if n < 0.0000001f32 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    return [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
+}
+
+// ── Smallest-Three 64-Bit Quaternion Codec (err < 1e-5, far below 1e-4) ──────
+// Bit layout:
+//   bits 62..63: largest component index (0=x, 1=y, 2=z, 3=w)
+//   bits 40..59: signed 20-bit component c0 scaled by [-1/sqrt(2), +1/sqrt(2)]
+//   bits 20..39: signed 20-bit component c1
+//   bits  0..19: signed 20-bit component c2
+func mbPackSigned20(v: f32) -> u64 {
+    let norm = mbClamp(v / MB_INV_SQRT2, -1.0f32, 1.0f32)
+    let qi = mbRoundI32(norm * MB_SCALE20)
+    return (qi as u64) & MB_MASK20
+}
+
+func mbUnpackSigned20(bits: u64) -> f32 {
+    var raw = (bits & MB_MASK20) as i32
+    if (raw & 0x80000i32) != 0i32 {
+        raw -= 0x100000i32
+    }
+    return ((raw as f32) / MB_SCALE20) * MB_INV_SQRT2
+}
+
+func PackQuat64(qx: f32, qy: f32, qz: f32, qw: f32) -> u64 {
+    var q = mbNormQuat([qx, qy, qz, qw])
+    var max_idx: usize = 0
+    var max_abs = mbAbs(q[0])
+    var i: usize = 1
+    while i < 4 {
+        let a = mbAbs(q[i])
+        if a > max_abs {
+            max_abs = a
+            max_idx = i
+        }
+        i += 1
+    }
+    if q[max_idx] < 0.0f32 {
+        q[0] = -q[0]
+        q[1] = -q[1]
+        q[2] = -q[2]
+        q[3] = -q[3]
+    }
+    var c: [3]f32
+    var dst: usize = 0
+    i = 0
+    while i < 4 {
+        if i != max_idx {
+            c[dst] = q[i]
+            dst += 1
+        }
+        i += 1
+    }
+    let p0 = mbPackSigned20(c[0])
+    let p1 = mbPackSigned20(c[1])
+    let p2 = mbPackSigned20(c[2])
+    return ((max_idx as u64) << 62u64) | (p0 << 40u64) | (p1 << 20u64) | p2
+}
+
+func UnpackQuat64(packed: u64) -> [4]f32 {
+    let max_idx = ((packed >> 62u64) & 3u64) as usize
+    let c0 = mbUnpackSigned20(packed >> 40u64)
+    let c1 = mbUnpackSigned20(packed >> 20u64)
+    let c2 = mbUnpackSigned20(packed)
+    let sum_sq = c0 * c0 + c1 * c1 + c2 * c2
+    var rem: f32 = 0.0f32
+    if sum_sq < 1.0f32 {
+        rem = mbSqrt(1.0f32 - sum_sq)
+    }
+    var q: [4]f32
+    var src: usize = 0
+    var i: usize = 0
+    while i < 4 {
+        if i == max_idx {
+            q[i] = rem
+        } else if src == 0 {
+            q[i] = c0
+            src += 1
+        } else if src == 1 {
+            q[i] = c1
+            src += 1
+        } else {
+            q[i] = c2
+            src += 1
+        }
+        i += 1
+    }
+    return mbNormQuat(q)
+}
+
+func mbQuatDotAbs(a: [4]f32, b: [4]f32) -> f32 {
+    return mbAbs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])
+}
+
+func mbQuatNLerp(a: [4]f32, b_in: [4]f32, t: f32) -> [4]f32 {
+    var b = b_in
+    let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    if d < 0.0f32 {
+        b = [-b[0], -b[1], -b[2], -b[3]]
+    }
+    return mbNormQuat([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t])
+}
+
+// ── Error-Bounded Linear Keyframe Decimation (Zero Alloc) ───────────────────
+// Greedy segment-fit preserving endpoints (0 and count-1). Every dropped sample
+// lies within epsilon (Euclidean distance for Vec3) of the kept linear chord.
+func DecimateVec3Keys(times: []f32, vals: []f32, count: usize, eps: f32, mut out_times: []mut f32, mut out_vals: []mut f32) -> usize {
+    if count == 0 || times.len < count || vals.len < count * 3 || out_times.len == 0 || out_vals.len < 3 {
+        return 0
+    }
+    out_times[0] = times[0]
+    out_vals[0] = vals[0]
+    out_vals[1] = vals[1]
+    out_vals[2] = vals[2]
+    if count == 1 {
+        return 1
+    }
+    let eps2 = eps * eps
+    var kept: usize = 1
+    var anchor: usize = 0
+    while anchor + 1 < count {
+        var furthest = anchor + 1
+        var candidate = anchor + 2
+        while candidate < count {
+            let t0 = times[anchor]
+            let t1 = times[candidate]
+            let span = t1 - t0
+            var ok = true
+            var m = anchor + 1
+            while m < candidate {
+                var u: f32 = 0.0f32
+                if span > 0.0000001f32 {
+                    u = (times[m] - t0) / span
+                }
+                let ex = vals[anchor * 3] + (vals[candidate * 3] - vals[anchor * 3]) * u
+                let ey = vals[anchor * 3 + 1] + (vals[candidate * 3 + 1] - vals[anchor * 3 + 1]) * u
+                let ez = vals[anchor * 3 + 2] + (vals[candidate * 3 + 2] - vals[anchor * 3 + 2]) * u
+                let dx = vals[m * 3] - ex
+                let dy = vals[m * 3 + 1] - ey
+                let dz = vals[m * 3 + 2] - ez
+                if dx * dx + dy * dy + dz * dz > eps2 {
+                    ok = false
+                    break
+                }
+                m += 1
+            }
+            if !ok {
+                break
+            }
+            furthest = candidate
+            candidate += 1
+        }
+        if kept >= out_times.len || kept * 3 + 2 >= out_vals.len {
+            return kept
+        }
+        out_times[kept] = times[furthest]
+        out_vals[kept * 3] = vals[furthest * 3]
+        out_vals[kept * 3 + 1] = vals[furthest * 3 + 1]
+        out_vals[kept * 3 + 2] = vals[furthest * 3 + 2]
+        kept += 1
+        anchor = furthest
+    }
+    return kept
+}
+
+// Decimates quaternion tracks (4 floats per key) using chordal half-angle tolerance.
+// dot_thresh = cos(max_angle / 2) passed directly or computed via small-angle bound.
+func DecimateQuatKeys(times: []f32, quats: []f32, count: usize, min_abs_dot: f32, mut out_times: []mut f32, mut out_quats: []mut f32) -> usize {
+    if count == 0 || times.len < count || quats.len < count * 4 || out_times.len == 0 || out_quats.len < 4 {
+        return 0
+    }
+    var k: usize = 0
+    while k < 4 {
+        out_quats[k] = quats[k]
+        k += 1
+    }
+    out_times[0] = times[0]
+    if count == 1 {
+        return 1
+    }
+    var kept: usize = 1
+    var anchor: usize = 0
+    while anchor + 1 < count {
+        let qa: [4]f32 = [quats[anchor * 4], quats[anchor * 4 + 1], quats[anchor * 4 + 2], quats[anchor * 4 + 3]]
+        var furthest = anchor + 1
+        var candidate = anchor + 2
+        while candidate < count {
+            let qc: [4]f32 = [quats[candidate * 4], quats[candidate * 4 + 1], quats[candidate * 4 + 2], quats[candidate * 4 + 3]]
+            let t0 = times[anchor]
+            let span = times[candidate] - t0
+            var ok = true
+            var m = anchor + 1
+            while m < candidate {
+                var u: f32 = 0.0f32
+                if span > 0.0000001f32 {
+                    u = (times[m] - t0) / span
+                }
+                let pred = mbQuatNLerp(qa, qc, u)
+                let actual: [4]f32 = [quats[m * 4], quats[m * 4 + 1], quats[m * 4 + 2], quats[m * 4 + 3]]
+                if mbQuatDotAbs(pred, actual) < min_abs_dot {
+                    ok = false
+                    break
+                }
+                m += 1
+            }
+            if !ok {
+                break
+            }
+            furthest = candidate
+            candidate += 1
+        }
+        if kept >= out_times.len || kept * 4 + 3 >= out_quats.len {
+            return kept
+        }
+        out_times[kept] = times[furthest]
+        k = 0
+        while k < 4 {
+            out_quats[kept * 4 + k] = quats[furthest * 4 + k]
+            k += 1
+        }
+        kept += 1
+        anchor = furthest
+    }
+    return kept
+}
+
+// ── Automatic Foot-Contact Curve Baking ─────────────────────────────────────
+// Evaluates height and horizontal/3D speed per frame and emits a smoothed
+// [0..1] foot-contact lock curve using caller-owned raw_scratch (len >= frame_count).
+func BakeFootContacts(foot_pos_xyz: []f32, frame_count: usize, params: FootContactParams, mut raw_scratch: []mut f32, mut out_weights: []mut f32) -> usize {
+    if frame_count == 0 || foot_pos_xyz.len < frame_count * 3 || raw_scratch.len < frame_count || out_weights.len < frame_count {
+        return 0
+    }
+    var rate = params.sample_rate
+    if rate <= 0.0f32 {
+        rate = 30.0f32
+    }
+    let dt = 1.0f32 / rate
+    var i: usize = 0
+    while i < frame_count {
+        let y = foot_pos_xyz[i * 3 + 1]
+        var speed: f32 = 0.0f32
+        if frame_count > 1 {
+            var p_idx = i
+            var n_idx = i
+            if i > 0 {
+                p_idx = i - 1
+            }
+            if i + 1 < frame_count {
+                n_idx = i + 1
+            }
+            let span = ((n_idx - p_idx) as f32) * dt
+            if span > 0.0000001f32 {
+                let dx = foot_pos_xyz[n_idx * 3] - foot_pos_xyz[p_idx * 3]
+                let dy = foot_pos_xyz[n_idx * 3 + 1] - foot_pos_xyz[p_idx * 3 + 1]
+                let dz = foot_pos_xyz[n_idx * 3 + 2] - foot_pos_xyz[p_idx * 3 + 2]
+                speed = mbSqrt(dx * dx + dy * dy + dz * dz) / span
+            }
+        }
+        if y <= params.height_threshold && speed <= params.speed_threshold {
+            raw_scratch[i] = 1.0f32
+        } else {
+            raw_scratch[i] = 0.0f32
+        }
+        i += 1
+    }
+    let r = params.blend_frames
+    if r == 0 {
+        i = 0
+        while i < frame_count {
+            out_weights[i] = raw_scratch[i]
+            i += 1
+        }
+        return frame_count
+    }
+    i = 0
+    while i < frame_count {
+        var lo: usize = 0
+        if i > r {
+            lo = i - r
+        }
+        var hi = i + r
+        if hi >= frame_count {
+            hi = frame_count - 1
+        }
+        var sum: f32 = 0.0f32
+        var cnt: usize = 0
+        var j = lo
+        while j <= hi {
+            sum += raw_scratch[j]
+            cnt += 1
+            j += 1
+        }
+        out_weights[i] = sum / (cnt as f32)
+        i += 1
+    }
+    return frame_count
+}
