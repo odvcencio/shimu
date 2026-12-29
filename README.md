@@ -398,6 +398,52 @@ The `shimu-playback` worklet sends mono input to both output channels and
 produces silence without input. It reports the current block's four
 levels about 30 times per second.
 
+### Listen to a separate headphone mix
+
+A cue mix lets a performer hear a different balance while the main mix
+stays unchanged. Add `data-shimu-cue="phones"` to the monitor section
+above. Give the player and cue URL the same revision and range. For
+example, use `/play.wav?r=7&start=96000&end=144000` as the player's source
+and put these controls beside the monitor.
+
+```html
+<details hidden id="phones" data-cue-src="/cue.wav?r=7&amp;start=96000&amp;end=144000">
+  <summary>Headphone mix <span role="status" data-cue-state>Main mix</span></summary>
+  <fieldset data-cue-controls>
+    <legend>Cue levels</legend>
+    <label>Track 1 <input data-cue-level type="range" min="0" max="100" value="80"><output>80%</output></label>
+    <label><input data-cue-mute type="checkbox"> Mute track 1</label>
+    <label>Track 2 <input data-cue-level type="range" min="0" max="100" value="100"><output>100%</output></label>
+    <label><input data-cue-mute type="checkbox" checked> Mute track 2</label>
+    <button type="button" data-cue-apply>Apply cue</button>
+    <button type="button" data-cue-main>Use main mix</button>
+    <button type="button" hidden data-cue-output>Choose output</button>
+    <select hidden data-cue-list aria-label="Headphone output">
+      <option value="">Choose headphones</option>
+    </select>
+    <button type="button" hidden data-cue-default>Use system output</button>
+    <span role="status" data-cue-device>Enable the monitor to choose an output.</span>
+  </fieldset>
+</details>
+```
+
+**Apply cue** switches the player to the cue WAV and keeps the playhead
+at the same position. The example requests
+`/cue.wav?r=7&start=96000&end=144000&levels=80,100&mutes=2`. Your server
+renders that WAV. Use a same-origin URL with an existing query string.
+Supply one level and one mute control per track, in order, for up to
+32 tracks. Levels are whole percentages from 0 to 100. In the decimal
+mute mask, bit 0 mutes the first track and bit 1 mutes the second.
+**Use main mix** restores the original player URL.
+
+Enable the monitor, then select **Choose output**. Shimu opens the
+browser's output picker or lists outputs the browser already permits.
+If neither is available, select headphones in your system sound settings.
+The recorder uses the selected output for pre-roll, loops and calibration.
+During recording the cue and destination stay fixed. You can still adjust
+monitor gain and mute. Reloading or opening another page resets the mix
+and output.
+
 ### Record a local WAV
 
 Serve the recorder and capture worklet from the page's origin over HTTPS
@@ -553,7 +599,7 @@ seconds into a 48 kHz project and records one second. The end is exclusive.
 </label>
 ```
 
-**Record selection** waits for input, plays the selection once at normal
+Without pre-roll, **Record selection** waits for input, plays the selection once at normal
 speed from time zero, then stops. The recorder estimates the playback
 start from the browser's media and input clocks. Leave room within the
 recording limit for the input lead-in and any delay. The optional checkbox
@@ -575,6 +621,30 @@ They stay until discard and are absent for ordinary recordings.
 
 **Stop** keeps the portion captured inside the selection. **Cancel**
 discards the take. Both pause playback and restore the player's loop setting.
+
+### Hear the lead-in before recording
+
+Add this optional control to the recorder panel for punch-in or loop
+recording. Choose 0 to 10 seconds. Shimu shortens the lead-in
+if the selection is closer to the start of the project.
+
+```html
+<label>Pre-roll (seconds)
+  <input type="number" data-preroll min="0" max="10" step="0.1" value="0.2">
+</label>
+```
+
+For a selection from frame 96,000 to 144,000, a 0.2-second pre-roll
+requests audio from frame 86,400. Include `start` and `end` in the
+player URL as 48 kHz frame numbers. Shimu moves only `start` earlier
+and keeps the revision, cue levels and mute mask. Serve a same-origin
+WAV with `Content-Length` and allow `connect-src 'self'`.
+
+Shimu schedules the lead-in and the selection on the input clock.
+Only the selection repeats. At 44.1 kHz this example plays 8,820
+lead-in frames once, then 44,100 frames per pass. The full WAV keeps
+the lead-in. Use `data-punch-trim` to find the first selected input
+frame and `data-punch-at` to place it at frame 96,000 in the project.
 
 ### Record several passes
 

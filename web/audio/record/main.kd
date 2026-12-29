@@ -283,6 +283,40 @@ func release(stream: browser.Value) {
     }
 }
 
+// The URL describes the selection itself. Extend only its starting
+// frame. Keep the original revision, cue levels and mute mask verbatim.
+func cue_url(job: browser.Value) -> str {
+    if job.preroll == 0 {
+        return job.url
+    }
+    let env = browser.Global()
+    let url = browser.New(env.URL, job.url)
+    let fields = url.search.slice(1).split("&")
+    var found = false
+    var end = false
+    var i = 0
+    while i < fields.length {
+        if fields[i] == "start=" + job.at {
+            fields[i] = "start=" + (job.at - job.preroll)
+            found = true
+        } else if fields[i] == "end=" + (job.at + job.frames) {
+            end = true
+        }
+        i += 1
+    }
+    if !found || !end {
+        return ""
+    }
+    return url.origin + url.pathname + "?" + fields.join("&")
+}
+
+func lock_monitor(job: browser.Value, busy: bool) {
+    if job.monitor {
+        let env = browser.Global()
+        job.monitor.dispatchEvent(browser.New(env.CustomEvent, "shimu-record-lock", browser.Object.{ detail: busy }))
+    }
+}
+
 // The input clock starts before playback. Keep the lead-in in the WAV.
 // The selection is in 48 kHz project frames; trim offsets use input frames.
 func select_punch(ui: browser.Value, job: browser.Value) -> bool {
@@ -308,14 +342,31 @@ func select_punch(ui: browser.Value, job: browser.Value) -> bool {
         ui.status.textContent = "Load the selection at normal speed before recording."
         return false
     }
-    if job.looping {
+    job.at = start
+    job.frames = frames
+    job.preroll = 0
+    if ui.preroll && start > 0 {
+        let seconds = env.Number(ui.preroll.value || 0)
+        if !env.Number.isFinite(seconds) || seconds < 0 || seconds > 10 {
+            ui.status.textContent = "Set pre-roll between 0 and 10 seconds."
+            return false
+        }
+        job.preroll = env.Math.min(start, env.Math.round(seconds * 48000))
+    }
+    job.scheduled = job.looping || job.preroll > 0
+    if job.scheduled {
         job.url = player.currentSrc
         if !job.url || !job.url.startsWith(env.location.origin + "/") {
-            ui.status.textContent = "Load a selection from this site to record a loop."
+            ui.status.textContent = "Load a selection from this site before recording."
+            return false
+        }
+        job.cueUrl = cue_url(job)
+        if !job.cueUrl {
+            ui.status.textContent = "Reload the selected range before using pre-roll."
             return false
         }
     }
-    if frames * job.passes >= ui.seconds * 48000 {
+    if job.preroll + frames * job.passes >= ui.seconds * 48000 {
         ui.status.textContent = "Shorten the selection to leave room for input lead-in."
         return false
     }
@@ -330,8 +381,6 @@ func select_punch(ui: browser.Value, job: browser.Value) -> bool {
             return false
         }
     }
-    job.at = start
-    job.frames = frames
     job.player = player
     job.loop = player.loop
     player.pause()
@@ -349,35 +398,39 @@ func load_selection(job: browser.Value) -> browser.Value {
     let ctx = job.context
     job.request = browser.New(env.AbortController)
     let options = browser.Object.{ mode: "same-origin", redirect: "error", signal: job.request.signal }
-    return env.fetch(job.url, options).then(| reply: browser.Value | {
+    let total = job.prefix + job.period
+    let duration = job.preroll + job.frames
+    return env.fetch(job.cueUrl, options).then(| reply: browser.Value | {
         let size = env.Number(reply.headers.get("Content-Length"))
-        if reply.status != 200 || !env.Number.isSafeInteger(size) || size < 44 || size > job.frames * 8 + 65536 {
+        if reply.status != 200 || !env.Number.isSafeInteger(size) || size < 44 || size > duration * 8 + 65536 {
             return env.Promise.reject()
         }
         return reply.arrayBuffer()
     }).then(| bytes: browser.Value | {
         let header = browser.New(env.DataView, bytes)
         // Check the RIFF and WAVE signatures before decoding.
-        if bytes.byteLength < 44 || bytes.byteLength > job.frames * 8 + 65536 || header.getUint32(0) != 1380533830 || header.getUint32(8) != 1463899717 {
+        if bytes.byteLength < 44 || bytes.byteLength > duration * 8 + 65536 || header.getUint32(0) != 1380533830 || header.getUint32(8) != 1463899717 {
             return env.Promise.reject()
         }
         return ctx.decodeAudioData(bytes)
     }).then(| buffer: browser.Value | {
-        if buffer.sampleRate != ctx.sampleRate || buffer.numberOfChannels > 2 || env.Math.abs(buffer.length - job.period) > 1 {
+        if buffer.sampleRate != ctx.sampleRate || buffer.numberOfChannels > 2 || env.Math.abs(buffer.length - env.Math.ceil(duration * ctx.sampleRate / 48000)) > 1 {
             return env.Promise.reject()
         }
-        if buffer.length == job.period {
+        if buffer.length == total {
             job.selection = buffer
             return
         }
-        let padded = ctx.createBuffer(buffer.numberOfChannels, job.period, ctx.sampleRate)
+        let padded = ctx.createBuffer(buffer.numberOfChannels, total, ctx.sampleRate)
         var c = 0
         while c < buffer.numberOfChannels {
             let src = buffer.getChannelData(c)
             let dst = padded.getChannelData(c)
-            dst.set(src.subarray(0, job.period))
-            if job.period > src.length {
-                dst[src.length] = src[src.length - 1]
+            dst.set(src.subarray(0, total))
+            // Round the lead and the selection independently. Together
+            // they can require up to two additional boundary samples.
+            if total > src.length {
+                dst.fill(src[src.length - 1], src.length)
             }
             c += 1
         }
@@ -389,6 +442,14 @@ func load_selection(job: browser.Value) -> browser.Value {
 
 func progress(ui: browser.Value, job: browser.Value, frames: f64) {
     let math = browser.Global().Math
+    if job.prefix > 0 && frames < job.lead {
+        ui.status.textContent = "Pre-roll · " + ((job.lead - frames) / job.rate).toFixed(1) + " s"
+        return
+    }
+    if !job.looping {
+        ui.status.textContent = "Recording selection"
+        return
+    }
     let lap = math.max(1, math.min(job.passes, 1 + math.floor((frames - job.trim) / job.period)))
     let text = "Pass " + lap + "/" + job.passes
     if ui.progress {
@@ -397,9 +458,9 @@ func progress(ui: browser.Value, job: browser.Value, frames: f64) {
     ui.status.textContent = "Recording · " + text
 }
 
-// Schedule both ends of one source on the worklet's clock. Only the
-// selection reaches the speakers. The capture node has no output.
-func cue_loop(ui: browser.Value, job: browser.Value, report: browser.Value) {
+// Play the prefix once, then repeat only the selected frames. The cue
+// and capture share the context clock. The capture node has no output.
+func cue_buffer(ui: browser.Value, job: browser.Value, report: browser.Value) {
     let env = browser.Global()
     let ctx = job.context
     let player = job.player
@@ -409,7 +470,10 @@ func cue_loop(ui: browser.Value, job: browser.Value, report: browser.Value) {
     }
     let source = ctx.createBufferSource()
     source.buffer = job.selection
-    source.loop = true
+    source.loop = job.looping
+    if job.prefix > 0 {
+        source.loopStart = job.prefix / job.rate
+    }
     let level = ctx.createGain()
     let controls = env.document.querySelector("[data-shimu-audio='player'] fieldset")
     let volume = | change: browser.Value | {
@@ -432,11 +496,11 @@ func cue_loop(ui: browser.Value, job: browser.Value, report: browser.Value) {
     source.connect(level)
     level.connect(ctx.destination)
     let frame = env.Math.ceil((ctx.currentTime + 0.05) * job.rate)
-    job.lead = frame - report.first
+    job.lead = frame + job.prefix - report.first
     job.trim = job.lead + env.Math.round(job.delay * job.rate)
     let limit = job.trim + job.length
     if !env.Number.isSafeInteger(job.lead) || job.lead < report.frames || limit > job.capacity {
-        clear(ui, "Not enough room for the loop and its lead-in. Shorten the selection.")
+        clear(ui, "Not enough room for the cue and its lead-in. Shorten the selection.")
         return
     }
     job.interrupted = | event: browser.Value | {
@@ -452,9 +516,10 @@ func cue_loop(ui: browser.Value, job: browser.Value, report: browser.Value) {
     }
     source.start(frame / job.rate)
     job.cycle = source
-    source.stop((frame + job.length) / job.rate)
-    job.node.port.postMessage(browser.Object.{ limit: limit })
+    source.stop((frame + job.prefix + job.length) / job.rate)
     job.started = true
+    job.node.port.postMessage(browser.Object.{ limit: limit })
+    job.reason = "Selection recorded. Take ready."
     ui.stop.disabled = false
     progress(ui, job, report.frames)
     watch(job, 5000)
@@ -472,7 +537,7 @@ func end_cue(job: browser.Value) {
         job.cycle = null
     }
     if player {
-        if job.looping && job.interrupted {
+        if job.scheduled && job.interrupted {
             player.removeEventListener("play", job.interrupted)
             player.removeEventListener("emptied", job.interrupted)
             player.removeEventListener("volumechange", job.volume)
@@ -504,8 +569,8 @@ func cue(ui: browser.Value, job: browser.Value, report: browser.Value) {
         clear(ui, "Playback changed while arming. Retry from the start of the selection.")
         return
     }
-    if job.looping {
-        cue_loop(ui, job, report)
+    if job.scheduled {
+        cue_buffer(ui, job, report)
         return
     }
     player.play().then(| ready: browser.Value | {
@@ -561,6 +626,10 @@ func finish_punch(ui: browser.Value, job: browser.Value, report: browser.Value) 
     var samples = env.Math.min(job.length, report.frames - job.trim)
     var frames = env.Math.min(job.frames, env.Math.floor(samples * 48000 / job.rate))
     let data = ui.panel.dataset
+    if job.prefix > 0 && samples <= 0 {
+        clear(ui, "Stopped before the selection. No take created.")
+        return false
+    }
     if job.looping {
         let complete = env.Math.floor(samples / job.period)
         if !env.Number.isSafeInteger(complete) || complete < 1 {
@@ -611,6 +680,7 @@ func close_job(ui: browser.Value, job: browser.Value) {
     if job.context && job.context.state != "closed" {
         job.context.close()
     }
+    lock_monitor(job, false)
 }
 
 // Event detail is one WAV Blob or an array in input order, then null
@@ -681,6 +751,9 @@ func pick_routes(ui: browser.Value, job: browser.Value) -> bool {
 
 func inputs_locked(ui: browser.Value, busy: bool) {
     lock_routes(ui, busy)
+    if ui.preroll {
+        ui.preroll.disabled = busy
+    }
     if ui.loopRecord {
         ui.loopRecord.disabled = busy || !ui.passes
     }
@@ -794,7 +867,7 @@ func stop(ui: browser.Value, job: browser.Value, message: str) {
 }
 
 func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
-    if job.looping && report.rewound {
+    if job.scheduled && report.rewound {
         clear(ui, "The input clock restarted. Retry recording.")
         return
     }
@@ -834,7 +907,7 @@ func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
                 }
                 return
             }
-            if job.looping {
+            if job.scheduled {
                 progress(ui, job, frames)
             } else if !job.punch {
                 ui.stop.disabled = false
@@ -900,6 +973,10 @@ func connect(ui: browser.Value, job: browser.Value) {
     let env = browser.Global()
     let ctx = job.context
     let rate = ctx.sampleRate
+    if job.sink && ctx.sinkId != job.sink {
+        clear(ui, "Selected output unavailable. Choose another output.")
+        return
+    }
     if !env.Number.isSafeInteger(rate) || rate <= 0 || rate > 384000 {
         clear(ui, "Unsupported input rate.")
         return
@@ -969,7 +1046,7 @@ func connect(ui: browser.Value, job: browser.Value) {
         capacity = env.Math.ceil(rate * 1.32)
     } else if job.punch {
         job.length = job.period * job.passes
-        let required = job.length + env.Math.round(job.delay * rate)
+        let required = job.prefix + job.length + env.Math.round(job.delay * rate)
         // Leave room for a short cue while keeping the recorder's hard cap.
         if required + env.Math.ceil(rate / 10) > capacity {
             clear(ui, "Shorten the selection to leave room for the cue and delay.")
@@ -999,6 +1076,11 @@ func connect(ui: browser.Value, job: browser.Value) {
 func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool, looping: bool) {
     let env = browser.Global()
     let job = browser.Object.{ stopping: false, reason: "Recording limit reached. Take ready." }
+    job.monitor = env.document.getElementById("player")
+    if job.monitor && job.monitor.dataset.shimuSwitching == "true" {
+        ui.status.textContent = "Wait for monitor changes to finish, then retry."
+        return
+    }
     job.calibrating = calibrating
     job.punch = punch
     job.device = ui.device.value
@@ -1024,6 +1106,7 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool, loopi
         return
     }
     ui.active = job
+    lock_monitor(job, true)
     if ui.punch {
         ui.punch.disabled = true
     }
@@ -1052,8 +1135,10 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool, loopi
     job.failed = | problem: browser.Value | {
         if ui.active == job {
             var message = "Recorder unavailable. Try again."
-            if problem && problem.name == "SelectionError" {
-                message = "Could not load the loop WAV. Reload the selection and retry."
+            if job.openingSink {
+                message = "Selected output unavailable. Choose another output."
+            } else if problem && problem.name == "SelectionError" {
+                message = "Could not load the cue WAV. Reload the selection and retry."
             } else if problem && problem.name == "NotAllowedError" {
                 message = "Microphone access denied. Check site permissions."
             } else if problem && problem.name == "OverconstrainedError" && job.discrete && problem.constraint != "deviceId" {
@@ -1077,23 +1162,43 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool, loopi
             reject()
             return
         }
-        let ctx = browser.New(env.AudioContext)
-        job.context = ctx
+        if job.monitor && (calibrating || job.scheduled) {
+            job.sink = job.monitor.dataset.shimuSink
+        }
+        if job.sink {
+            job.openingSink = true
+            job.context = browser.New(env.AudioContext, browser.Object.{ sinkId: job.sink })
+            if job.context.sinkId != job.sink {
+                reject()
+                return
+            }
+            job.openingSink = false
+        } else {
+            job.context = browser.New(env.AudioContext)
+        }
+        let ctx = job.context
         let ready = browser.Array()
         if punch {
             job.period = env.Math.ceil(job.frames * ctx.sampleRate / 48000)
-            if looping {
-                if job.period * job.passes + env.Math.ceil((job.delay + 0.1) * ctx.sampleRate) > env.Math.min(ui.seconds * ctx.sampleRate, 16000000 / job.channels) {
-                    clear(ui, "Shorten the loop or choose fewer passes.")
+            job.prefix = env.Math.ceil(job.preroll * ctx.sampleRate / 48000)
+            if job.scheduled {
+                if job.prefix + job.period * job.passes + env.Math.ceil((job.delay + 0.1) * ctx.sampleRate) > env.Math.min(ui.seconds * ctx.sampleRate, 16000000 / job.channels) {
+                    clear(ui, "Shorten the selection or pre-roll, or choose fewer passes.")
                     return
                 }
                 ready.push(load_selection(job))
-                ctx.addEventListener("sinkchange", | event: browser.Value | {
-                    if ui.active == job {
+            }
+        }
+        if job.scheduled || calibrating {
+            ctx.addEventListener("sinkchange", | event: browser.Value | {
+                if ui.active == job {
+                    if job.sink && ctx.sinkId != job.sink {
+                        stop(ui, job, "Selected output disconnected.")
+                    } else {
                         path_changed(ui)
                     }
-                })
-            }
+                }
+            })
         }
         let audio = browser.Object.{ channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
         if job.discrete {
@@ -1144,6 +1249,7 @@ func attach(panel: browser.Value) {
     ui.channels = panel.querySelector("[data-channels]")
     ui.channel = panel.querySelector("[data-review-channel]")
     ui.punch = panel.querySelector("[data-punch]")
+    ui.preroll = panel.querySelector("[data-preroll]")
     ui.loopRecord = panel.querySelector("[data-loop-record]")
     ui.passes = panel.querySelector("[data-loop-passes]")
     ui.progress = panel.querySelector("[data-loop-progress]")
