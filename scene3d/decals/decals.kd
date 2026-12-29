@@ -1,0 +1,265 @@
+// Generic 3D oriented surface decal projector, ring buffer, and GPU instance
+// packer (0-import, freestanding wasm32-safe, zero allocations, zero std.math).
+pkg shimu.scene3d.decals
+
+const DECAL_INSTANCE_FLOATS: usize = 16usize
+
+struct DecalEntry {
+    pos: [3]f32,
+    normal: [3]f32,
+    tangent: [3]f32,
+    half_w: f32,
+    half_h: f32,
+    tile_index: u32,
+    age: f32,
+    lifetime: f32,
+    fade_in: f32,
+    fade_out: f32,
+    opacity: f32,
+    rgba: [4]f32,
+    active: u32,
+}
+
+struct DecalPoolState {
+    write_cursor: usize,
+    spawn_seq: u32,
+}
+
+func dcFinite(x: f32) -> bool {
+    return (x - x) == 0.0f32
+}
+
+func dcFinite3(v: [3]f32) -> bool {
+    return dcFinite(v[0]) && dcFinite(v[1]) && dcFinite(v[2])
+}
+
+func dcFinite4(v: [4]f32) -> bool {
+    return dcFinite(v[0]) && dcFinite(v[1]) && dcFinite(v[2]) && dcFinite(v[3])
+}
+
+func dcClamp01(x: f32) -> f32 {
+    if !dcFinite(x) || x <= 0.0f32 {
+        return 0.0f32
+    }
+    if x >= 1.0f32 {
+        return 1.0f32
+    }
+    return x
+}
+
+func dcAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func dcDot(a: [3]f32, b: [3]f32) -> f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+func dcCross(a: [3]f32, b: [3]f32) -> [3]f32 {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+func dcSqrt(x: f32) -> f32 {
+    if !dcFinite(x) || x <= 0.0f32 {
+        return 0.0f32
+    }
+    var g = x
+    if g < 1.0f32 {
+        g = 1.0f32
+    }
+    var i = 0
+    while i < 8 {
+        g = 0.5f32 * (g + x / g)
+        i += 1
+    }
+    return g
+}
+
+func dcNormalize(v: [3]f32) -> [3]f32 {
+    let len2 = dcDot(v, v)
+    if !dcFinite(len2) || len2 <= 0.000000000001f32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let inv = 1.0f32 / dcSqrt(len2)
+    return [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+func dcDefaultTangent(n: [3]f32) -> [3]f32 {
+    var axis: [3]f32 = [1.0f32, 0.0f32, 0.0f32]
+    if dcAbs(n[0]) > 0.85f32 {
+        axis = [0.0f32, 0.0f32, 1.0f32]
+    }
+    let b = dcCross(n, axis)
+    return dcNormalize(dcCross(b, n))
+}
+
+func dcSmooth01(t_in: f32) -> f32 {
+    let t = dcClamp01(t_in)
+    return t * t * (3.0f32 - 2.0f32 * t)
+}
+
+struct DecalProjectParams {
+    pos: [3]f32,
+    normal: [3]f32,
+    tangent: [3]f32,
+    normal_bias: f32,
+    half_w: f32,
+    half_h: f32,
+    tile_index: u32,
+    lifetime: f32,
+    fade_in: f32,
+    fade_out: f32,
+    opacity: f32,
+    rgba: [4]f32,
+}
+
+// Projects and orthonormalizes a surface decal frame with a normal bias offset.
+// Returns an inactive entry if inputs are non-finite, degenerate, or non-positive.
+func ProjectSurfaceDecal(p: DecalProjectParams) -> DecalEntry {
+    if !dcFinite3(p.pos) || !dcFinite3(p.normal) || !dcFinite3(p.tangent) || !dcFinite4(p.rgba) {
+        return DecalEntry.{  }
+    }
+    if !dcFinite(p.normal_bias) || !dcFinite(p.half_w) || !dcFinite(p.half_h) || !dcFinite(p.lifetime) || !dcFinite(p.fade_in) || !dcFinite(p.fade_out) || !dcFinite(p.opacity) {
+        return DecalEntry.{  }
+    }
+    if p.half_w <= 0.0f32 || p.half_h <= 0.0f32 || p.lifetime <= 0.0f32 {
+        return DecalEntry.{  }
+    }
+    let n = dcNormalize(p.normal)
+    if dcDot(n, n) < 0.5f32 {
+        return DecalEntry.{  }
+    }
+    // Gram-Schmidt orthonormalization of tangent against unit normal.
+    let proj = dcDot(p.tangent, n)
+    let ortho: [3]f32 = [p.tangent[0] - n[0] * proj, p.tangent[1] - n[1] * proj, p.tangent[2] - n[2] * proj]
+    var t = dcNormalize(ortho)
+    if dcDot(t, t) < 0.5f32 {
+        t = dcDefaultTangent(n)
+    }
+    var bias = p.normal_bias
+    if bias < 0.0f32 {
+        bias = 0.0f32
+    }
+    let biased_pos: [3]f32 = [p.pos[0] + n[0] * bias, p.pos[1] + n[1] * bias, p.pos[2] + n[2] * bias]
+    var fade_in = p.fade_in
+    var fade_out = p.fade_out
+    if fade_in < 0.0f32 {
+        fade_in = 0.0f32
+    }
+    if fade_out < 0.0f32 {
+        fade_out = 0.0f32
+    }
+    let rgb_a: [4]f32 = [dcClamp01(p.rgba[0]), dcClamp01(p.rgba[1]), dcClamp01(p.rgba[2]), dcClamp01(p.rgba[3])]
+    return DecalEntry.{ pos: biased_pos, normal: n, tangent: t, half_w: p.half_w, half_h: p.half_h, tile_index: p.tile_index, age: 0.0f32, lifetime: p.lifetime, fade_in: fade_in, fade_out: fade_out, opacity: dcClamp01(p.opacity), rgba: rgb_a, active: 1u32 }
+}
+
+// Writes a decal into the caller-owned ring buffer, overwriting the oldest entry when full.
+func SpawnDecal(mut entries: []mut DecalEntry, mut state: []mut DecalPoolState, decal: DecalEntry) -> usize {
+    if entries.len == 0usize || state.len == 0usize || decal.active == 0u32 {
+        return 0usize
+    }
+    let slot = state[0].write_cursor % entries.len
+    entries[slot] = decal
+    state[0].write_cursor = (slot + 1usize) % entries.len
+    state[0].spawn_seq += 1u32
+    return slot
+}
+
+// Advances active decal ages and deactivates expired entries. Returns active count.
+func StepDecals(mut entries: []mut DecalEntry, dt: f32) -> usize {
+    if !dcFinite(dt) || dt < 0.0f32 {
+        var count: usize = 0usize
+        var j: usize = 0usize
+        while j < entries.len {
+            if entries[j].active != 0u32 {
+                count += 1usize
+            }
+            j += 1usize
+        }
+        return count
+    }
+    var active: usize = 0usize
+    var i: usize = 0usize
+    while i < entries.len {
+        if entries[i].active != 0u32 {
+            let next_age = entries[i].age + dt
+            if next_age >= entries[i].lifetime {
+                entries[i].age = entries[i].lifetime
+                entries[i].active = 0u32
+            } else {
+                entries[i].age = next_age
+                active += 1usize
+            }
+        }
+        i += 1usize
+    }
+    return active
+}
+
+// Evaluates smooth fade-in / hold / fade-out alpha scaled by opacity and vertex alpha.
+func DecalAlpha(d: DecalEntry) -> f32 {
+    if d.active == 0u32 || d.lifetime <= 0.0f32 || d.age >= d.lifetime {
+        return 0.0f32
+    }
+    var env = 1.0f32
+    if d.fade_in > 0.0f32 && d.age < d.fade_in {
+        env = dcSmooth01(d.age / d.fade_in)
+    }
+    let remaining = d.lifetime - d.age
+    if d.fade_out > 0.0f32 && remaining < d.fade_out {
+        let out_env = dcSmooth01(remaining / d.fade_out)
+        if out_env < env {
+            env = out_env
+        }
+    }
+    return dcClamp01(env * d.opacity * d.rgba[3])
+}
+
+// Packs active decals into flat 16-float GPU instance rows:
+//   [pos.x, pos.y, pos.z, half_w,
+//    normal.x, normal.y, normal.z, half_h,
+//    tangent.x, tangent.y, tangent.z, tile_index,
+//    r, g, b, alpha]
+// Returns the number of packed instances.
+func PackDecalInstances(entries: []DecalEntry, mut out_f32: []mut f32) -> usize {
+    let max_out = out_f32.len / DECAL_INSTANCE_FLOATS
+    var packed: usize = 0usize
+    var i: usize = 0usize
+    while i < entries.len && packed < max_out {
+        let d = entries[i]
+        if d.active != 0u32 {
+            let alpha = DecalAlpha(d)
+            if alpha > 0.0f32 {
+                let base = packed * DECAL_INSTANCE_FLOATS
+                out_f32[base] = d.pos[0]
+                out_f32[base + 1usize] = d.pos[1]
+                out_f32[base + 2usize] = d.pos[2]
+                out_f32[base + 3usize] = d.half_w
+                out_f32[base + 4usize] = d.normal[0]
+                out_f32[base + 5usize] = d.normal[1]
+                out_f32[base + 6usize] = d.normal[2]
+                out_f32[base + 7usize] = d.half_h
+                out_f32[base + 8usize] = d.tangent[0]
+                out_f32[base + 9usize] = d.tangent[1]
+                out_f32[base + 10usize] = d.tangent[2]
+                out_f32[base + 11usize] = d.tile_index as f32
+                out_f32[base + 12usize] = d.rgba[0]
+                out_f32[base + 13usize] = d.rgba[1]
+                out_f32[base + 14usize] = d.rgba[2]
+                out_f32[base + 15usize] = alpha
+                packed += 1usize
+            }
+        }
+        i += 1usize
+    }
+    return packed
+}
+
+// Scalar helper for freestanding WASM smoke testing.
+func DecalEvalFade(age: f32, lifetime: f32, fade_in: f32, fade_out: f32, opacity: f32) -> f32 {
+    let d = DecalEntry.{ pos: [0.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], tangent: [1.0f32, 0.0f32, 0.0f32], half_w: 1.0f32, half_h: 1.0f32, tile_index: 0u32, age: age, lifetime: lifetime, fade_in: fade_in, fade_out: fade_out, opacity: opacity, rgba: [1.0f32, 1.0f32, 1.0f32, 1.0f32], active: 1u32 }
+    return DecalAlpha(d)
+}
