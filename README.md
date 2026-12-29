@@ -469,6 +469,54 @@ playhead. For punch-in and loop recording, both buffers start and stop
 on the same capture clock. The two devices can add different output
 delays. Calibration measures the primary path, A when both are active.
 
+### Automate headphone sends
+
+Inside the cue controls, add one option per track in playback order.
+Set the frame maximum to the project length. This example gives a
+two-track project a two-second range at 48 kHz.
+
+```html
+<details hidden data-cue-editor>
+  <summary>Automate cue sends</summary>
+  <label>Track <select data-cue-track><option>Lead</option><option>Drums</option></select></label>
+  <label>Points <select data-cue-points></select></label>
+  <svg aria-hidden="true" viewBox="0 -3 1000 106"><polyline data-cue-line fill="none" stroke="currentColor"/></svg>
+  <label>Frame <input data-cue-frame type="number" min="0" max="96000" value="0"></label>
+  <label>Send % <input data-cue-gain type="number" min="0" max="100" value="100"></label>
+  <button type="button" data-cue-set>Set point</button>
+  <button type="button" data-cue-remove>Remove point</button>
+  <button type="button" data-cue-clear>Clear lane</button>
+  <span role="status" data-cue-note></span>
+</details>
+```
+
+Each cue keeps up to 128 points per track and 256 across its tracks.
+Applying a cue appends a query such as `&lanes=0:0:100,0:48000:0`.
+Each triple gives the zero-based track, absolute frame and percentage
+of that track's cue level. On the server, interpolate linearly between
+points and hold the ends. The example fades the lead to silence over
+the first second. The drum send keeps its existing level.
+
+### Preview a fader during playback
+
+On a monitor with a cue panel, listen for `shimu-monitor-ready` on the
+player after the user enables Web Audio. The player's `shimuAudition`
+object can preview one control at a time in the main mix.
+
+1. Call `load(key, urls, notify)` on a user gesture. Supply three same-origin
+   URLs for the same stereo passage rendered at zero, unity and double
+   gain. Each response needs an explicit length up to 34,560,044 bytes
+   and up to two minutes of audio. Use a different key per fader.
+2. Wait for `notify("ready")`. Other states are `loading`, `failed` and
+   `off`. Call `resume()` from a user gesture if the context was suspended.
+3. Call `listen(level)` while the fader moves. Levels run from 0 to 2.
+   The host blends adjacent renders through the playback worklet.
+   Nonlinear processing can differ from a fresh render at intermediate
+   levels.
+4. Call `rest()` to hear the original mix. Call `clear()` to cancel
+   pending requests and release the buffers. Changing sources or starting
+   a recording also clears the preview.
+
 ### Record a local WAV
 
 Serve the recorder and capture worklet from the page's origin over HTTPS

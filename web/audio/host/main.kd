@@ -2,6 +2,197 @@ pkg monitor
 
 import x.browser
 
+// Three equally spaced reference renders share the playback worklet.
+// Blend the two surrounding renders on the audio clock. The ordinary
+// player remains the transport and the only source when the fader rests.
+func audition_stop(bank: browser.Value) {
+    if bank.nodes {
+        var i = 0
+        while i < bank.nodes.length {
+            let node = bank.nodes[i]
+            node.source.stop()
+            node.source.disconnect()
+            node.gain.disconnect()
+            i += 1
+        }
+        bank.nodes = null
+    }
+    let now = bank.ctx.currentTime
+    bank.dry.gain.cancelScheduledValues(now)
+    bank.dry.gain.setValueAtTime(1, now)
+}
+
+func audition_clear(bank: browser.Value, reason: browser.Value) {
+    audition_stop(bank)
+    let job = bank.job
+    bank.job = null
+    bank.key = null
+    bank.level = null
+    if job {
+        job.abort.abort()
+        job.notify(reason)
+    }
+}
+
+func audition_mix(bank: browser.Value) {
+    if !bank.nodes {
+        return
+    }
+    let env = browser.Global()
+    let now = bank.ctx.currentTime
+    let player = bank.ui.player
+    let live = bank.level != null
+    var original = 1
+    if live {
+        original = 0
+    }
+    bank.dry.gain.setTargetAtTime(original, now, 0.002)
+    var i = 0
+    while i < bank.nodes.length {
+        var weight = 0
+        if live && !player.muted {
+            weight = player.volume * env.Math.max(0, 1 - env.Math.abs(bank.level - i))
+        }
+        bank.nodes[i].gain.gain.setTargetAtTime(weight, now, 0.002)
+        i += 1
+    }
+}
+
+func audition_allowed(ui: browser.Value) -> bool {
+    return !ui.pending && !ui.blocked && !ui.recording && !ui.other && (!ui.main || ui.main.url == ui.player.src)
+}
+
+func audition_sync(bank: browser.Value) {
+    audition_stop(bank)
+    let player = bank.ui.player
+    let job = bank.job
+    if !job || job.buffers.length != 3 || player.paused || player.seeking || player.readyState < 3 || !audition_allowed(bank.ui) {
+        return
+    }
+    let offset = player.currentTime
+    if offset >= job.buffers[0].duration {
+        return
+    }
+    let ctx = bank.ctx
+    let now = ctx.currentTime
+    let env = browser.Global()
+    bank.nodes = env.Array()
+    var i = 0
+    while i < 3 {
+        let source = ctx.createBufferSource()
+        let gain = ctx.createGain()
+        gain.gain.value = 0
+        source.buffer = job.buffers[i]
+        source.playbackRate.value = player.playbackRate
+        source.connect(gain)
+        gain.connect(bank.output)
+        source.start(now, offset)
+        bank.nodes.push(browser.Object.{ source: source, gain: gain })
+        i += 1
+    }
+    audition_mix(bank)
+}
+
+// Decode one same-origin response at a time. Aborting a job also makes
+// late decode completions harmless when a different fader takes over.
+func audition_fetch(bank: browser.Value, job: browser.Value) {
+    let env = browser.Global()
+    let index = job.buffers.length
+    let options = browser.Object.{ mode: "same-origin", redirect: "error", signal: job.abort.signal }
+    env.fetch(job.urls[index], options).then(| result: browser.Value | {
+        let bytes = env.Number(result.headers.get("Content-Length"))
+        if bank.job != job || result.status != 200 || !env.Number.isSafeInteger(bytes) || bytes <= 44 || bytes > 34560044 {
+            return env.Promise.reject()
+        }
+        return result.arrayBuffer()
+    }).then(| data: browser.Value | {
+        if bank.job != job {
+            return env.Promise.reject()
+        }
+        return bank.ctx.decodeAudioData(data)
+    }).then(| buffer: browser.Value | {
+        if bank.job != job {
+            return
+        }
+        if !audition_allowed(bank.ui) || buffer.duration > 120.001 || buffer.numberOfChannels != 2 || (index > 0 && buffer.length != job.buffers[0].length) {
+            audition_clear(bank, "failed")
+            return
+        }
+        job.buffers.push(buffer)
+        if job.buffers.length < 3 {
+            audition_fetch(bank, job)
+        } else {
+            audition_sync(bank)
+            job.notify("ready")
+        }
+    }).catch(| error: browser.Value | {
+        if bank.job == job {
+            audition_clear(bank, "failed")
+        }
+    })
+}
+
+func audition_bind(ui: browser.Value, ctx: browser.Value, output: browser.Value, dry: browser.Value) {
+    let env = browser.Global()
+    let player = ui.player
+    let bank = browser.Object.{ ui: ui, ctx: ctx, output: output, dry: dry, key: null, level: null }
+    bank.clear = | event: browser.Value | {
+        audition_clear(bank, "off")
+    }
+    bank.resume = | event: browser.Value | {
+        ctx.resume().catch(| error: browser.Value | {
+            audition_clear(bank, "failed")
+        })
+    }
+    bank.load = | key: browser.Value, urls: browser.Value, notify: browser.Value | {
+        audition_clear(bank, "off")
+        if !audition_allowed(ui) || urls.length != 3 {
+            notify("failed")
+            return
+        }
+        let job = browser.Object.{ urls: urls, notify: notify, abort: browser.New(env.AbortController), buffers: env.Array() }
+        bank.key = key
+        bank.job = job
+        job.notify("loading")
+        bank.resume()
+        audition_fetch(bank, job)
+    }
+    bank.listen = | value: browser.Value | {
+        if env.Number.isFinite(value) && value >= 0 && value <= 2 && audition_allowed(ui) {
+            bank.level = value
+            audition_mix(bank)
+        }
+    }
+    bank.rest = | event: browser.Value | {
+        bank.level = null
+        audition_mix(bank)
+    }
+    let sync = | event: browser.Value | {
+        audition_sync(bank)
+    }
+    let stop = | event: browser.Value | {
+        audition_stop(bank)
+    }
+    player.addEventListener("playing", sync)
+    player.addEventListener("ratechange", sync)
+    player.addEventListener("pause", stop)
+    player.addEventListener("waiting", stop)
+    player.addEventListener("seeking", stop)
+    player.addEventListener("ended", stop)
+    player.addEventListener("error", bank.clear)
+    player.addEventListener("emptied", bank.clear)
+    player.addEventListener("volumechange", | event: browser.Value | {
+        audition_mix(bank)
+    })
+    player.addEventListener("shimu-record-lock", | event: browser.Value | {
+        if event.detail {
+            bank.clear()
+        }
+    })
+    player.shimuAudition = bank
+    player.dispatchEvent(browser.New(env.Event, "shimu-monitor-ready"))
+}
+
 // AudioContext reports independent estimates in seconds. Zero is a
 // valid value, and a browser may expose only one of the two estimates.
 func latency(field: browser.Value, seconds: browser.Value) {
@@ -44,12 +235,150 @@ func cue_lock(ui: browser.Value) {
     ui.player.dataset.shimuSwitching = env.String(ui.pending || !!ui.blocked)
 }
 
+// Store only drafts in the page. A prepared URL is a snapshot, so changing
+// banks or editing a point cannot retarget a player or a recording in flight.
+func cue_curves(ui: browser.Value, bank: browser.Value) {
+    bank.curves = browser.Array()
+    bank.used = 0
+    var i = 0
+    while i < ui.faders.length {
+        bank.curves.push(browser.Array())
+        i += 1
+    }
+}
+
+func cue_show_point(editor: browser.Value, points: browser.Value) {
+    let pos = editor.points.selectedIndex
+    if pos >= 0 && pos < points.length {
+        editor.frame.value = points[pos].frame
+        editor.gain.value = points[pos].gain
+    } else {
+        editor.frame.value = editor.frame.defaultValue
+        editor.gain.value = 100
+    }
+}
+
+func cue_draw(ui: browser.Value, selected: browser.Value) {
+    let editor = ui.editor
+    if !editor {
+        return
+    }
+    let env = browser.Global()
+    let points = ui.bank.curves[editor.track.selectedIndex]
+    editor.points.textContent = ""
+    var line = "0,0 1000,0"
+    if points.length > 0 {
+        line = "0," + (100 - points[0].gain)
+        var i = 0
+        while i < points.length {
+            let p = points[i]
+            let option = env.document.createElement("option")
+            option.textContent = p.frame + " · " + p.gain + "%"
+            editor.points.appendChild(option)
+            line += " " + (p.frame * 1000 / editor.frames) + "," + (100 - p.gain)
+            i += 1
+        }
+        line += " 1000," + (100 - points[points.length - 1].gain)
+        editor.points.selectedIndex = env.Math.min(selected, points.length - 1)
+    }
+    editor.line.setAttribute("points", line)
+    editor.points.disabled = points.length == 0
+    editor.remove.disabled = points.length == 0
+    editor.clear.disabled = points.length == 0
+    cue_show_point(editor, points)
+    editor.note.textContent = "Cue " + ui.bank.name + " · " + points.length + " of 128 points on this track · " + ui.bank.used + " of 256 in this mix"
+}
+
+func cue_change(ui: browser.Value, button: browser.Value) {
+    let editor = ui.editor
+    let lane = editor.track.selectedIndex
+    let points = ui.bank.curves[lane]
+    let env = browser.Global()
+    var pos = 0
+    if button == editor.clear {
+        ui.bank.used -= points.length
+        points.length = 0
+    } else if button == editor.remove {
+        pos = editor.points.selectedIndex
+        if pos < 0 || pos >= points.length {
+            return
+        }
+        points.splice(pos, 1)
+        ui.bank.used -= 1
+    } else {
+        let frame = editor.frame.valueAsNumber
+        let gain = editor.gain.valueAsNumber
+        if !env.Number.isSafeInteger(frame) || frame < 0 || frame > editor.frames || !env.Number.isSafeInteger(gain) || gain < 0 || gain > 100 {
+            editor.note.textContent = "Enter a whole project frame from 0 to " + editor.frames + " and a whole percent from 0 to 100."
+            return
+        }
+        while pos < points.length && points[pos].frame < frame {
+            pos += 1
+        }
+        if pos < points.length && points[pos].frame == frame {
+            points[pos].gain = gain
+        } else {
+            if points.length >= 128 || ui.bank.used >= 256 {
+                editor.note.textContent = "Remove a point first. Each track can have 128 points and each cue can have 256."
+                return
+            }
+            points.splice(pos, 0, browser.Object.{ frame: frame, gain: gain })
+            ui.bank.used += 1
+        }
+    }
+    cue_draw(ui, pos)
+    ui.state.textContent = "Changes pending · " + ui.label
+}
+
+func cue_editor(ui: browser.Value, root: browser.Value) {
+    let panel = root.querySelector("[data-cue-editor]")
+    if !panel {
+        return
+    }
+    let editor = browser.Object.{  }
+    editor.track = panel.querySelector("[data-cue-track]")
+    editor.points = panel.querySelector("[data-cue-points]")
+    editor.frame = panel.querySelector("[data-cue-frame]")
+    editor.gain = panel.querySelector("[data-cue-gain]")
+    editor.line = panel.querySelector("[data-cue-line]")
+    editor.write = panel.querySelector("[data-cue-set]")
+    editor.remove = panel.querySelector("[data-cue-remove]")
+    editor.clear = panel.querySelector("[data-cue-clear]")
+    editor.note = panel.querySelector("[data-cue-note]")
+    if !editor.track || !editor.points || !editor.frame || !editor.gain || !editor.line || !editor.note || !editor.write || !editor.remove || !editor.clear {
+        return
+    }
+    let env = browser.Global()
+    editor.frames = env.Number(editor.frame.max)
+    if !env.Number.isSafeInteger(editor.frames) || editor.frames <= 0 || editor.frames > 4294967295 || editor.track.options.length != ui.faders.length || editor.track.selectedIndex < 0 {
+        return
+    }
+    ui.editor = editor
+    editor.track.onchange = | event: browser.Value | {
+        cue_draw(ui, 0)
+    }
+    editor.points.onchange = | event: browser.Value | {
+        cue_show_point(editor, ui.bank.curves[editor.track.selectedIndex])
+    }
+    let edit = | click: browser.Value | {
+        if click.isTrusted && !ui.pending && !ui.recording {
+            cue_change(ui, click.currentTarget)
+        }
+    }
+    editor.write.onclick = edit
+    editor.remove.onclick = edit
+    editor.clear.onclick = edit
+    cue_draw(ui, 0)
+    panel.hidden = false
+}
+
 // Each bank retains a separate draft while the active sources stay fixed
 // until Apply. Sink IDs live only in this page and never enter a request.
 func cue_save(ui: browser.Value) -> bool {
     let env = browser.Global()
     let levels = browser.Array()
     let muted = browser.Array()
+    let lanes = browser.Array()
     var mask = 0
     var bit = 1
     var i = 0
@@ -63,12 +392,22 @@ func cue_save(ui: browser.Value) -> bool {
         if ui.mutes[i].checked {
             mask += bit
         }
+        let points = ui.bank.curves[i]
+        var j = 0
+        while j < points.length {
+            let p = points[j]
+            lanes.push(i + ":" + p.frame + ":" + p.gain)
+            j += 1
+        }
         bit += bit
         i += 1
     }
     ui.bank.levels = levels
     ui.bank.muted = muted
     ui.bank.url = ui.panel.dataset.cueSrc + "&levels=" + levels.join(",") + "&mutes=" + mask
+    if lanes.length > 0 {
+        ui.bank.url += "&lanes=" + lanes.join(",")
+    }
     return true
 }
 
@@ -90,6 +429,7 @@ func cue_edit(ui: browser.Value, bank: browser.Value) {
     ui.a.button.setAttribute("aria-pressed", ui.a == bank)
     ui.b.button.setAttribute("aria-pressed", ui.b == bank)
     ui.apply.textContent = "Use cue " + bank.name
+    cue_draw(ui, 0)
     if ui.list {
         ui.list.hidden = true
     }
@@ -371,6 +711,8 @@ func cue_panel(ui: browser.Value, root: browser.Value) {
     ui.b = browser.Object.{ button: root.querySelector("[data-cue-bank=B]"), name: "B", label: "Cue B", sink: "", device: "System output" }
     ui.both = root.querySelector("[data-cue-both]")
     ui.dual = ui.a.button && ui.b.button && ui.both
+    cue_curves(ui, ui.a)
+    cue_curves(ui, ui.b)
     ui.bank = ui.a
     if !cue_save(ui) {
         return
@@ -384,6 +726,7 @@ func cue_panel(ui: browser.Value, root: browser.Value) {
         cue_pair_controls(ui)
         cue_edit(ui, ui.a)
     }
+    cue_editor(ui, root)
     root.hidden = false
     player.addEventListener("shimu-record-lock", | event: browser.Value | {
         ui.recording = event.detail
@@ -638,7 +981,12 @@ func attach(panel: browser.Value, player: browser.Value) {
             }
             update(click)
             node.connect(ctx.destination)
-            ctx.createMediaElementSource(player).connect(node)
+            let dry = ctx.createGain()
+            ctx.createMediaElementSource(player).connect(dry)
+            dry.connect(node)
+            if env.AbortController && root {
+                audition_bind(ui, ctx, node, dry)
+            }
             let refresh = | event: browser.Value | {
                 latency(base, ctx.baseLatency)
                 latency(output, ctx.outputLatency)
