@@ -198,13 +198,16 @@ export function decodeStageFrame(input, out = null) {
         cam.fov = dv.getFloat32(p + 24, true);
         cam.near = dv.getFloat32(p + 28, true);
         cam.far = dv.getFloat32(p + 32, true);
+        const nf = 1 / (cam.near - cam.far);
         if (
           !allFiniteF32(cam.pos) || !allFiniteF32(cam.target) ||
           !Number.isFinite(cam.fov) || cam.fov < 1 || cam.fov >= 179 ||
           !Number.isFinite(cam.near) || !Number.isFinite(cam.far) ||
           cam.near < 1e-4 || cam.far <= cam.near ||
           !Number.isFinite(Math.fround(1 / Math.tan((cam.fov * Math.PI) / 360))) ||
-          !Number.isFinite(Math.fround(1 / (cam.near - cam.far))) ||
+          !Number.isFinite(Math.fround(nf)) ||
+          !Number.isFinite(Math.fround(cam.far * nf)) ||
+          !Number.isFinite(Math.fround(cam.far * cam.near * nf)) ||
           Math.hypot(cam.target[0] - cam.pos[0], cam.target[1] - cam.pos[1], cam.target[2] - cam.pos[2]) <= 1e-6
         ) {
           frame.error = 'Invalid CAMERA parameters';
@@ -665,15 +668,18 @@ function packPerspectiveZO(fovDeg, aspect, near, far, out) {
   }
   const f = 1 / Math.tan((fovDeg * Math.PI) / 360);
   const nf = 1 / (near - far);
-  if (!Number.isFinite(Math.fround(f)) || !Number.isFinite(Math.fround(nf))) {
+  const p0 = f / Math.max(aspect, 0.01);
+  const p10 = far * nf;
+  const p14 = far * near * nf;
+  if (!Number.isFinite(Math.fround(p0)) || !Number.isFinite(Math.fround(f)) || !Number.isFinite(Math.fround(p10)) || !Number.isFinite(Math.fround(p14))) {
     throw new RangeError('Perspective camera projection overflow');
   }
   out.fill(0);
-  out[0] = f / Math.max(aspect, 0.01);
+  out[0] = p0;
   out[5] = f;
-  out[10] = far * nf;
+  out[10] = p10;
   out[11] = -1;
-  out[14] = far * near * nf;
+  out[14] = p14;
   return out;
 }
 
@@ -1813,13 +1819,18 @@ export async function createStageRenderer(options = {}) {
     }
   }
 
-  const rebuildMeshesForTexture = (key) => {
+  const rebuildMeshesForTexture = (key, prevRecord, nextRecord) => {
+    const matchesPrev = (raw) => prevRecord && raw && (raw === prevRecord || raw.tex === prevRecord.tex);
     for (const list of meshes.values()) {
       for (const entry of list) {
         const r = entry.matRefs;
-        if (r && (r.baseTex === key || r.mrTex === key || r.normalTex === key || r.emissiveTex === key)) {
-          entry.rebuildMainBG?.();
-        }
+        if (!r) continue;
+        let touched = r.baseTex === key || r.mrTex === key || r.normalTex === key || r.emissiveTex === key;
+        if (matchesPrev(r.rawBase)) { r.rawBase = nextRecord; touched = true; }
+        if (matchesPrev(r.rawMr)) { r.rawMr = nextRecord; touched = true; }
+        if (matchesPrev(r.rawNormal)) { r.rawNormal = nextRecord; touched = true; }
+        if (matchesPrev(r.rawEmis)) { r.rawEmis = nextRecord; touched = true; }
+        if (touched) entry.rebuildMainBG?.();
       }
     }
   };
@@ -1864,8 +1875,8 @@ export async function createStageRenderer(options = {}) {
     }
     const prev = textures.get(key);
     textures.set(key, record);
-    // Rebuild live bind groups before destroying the previous texture.
-    rebuildMeshesForTexture(key);
+    // Rebuild live bind groups (both string-key and direct-record refs) before destroying the previous texture.
+    rebuildMeshesForTexture(key, prev, record);
     if (key === 'decal-albedo') { decalAlbedo = record; bgDecal = makeDecalBG(); }
     if (key === 'decal-emissive') { decalEmissive = record; bgDecal = makeDecalBG(); }
     if (prev && prev !== record) destroyTex(prev.tex);
@@ -1970,10 +1981,22 @@ export async function createStageRenderer(options = {}) {
       decodeStageFrame(stageBytes, decodedFrame);
       if (decodedFrame.error) throw new Error(decodedFrame.error);
 
+      const validateObjectUniformLength = (key, vals) => {
+        const list = meshes.get(key);
+        if (!list) return;
+        for (let s = 0; s < list.length; s++) {
+          const kind = list[s].kind;
+          if ((kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft') && vals.length < 3) {
+            throw new Error(`Invalid ${kind} uniform length=${vals.length} (need >= 3)`);
+          }
+        }
+      };
+
       const setObjectUniform = (key, vals) => {
         if (!vals || vals.length === 0 || !allFiniteF32(vals)) {
           throw new Error(`Invalid object uniform override for key=${key}`);
         }
+        validateObjectUniformLength(key, vals);
         let owned = objectUniforms.get(key);
         if (!owned) {
           if (objectUniforms.size >= MAX_OBJECT_UNIFORMS) {
@@ -1988,12 +2011,17 @@ export async function createStageRenderer(options = {}) {
         for (let j = 0; j < vals.length; j++) owned[j] = Math.fround(vals[j]);
       };
 
-      // Validate overrides before mutating retained state.
+      // Validate all incoming uniforms before mutating any retained state.
+      for (let i = 0; i < decodedFrame.uniforms.length; i++) {
+        const u = decodedFrame.uniforms[i];
+        if (u.targetKind === 0) validateObjectUniformLength(u.idHash, u.values);
+      }
       if (input.uniformOverrides) {
         for (const [k, v] of Object.entries(input.uniformOverrides)) {
           if (!v || v.length === 0 || !allFiniteF32(v)) {
             throw new Error(`Invalid uniform override for key=${k}`);
           }
+          validateObjectUniformLength(toIdHash(k), v);
         }
       }
 

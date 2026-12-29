@@ -1177,12 +1177,19 @@ test('Hardening round 2: KTX2 high-bit width & zero faces, uniform aliasing, sur
   bdv.setUint32(36, 0, true); // zero faces
   assert.throws(() => parseKtx2Header(badKtx));
 
-  // 2. Tiny FOV rejected.
+  // 2. Tiny FOV and near/far projection overflow rejected.
   assert.ok(decodeStageFrame(buildKst1Frame(1, [{
     kind: KIND_CAMERA,
     payload: makePayload(36, (dv) => {
       dv.setFloat32(8, 5, true); dv.setFloat32(24, 1e-38, true);
       dv.setFloat32(28, 0.1, true); dv.setFloat32(32, 100, true);
+    }),
+  }])).error);
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [{
+    kind: KIND_CAMERA,
+    payload: makePayload(36, (dv) => {
+      dv.setFloat32(8, 5, true); dv.setFloat32(24, 45, true);
+      dv.setFloat32(28, 1e38, true); dv.setFloat32(32, 1.1e38, true);
     }),
   }])).error);
 
@@ -1229,19 +1236,21 @@ test('Hardening round 2: KTX2 high-bit width & zero faces, uniform aliasing, sur
   const uA = captured.get(`mesh-${idA}-0-u`);
   assert.ok(Math.abs(uA[52] - 0.2) < 1e-5 && Math.abs(uA[53] - 0.4) < 1e-5 && Math.abs(uA[54] - 0.6) < 1e-5, 'obj-a uniform must not be overwritten by obj-b');
 
-  // 4. 1-float surge override and 1e100 f32-overflow override rejected.
+  // 4. 1-float surge override and 1e100 f32-overflow override rejected BEFORE mutating retained state.
   assert.throws(() => renderer.render({
     stageBytes: buildKst1Frame(3, [mkModel(idA)]),
     uniformOverrides: { 'obj-a': [0.5] },
   }));
+  // Subsequent valid frame without overrides must still succeed (no poisoned retained override).
+  assert.doesNotThrow(() => renderer.render({ stageBytes: buildKst1Frame(30, [mkModel(idA)]) }));
   assert.throws(() => renderer.render({
     stageBytes: buildKst1Frame(4, [mkModel(idA)]),
     uniformOverrides: { 'obj-a': [1e100, 0, 0] },
   }));
 
-  // 5. Texture replacement rebuilds live mesh bind group before destroying old texture.
+  // 5. Texture replacement rebuilds live mesh bind group (both string-key and direct-record refs) before destroying old texture.
   const texData = { width: 1, height: 1, data: new Uint8Array([255, 0, 0, 255]) };
-  await renderer.uploadTexture('shared-albedo', texData);
+  const firstRec = await renderer.uploadTexture('shared-albedo', texData);
   const firstTex = log.textures.at(-1);
   renderer.registerMesh('textured-obj', {
     vertexCount: 3, indexCount: 3,
@@ -1249,9 +1258,15 @@ test('Hardening round 2: KTX2 high-bit width & zero faces, uniform aliasing, sur
     indices: new Uint16Array([0, 1, 2]),
     material: { kind: 'pbr', baseTex: 'shared-albedo' },
   });
+  renderer.registerMesh('textured-record-obj', {
+    vertexCount: 3, indexCount: 3,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'pbr', baseTex: firstRec },
+  });
   const bgBefore = log.bindGroups.length;
   await renderer.uploadTexture('shared-albedo', texData);
-  assert.ok(log.bindGroups.length > bgBefore, 'replacing texture must rebuild referencing mesh bind groups');
+  assert.ok(log.bindGroups.length >= bgBefore + 2, 'replacing texture must rebuild both string-key and direct-record mesh bind groups');
   assert.equal(firstTex.destroyed, true);
 
   // 6. NaN dt / emberHeat / contactInks rejected; Float64Array safely converted within 3072B cap.
