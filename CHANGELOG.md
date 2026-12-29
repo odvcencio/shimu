@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- The galaxy and KDB demos build from their package directories with native Kuda. The KDB encoder exports `kdb_hash` under the name the browser uses.
 - `shimu new` writes `shimu@v0.7.0` into a new app's `kuda.toml`. It wrote `v0.6.1`, and apps from the `api`, `game` and `fullstack` templates do not pass `kuda check` against that tag.
 - `shimu version` prints `0.7.0`. It printed `0.6.1`.
 - The `web/audio` test accepts any starting memory size. The current Kuda compiler starts the playback module with 4 memory pages, and the test demanded 1.
