@@ -20,3 +20,11 @@ Build the native compiler with [Kuda PR 322](https://github.com/odvcencio/kuda/p
 - An image element can display this stream. Use `StreamForm` for controls that post to `/play/input` without navigating away from the image. Bind both endpoints to the room cookie and the current revision.
 - Serve a recording with `BeginMedia` on a path chosen by your application. Call `PumpMedia` while active. It takes responsibility for closing the socket and file on completion, failure or stalled playback.
 - `Embedded` allows same-origin framing so the parent page can keep an audio player running while the scene changes. `Send` keeps the default framing denial.
+
+## Controller input
+
+Use one `LivePad` for each active stream. `StartPad(&mut pad, now, 20, 120)` sets a 20 ms simulation step and a 120 ms directional pulse. Render `PadControls` in the page. Validate each POST with `Current` and call `Press` only for the matching visit and revision. Advance the simulation once per successful `NextInput` call. Catch-up is limited to six ticks. Reset the pad when switching players or reconnecting.
+
+The controller module uses Shimu's gamepad normalization. A native host can supply a standard snapshot to `controller.Sample` and call `controller.WriteWindow` for Kuda's seven controller fields. A browser without scripts can send the rendered controls through keyboard shortcuts. It has no direct access to analog sticks. Windows Chrome uses Alt with the number row. Use 8, 4, 2 and 6 for up, left, down and right. Use 1 and 3 for the two face buttons.
+
+Run `kuda test input/controller` and `kuda test web/turns` with the same bundled compiler.
