@@ -108,7 +108,7 @@ struct LightData {
   dirRange : vec4<f32>,
   // colorIntensity.rgb = linear RGB, colorIntensity.w = intensity
   colorIntensity : vec4<f32>,
-  // extra.x = cosCone (spot), extra.yzw = reserved
+  // extra.x = cosCone (spot), extra.y = fogHeightFalloff (slot 0), extra.z = fogStart (slot 0), extra.w = reserved
   extra : vec4<f32>,
 };
 
@@ -227,6 +227,13 @@ fn fresnelSchlickRoughness(cosTheta : f32, f0 : vec3<f32>, rough : f32) -> vec3<
   return f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+fn vogelDiskSample(idx : u32, count : u32, phi : f32) -> vec2<f32> {
+  let goldenAngle = 2.39996323;
+  let r = sqrt((f32(idx) + 0.5) / f32(count));
+  let theta = f32(idx) * goldenAngle + phi;
+  return vec2<f32>(cos(theta), sin(theta)) * r;
+}
+
 fn sampleShadowPCF(tex : texture_depth_2d, vp : mat4x4<f32>, wp : vec3<f32>, bias : f32) -> f32 {
   let clip = vp * vec4<f32>(wp, 1.0);
   let ndc = clip.xyz / max(clip.w, 1e-5);
@@ -234,15 +241,16 @@ fn sampleShadowPCF(tex : texture_depth_2d, vp : mat4x4<f32>, wp : vec3<f32>, bia
   let inBounds =
     f32(uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0);
   let z = clamp(ndc.z - bias, 0.0, 1.0);
-  let texel = vec2<f32>(1.0 / 1024.0, 1.0 / 1024.0);
-  // Uniform control flow: textureSampleCompareLevel requires no branch gating.
-  let c0 = textureSampleCompareLevel(tex, sShadow, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), z);
-  let c1 = textureSampleCompareLevel(tex, sShadow, clamp(uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), z);
-  let c2 = textureSampleCompareLevel(tex, sShadow, clamp(uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), z);
-  let c3 = textureSampleCompareLevel(tex, sShadow, clamp(uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), z);
-  let c4 = textureSampleCompareLevel(tex, sShadow, clamp(uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), z);
-  let pcf = (c0 * 2.0 + c1 + c2 + c3 + c4) / 6.0;
-  return mix(1.0, pcf, inBounds);
+  // 9-tap rotated Vogel-disk soft PCF (strictly uniform loop, textureSampleCompareLevel).
+  let phi = fract(sin(dot(wp.xz, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.28318531;
+  let radius = 2.25 / 1024.0;
+  var sum = 0.0;
+  for (var t = 0u; t < 9u; t = t + 1u) {
+    let off = vogelDiskSample(t, 9u, phi) * radius;
+    let suv = clamp(uv + off, vec2<f32>(0.0), vec2<f32>(1.0));
+    sum += textureSampleCompareLevel(tex, sShadow, suv, z);
+  }
+  return mix(1.0, sum / 9.0, inBounds);
 }
 
 @fragment
@@ -302,12 +310,15 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
   let kD = (vec3<f32>(1.0) - kS) * (1.0 - metallic);
 
   let envIntensity = uFrame.ambientEnv.w;
-  let hemi = mix(vec3<f32>(0.18, 0.11, 0.09), vec3<f32>(0.24, 0.32, 0.44), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
-  var color = (irrSample * envIntensity + uFrame.ambientEnv.rgb + hemi * 0.32) * kD * albedo;
+  // Balanced cool-sky / warm-furnace hemisphere ambient floor.
+  let hemi = mix(vec3<f32>(0.22, 0.12, 0.07), vec3<f32>(0.20, 0.30, 0.48), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+  var color = (irrSample * envIntensity + uFrame.ambientEnv.rgb + hemi * 0.28) * kD * albedo;
   color += radSample * (kS * brdfSample.x + brdfSample.y) * envIntensity;
 
-  // Up to 8 dynamic lights (uniform loop bound).
+  // Up to 8 dynamic lights (uniform loop bound) with subsurface skin/fur wrap & clearcoat sheen.
   let lCount = min(uFrame.lightCounts.x, 8u);
+  let coatRough = 0.16;
+  let coatF0 = 0.04;
   for (var i = 0u; i < 8u; i = i + 1u) {
     let isActive = f32(i < lCount);
     let Ldata = uFrame.lights[i];
@@ -333,30 +344,44 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
     let att = mix(mix(distAtt, distAtt * spotAtt, isSpot), 1.0, isDir);
     let shadowVis = select(select(1.0, sh1, i == uFrame.lightCounts.w), sh0, i == uFrame.lightCounts.z);
 
-    let ndl = max(dot(n, lDir), 0.0);
+    let rawNdl = dot(n, lDir);
+    let ndl = max(rawNdl, 0.0);
     let h = safeNormalize3(v + lDir);
     let ndh = max(dot(n, h), 0.0);
+    let hdv = max(dot(h, v), 0.0);
     let dTerm = distributionGGX(ndh, roughness);
     let gTerm = geometrySchlickGGX(ndv, roughness) * geometrySchlickGGX(max(ndl, 0.001), roughness);
-    let fTerm = fresnelSchlickRoughness(max(dot(h, v), 0.0), f0, roughness);
+    let fTerm = fresnelSchlickRoughness(hdv, f0, roughness);
     let spec = (dTerm * gTerm * fTerm) / max(4.0 * ndv * max(ndl, 0.001), 0.001);
     let diff = (vec3<f32>(1.0) - fTerm) * (1.0 - metallic) * albedo / PI;
+    // Subsurface skin/fur wrap scattering (dielectrics only).
+    let wrap = clamp((rawNdl + 0.35) / 1.35, 0.0, 1.0);
+    let sss = albedo * vec3<f32>(0.95, 0.42, 0.24) * (max(wrap - ndl, 0.0) * (1.0 - metallic) * 0.22);
+    // Subtle dielectric clearcoat sheen for crisp armor/sweat specular highlights.
+    let coatD = distributionGGX(ndh, coatRough);
+    let coatG = geometrySchlickGGX(ndv, coatRough) * geometrySchlickGGX(max(ndl, 0.001), coatRough);
+    let coatF = coatF0 + (1.0 - coatF0) * pow(1.0 - hdv, 5.0);
+    let coatSpec = vec3<f32>(1.0) * ((coatD * coatG * coatF) / max(4.0 * ndv * max(ndl, 0.001), 0.001)) * (0.24 * (1.0 - roughness * 0.5));
     let radiance = Ldata.colorIntensity.rgb * Ldata.colorIntensity.w * att * shadowVis * isActive;
-    color += (diff + spec) * radiance * ndl;
+    color += (diff + spec + coatSpec) * radiance * ndl + sss * radiance;
   }
 
-  // Rim light & emissive / hitstop flash.
-  let fresRim = pow(1.0 - ndv, 3.2);
-  color += uModel.rimColorFlags.rgb * (fresRim * uModel.pbrParams.w);
+  // Fresnel hero rim light & emissive / hitstop flash.
+  let fresRim = pow(1.0 - ndv, 3.0);
+  color += uModel.rimColorFlags.rgb * (fresRim * uModel.pbrParams.w * (0.85 + 0.30 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0)));
   let emisTex = mix(vec3<f32>(1.0), texEmis.rgb, hasEmis);
   color += uModel.emissiveHit.rgb * emisTex;
   let hitFlash = clamp(abs(uModel.emissiveHit.w) * 18.0, 0.0, 1.0);
   color = mix(color, vec3<f32>(1.0, 0.92, 0.78), hitFlash * 0.42);
 
-  // Exponential height-neutral fog matching Foundry arena.
-  let camDist = length(in.worldPos - uFrame.cameraPos.xyz);
+  // Exponential height + depth atmospheric fog driven by KIND_ATMOSPHERE.
+  let fogStart = max(uFrame.lights[0].extra.z, 0.0);
+  let fogHeightFalloff = max(uFrame.lights[0].extra.y, 0.0);
+  let camDist = max(length(in.worldPos - uFrame.cameraPos.xyz) - fogStart, 0.0);
   let fogDensity = uFrame.fogParams.w;
-  let fogAmt = 1.0 - exp(-(camDist * fogDensity) * (camDist * fogDensity));
+  let heightFactor = exp(-max(in.worldPos.y, 0.0) * fogHeightFalloff);
+  let fogArg = camDist * fogDensity * mix(1.0, heightFactor, step(0.0001, fogHeightFalloff));
+  let fogAmt = 1.0 - exp(-(fogArg * fogArg));
   color = mix(color, uFrame.fogParams.rgb, clamp(fogAmt, 0.0, 0.85));
 
   // GPU morph-dissolve & molten-vein mutation (skinMeta.zw packed as f32 bits).
@@ -880,10 +905,12 @@ fn vs_full(@builtin(vertex_index) vid : u32) -> FSOut {
 fn fs_threshold(in : FSOut) -> @location(0) vec4<f32> {
   let c = textureSample(tInput, sLinear, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
   let lum = max(max(c.r, c.g), c.b);
-  let thresh = u.texelDir.z;
+  let thresh = max(u.texelDir.z, 0.0);
   let knee = max(u.texelDir.w, 0.001);
-  let soft = clamp((lum - thresh + knee) / (2.0 * knee), 0.0, 1.0);
-  let contrib = max(lum - thresh, 0.0) + soft * soft * knee;
+  // Smooth quadratic soft-knee bloom preserving saturated highlights without hard cutoffs.
+  let softRaw = clamp(lum - thresh + knee, 0.0, 2.0 * knee);
+  let soft = (softRaw * softRaw) / (4.0 * knee);
+  let contrib = max(soft, lum - thresh);
   let gain = contrib / max(lum, 0.0001);
   return vec4<f32>(c * clamp(gain, 0.0, 4.0), 1.0);
 }
@@ -975,7 +1002,11 @@ fn agxTonemap(linearCol : vec3<f32>) -> vec3<f32> {
   let x2 = v * v;
   let x4 = x2 * x2;
   v = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;
-  return clamp(outset * v, vec3<f32>(0.0), vec3<f32>(1.0));
+  // Subtle AgX Punch look preserving saturated fire/gold/cyan highlights without clipping.
+  let punchPow = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.12));
+  let punchLum = luma709(punchPow);
+  let punched = max(mix(vec3<f32>(punchLum), punchPow, 1.18), vec3<f32>(0.0));
+  return clamp(outset * punched, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn gradeScene(hdr : vec3<f32>, bloom : vec3<f32>, uv : vec2<f32>) -> vec3<f32> {

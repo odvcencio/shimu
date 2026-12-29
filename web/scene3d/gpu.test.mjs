@@ -23,6 +23,10 @@ import {
   KIND_POSTFX,
   KIND_MORPH,
   MORPH_MAX_WEIGHTS,
+  KIND_ATMOSPHERE,
+  ATMOSPHERE_SIZE,
+  generateProceduralBrdfLut,
+  generateProceduralFoundryCubeMip,
   hashName,
   decodeStageFrame,
   parseKtx2Header,
@@ -1387,6 +1391,83 @@ test('KIND_MORPH decodes 0..8 weights, rejects invalid payloads, and drives skin
   const u2 = captured.get(`mesh-${meshId}-0-u`);
   assert.equal(u2[50], 0);
   assert.equal(u2[51], 0);
+});
+
+test('Wave 8: KIND_ATMOSPHERE decode/wiring, procedural IBL fallback, Vogel shadows & AgX Punch', async () => {
+  assert.equal(KIND_ATMOSPHERE, 10);
+  assert.equal(ATMOSPHERE_SIZE, 40);
+
+  // Shader feature checks
+  assert.ok(SHADERS.pbr.includes('vogelDiskSample'), 'PBR_WGSL must use 9-tap Vogel-disk PCF');
+  assert.ok(SHADERS.pbr.includes('fogHeightFalloff') && SHADERS.pbr.includes('fogStart'), 'PBR_WGSL must support height+depth fog');
+  assert.ok(SHADERS.pbr.includes('sss') && SHADERS.pbr.includes('coatSpec'), 'PBR_WGSL must include SSS wrap & clearcoat sheen');
+  assert.ok(SHADERS.post.includes('punchPow'), 'POST_WGSL must include AgX Punch highlight-preserving curve');
+
+  // Procedural IBL generator dimensions
+  const brdf = generateProceduralBrdfLut(32);
+  assert.equal(brdf.byteLength, 32 * 32 * 4);
+  const cube = generateProceduralFoundryCubeMip(16, 0.0);
+  assert.equal(cube.byteLength, 16 * 16 * 6 * 8);
+
+  // Valid KIND_ATMOSPHERE round-trip decode
+  const mkAtm = (vals) => ({
+    kind: KIND_ATMOSPHERE,
+    payload: makePayload(40, (dv) => vals.forEach((v, i) => dv.setFloat32(i * 4, v, true))),
+  });
+  const okVals = [0.18, 0.21, 0.30, 0.92, 0.04, 0.06, 0.10, 0.055, 0.42, 3.25];
+  const f = decodeStageFrame(buildKst1Frame(21, [mkAtm(okVals)]));
+  assert.equal(f.error, null);
+  assert.ok(f.atmosphere);
+  assert.ok(Math.abs(f.atmosphere.ambientRgb[0] - 0.18) < 1e-6);
+  assert.ok(Math.abs(f.atmosphere.envIntensity - 0.92) < 1e-6);
+  assert.ok(Math.abs(f.atmosphere.fogDensity - 0.055) < 1e-6);
+  assert.ok(Math.abs(f.atmosphere.fogHeightFalloff - 0.42) < 1e-6);
+  assert.ok(Math.abs(f.atmosphere.fogStart - 3.25) < 1e-6);
+
+  // Reject wrong length, non-finite float, negative density/intensity
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [{ kind: KIND_ATMOSPHERE, payload: makePayload(36, () => {}) }])).error);
+  const badNan = [...okVals]; badNan[7] = NaN;
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [mkAtm(badNan)])).error);
+  const badNeg = [...okVals]; badNeg[3] = -0.1;
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [mkAtm(badNeg)])).error);
+  const badFall = [...okVals]; badFall[8] = -0.5;
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [mkAtm(badFall)])).error);
+
+  // Renderer initializes procedural IBL textures & wires KIND_ATMOSPHERE into frame-uniforms
+  const { device, context, log } = createMockGPU();
+  const captured = new Map();
+  const origWrite = device.queue.writeBuffer;
+  device.queue.writeBuffer = (buf, offset, data, dataOffset, size) => {
+    if (buf.label === 'frame-uniforms') {
+      captured.set(buf.label, new Float32Array(data.slice(dataOffset, dataOffset + size)));
+    }
+    origWrite(buf, offset, data, dataOffset, size);
+  };
+  const renderer = await createStageRenderer({ device, context, format: 'bgra8unorm', width: 320, height: 180, targetWindow: {} });
+  const brdfTex = log.textures.find((t) => t.label === 'brdf-procedural');
+  const irrTex = log.textures.find((t) => t.label === 'irr-procedural');
+  const radTex = log.textures.find((t) => t.label === 'rad-procedural');
+  assert.ok(brdfTex && brdfTex.format === 'rg16float' && brdfTex.size[0] === 32 && brdfTex.size[1] === 32);
+  assert.ok(irrTex && irrTex.format === 'rgba16float' && irrTex.size[0] === 16 && irrTex.size[2] === 6);
+  assert.ok(radTex && radTex.format === 'rgba16float' && radTex.size[0] === 16 && radTex.mipLevelCount === 5);
+
+  renderer.render({ stageBytes: buildKst1Frame(22, [mkAtm(okVals)]) });
+  const fu = captured.get('frame-uniforms');
+  assert.ok(fu);
+  assert.ok(Math.abs(fu[52] - 0.18) < 1e-5);
+  assert.ok(Math.abs(fu[55] - 0.92) < 1e-5);
+  assert.ok(Math.abs(fu[56] - 0.04) < 1e-5);
+  assert.ok(Math.abs(fu[59] - 0.055) < 1e-5);
+  assert.ok(Math.abs(fu[77] - 0.42) < 1e-5, 'lights[0].extra.y must hold fogHeightFalloff');
+  assert.ok(Math.abs(fu[78] - 3.25) < 1e-5, 'lights[0].extra.z must hold fogStart');
+
+  // setIBL overrides procedural fallback cleanly
+  const fixtures = loadOrBuildKtx2Fixtures();
+  await renderer.setIBL({ brdf: fixtures.brdf, irradiance: fixtures.irradiance, radiance: fixtures.radiance });
+  assert.ok(log.textures.some((t) => t.label === 'ibl-brdf'));
+  assert.ok(log.textures.some((t) => t.label === 'ibl-irradiance'));
+  assert.ok(log.textures.some((t) => t.label === 'ibl-radiance'));
+  renderer.dispose();
 });
 
 test('All 13 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {
