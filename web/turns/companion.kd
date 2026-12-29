@@ -1,0 +1,127 @@
+pkg shimu.web.turns
+
+import (
+    std.http
+    std.text
+    x.web
+    shimu.input.link
+)
+
+// Scope a single-use invitation and its socket to one live presentation.
+// No room cookie or session identifier is ever given to the controller.
+struct Companion {
+    code: [12]u8,
+    expires: i64,
+    active: bool,
+    connected: bool,
+    fd: i32,
+    last: i64,
+    data: [1024]u8,
+    size: usize,
+    receiver: link.Receiver,
+}
+
+func Unpair(p: &mut Companion) uses /net:rw {
+    if p.connected { net.close(p.fd) }
+    p.connected = false
+    p.active = false
+    p.size = 0
+    p.expires = 0
+    for i in 0..p.code.len { p.code[i] = 0 }
+    link.Reset(&mut p.receiver)
+}
+
+func Invite(p: &mut Companion, now: i64) -> bool uses /net:rw, /fs:ro {
+    Unpair(p)
+    var random: [32]u8
+    let fd = fs.open_ro("/dev/urandom")
+    if fd.err != 0 { return false }
+    let got = fs.pread(fd.val,0,random[..])
+    fs.close(fd.val)
+    if got.err != 0 || got.val != random.len { return false }
+    var n = 0usize
+    for j in 0..random.len {
+        if random[j] < 250 {
+            p.code[n] = 48u8 + (random[j]%10u8)
+            n += 1
+            if n == p.code.len {
+                p.active = true
+                p.expires = now+90000
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func Match(p: &Companion, bearer: []u8, now: i64) -> bool {
+    return p.active && !p.connected && p.expires > now && bearer.len == 19 &&
+        bearer[..7].as_str() == "Bearer " && bearer[7..].as_str() == p.code[..].as_str()
+}
+
+// Only the native sender can present a bearer. The browser has no reason
+// to originate this request. Do not accept a code in the URL.
+func Pair(p: &mut Companion, req: &http.Request, now: i64) -> bool uses /net:rw {
+    if !req.IsGet() || req.headOnly || req.Header(b"Origin").len != 0 ||
+       !Match(p,req.Header(b"Authorization"),now) ||
+       !web.Has(req.Header(b"Connection"),b"Upgrade") ||
+       !text.EqIgnoreCaseASCII(req.Header(b"Upgrade"),b"websocket") ||
+       req.Header(b"Sec-WebSocket-Version").as_str() != "13" { return false }
+    var accept: [28]u8
+    if web.WsAcceptKey(req.Header(b"Sec-WebSocket-Key"),accept[..]) != 28 { return false }
+    var buf: [256]u8
+    var h = text.NewStringBuilder(buf[..])
+    h.Append("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    h.Append(accept[..])
+    h.Append("\r\n\r\n")
+    let sent = net.write_timeout(req.fd,buf[..h.count],250)
+    if sent.err != 0 || sent.val != h.count { return false }
+    p.fd = req.fd
+    p.connected = true
+    p.expires = 0
+    p.last = now
+    for i in 0..p.code.len { p.code[i] = 0 }
+    return true
+}
+
+func Consume(p: &mut Companion, now: i64) -> bool uses /net:rw {
+    var data: [125]u8
+    var used = 0usize
+    while used < p.size {
+        let f = web.WsDecode(p.data[used..p.size],true,data[..])
+        if f.state == 0 { break }
+        if f.state < 0 || f.used == 0 { return false }
+        used += f.used
+        if f.op == 2 {
+            if !link.Push(&mut p.receiver,data[..f.length],now) { return false }
+            p.last = now
+        } else if f.op == 9 {
+            var reply: [128]u8
+            let n = web.WsEncode(reply[..],10,data[..f.length],b"")
+            if n == 0 || n > reply.len { return false }
+            let sent = net.try_write(p.fd,reply[..n])
+            if sent.err != 0 || sent.val != n { return false }
+        } else if f.op != 10 { return false }
+    }
+    if used > 0 {
+        storage.copy(p.data[..],p.data[used..p.size])
+        p.size -= used
+    }
+    return p.size < p.data.len
+}
+
+// At most one bounded read per visit and service iteration. A missing
+// heartbeat releases held keys long before the transport times out.
+func PollCompanion(p: &mut Companion, now: i64) uses /net:rw {
+    if !p.connected { return }
+    if now-p.last >= 5000 { Unpair(p); return }
+    let n = net.try_read(p.fd,p.data[p.size..])
+    if n.err == 11 { return }
+    if n.err != 0 || n.val == 0 { Unpair(p); return }
+    p.size += n.val
+    if !Consume(p,now) { Unpair(p) }
+}
+
+func ReadCompanion(p: &mut Companion, now: i64, mut input: []mut i32) -> bool {
+    return link.Sample(&mut p.receiver,now,input)
+}
