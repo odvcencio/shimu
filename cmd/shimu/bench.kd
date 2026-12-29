@@ -1,0 +1,302 @@
+pkg main
+
+import (
+    std.hex
+    std.http
+    std.math
+    std.sort
+    std.text
+)
+
+const (
+    MaxRequests: usize = 10000
+    MaxWorkers: usize = 16
+    RequestTimeoutMs: i32 = 10000
+    HeaderBytes: usize = 16384
+)
+
+struct Benchmark {
+    target: str,
+    count: usize,
+    workers: usize,
+    budget: f64,
+}
+
+func localArgument(index: usize, fallback: str) -> str {
+    if os.argc() > index {
+        return os.argv(index)
+    }
+    return fallback
+}
+
+func (cfg: &mut Benchmark) Options() -> bool {
+    cfg.target = localArgument(2, "/healthz")
+    guard os.argc() <= 6 && cfg.target.starts_with("/") && !cfg.target.starts_with("//") && cfg.target.len <= 4096 else {
+        return false
+    }
+    for byte in cfg.target.bytes() {
+        if byte <= BYTE_CTRL_LIMIT || byte == BYTE_DEL || byte == BYTE_BACKSLASH || byte == 35 {
+            return false
+        }
+    }
+    let count = match text.ParseUint(localArgument(3, "100").bytes()) {
+        Result.Ok(value) => value,
+        _ => 0,
+    }
+    let workers = match text.ParseUint(localArgument(4, "4").bytes()) {
+        Result.Ok(value) => value,
+        _ => 0,
+    }
+    cfg.budget = match text.ParseFloat(localArgument(5, "250").bytes()) {
+        Result.Ok(value) => value,
+        _ => 0.0,
+    }
+    cfg.count = count as usize
+    cfg.workers = workers as usize
+    return count > 0 && count <= MaxRequests as u64 && workers > 0 && workers <= MaxWorkers as u64 && math.IsFiniteF64(cfg.budget) && cfg.budget > 0
+}
+
+func writeLocal(fd: i32, data: []u8) -> !void uses /net:rw {
+    var pos: usize = 0
+    while pos < data.len {
+        let n = net.write_timeout(fd, data[pos..], RequestTimeoutMs)?
+        guard n != 0 else {
+            fail ERR_IO
+        }
+        pos += n
+    }
+}
+
+// One slot per outstanding request. Retain the headers and count the body
+// as it streams in so a large response does not skew allocation or timing.
+struct Sample {
+    sent: u64,
+    header: [HeaderBytes]u8,
+    used: usize,
+    received: u64,
+    expected: u64,
+    sized: bool,
+    ok: bool,
+}
+
+func (s: &mut Sample) Open(address: str, target: str) -> !i32 uses /net:rw, /clock:ro, /rand:ro {
+    s.sent = clock.mono_ns()
+    s.used = 0
+    s.received = 0
+    s.ok = false
+    s.sized = false
+    var trace: [24]u8
+    os.random(trace[..])?
+    var digits: [48]u8
+    let length = match hex.Encode(trace[..], digits[..]) {
+        Result.Ok(n) => n,
+        _ => 0,
+    }
+    guard length == digits.len else {
+        fail ERR_IO
+    }
+    var msg: [4608]u8
+    var n = text.Put(msg[..], 0, b"GET ")
+    n = text.Put(msg[..], n, target.bytes())
+    n = text.Put(msg[..], n, b" HTTP/1.1\r\nHost: ")
+    n = text.Put(msg[..], n, address.bytes())
+    n = text.Put(msg[..], n, b"\r\nConnection: close\r\ntraceparent: 00-")
+    n = text.Put(msg[..], n, digits[..32])
+    n = text.Put(msg[..], n, b"-")
+    n = text.Put(msg[..], n, digits[32..])
+    n = text.Put(msg[..], n, b"-01\r\n\r\n")
+    guard n <= msg.len else {
+        fail ERR_NOSPC
+    }
+    let fd = net.dial_timeout(address, RequestTimeoutMs)?
+    errdefer net.close(fd)
+    writeLocal(fd, msg[..n])?
+    return fd
+}
+
+func successfulResponse(status: []u8) -> bool {
+    guard status.len >= 12 && status.as_str().starts_with("HTTP/1.") else {
+        return false
+    }
+    guard (status[7] == 48 || status[7] == 49) && status[8] == 32 && status[9] == 50 else {
+        return false
+    }
+    for i in 10..12 {
+        if status[i] < BYTE_DIGIT_0 || status[i] > BYTE_DIGIT_9 {
+            return false
+        }
+    }
+    return status.len == 12 || status[12] == 32
+}
+
+func (s: &mut Sample) Read(fd: i32) -> !bool uses /net:rw {
+    var buf: [16384]u8
+    let n = net.read_timeout(fd, buf[..], RequestTimeoutMs)?
+    if n == 0 {
+        guard s.ok && (!s.sized || s.received == s.expected) else {
+            fail ERR_PROTO
+        }
+        return true
+    }
+    if !s.ok {
+        let copied = min(n, s.header.len - s.used)
+        s.used = text.Put(s.header[..], s.used, buf[..copied])
+        let header = s.header[..s.used]
+        let end = text.Find(header, b"\r\n\r\n")
+        if end.is_none() {
+            guard s.used < s.header.len else {
+                fail ERR_NOSPC
+            }
+            return false
+        }
+        let line = text.Find(header, b"\r\n") ?? 0
+        guard successfulResponse(header[..line]) else {
+            fail ERR_PROTO
+        }
+        let length = http.Header(header, line + 2, b"content-length")
+        if length.len != 0 {
+            s.expected = match text.ParseUint(length) {
+                Result.Ok(value) => value,
+                _ => {
+                    fail ERR_PROTO
+                },
+            }
+            s.sized = true
+        }
+        s.received = (s.used - end.val - 4 + n - copied) as u64
+        s.ok = true
+    } else {
+        s.received += n as u64
+    }
+    guard !s.sized || s.received <= s.expected else {
+        fail ERR_PROTO
+    }
+    return s.sized && s.received == s.expected
+}
+
+func milliseconds(ns: u64) -> f64 {
+    return (ns as f64) / 1000000.0
+}
+
+func decimal(value: f64, mut out: []mut u8) -> str {
+    let scientific = value > 0 && value < 0.000001
+    let result = text.FormatF64(value, 6, scientific, 0, 32, out) ?? b"0"
+    return result.as_str()
+}
+
+func (cfg: &Benchmark) Report(mut times: []mut u64, elapsed: u64, errors: usize) -> bool uses /io/stdout:wo {
+    sort.SortU64(times)
+    let count = times.len
+    let p50 = milliseconds(times[(count * 50 - 1) / 100])
+    let p95 = milliseconds(times[(count * 95 - 1) / 100])
+    let p99 = milliseconds(times[(count * 99 - 1) / 100])
+    let rps = (count as f64) * 1000000000.0 / (max(elapsed, 1u64) as f64)
+    let passed = errors == 0 && p95 <= cfg.budget
+    var rate: [48]u8
+    var median: [48]u8
+    var high: [48]u8
+    var tail: [48]u8
+    var limit: [384]u8
+    println("{{\"count\":{},\"errors\":{},\"rps\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"budget_ms\":{},\"passed\":{}}}", count, errors, decimal(rps, rate[..]), decimal(p50, median[..]), decimal(p95, high[..]), decimal(p99, tail[..]), decimal(cfg.budget, limit[..]), passed)
+    return passed
+}
+
+func (cfg: &Benchmark) Run(port: u16) -> !bool uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    var addr: [32]u8
+    let address = localAddress(port, addr[..])
+    var samples: [MaxWorkers]Sample
+    var fds: [MaxWorkers]i32
+    var events: [MaxWorkers]u16
+    var ready: [MaxWorkers]u16
+    var times: [MaxRequests]u64
+    for i in 0..cfg.workers {
+        fds[i] = -1
+        events[i] = 1
+    }
+    defer {
+        for i in 0..cfg.workers {
+            if fds[i] >= 0 {
+                net.close(fds[i])
+            }
+        }
+    }
+    var started: usize = 0
+    var done: usize = 0
+    var errors: usize = 0
+    let start = clock.mono_ns()
+    while done < cfg.count {
+        for i in 0..cfg.workers {
+            if fds[i] >= 0 || started == cfg.count {
+                continue
+            }
+            let opened = samples[i].Open(address, cfg.target)
+            started += 1
+            if opened.err != 0 {
+                times[done] = clock.mono_ns() - samples[i].sent
+                done += 1
+                errors += 1
+            } else {
+                fds[i] = opened.val
+            }
+        }
+        if done == started {
+            continue
+        }
+        let _ = net.poll(fds[..cfg.workers], events[..cfg.workers], ready[..cfg.workers], 50)?
+        for i in 0..cfg.workers {
+            if fds[i] < 0 {
+                continue
+            }
+            let expired = clock.mono_ns() - samples[i].sent >= (RequestTimeoutMs as u64) * NanosPerMs
+            if !expired {
+                if ready[i] == 0 {
+                    continue
+                }
+                let read = samples[i].Read(fds[i])
+                if read.err == 0 && !read.val {
+                    continue
+                }
+                if read.err != 0 {
+                    errors += 1
+                }
+            } else {
+                errors += 1
+            }
+            times[done] = clock.mono_ns() - samples[i].sent
+            done += 1
+            net.close(fds[i])
+            fds[i] = -1
+        }
+    }
+    return cfg.Report(times[..done], clock.mono_ns() - start, errors)
+}
+
+func benchmark() -> i32 uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    var config: Benchmark
+    guard config.Options() else {
+        println("Use shimu bench [path [1..10000 requests [1..16 workers [p95-ms]]]]")
+        return 2
+    }
+    var build: LocalBuild
+    var app: LocalApp
+    defer build.Cleanup()
+    guard build.Start().err == 0 else {
+        return 1
+    }
+    while app.pid == 0 {
+        let result = build.Ready(&mut app)
+        guard result.err == 0 else {
+            println("Build or launch failed. {}", build.log[..build.used].as_str())
+            return 1
+        }
+        if !result.val {
+            clock.sleep_ms(10)
+        }
+    }
+    defer stopChild(app.pid)
+    let run = config.Run(app.port)
+    guard run.err == 0 && run.val else {
+        return 1
+    }
+    return 0
+}

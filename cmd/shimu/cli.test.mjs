@@ -336,19 +336,23 @@ test("game ships the tested Kuda package as a freestanding browser client", asyn
 test("loopback benchmark checks response status and the p95 budget", () => {
   const dir = join(tmp, "bench app")
   run(root, "new", dir, "--template", "api", "--name", "checkbench")
-  const data = JSON.parse(run(dir, "bench", "/healthz", "8", "2", "10000"))
+  const tools = { ...env, PATH: env.KUDA_BIN ? tmp : tmp + ":" + env.PATH }
+  const data = JSON.parse(execFileSync("shimu", ["bench", "/healthz", "8", "2", "10000"], { cwd: dir, env: tools, timeout: 10000 }))
   assert.equal(data.count, 8)
   assert.equal(data.passed, true)
   assert.ok(data.p99_ms >= data.p95_ms && data.p95_ms >= data.p50_ms)
   assert.throws(() => run(dir, "bench", "/healthz", "3", "1", "0.000001"), err => !JSON.parse(err.stdout).passed)
   assert.throws(() => run(dir, "bench", "/missing", "2"), err => JSON.parse(err.stdout).errors === 2)
-  assert.throws(() => run(dir, "bench", "https://example.org"))
+  for (const target of ["https://example.org", "//example.org", "/bad\\path", "/bad\r\nheader"]) {
+    assert.throws(() => run(dir, "bench", target), error => error.status === 2)
+  }
+  assert.throws(() => run(dir, "bench", "/", "1", "17"), error => error.status === 2)
 })
 
 test("watch keeps the current app through a failed build and recovers", { timeout: 30000 }, async () => {
   const dir = join(tmp, "watch app")
   run(root, "new", dir, "--template", "fullstack", "--name", "checkwatch")
-  const watch = spawn(cli, ["dev", "--watch"], { cwd: dir, env: { ...env, PORT: "0" }, detached: true })
+  const watch = spawn("shimu", ["dev", "--watch"], { cwd: dir, env: { ...env, PATH: env.KUDA_BIN ? tmp : tmp + ":" + env.PATH, PORT: "0" }, detached: true })
   const signal = AbortSignal.timeout(20000)
   const abort = new AbortController()
   try {
