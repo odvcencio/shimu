@@ -1,0 +1,384 @@
+// Ray-traced ambient occlusion baker and progressive AgX Punch film resolver.
+// Built directly on shimu.scene3d.bvh for exact SELENA_BVH visibility parity.
+// Pure Kuda, zero heap alloc, zero std.math/OS deps (0-import freestanding wasm32-safe).
+pkg shimu.scene3d.lightbake
+
+import shimu.scene3d.bvh
+
+struct FloorAOConfig {
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    y_floor: f32,
+    grid_w: u32,
+    grid_h: u32,
+    samples: u32,
+    max_dist: f32,
+    bias: f32,
+    seed: u32,
+}
+
+func lbIsFinite(x: f32) -> bool {
+    return (x == x) && ((x - x) == 0.0f32)
+}
+
+func lbClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !lbIsFinite(x) || x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func lbMax(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func lbAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func lbSqrt(x: f32) -> f32 {
+    if x <= 0.0f32 || !lbIsFinite(x) {
+        return 0.0f32
+    }
+    var g = x
+    if g < 1.0f32 {
+        g = 1.0f32
+    }
+    var i: i32 = 0
+    while i < 18 {
+        g = 0.5f32 * (g + x / g)
+        i += 1
+    }
+    return g
+}
+
+func lbSin(rad: f32) -> f32 {
+    let pi = 3.1415927f32
+    let tau = 6.2831855f32
+    let half_pi = 1.5707964f32
+    var x = rad
+    if !lbIsFinite(x) {
+        return 0.0f32
+    }
+    while x > pi {
+        x -= tau
+    }
+    while x < -pi {
+        x += tau
+    }
+    if x > half_pi {
+        x = pi - x
+    } else if x < -half_pi {
+        x = -pi - x
+    }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    let x9 = x7 * x2
+    return x - x3 * 0.16666667f32 + x5 * 0.008333334f32 - x7 * 0.0001984127f32 + x9 * 2.7557319e-6f32
+}
+
+func lbCos(rad: f32) -> f32 {
+    return lbSin(rad + 1.5707964f32)
+}
+
+func lbLn(x: f32) -> f32 {
+    if x <= 0.0f32 || !lbIsFinite(x) {
+        return -80.0f32
+    }
+    var m = x
+    var k: i32 = 0
+    while m >= 2.0f32 {
+        m *= 0.5f32
+        k += 1
+    }
+    while m < 0.5f32 {
+        m *= 2.0f32
+        k -= 1
+    }
+    let t = (m - 1.0f32) / (m + 1.0f32)
+    let t2 = t * t
+    var p = t
+    var sum = t
+    var n: i32 = 1
+    while n <= 8 {
+        p *= t2
+        sum += p / ((2 * n + 1) as f32)
+        n += 1
+    }
+    return 2.0f32 * sum + (k as f32) * 0.6931472f32
+}
+
+func lbExp(x: f32) -> f32 {
+    if !lbIsFinite(x) {
+        return 0.0f32
+    }
+    if x > 40.0f32 {
+        return 1.0e17f32
+    }
+    if x < -40.0f32 {
+        return 0.0f32
+    }
+    let scaled = x * 1.442695f32
+    var k = scaled as i32
+    if scaled < 0.0f32 && (k as f32) > scaled {
+        k -= 1
+    }
+    let r = x - (k as f32) * 0.6931472f32
+    var sum = 1.0f32
+    var term = 1.0f32
+    var n: i32 = 1
+    while n <= 8 {
+        term = term * r / (n as f32)
+        sum += term
+        n += 1
+    }
+    var scale = 1.0f32
+    var rem = k
+    while rem > 0 {
+        scale *= 2.0f32
+        rem -= 1
+    }
+    while rem < 0 {
+        scale *= 0.5f32
+        rem += 1
+    }
+    return sum * scale
+}
+
+func lbPow(base: f32, e: f32) -> f32 {
+    if base <= 0.0f32 || !lbIsFinite(base) || !lbIsFinite(e) {
+        return 0.0f32
+    }
+    return lbExp(e * lbLn(base))
+}
+
+func lbHashU32(x_in: u32) -> u32 {
+    var x = x_in
+    x ^= x >> 16u32
+    x *= 0x7feb352du32
+    x ^= x >> 15u32
+    x *= 0x846ca68bu32
+    x ^= x >> 16u32
+    return x
+}
+
+func lbJitter01(item_idx: u32, sample_idx: u32, dim: u32, seed: u32) -> f32 {
+    let h = lbHashU32(item_idx * 0x9e3779b9u32 ^ sample_idx * 0x85ebca6bu32 ^ dim * 0xc2b2ae35u32 ^ seed)
+    return ((h >> 8u32) as f32) * (1.0f32 / 16777216.0f32)
+}
+
+func lbNorm3(v: [3]f32) -> [3]f32 {
+    let d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if d2 <= 1.0e-12f32 || !lbIsFinite(d2) {
+        return [0.0f32, 1.0f32, 0.0f32]
+    }
+    let inv = 1.0f32 / lbSqrt(d2)
+    return [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+// Orthonormal tangent frame + cosine-weighted hemisphere direction around unit normal `n`.
+func lbCosineHemisphere(n: [3]f32, u1: f32, u2: f32) -> [3]f32 {
+    var up: [3]f32 = [0.0f32, 1.0f32, 0.0f32]
+    if lbAbs(n[1]) > 0.9f32 {
+        up = [1.0f32, 0.0f32, 0.0f32]
+    }
+    let tx_raw: [3]f32 = [up[1] * n[2] - up[2] * n[1], up[2] * n[0] - up[0] * n[2], up[0] * n[1] - up[1] * n[0]]
+    let t = lbNorm3(tx_raw)
+    let b: [3]f32 = [n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0]]
+    let r = lbSqrt(lbClamp(u1, 0.0f32, 1.0f32))
+    let phi = 6.2831855f32 * u2
+    let lx = r * lbCos(phi)
+    let ly = r * lbSin(phi)
+    let lz = lbSqrt(lbMax(0.0f32, 1.0f32 - u1))
+    return lbNorm3([t[0] * lx + b[0] * ly + n[0] * lz, t[1] * lx + b[1] * ly + n[1] * lz, t[2] * lx + b[2] * ly + n[2] * lz])
+}
+
+// BakeVertexAO traces `samples` cosine-weighted hemisphere rays per vertex via bvh.AnyBVH.
+// Writes visibility [0..1] into out_ao[0..vertex_count]. Returns false on invalid inputs.
+func BakeVertexAO(tris: []bvh.BVHTri, order: []u32, nodes: []bvh.BVHNode, node_count: u32, positions: []f32, normals: []f32, vertex_count: usize, samples: u32, max_dist: f32, bias: f32, seed: u32, mut out_ao: []mut f32) -> bool {
+    if vertex_count == 0 || samples == 0u32 || !lbIsFinite(max_dist) || max_dist <= 0.0f32 || !lbIsFinite(bias) || bias < 0.0f32 {
+        return false
+    }
+    if positions.len < vertex_count * 3 || normals.len < vertex_count * 3 || out_ao.len < vertex_count {
+        return false
+    }
+    var vi: usize = 0
+    while vi < vertex_count {
+        let p: [3]f32 = [positions[vi * 3 + 0], positions[vi * 3 + 1], positions[vi * 3 + 2]]
+        let n_raw: [3]f32 = [normals[vi * 3 + 0], normals[vi * 3 + 1], normals[vi * 3 + 2]]
+        if !lbIsFinite(p[0]) || !lbIsFinite(p[1]) || !lbIsFinite(p[2]) || !lbIsFinite(n_raw[0]) || !lbIsFinite(n_raw[1]) || !lbIsFinite(n_raw[2]) {
+            return false
+        }
+        let n = lbNorm3(n_raw)
+        let orig: [3]f32 = [p[0] + n[0] * bias, p[1] + n[1] * bias, p[2] + n[2] * bias]
+        var occ: u32 = 0u32
+        var si: u32 = 0u32
+        while si < samples {
+            let u1 = ((si as f32) + lbJitter01(vi as u32, si, 0u32, seed)) / (samples as f32)
+            let u2 = lbJitter01(vi as u32, si, 1u32, seed)
+            let dir = lbCosineHemisphere(n, u1, u2)
+            if bvh.AnyBVH(tris, order, nodes, node_count, orig, dir, 0.0f32, max_dist) {
+                occ += 1u32
+            }
+            si += 1u32
+        }
+        out_ao[vi] = lbClamp(1.0f32 - (occ as f32) / (samples as f32), 0.0f32, 1.0f32)
+        vi += 1
+    }
+    return true
+}
+
+// BakeFloorContactAO bakes a 2D contact-AO grid over [min_x..max_x] x [min_z..max_z] at y_floor.
+func BakeFloorContactAO(tris: []bvh.BVHTri, order: []u32, nodes: []bvh.BVHNode, node_count: u32, cfg: FloorAOConfig, mut out_ao: []mut f32) -> bool {
+    if cfg.grid_w == 0u32 || cfg.grid_h == 0u32 || cfg.samples == 0u32 {
+        return false
+    }
+    if !lbIsFinite(cfg.min_x) || !lbIsFinite(cfg.max_x) || !lbIsFinite(cfg.min_z) || !lbIsFinite(cfg.max_z) || !lbIsFinite(cfg.y_floor) || !lbIsFinite(cfg.max_dist) || !lbIsFinite(cfg.bias) {
+        return false
+    }
+    if cfg.max_x <= cfg.min_x || cfg.max_z <= cfg.min_z || cfg.max_dist <= 0.0f32 || cfg.bias < 0.0f32 {
+        return false
+    }
+    let total = (cfg.grid_w as usize) * (cfg.grid_h as usize)
+    if out_ao.len < total {
+        return false
+    }
+    let dx = (cfg.max_x - cfg.min_x) / (cfg.grid_w as f32)
+    let dz = (cfg.max_z - cfg.min_z) / (cfg.grid_h as f32)
+    let up: [3]f32 = [0.0f32, 1.0f32, 0.0f32]
+    var gz: u32 = 0u32
+    while gz < cfg.grid_h {
+        let pz = cfg.min_z + ((gz as f32) + 0.5f32) * dz
+        var gx: u32 = 0u32
+        while gx < cfg.grid_w {
+            let px = cfg.min_x + ((gx as f32) + 0.5f32) * dx
+            let idx = (gz * cfg.grid_w + gx) as usize
+            let orig: [3]f32 = [px, cfg.y_floor + cfg.bias, pz]
+            var occ: u32 = 0u32
+            var si: u32 = 0u32
+            while si < cfg.samples {
+                let u1 = ((si as f32) + lbJitter01(idx as u32, si, 0u32, cfg.seed)) / (cfg.samples as f32)
+                let u2 = lbJitter01(idx as u32, si, 1u32, cfg.seed)
+                let dir = lbCosineHemisphere(up, u1, u2)
+                if bvh.AnyBVH(tris, order, nodes, node_count, orig, dir, 0.0f32, cfg.max_dist) {
+                    occ += 1u32
+                }
+                si += 1u32
+            }
+            out_ao[idx] = lbClamp(1.0f32 - (occ as f32) / (cfg.samples as f32), 0.0f32, 1.0f32)
+            gx += 1u32
+        }
+        gz += 1u32
+    }
+    return true
+}
+
+// FilmAccumulate adds one finite linear RGB sample to a [R, G, B, count] film buffer.
+func FilmAccumulate(mut film: []mut f32, pixel_idx: usize, r: f32, g: f32, b: f32) -> bool {
+    if !lbIsFinite(r) || !lbIsFinite(g) || !lbIsFinite(b) {
+        return false
+    }
+    if pixel_idx > film.len / 4 {
+        return false
+    }
+    let off = pixel_idx * 4
+    if off + 4 > film.len {
+        return false
+    }
+    film[off + 0] += lbMax(r, 0.0f32)
+    film[off + 1] += lbMax(g, 0.0f32)
+    film[off + 2] += lbMax(b, 0.0f32)
+    film[off + 3] += 1.0f32
+    return true
+}
+
+// Troy Sobotka AgX Punch filmic tonemapper matching Selena toneAgX / POST_WGSL.
+func lbAgXPunch(lin_in: [3]f32) -> [3]f32 {
+    let r = lbMax(lin_in[0], 0.0f32)
+    let g = lbMax(lin_in[1], 0.0f32)
+    let b = lbMax(lin_in[2], 0.0f32)
+    // Inset matrix (Rec.709 linear -> AgX working space).
+    let ir = 0.84247906f32 * r + 0.07843360f32 * g + 0.07922375f32 * b
+    let ig = 0.04232824f32 * r + 0.87846864f32 * g + 0.07916613f32 * b
+    let ib = 0.04237565f32 * r + 0.07843360f32 * g + 0.87914297f32 * b
+    // Log2 encoding clamped to [-12.47393, 4.026069] -> [0, 1].
+    let min_ev = -12.47393f32
+    let inv_span = 1.0f32 / (4.026069f32 - min_ev)
+    let lr = lbClamp((lbLn(lbMax(ir, 1.0e-10f32)) * 1.442695f32 - min_ev) * inv_span, 0.0f32, 1.0f32)
+    let lg = lbClamp((lbLn(lbMax(ig, 1.0e-10f32)) * 1.442695f32 - min_ev) * inv_span, 0.0f32, 1.0f32)
+    let lb = lbClamp((lbLn(lbMax(ib, 1.0e-10f32)) * 1.442695f32 - min_ev) * inv_span, 0.0f32, 1.0f32)
+    // 6th-order AgX default contrast approximation sigmoid.
+    var x = lr
+    var cr = 15.5f32 * x * x * x * x * x * x - 40.14f32 * x * x * x * x * x + 31.96f32 * x * x * x * x - 6.868f32 * x * x * x + 0.4298f32 * x * x + 0.1191f32 * x - 0.00232f32
+    x = lg
+    var cg = 15.5f32 * x * x * x * x * x * x - 40.14f32 * x * x * x * x * x + 31.96f32 * x * x * x * x - 6.868f32 * x * x * x + 0.4298f32 * x * x + 0.1191f32 * x - 0.00232f32
+    x = lb
+    var cb = 15.5f32 * x * x * x * x * x * x - 40.14f32 * x * x * x * x * x + 31.96f32 * x * x * x * x - 6.868f32 * x * x * x + 0.4298f32 * x * x + 0.1191f32 * x - 0.00232f32
+    cr = lbClamp(cr, 0.0f32, 1.0f32)
+    cg = lbClamp(cg, 0.0f32, 1.0f32)
+    cb = lbClamp(cb, 0.0f32, 1.0f32)
+    // Outset matrix back to display primaries.
+    var or = 1.1968790f32 * cr - 0.09802088f32 * cg - 0.09902974f32 * cb
+    var og = -0.05289685f32 * cr + 1.1519031f32 * cg - 0.09896118f32 * cb
+    var ob = -0.05297164f32 * cr - 0.09804345f32 * cg + 1.1510737f32 * cb
+    or = lbPow(lbMax(or, 0.0f32), 2.2f32)
+    og = lbPow(lbMax(og, 0.0f32), 2.2f32)
+    ob = lbPow(lbMax(ob, 0.0f32), 2.2f32)
+    // Punch look: mild power + saturation boost.
+    let luma = 0.2126f32 * or + 0.7152f32 * og + 0.0722f32 * ob
+    let sat = 1.15f32
+    return [lbClamp(lbPow(lbMax(luma + (or - luma) * sat, 0.0f32), 1.08f32), 0.0f32, 1.0f32), lbClamp(lbPow(lbMax(luma + (og - luma) * sat, 0.0f32), 1.08f32), 0.0f32, 1.0f32), lbClamp(lbPow(lbMax(luma + (ob - luma) * sat, 0.0f32), 1.08f32), 0.0f32, 1.0f32)]
+}
+
+func lbLinearToSRGB(c: f32) -> f32 {
+    let x = lbClamp(c, 0.0f32, 1.0f32)
+    if x <= 0.0031308f32 {
+        return x * 12.92f32
+    }
+    return 1.055f32 * lbPow(x, 0.41666666f32) - 0.055f32
+}
+
+// FilmResolveRGB8 divides accumulated RGB by sampleCount, applies exposure,
+// AgX Punch tonemapping, and linear->sRGB encoding into RGBA8 output.
+func FilmResolveRGB8(film: []f32, mut out_rgba: []mut u8, exposure: f32, width: u32, height: u32) -> bool {
+    if width == 0u32 || height == 0u32 || !lbIsFinite(exposure) || exposure <= 0.0f32 {
+        return false
+    }
+    let pixels = (width as usize) * (height as usize)
+    if film.len < pixels * 4 || out_rgba.len < pixels * 4 {
+        return false
+    }
+    var i: usize = 0
+    while i < pixels {
+        let off = i * 4
+        let cnt = film[off + 3]
+        var inv = 0.0f32
+        if cnt > 0.0f32 && lbIsFinite(cnt) {
+            inv = 1.0f32 / cnt
+        }
+        let lin: [3]f32 = [film[off + 0] * inv * exposure, film[off + 1] * inv * exposure, film[off + 2] * inv * exposure]
+        let mapped = lbAgXPunch(lin)
+        let sr = lbClamp(lbLinearToSRGB(mapped[0]) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32)
+        let sg = lbClamp(lbLinearToSRGB(mapped[1]) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32)
+        let sb = lbClamp(lbLinearToSRGB(mapped[2]) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32)
+        out_rgba[off + 0] = sr as u8
+        out_rgba[off + 1] = sg as u8
+        out_rgba[off + 2] = sb as u8
+        out_rgba[off + 3] = 255u8
+        i += 1
+    }
+    return true
+}
