@@ -73,6 +73,21 @@ test("API and journal build from the checkout, with distinct web assets", async 
 
 test("nested layouts, typed fields, static export, and a signed form round trip", async () => {
   const dir = scaffold("dashboard", "--name", "atlas")
+  const chartSource = join(dir, "browser/chart.kd")
+  const chartScript = join(dir, "public/chart.js")
+  const chart = readFileSync(chartSource, "utf8")
+  const emitted = readFileSync(chartScript, "utf8")
+  assert.match(emitted, /from "\.\/island\.js"/)
+  writeFileSync(chartSource, chart + "\ninvalid kuda\n")
+  assert.throws(() => run(dir, "build"), err => err.stdout.includes("browser/chart.kd"))
+  assert.equal(readFileSync(chartScript, "utf8"), emitted)
+  writeFileSync(chartSource, chart)
+  writeFileSync(chartScript, "/* hand edited */")
+  assert.throws(() => run(dir, "build"), err => err.stdout.includes("Move public/chart.js"))
+  assert.equal(readFileSync(chartScript, "utf8"), "/* hand edited */")
+  rmSync(chartScript)
+  run(dir, "build")
+  assert.equal(readFileSync(chartScript, "utf8"), emitted)
   const entry = join(dir, "client/main.kd")
   const source = readFileSync(entry, "utf8")
   assert.equal(source, readFileSync(join(root, "game/focus/focus.kd"), "utf8"))
@@ -251,6 +266,8 @@ func shimu_byte(i: u32) -> u32 { return 0u32 }
 
 test("game ships the tested Kuda package as a freestanding browser client", async () => {
   const dir = scaffold("game", "--name", "airmail")
+  assert.ok(existsSync(join(dir, "browser/flight.kd")))
+  assert.match(readFileSync(join(dir, "public/flight.js"), "utf8"), /from "\.\/game\.js"/)
   assert.match(run(dir, "test"), /PASS a pilot/)
   const testPath = join(dir, "client/flight_test.kd")
   const tests = readFileSync(testPath, "utf8")
