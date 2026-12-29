@@ -19,7 +19,7 @@ shimu new nightwatch --template dashboard --name nightwatch
 | --- | --- |
 | `--name <name>` | Names the Kuda package. The default is `app`. Use up to 26 letters, digits and `_`, and start with a letter or `_`. |
 | `--with-cms` | Adds posts from DeltaDB |
-| `--with-3d` | Adds a prebuilt galaxy scene. Only for `fullstack`. |
+| `--with-3d` | Builds the galaxy scene from Kuda. Only for `fullstack`. |
 | `--shimu-path <path>` | The Shimu checkout with the templates. The default is `SHIMU_PATH`, then the current folder. |
 | `--replace <path>` | The checkout that the new app builds against. The default is the one above. |
 

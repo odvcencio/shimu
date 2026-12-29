@@ -74,7 +74,7 @@ You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) 0.18.0 or ne
 
 With Node 22 or later installed and `SHIMU_PATH` pointing to this checkout, run `PORT=8080 shimu dev --watch`. The loopback server rebuilds when a source file changes. It switches to the next process when the app reports its listening port. An unsuccessful build keeps the last good process and shows the compiler message in the browser. Editing public CSS refreshes styles in place. Other public files trigger a reload without a server build.
 
-The optional watcher handles HTTP for apps that accept `--addr 127.0.0.1:0` and print `Listening on port N`. Use `shimu dev` for a direct connection to the app, including WebSocket upgrades. The plain command and production applications have no Node dependency.
+The CLI compiles the reload client from `cmd/shimu/browser/overlay.kd` to `bin/shimu-overlay.js` at startup. Only the development proxy serves this script. The optional watcher handles HTTP for apps that accept `--addr 127.0.0.1:0` and print `Listening on port N`. Use `shimu dev` for a direct connection to the app, including WebSocket upgrades. The plain command and production applications have no Node dependency.
 
 ```sh
 shimu bench /healthz 100 4 250
@@ -112,8 +112,10 @@ For data, write `{{name}}` in the HTML and give `Data` in `pages/data.kd` a fiel
 | --- | --- |
 | `shimu new nightwatch --template dashboard` | The app above: file routes, layouts, a signed form and a JSON API |
 | `shimu new airmail --template game` | A one-button browser game: the simulation is Kuda, tested natively and compiled to WebAssembly |
-| `shimu new journal --template fullstack --with-cms --with-3d` | A journal with posts from DeltaDB and a prebuilt galaxy scene |
+| `shimu new journal --template fullstack --with-cms --with-3d` | A journal with posts from DeltaDB and a galaxy scene compiled from Kuda |
 | `shimu new service --template api` | A JSON API with health and readiness routes, and no pages |
+
+For `--with-3d`, `shimu build` compiles `scene/galaxy_client.kd` into `public/galaxy.wasm`. Projects that used a prebuilt galaxy can now rebuild the scene from source. Use a native Kuda compiler with `wasm32` package linking and `std.math` support.
 
 ![Air Mail over Cape Juniper](assets/airmail.png)
 
