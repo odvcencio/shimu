@@ -462,8 +462,9 @@ and B independent levels, mutes and headphone choices.
    Select **Use cue B** to hear B alone or **Use main mix** to return to
    the main mix on the system output.
 
-Both cues start off. The page remembers each balance and output across
-switches. Navigation or reload resets them. If the browser cannot route
+Both cues start off. The page remembers each balance and output across switches. Set saved levels on the next page to restore both mixes.
+
+If the browser cannot route
 two outputs, listen to one cue at a time. Playback follows the player's
 playhead. For punch-in and loop recording, both buffers start and stop
 on the same capture clock. The two devices can add different output
@@ -497,25 +498,44 @@ of that track's cue level. On the server, interpolate linearly between
 points and hold the ends. The example fades the lead to silence over
 the first second. The drum send keeps its existing level.
 
-### Preview a fader during playback
+### Save headphone mixes
+
+To restore a cue, put `data-cue-a="80:0:0:100:48000:50"` and
+`data-cue-b="65:1"` on its track level input. Each row contains the
+level, a mute flag (0 or 1) and optional frame and percentage pairs.
+Omit these attributes for an unmuted track at 100%.
+
+To save changes, set `data-cue-save` to a same-origin endpoint on the
+cue panel. Add `data-cue-revision` and `data-cue-version` with the
+project revision and a 64-character version token. Supply a status
+element with `data-cue-storage` and a button with `data-cue-reset` to
+restore the selected cue to its defaults. The host posts a form with
+`revision`, `version`, `a` and `b`. A and B each list the track rows in
+order, separated by commas. Validate both mixes and return the next token
+as plain text. Return 409 on conflict or 403 for a read-only session.
+Output selections remain local to the page.
+
+### Monitor a fader during playback
 
 On a monitor with a cue panel, listen for `shimu-monitor-ready` on the
-player after the user enables Web Audio. The player's `shimuAudition`
-object can preview one control at a time in the main mix.
+player after the user enables Web Audio. Its `shimuAudition` object
+streams one fader at normal speed in the main mix.
 
-1. Call `load(key, urls, notify)` on a user gesture. Supply three same-origin
-   URLs for the same stereo passage rendered at zero, unity and double
-   gain. Each response needs an explicit length up to 34,560,044 bytes
-   and up to two minutes of audio. Use a different key per fader.
-2. Wait for `notify("ready")`. Other states are `loading`, `failed` and
-   `off`. Call `resume()` from a user gesture if the context was suspended.
-3. Call `listen(level)` while the fader moves. Levels run from 0 to 2.
-   The host blends adjacent renders through the playback worklet.
-   Nonlinear processing can differ from a fresh render at intermediate
-   levels.
-4. Call `rest()` to hear the original mix. Call `clear()` to cancel
-   pending requests and release the buffers. Changing sources or starting
-   a recording also clears the preview.
+1. Call `load(key, first, limit, request, notify)` on a user gesture.
+   Use a different key per fader. Supply the start and exclusive end
+   in 48 kHz project frames.
+2. Have `request(start, end, gain, stream, first)` return a same-origin
+   URL. Open a renderer when the last argument is 1. Advance the same
+   renderer on subsequent requests. Return one interleaved pair of
+   little-endian float32 samples per frame, left then right, with no
+   header. Each request covers at most 1,024 frames.
+3. Call `listen(percent)` with an integer from 0 to 200. Call `rest()`
+   to follow the saved curve again. The server receives 201 for that
+   state. The host schedules successive blocks on the monitor clock.
+4. Use `notify` to display `ready`, `loading`, `active`, `failed` or `off`.
+   Call `resume()` on a user gesture if the audio context was suspended.
+   Call `clear()` to stop the stream. Playback uses the original media
+   while waiting for late audio or when monitoring fails.
 
 ### Record a local WAV
 
