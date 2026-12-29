@@ -1,0 +1,357 @@
+pkg record
+
+import x.browser
+
+func tag(header: browser.Value, offset: f64, name: str) {
+    var i = 0
+    while i < 4 {
+        header.setUint8(offset + i, name.charCodeAt(i))
+        i += 1
+    }
+}
+
+// The audio thread reserves 44 bytes before the samples. Expose only
+// initialized frames, even when Stop is pressed early.
+func wave(buffer: browser.Value, frames: f64, rate: f64) -> browser.Value {
+    let env = browser.Global()
+    let header = browser.New(env.DataView, buffer)
+    let size = frames * 2
+    tag(header, 0, "RIFF")
+    header.setUint32(4, 36 + size, true)
+    tag(header, 8, "WAVE")
+    tag(header, 12, "fmt ")
+    header.setUint32(16, 16, true)
+    header.setUint16(20, 1, true)
+    header.setUint16(22, 1, true)
+    header.setUint32(24, rate, true)
+    header.setUint32(28, rate * 2, true)
+    header.setUint16(32, 2, true)
+    header.setUint16(34, 16, true)
+    tag(header, 36, "data")
+    header.setUint32(40, size, true)
+    let bytes = browser.New(env.Uint8Array, buffer, 0, 44 + size)
+    return browser.New(env.Blob, browser.Array(bytes), browser.Object.{ type: "audio/wav" })
+}
+
+// Device labels may only become visible after a successful permission grant.
+func refresh(ui: browser.Value) {
+    let env = browser.Global()
+    let devices = env.navigator.mediaDevices
+    if !devices.enumerateDevices {
+        return
+    }
+    devices.enumerateDevices().then(| list: browser.Value | {
+        let menu = ui.device
+        let selected = menu.value
+        menu.length = 1
+        var i = 0
+        while i < list.length {
+            let item = list[i]
+            if item.kind == "audioinput" && item.deviceId && item.deviceId != "default" {
+                let option = env.document.createElement("option")
+                option.textContent = item.label || "Input " + menu.length
+                option.value = item.deviceId
+                option.selected = item.deviceId == selected
+                menu.add(option)
+            }
+            i += 1
+        }
+    }).catch(| problem: browser.Value | {
+        // Enumeration is optional. The default device remains usable.
+    })
+}
+
+func release(stream: browser.Value) {
+    if stream {
+        let tracks = stream.getTracks()
+        var i = 0
+        while i < tracks.length {
+            tracks[i].onended = null
+            tracks[i].stop()
+            i += 1
+        }
+    }
+}
+
+func close_job(ui: browser.Value, job: browser.Value) {
+    let env = browser.Global()
+    ui.active = null
+    env.clearTimeout(job.timer)
+    release(job.stream)
+    if job.node {
+        job.node.port.close()
+    }
+    if job.context && job.context.state != "closed" {
+        job.context.close()
+    }
+}
+
+func clear(ui: browser.Value, message: str) {
+    if ui.active {
+        close_job(ui, ui.active)
+    }
+    if ui.url {
+        let env = browser.Global()
+        ui.review.pause()
+        ui.review.removeAttribute("src")
+        ui.review.load()
+        ui.review.hidden = true
+        ui.save.removeAttribute("href")
+        ui.save.hidden = true
+        env.URL.revokeObjectURL(ui.url)
+        ui.url = null
+    }
+    ui.peak.value = 0
+    ui.frames.value = "0"
+    ui.elapsed.value = "0.0 s"
+    ui.dropped.value = "0"
+    ui.rate.value = "—"
+    ui.latency.value = "Unknown"
+    ui.start.disabled = false
+    ui.stop.disabled = true
+    ui.cancel.textContent = "Cancel"
+    ui.cancel.disabled = true
+    ui.device.disabled = false
+    ui.status.textContent = message
+}
+
+func watch(job: browser.Value, ms: f64) {
+    let env = browser.Global()
+    env.clearTimeout(job.timer)
+    job.timer = env.setTimeout(job.timeout, ms)
+}
+
+func stop(ui: browser.Value, job: browser.Value, message: str) {
+    if ui.active != job || job.stopping {
+        return
+    }
+    if !job.node {
+        clear(ui, "Input disconnected. Try again.")
+        return
+    }
+    job.stopping = true
+    job.reason = message
+    ui.stop.disabled = true
+    ui.status.textContent = "Finishing recording…"
+    watch(job, 3000)
+    job.node.port.postMessage("stop")
+    release(job.stream)
+    job.stream = null
+}
+
+func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
+    let env = browser.Global()
+    let frames = report.frames
+    ui.frames.value = frames
+    ui.elapsed.value = (frames / job.rate).toFixed(1) + " s"
+    ui.dropped.value = report.dropped
+    if !report.buffer {
+        if !job.stopping {
+            ui.stop.disabled = false
+            ui.status.textContent = "Recording"
+            ui.peak.value = report.peak
+            watch(job, 5000)
+        }
+        return
+    }
+    if frames == 0 {
+        clear(ui, "No audio received. Try again.")
+        return
+    }
+    let take = wave(report.buffer, frames, job.rate)
+    ui.url = env.URL.createObjectURL(take)
+    close_job(ui, job)
+    ui.review.src = ui.url
+    ui.review.hidden = false
+    ui.save.href = ui.url
+    ui.save.hidden = false
+    ui.cancel.textContent = "Discard take"
+    ui.stop.disabled = true
+    ui.peak.value = 0
+    ui.status.textContent = job.reason
+}
+
+func connect(ui: browser.Value, job: browser.Value) {
+    let env = browser.Global()
+    let ctx = job.context
+    let rate = ctx.sampleRate
+    if !env.Number.isSafeInteger(rate) || rate <= 0 || rate > 384000 {
+        clear(ui, "Unsupported input rate.")
+        return
+    }
+    job.rate = rate
+    ui.rate.value = rate + " Hz"
+    let track = job.stream.getAudioTracks()[0]
+    if !track || track.readyState != "live" {
+        clear(ui, "Input disconnected. Try again.")
+        return
+    }
+    track.onended = | event: browser.Value | {
+        stop(ui, job, "Input disconnected. Partial take ready.")
+    }
+    if track.getSettings {
+        let latency = track.getSettings().latency
+        if env.Number.isFinite(latency) && latency >= 0 {
+            ui.latency.value = (latency * 1000).toFixed(1) + " ms"
+        }
+    }
+    let options = browser.Object.{ channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0 }
+    let node = browser.New(env.AudioWorkletNode, ctx, "shimu-capture", options)
+    job.node = node
+    let done = browser.New(env.Promise, | resolve: browser.Value, reject: browser.Value | {
+        node.onprocessorerror = reject
+        node.port.onmessageerror = reject
+        node.port.onmessage = | event: browser.Value | {
+            if ui.active == job {
+                if event.data.buffer {
+                    resolve(event.data)
+                } else {
+                    update(ui, job, event.data)
+                }
+            }
+        }
+    })
+    done.then(| data: browser.Value | {
+        if ui.active == job {
+            update(ui, job, data)
+        }
+    }).catch(job.failed)
+    // The first of five minutes or 16 million mono samples ends the take.
+    let capacity = env.Math.min(ui.seconds * rate, 16000000)
+    let buffer = browser.New(env.ArrayBuffer, 44 + 2 * capacity)
+    job.source = ctx.createMediaStreamSource(job.stream)
+    job.source.connect(node)
+    node.port.postMessage(buffer, browser.Array(buffer))
+    watch(job, 5000)
+}
+
+func begin(ui: browser.Value) {
+    let env = browser.Global()
+    let job = browser.Object.{ stopping: false, reason: "Recording limit reached. Take ready." }
+    ui.active = job
+    ui.start.disabled = true
+    ui.device.disabled = true
+    ui.cancel.disabled = false
+    ui.status.textContent = "Waiting for microphone access…"
+    job.timeout = | event: browser.Value | {
+        if ui.active == job {
+            clear(ui, "Recording timed out. Try again.")
+        }
+    }
+    job.failed = | problem: browser.Value | {
+        if ui.active == job {
+            var message = "Recorder unavailable. Try again."
+            if problem && problem.name == "NotAllowedError" {
+                message = "Microphone access denied. Check site permissions."
+            } else if problem && (problem.name == "NotFoundError" || problem.name == "OverconstrainedError") {
+                message = "Input unavailable. Choose another microphone."
+                refresh(ui)
+            }
+            clear(ui, message)
+        }
+    }
+    watch(job, 60000)
+    // Start both permission-sensitive operations within the click. A late
+    // grant after cancellation must close its own device, even after a retry.
+    let setup = browser.New(env.Promise, | resolve: browser.Value, reject: browser.Value | {
+        let url = browser.New(env.URL, ui.path, env.location.href)
+        if url.origin != env.location.origin {
+            reject()
+            return
+        }
+        let ctx = browser.New(env.AudioContext)
+        job.context = ctx
+        let audio = browser.Object.{ channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        if ui.device.value {
+            audio.deviceId = browser.Object.{ exact: ui.device.value }
+        }
+        let access = env.navigator.mediaDevices.getUserMedia(browser.Object.{ audio: audio, video: false })
+        let input = access.then(| stream: browser.Value | {
+            if ui.active != job {
+                release(stream)
+                return
+            }
+            job.stream = stream
+            ui.status.textContent = "Starting recording…"
+            watch(job, 10000)
+            refresh(ui)
+        }, reject)
+        let worklet = ctx.audioWorklet.addModule(url.href)
+        env.Promise.all(browser.Array(input, worklet, ctx.resume())).then(resolve, reject)
+    })
+    setup.then(| ready: browser.Value | {
+        if ui.active == job {
+            connect(ui, job)
+        }
+    }).catch(job.failed)
+}
+
+func attach(panel: browser.Value) {
+    let env = browser.Global()
+    let ui = browser.Object.{ path: panel.dataset.capture, seconds: 300 }
+    ui.device = panel.querySelector("[data-device]")
+    ui.start = panel.querySelector("[data-start]")
+    ui.stop = panel.querySelector("[data-stop]")
+    ui.cancel = panel.querySelector("[data-cancel]")
+    ui.status = panel.querySelector("[role=status]")
+    ui.peak = panel.querySelector("[data-peak]")
+    ui.elapsed = panel.querySelector("[data-elapsed]")
+    ui.frames = panel.querySelector("[data-frames]")
+    ui.rate = panel.querySelector("[data-rate]")
+    ui.dropped = panel.querySelector("[data-dropped]")
+    ui.latency = panel.querySelector("[data-latency]")
+    ui.review = panel.querySelector("[data-review]")
+    ui.save = panel.querySelector("[data-save]")
+    if !ui.path || !ui.device || !ui.start || !ui.stop || !ui.cancel || !ui.status || !ui.peak || !ui.elapsed || !ui.frames || !ui.rate || !ui.dropped || !ui.latency || !ui.review || !ui.save {
+        return
+    }
+    let requested = env.Number(panel.dataset.maxSeconds)
+    if env.Number.isSafeInteger(requested) && requested > 0 {
+        ui.seconds = env.Math.min(requested, ui.seconds)
+    }
+    clear(ui, "Ready")
+    ui.start.onclick = | click: browser.Value | {
+        if click.isTrusted && !ui.active && !ui.url {
+            begin(ui)
+        }
+    }
+    ui.stop.onclick = | click: browser.Value | {
+        if ui.active {
+            stop(ui, ui.active, "Take ready.")
+        }
+    }
+    ui.cancel.onclick = | click: browser.Value | {
+        if ui.url {
+            clear(ui, "Take discarded.")
+        } else {
+            clear(ui, "Recording canceled.")
+        }
+    }
+    env.addEventListener("pagehide", | event: browser.Value | {
+        if ui.active || !event.persisted {
+            clear(ui, "Ready")
+        }
+    })
+    let devices = env.navigator.mediaDevices
+    if devices.addEventListener {
+        devices.addEventListener("devicechange", | event: browser.Value | {
+            refresh(ui)
+        })
+    }
+    panel.hidden = false
+    refresh(ui)
+}
+
+func main() {
+    let env = browser.Global()
+    let devices = env.navigator.mediaDevices
+    if !env.isSecureContext || !devices || !devices.getUserMedia || !env.AudioContext || !env.AudioWorkletNode {
+        return
+    }
+    let panels = env.document.querySelectorAll("[data-shimu-record]")
+    var i = 0
+    while i < panels.length {
+        attach(panels[i])
+        i += 1
+    }
+}
