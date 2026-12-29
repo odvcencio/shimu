@@ -24,6 +24,7 @@ import {
   hashName,
   decodeStageFrame,
   parseKtx2Header,
+  vkFormatToWebGPU,
   decodeKtx2,
   packLookAt,
   packModelTRS,
@@ -146,6 +147,7 @@ function createMockGPU() {
     computePasses: [],
     draws: [],
     submits: 0,
+    removedListeners: 0,
     destroyed: 0,
   };
 
@@ -206,6 +208,7 @@ function createMockGPU() {
       return desc;
     },
     addEventListener: () => {},
+    removeEventListener: () => { log.removedListeners++; },
     queue: {
       writeBuffer: (buf, offset, data, dataOffset, size) => {
         log.writes.push({ label: buf.label, offset, size });
@@ -911,6 +914,12 @@ test('packLookAt handles collinear up vectors and shadowVP0 picks first directio
   renderer.render({ stageBytes });
   const vpMixed = captured.get('shadow-vp-0');
   const frameU = captured.get('frame-uniforms');
+  const frameU32 = new Uint32Array(frameU.buffer);
+  // Point light is index 0, directional key light is index 1 -> explicit shadowIdx0 == 1, shadowIdx1 == 0xffffffff
+  assert.equal(frameU32[60], 2);
+  assert.equal(frameU32[61], 1);
+  assert.equal(frameU32[62], 1);
+  assert.equal(frameU32[63], 0xffffffff);
   // Verify AAA ambient/envIntensity tuning
   assert.ok(Math.abs(frameU[52] - 0.14) < 1e-5);
   assert.ok(Math.abs(frameU[53] - 0.17) < 1e-5);
@@ -1037,6 +1046,110 @@ test('Wave 3: GPU compute embers, contactShadow ordering, and ContactInk instanc
   assert.equal(diag.computeEmbers, 256);
   assert.equal(mockCanvas.dataset.shimuActiveContactInks, '3');
   assert.equal(mockCanvas.dataset.shimuComputeEmbers, '256');
+});
+
+test('Hardening: KTX2 validation, NaN/camera guards, resource disposal, and clamped draw counts', async () => {
+  // 1. VkFormat 109 (R32G32B32A32_SFLOAT) -> rgba32float; 122 (B10G11R11) rejected.
+  assert.deepEqual(vkFormatToWebGPU(109), { format: 'rgba32float', bytesPerPixel: 16 });
+  assert.throws(() => vkFormatToWebGPU(122));
+
+  // Build valid 2x2 rgba8unorm raw KTX2 (16 bytes payload at offset 104).
+  const validKtx = new Uint8Array(120);
+  validKtx.set([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  const kdv = new DataView(validKtx.buffer);
+  kdv.setUint32(12, 37, true); // rgba8unorm
+  kdv.setUint32(16, 1, true);
+  kdv.setUint32(20, 2, true); // width
+  kdv.setUint32(24, 2, true); // height
+  kdv.setUint32(28, 1, true);
+  kdv.setUint32(32, 1, true);
+  kdv.setUint32(36, 1, true);
+  kdv.setUint32(40, 1, true);
+  kdv.setUint32(44, 0, true); // raw
+  kdv.setBigUint64(80, 104n, true);
+  kdv.setBigUint64(88, 16n, true);
+  kdv.setBigUint64(96, 16n, true);
+  const okKtx = await decodeKtx2(validKtx);
+  assert.equal(okKtx.mips[0].byteLength, 16);
+
+  // Truncated mip rejected.
+  await assert.rejects(() => decodeKtx2(validKtx.subarray(0, 119)));
+  // Mismatched uncompressedByteLength rejected.
+  const badUncomp = validKtx.slice();
+  new DataView(badUncomp.buffer).setBigUint64(96, 15n, true);
+  await assert.rejects(() => decodeKtx2(badUncomp));
+  // Unsafe BigUint64 offset rejected.
+  const hugeOff = validKtx.slice();
+  new DataView(hugeOff.buffer).setBigUint64(80, BigInt(Number.MAX_SAFE_INTEGER) + 1n, true);
+  assert.throws(() => parseKtx2Header(hugeOff));
+
+  // 2. Empty/NaN uniforms and degenerate cameras rejected.
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [{
+    kind: KIND_UNIFORMS,
+    payload: makePayload(8, (dv) => { dv.setUint32(0, 0, true); dv.setUint32(4, 1, true); }),
+  }])).error);
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [{
+    kind: KIND_UNIFORMS,
+    payload: makePayload(12, (dv) => { dv.setUint32(0, 0, true); dv.setUint32(4, 1, true); dv.setFloat32(8, NaN, true); }),
+  }])).error);
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [{
+    kind: KIND_CAMERA,
+    payload: makePayload(36, (dv) => {
+      dv.setFloat32(0, 0, true); dv.setFloat32(4, 0, true); dv.setFloat32(8, 0, true);
+      dv.setFloat32(12, 0, true); dv.setFloat32(16, 0, true); dv.setFloat32(20, 0, true);
+      dv.setFloat32(24, 45, true); dv.setFloat32(28, 0.1, true); dv.setFloat32(32, 100, true);
+    }),
+  }])).error);
+  assert.ok(decodeStageFrame(buildKst1Frame(1, [{
+    kind: KIND_CAMERA,
+    payload: makePayload(36, (dv) => {
+      dv.setFloat32(8, 5, true); dv.setFloat32(24, 45, true);
+      dv.setFloat32(28, 1, true); dv.setFloat32(32, 1, true);
+    }),
+  }])).error);
+
+  // 3. Exact buffer/texture destruction on unregisterMesh + dispose + listener detach.
+  const { device, context, log } = createMockGPU();
+  const renderer = await createStageRenderer({ device, context, format: 'bgra8unorm', width: 320, height: 180, targetWindow: {} });
+  const beforeMeshBufs = log.buffers.length;
+  const id = renderer.registerMesh('leak-check', {
+    vertexCount: 3, indexCount: 3,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'pbr' },
+  });
+  const meshBufs = log.buffers.slice(beforeMeshBufs);
+  assert.ok(meshBufs.length > 0);
+  renderer.unregisterMesh(id);
+  assert.ok(meshBufs.every((b) => b.destroyed), 'unregisterMesh must destroy every mesh buffer');
+
+  // Clamped draw counts: only 2 complete particle rows supplied, request 999 -> draw 2 instances.
+  const diag = renderer.render({
+    stageBytes: buildKst1Frame(5, []),
+    particles: new Float32Array(2 * SHADER_STRIDES.PARTICLE_FLOATS),
+    particleCount: 999,
+    ribbons: new Float32Array(SHADER_STRIDES.RIBBON_VERT_FLOATS),
+    ribbonVertexCount: 99,
+  });
+  assert.equal(diag.activeParticles, 2);
+  assert.equal(diag.activeRibbonVerts, 1);
+
+  // NaN uniform override throws before mutating state.
+  assert.throws(() => renderer.render({
+    stageBytes: buildKst1Frame(6, []),
+    uniformOverrides: { bad: [1, NaN, 3] },
+  }));
+
+  // Replacing IBL texture destroys previous custom texture, dispose destroys every buffer & texture.
+  await renderer.uploadKtx2('brdf', loadOrBuildKtx2Fixtures().brdf);
+  const firstBrdf = log.textures.at(-1);
+  await renderer.uploadKtx2('brdf', loadOrBuildKtx2Fixtures().brdf);
+  assert.equal(firstBrdf.destroyed, true, 'replacing IBL texture must destroy prior custom texture');
+
+  renderer.dispose();
+  assert.equal(log.removedListeners, 1, 'dispose must detach uncapturederror listener');
+  assert.ok(log.buffers.every((b) => b.destroyed), 'dispose must destroy every buffer');
+  assert.ok(log.textures.every((t) => t.destroyed), 'dispose must destroy every texture');
 });
 
 test('All 13 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {

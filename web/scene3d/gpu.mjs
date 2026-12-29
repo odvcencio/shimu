@@ -65,8 +65,30 @@ function toBytesView(src) {
   throw new TypeError('Expected Uint8Array, TypedArray, or ArrayBuffer');
 }
 
+const MAX_KTX2_LEVELS = 16;
+const MAX_KTX2_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+const MAX_OBJECT_UNIFORMS = 128;
+const MAX_FILM_UNIFORMS = 12;
+const NO_SHADOW_INDEX = 0xffffffff;
+
+function allFinite(arr) {
+  for (let i = 0; i < arr.length; i++) {
+    if (!Number.isFinite(arr[i])) return false;
+  }
+  return true;
+}
+
+function clampRowCount(arr, floatsPerRow, requested, capacity) {
+  if (!arr || !arr.length) return 0;
+  const available = Math.floor(arr.length / floatsPerRow);
+  const maxRows = Math.min(available, capacity);
+  if (requested === undefined || requested === null) return maxRows;
+  if (!Number.isFinite(requested) || requested <= 0) return 0;
+  return Math.min(Math.floor(requested), maxRows);
+}
+
 // Decodes one KST1 binary frame produced by shimu.scene3d.stage.
-// Pure little-endian DataView decode — zero allocations for caller-provided `out`.
+// Pure little-endian DataView decode — reuses slot objects when `out` is supplied.
 export function decodeStageFrame(input, out = null) {
   const bytes = toBytesView(input);
   const frame = out || {
@@ -81,6 +103,14 @@ export function decodeStageFrame(input, out = null) {
     decals: [],
     postfx: null,
     error: null,
+    _cam: { pos: [0, 0, 0], target: [0, 0, 0], fov: 45, near: 0.1, far: 100 },
+    _postfx: { bloomThresh: 0, bloomStrength: 0, exposure: 1, contrast: 1, saturation: 1, vignette: 0 },
+    _modelPool: [],
+    _lightPool: [],
+    _uniformPool: [],
+    _ribbonPool: [],
+    _burstPool: [],
+    _decalPool: [],
   };
   frame.tick = 0;
   frame.opCount = 0;
@@ -143,13 +173,23 @@ export function decodeStageFrame(input, out = null) {
     switch (kind) {
       case KIND_CAMERA: {
         if (len !== 36) { frame.error = `Invalid CAMERA payload len=${len}`; return frame; }
-        frame.camera = {
-          pos: [dv.getFloat32(p, true), dv.getFloat32(p + 4, true), dv.getFloat32(p + 8, true)],
-          target: [dv.getFloat32(p + 12, true), dv.getFloat32(p + 16, true), dv.getFloat32(p + 20, true)],
-          fov: dv.getFloat32(p + 24, true),
-          near: dv.getFloat32(p + 28, true),
-          far: dv.getFloat32(p + 32, true),
-        };
+        const cam = frame._cam || (frame._cam = { pos: [0, 0, 0], target: [0, 0, 0], fov: 45, near: 0.1, far: 100 });
+        cam.pos[0] = dv.getFloat32(p, true); cam.pos[1] = dv.getFloat32(p + 4, true); cam.pos[2] = dv.getFloat32(p + 8, true);
+        cam.target[0] = dv.getFloat32(p + 12, true); cam.target[1] = dv.getFloat32(p + 16, true); cam.target[2] = dv.getFloat32(p + 20, true);
+        cam.fov = dv.getFloat32(p + 24, true);
+        cam.near = dv.getFloat32(p + 28, true);
+        cam.far = dv.getFloat32(p + 32, true);
+        if (
+          !allFinite(cam.pos) || !allFinite(cam.target) ||
+          !Number.isFinite(cam.fov) || cam.fov <= 0 || cam.fov >= 180 ||
+          !Number.isFinite(cam.near) || !Number.isFinite(cam.far) ||
+          cam.near <= 0 || cam.far <= cam.near ||
+          Math.hypot(cam.target[0] - cam.pos[0], cam.target[1] - cam.pos[1], cam.target[2] - cam.pos[2]) <= 1e-6
+        ) {
+          frame.error = 'Invalid CAMERA parameters';
+          return frame;
+        }
+        frame.camera = cam;
         break;
       }
       case KIND_MODEL: {
@@ -164,52 +204,88 @@ export function decodeStageFrame(input, out = null) {
           frame.error = 'Invalid MODEL bool field';
           return frame;
         }
-        frame.models.push({
-          idHash: dv.getUint32(p, true),
-          visible: visible === 1,
-          pos: [dv.getFloat32(p + 8, true), dv.getFloat32(p + 12, true), dv.getFloat32(p + 16, true)],
-          rot: [dv.getFloat32(p + 20, true), dv.getFloat32(p + 24, true), dv.getFloat32(p + 28, true)],
-          scale: [dv.getFloat32(p + 32, true), dv.getFloat32(p + 36, true), dv.getFloat32(p + 40, true)],
-          opacity: dv.getFloat32(p + 44, true),
-          clipA: dv.getUint32(p + 48, true),
-          timeA: dv.getFloat32(p + 52, true),
-          loopA: loopA === 1,
-          clipB: dv.getUint32(p + 60, true),
-          timeB: dv.getFloat32(p + 64, true),
-          loopB: loopB === 1,
-          blend: dv.getFloat32(p + 72, true),
-          hitstopX: dv.getFloat32(p + 76, true),
+        const mPool = frame._modelPool || (frame._modelPool = []);
+        const mIdx = frame.models.length;
+        const m = mPool[mIdx] || (mPool[mIdx] = {
+          idHash: 0, visible: false, pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1],
+          opacity: 1, clipA: 0, timeA: 0, loopA: false, clipB: 0, timeB: 0, loopB: false, blend: 0, hitstopX: 0,
         });
+        m.idHash = dv.getUint32(p, true);
+        m.visible = visible === 1;
+        m.pos[0] = dv.getFloat32(p + 8, true); m.pos[1] = dv.getFloat32(p + 12, true); m.pos[2] = dv.getFloat32(p + 16, true);
+        m.rot[0] = dv.getFloat32(p + 20, true); m.rot[1] = dv.getFloat32(p + 24, true); m.rot[2] = dv.getFloat32(p + 28, true);
+        m.scale[0] = dv.getFloat32(p + 32, true); m.scale[1] = dv.getFloat32(p + 36, true); m.scale[2] = dv.getFloat32(p + 40, true);
+        m.opacity = dv.getFloat32(p + 44, true);
+        m.clipA = dv.getUint32(p + 48, true);
+        m.timeA = dv.getFloat32(p + 52, true);
+        m.loopA = loopA === 1;
+        m.clipB = dv.getUint32(p + 60, true);
+        m.timeB = dv.getFloat32(p + 64, true);
+        m.loopB = loopB === 1;
+        m.blend = dv.getFloat32(p + 72, true);
+        m.hitstopX = dv.getFloat32(p + 76, true);
+        if (
+          !allFinite(m.pos) || !allFinite(m.rot) || !allFinite(m.scale) ||
+          !Number.isFinite(m.opacity) || !Number.isFinite(m.timeA) ||
+          !Number.isFinite(m.timeB) || !Number.isFinite(m.blend) || !Number.isFinite(m.hitstopX)
+        ) {
+          frame.error = 'Invalid non-finite MODEL float field';
+          return frame;
+        }
+        frame.models.push(m);
         break;
       }
       case KIND_LIGHT: {
         if (len !== 56) { frame.error = `Invalid LIGHT payload len=${len}`; return frame; }
         const lightKind = dv.getUint32(p + 4, true);
         if (lightKind > 2) { frame.error = `Invalid LIGHT kind=${lightKind}`; return frame; }
-        frame.lights.push({
-          idHash: dv.getUint32(p, true),
-          kind: lightKind,
-          pos: [dv.getFloat32(p + 8, true), dv.getFloat32(p + 12, true), dv.getFloat32(p + 16, true)],
-          dir: [dv.getFloat32(p + 20, true), dv.getFloat32(p + 24, true), dv.getFloat32(p + 28, true)],
-          rgb: [dv.getFloat32(p + 32, true), dv.getFloat32(p + 36, true), dv.getFloat32(p + 40, true)],
-          intensity: dv.getFloat32(p + 44, true),
-          range: dv.getFloat32(p + 48, true),
-          cone: dv.getFloat32(p + 52, true),
+        const lPool = frame._lightPool || (frame._lightPool = []);
+        const lIdx = frame.lights.length;
+        const l = lPool[lIdx] || (lPool[lIdx] = {
+          idHash: 0, kind: 0, pos: [0, 0, 0], dir: [0, 0, 0], rgb: [0, 0, 0], intensity: 0, range: 0, cone: 0,
         });
+        l.idHash = dv.getUint32(p, true);
+        l.kind = lightKind;
+        l.pos[0] = dv.getFloat32(p + 8, true); l.pos[1] = dv.getFloat32(p + 12, true); l.pos[2] = dv.getFloat32(p + 16, true);
+        l.dir[0] = dv.getFloat32(p + 20, true); l.dir[1] = dv.getFloat32(p + 24, true); l.dir[2] = dv.getFloat32(p + 28, true);
+        l.rgb[0] = dv.getFloat32(p + 32, true); l.rgb[1] = dv.getFloat32(p + 36, true); l.rgb[2] = dv.getFloat32(p + 40, true);
+        l.intensity = dv.getFloat32(p + 44, true);
+        l.range = dv.getFloat32(p + 48, true);
+        l.cone = dv.getFloat32(p + 52, true);
+        if (
+          !allFinite(l.pos) || !allFinite(l.dir) || !allFinite(l.rgb) ||
+          !Number.isFinite(l.intensity) || !Number.isFinite(l.range) || !Number.isFinite(l.cone)
+        ) {
+          frame.error = 'Invalid non-finite LIGHT float field';
+          return frame;
+        }
+        frame.lights.push(l);
         break;
       }
       case KIND_UNIFORMS: {
-        if (len < 8) { frame.error = `Invalid UNIFORMS payload len=${len}`; return frame; }
+        if (len < 12) { frame.error = `Invalid UNIFORMS payload len=${len}`; return frame; }
         const targetKind = dv.getUint32(p, true);
         if (targetKind > 1) { frame.error = `Invalid UNIFORMS targetKind=${targetKind}`; return frame; }
         const n = (len - 8) >>> 2;
-        const values = new Float32Array(n);
-        for (let j = 0; j < n; j++) values[j] = dv.getFloat32(p + 8 + j * 4, true);
-        frame.uniforms.push({
-          targetKind,
-          idHash: dv.getUint32(p + 4, true),
-          values,
-        });
+        if (n === 0 || (targetKind === 1 && n > MAX_FILM_UNIFORMS)) {
+          frame.error = `Invalid UNIFORMS count=${n} targetKind=${targetKind}`;
+          return frame;
+        }
+        const uPool = frame._uniformPool || (frame._uniformPool = []);
+        const uIdx = frame.uniforms.length;
+        const uRec = uPool[uIdx] || (uPool[uIdx] = { targetKind: 0, idHash: 0, values: new Float32Array(n) });
+        if (uRec.values.length !== n) uRec.values = new Float32Array(n);
+        for (let j = 0; j < n; j++) {
+          const val = dv.getFloat32(p + 8 + j * 4, true);
+          if (!Number.isFinite(val)) {
+            frame.error = `Invalid non-finite UNIFORMS value at index=${j}`;
+            return frame;
+          }
+          uRec.values[j] = val;
+        }
+        uRec.targetKind = targetKind;
+        uRec.idHash = dv.getUint32(p + 4, true);
+        frame.uniforms.push(uRec);
         break;
       }
       case KIND_RIBBON: {
@@ -219,67 +295,99 @@ export function decodeStageFrame(input, out = null) {
           frame.error = `Invalid RIBBON ptCount=${ptCount} len=${len}`;
           return frame;
         }
-        const pts = new Float32Array(ptCount * 3);
-        for (let j = 0; j < pts.length; j++) pts[j] = dv.getFloat32(p + 28 + j * 4, true);
-        frame.ribbons.push({
-          idHash: dv.getUint32(p, true),
-          width: dv.getFloat32(p + 4, true),
-          rgba: [
-            dv.getFloat32(p + 8, true),
-            dv.getFloat32(p + 12, true),
-            dv.getFloat32(p + 16, true),
-            dv.getFloat32(p + 20, true),
-          ],
-          ptCount,
-          pts,
-        });
+        const rPool = frame._ribbonPool || (frame._ribbonPool = []);
+        const rIdx = frame.ribbons.length;
+        const r = rPool[rIdx] || (rPool[rIdx] = { idHash: 0, width: 0, rgba: [0, 0, 0, 0], ptCount: 0, pts: new Float32Array(0) });
+        if (r.pts.length !== ptCount * 3) r.pts = new Float32Array(ptCount * 3);
+        for (let j = 0; j < r.pts.length; j++) {
+          const val = dv.getFloat32(p + 28 + j * 4, true);
+          if (!Number.isFinite(val)) { frame.error = 'Invalid non-finite RIBBON point'; return frame; }
+          r.pts[j] = val;
+        }
+        r.idHash = dv.getUint32(p, true);
+        r.width = dv.getFloat32(p + 4, true);
+        r.rgba[0] = dv.getFloat32(p + 8, true); r.rgba[1] = dv.getFloat32(p + 12, true);
+        r.rgba[2] = dv.getFloat32(p + 16, true); r.rgba[3] = dv.getFloat32(p + 20, true);
+        r.ptCount = ptCount;
+        if (!Number.isFinite(r.width) || !allFinite(r.rgba)) {
+          frame.error = 'Invalid non-finite RIBBON field';
+          return frame;
+        }
+        frame.ribbons.push(r);
         break;
       }
       case KIND_BURST: {
         if (len !== 88) { frame.error = `Invalid BURST payload len=${len}`; return frame; }
         const burstKind = dv.getUint32(p, true);
         if (burstKind > 3) { frame.error = `Invalid BURST kind=${burstKind}`; return frame; }
-        frame.bursts.push({
-          kind: burstKind,
-          count: dv.getUint32(p + 4, true),
-          additive: dv.getUint32(p + 8, true) !== 0,
-          pos: [dv.getFloat32(p + 12, true), dv.getFloat32(p + 16, true), dv.getFloat32(p + 20, true)],
-          radius: dv.getFloat32(p + 24, true),
-          life: dv.getFloat32(p + 28, true),
-          scatter: dv.getFloat32(p + 32, true),
-          wind: [dv.getFloat32(p + 36, true), dv.getFloat32(p + 40, true), dv.getFloat32(p + 44, true)],
-          gravity: dv.getFloat32(p + 48, true),
-          orbit: dv.getFloat32(p + 52, true),
-          size0: dv.getFloat32(p + 56, true),
-          size1: dv.getFloat32(p + 60, true),
-          col0: [dv.getFloat32(p + 64, true), dv.getFloat32(p + 68, true), dv.getFloat32(p + 72, true)],
-          col1: [dv.getFloat32(p + 76, true), dv.getFloat32(p + 80, true), dv.getFloat32(p + 84, true)],
+        const bPool = frame._burstPool || (frame._burstPool = []);
+        const bIdx = frame.bursts.length;
+        const b = bPool[bIdx] || (bPool[bIdx] = {
+          kind: 0, count: 0, additive: false, pos: [0, 0, 0], radius: 0, life: 0,
+          scatter: 0, wind: [0, 0, 0], gravity: 0, orbit: 0, size0: 0, size1: 0, col0: [0, 0, 0], col1: [0, 0, 0],
         });
+        b.kind = burstKind;
+        b.count = dv.getUint32(p + 4, true);
+        b.additive = dv.getUint32(p + 8, true) !== 0;
+        b.pos[0] = dv.getFloat32(p + 12, true); b.pos[1] = dv.getFloat32(p + 16, true); b.pos[2] = dv.getFloat32(p + 20, true);
+        b.radius = dv.getFloat32(p + 24, true);
+        b.life = dv.getFloat32(p + 28, true);
+        b.scatter = dv.getFloat32(p + 32, true);
+        b.wind[0] = dv.getFloat32(p + 36, true); b.wind[1] = dv.getFloat32(p + 40, true); b.wind[2] = dv.getFloat32(p + 44, true);
+        b.gravity = dv.getFloat32(p + 48, true);
+        b.orbit = dv.getFloat32(p + 52, true);
+        b.size0 = dv.getFloat32(p + 56, true);
+        b.size1 = dv.getFloat32(p + 60, true);
+        b.col0[0] = dv.getFloat32(p + 64, true); b.col0[1] = dv.getFloat32(p + 68, true); b.col0[2] = dv.getFloat32(p + 72, true);
+        b.col1[0] = dv.getFloat32(p + 76, true); b.col1[1] = dv.getFloat32(p + 80, true); b.col1[2] = dv.getFloat32(p + 84, true);
+        if (
+          !allFinite(b.pos) || !allFinite(b.wind) || !allFinite(b.col0) || !allFinite(b.col1) ||
+          !Number.isFinite(b.radius) || !Number.isFinite(b.life) || !Number.isFinite(b.scatter) ||
+          !Number.isFinite(b.gravity) || !Number.isFinite(b.orbit) || !Number.isFinite(b.size0) || !Number.isFinite(b.size1)
+        ) {
+          frame.error = 'Invalid non-finite BURST field';
+          return frame;
+        }
+        frame.bursts.push(b);
         break;
       }
       case KIND_DECAL: {
         if (len !== 28) { frame.error = `Invalid DECAL payload len=${len}`; return frame; }
-        frame.decals.push({
-          frame: dv.getUint32(p, true),
-          x: dv.getFloat32(p + 4, true),
-          y: dv.getFloat32(p + 8, true),
-          z: dv.getFloat32(p + 12, true),
-          size: dv.getFloat32(p + 16, true),
-          rot: dv.getFloat32(p + 20, true),
-          opacity: dv.getFloat32(p + 24, true),
-        });
+        const dPool = frame._decalPool || (frame._decalPool = []);
+        const dIdx = frame.decals.length;
+        const d = dPool[dIdx] || (dPool[dIdx] = { frame: 0, x: 0, y: 0, z: 0, size: 0, rot: 0, opacity: 0 });
+        d.frame = dv.getUint32(p, true);
+        d.x = dv.getFloat32(p + 4, true);
+        d.y = dv.getFloat32(p + 8, true);
+        d.z = dv.getFloat32(p + 12, true);
+        d.size = dv.getFloat32(p + 16, true);
+        d.rot = dv.getFloat32(p + 20, true);
+        d.opacity = dv.getFloat32(p + 24, true);
+        if (!Number.isFinite(d.x) || !Number.isFinite(d.y) || !Number.isFinite(d.z) || !Number.isFinite(d.size) || !Number.isFinite(d.rot) || !Number.isFinite(d.opacity)) {
+          frame.error = 'Invalid non-finite DECAL field';
+          return frame;
+        }
+        frame.decals.push(d);
         break;
       }
       case KIND_POSTFX: {
         if (len !== 24) { frame.error = `Invalid POSTFX payload len=${len}`; return frame; }
-        frame.postfx = {
-          bloomThresh: dv.getFloat32(p, true),
-          bloomStrength: dv.getFloat32(p + 4, true),
-          exposure: dv.getFloat32(p + 8, true),
-          contrast: dv.getFloat32(p + 12, true),
-          saturation: dv.getFloat32(p + 16, true),
-          vignette: dv.getFloat32(p + 20, true),
-        };
+        const fx = frame._postfx || (frame._postfx = { bloomThresh: 0, bloomStrength: 0, exposure: 1, contrast: 1, saturation: 1, vignette: 0 });
+        fx.bloomThresh = dv.getFloat32(p, true);
+        fx.bloomStrength = dv.getFloat32(p + 4, true);
+        fx.exposure = dv.getFloat32(p + 8, true);
+        fx.contrast = dv.getFloat32(p + 12, true);
+        fx.saturation = dv.getFloat32(p + 16, true);
+        fx.vignette = dv.getFloat32(p + 20, true);
+        if (
+          !Number.isFinite(fx.bloomThresh) || !Number.isFinite(fx.bloomStrength) ||
+          !Number.isFinite(fx.exposure) || !Number.isFinite(fx.contrast) ||
+          !Number.isFinite(fx.saturation) || !Number.isFinite(fx.vignette)
+        ) {
+          frame.error = 'Invalid non-finite POSTFX field';
+          return frame;
+        }
+        frame.postfx = fx;
         break;
       }
       default: {
@@ -301,13 +409,21 @@ export function decodeStageFrame(input, out = null) {
 // ---------------------------------------------------------------------------
 const KTX2_MAGIC = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
 
+function readSafeU64(dv, off, label) {
+  const raw = dv.getBigUint64(off, true);
+  if (raw > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`KTX2 ${label} exceeds safe integer range`);
+  }
+  return Number(raw);
+}
+
 export function vkFormatToWebGPU(vkFormat) {
   switch (vkFormat) {
     case 37: return { format: 'rgba8unorm', bytesPerPixel: 4 };
     case 43: return { format: 'rgba8unorm-srgb', bytesPerPixel: 4 };
     case 83: return { format: 'rg16float', bytesPerPixel: 4 };
     case 97: return { format: 'rgba16float', bytesPerPixel: 8 };
-    case 122: return { format: 'rgba32float', bytesPerPixel: 16 };
+    case 109: return { format: 'rgba32float', bytesPerPixel: 16 };
     default: throw new Error(`Unsupported KTX2 vkFormat=${vkFormat}`);
   }
 }
@@ -329,13 +445,27 @@ export function parseKtx2Header(input) {
   const levelCount = Math.max(dv.getUint32(40, true), 1);
   const supercompression = dv.getUint32(44, true);
 
+  if (width === 0) throw new Error('KTX2 width must be > 0');
+  if (depth !== 1 || layers !== 1 || (faces !== 1 && faces !== 6)) {
+    throw new Error(`Unsupported KTX2 dimensions depth=${depth} layers=${layers} faces=${faces}`);
+  }
+  if (levelCount > MAX_KTX2_LEVELS) {
+    throw new Error(`KTX2 levelCount=${levelCount} exceeds limit ${MAX_KTX2_LEVELS}`);
+  }
+
   const levels = [];
   let off = 80;
   for (let i = 0; i < levelCount; i++) {
     if (off + 24 > bytes.byteLength) throw new Error('Truncated KTX2 level index');
-    const byteOffset = Number(dv.getBigUint64(off, true));
-    const byteLength = Number(dv.getBigUint64(off + 8, true));
-    const uncompressedByteLength = Number(dv.getBigUint64(off + 16, true));
+    const byteOffset = readSafeU64(dv, off, 'byteOffset');
+    const byteLength = readSafeU64(dv, off + 8, 'byteLength');
+    const uncompressedByteLength = readSafeU64(dv, off + 16, 'uncompressedByteLength');
+    if (byteLength === 0 || byteOffset > bytes.byteLength || byteLength > bytes.byteLength - byteOffset) {
+      throw new Error(`KTX2 level ${i} byte range out of bounds`);
+    }
+    if (uncompressedByteLength === 0 || uncompressedByteLength > MAX_KTX2_UNCOMPRESSED_BYTES) {
+      throw new Error(`KTX2 level ${i} uncompressedByteLength=${uncompressedByteLength} invalid`);
+    }
     levels.push({ byteOffset, byteLength, uncompressedByteLength });
     off += 24;
   }
@@ -343,16 +473,37 @@ export function parseKtx2Header(input) {
   return { vkFormat, typeSize, width, height, depth, layers, faces, levelCount, supercompression, levels };
 }
 
-async function inflateZlib(src) {
+async function inflateZlib(src, maxBytes) {
   if (typeof DecompressionStream !== 'function') {
     throw new Error('DecompressionStream unavailable for KTX2 ZLIB decompression');
   }
   const ds = new DecompressionStream('deflate');
   const writer = ds.writable.getWriter();
-  writer.write(src);
-  writer.close();
-  const ab = await new Response(ds.readable).arrayBuffer();
-  return new Uint8Array(ab);
+  const writePromise = writer.write(src).then(() => writer.close());
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel('KTX2 decompressed size exceeded limit');
+        throw new Error(`KTX2 decompressed level exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await writePromise.catch(() => {});
+  }
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], cursor);
+    cursor += chunks[i].byteLength;
+  }
+  return out;
 }
 
 export async function decodeKtx2(input) {
@@ -363,12 +514,27 @@ export async function decodeKtx2(input) {
 
   for (let i = 0; i < header.levels.length; i++) {
     const lv = header.levels[i];
+    const mw = Math.max(1, header.width >> i);
+    const mh = Math.max(1, header.height >> i);
+    const expected = mw * mh * header.depth * header.layers * header.faces * bytesPerPixel;
+    if (!Number.isSafeInteger(expected) || expected <= 0 || expected > MAX_KTX2_UNCOMPRESSED_BYTES) {
+      throw new Error(`KTX2 level ${i} expected size=${expected} invalid`);
+    }
+    if (lv.uncompressedByteLength !== expected) {
+      throw new Error(`KTX2 level ${i} uncompressedByteLength=${lv.uncompressedByteLength} != expected=${expected}`);
+    }
     const slice = bytes.subarray(lv.byteOffset, lv.byteOffset + lv.byteLength);
     let data;
     if (header.supercompression === 0) {
+      if (slice.byteLength !== expected) {
+        throw new Error(`KTX2 level ${i} raw length=${slice.byteLength} != expected=${expected}`);
+      }
       data = slice;
     } else if (header.supercompression === 3) {
-      data = await inflateZlib(slice);
+      data = await inflateZlib(slice, expected);
+      if (data.byteLength !== expected) {
+        throw new Error(`KTX2 level ${i} inflated length=${data.byteLength} != expected=${expected}`);
+      }
     } else {
       throw new Error(`Unsupported KTX2 supercompression scheme=${header.supercompression}`);
     }
@@ -436,8 +602,12 @@ export function packLookAt(eye, target, out) {
   let fx = target[0] - eye[0];
   let fy = target[1] - eye[1];
   let fz = target[2] - eye[2];
-  const fl = Math.hypot(fx, fy, fz) || 1;
-  fx /= fl; fy /= fl; fz /= fl;
+  const fl = Math.hypot(fx, fy, fz);
+  if (!Number.isFinite(fl) || fl < 1e-6) {
+    fx = 0; fy = 0; fz = -1;
+  } else {
+    fx /= fl; fy /= fl; fz /= fl;
+  }
 
   // Guard against collinear world-up (e.g. straight-down shadow light).
   const upX = 0;
@@ -467,7 +637,10 @@ export function packLookAt(eye, target, out) {
 }
 
 function packPerspectiveZO(fovDeg, aspect, near, far, out) {
-  const f = 1 / Math.tan(((fovDeg || 45) * Math.PI) / 360);
+  if (!Number.isFinite(fovDeg) || fovDeg <= 0 || fovDeg >= 180 || !Number.isFinite(near) || !Number.isFinite(far) || near <= 0 || far <= near) {
+    throw new RangeError('Invalid perspective camera parameters');
+  }
+  const f = 1 / Math.tan((fovDeg * Math.PI) / 360);
   const nf = 1 / (near - far);
   out.fill(0);
   out[0] = f / Math.max(aspect, 0.01);
@@ -593,24 +766,55 @@ export async function createStageRenderer(options = {}) {
   }
 
   // Handle uncaptured GPU validation errors without crashing the loop.
+  const onUncapturedError = (ev) => {
+    diag.lastError = ev?.error?.message || String(ev?.error || 'WebGPU uncaptured error');
+    console.error('[shimu-gpu]', diag.lastError);
+    publishDiag();
+  };
   if (typeof device.addEventListener === 'function') {
-    device.addEventListener('uncapturederror', (ev) => {
-      diag.lastError = ev?.error?.message || String(ev?.error || 'WebGPU uncaptured error');
-      console.error('[shimu-gpu]', diag.lastError);
-      publishDiag();
-    });
+    device.addEventListener('uncapturederror', onUncapturedError);
   }
 
   // Track resources for clean destroy/dispose.
   const meshes = new Map();
   const textures = new Map();
-  const dynamicBuffers = [];
+  const dynamicBuffers = new Set();
+  const ownedTextures = new Set();
+  const fallbackTextures = new Set();
 
   const createBuf = (size, usage, label) => {
     const aligned = Math.max(16, Math.ceil(size / 4) * 4);
     const buf = device.createBuffer({ label, size: aligned, usage });
-    dynamicBuffers.push(buf);
+    dynamicBuffers.add(buf);
     return buf;
+  };
+
+  const destroyBuf = (buf) => {
+    if (!buf) return;
+    if (dynamicBuffers.delete(buf)) buf.destroy?.();
+  };
+
+  const trackTex = (tex, isFallback = false) => {
+    if (!tex) return tex;
+    ownedTextures.add(tex);
+    if (isFallback) fallbackTextures.add(tex);
+    return tex;
+  };
+
+  const destroyTex = (tex) => {
+    if (!tex || fallbackTextures.has(tex)) return;
+    if (ownedTextures.delete(tex)) tex.destroy?.();
+  };
+
+  const destroyMeshEntry = (entry) => {
+    if (!entry) return;
+    destroyBuf(entry.posBuf);
+    destroyBuf(entry.nrmBuf);
+    destroyBuf(entry.uvBuf);
+    destroyBuf(entry.jointAttrBuf);
+    destroyBuf(entry.weightAttrBuf);
+    destroyBuf(entry.idxBuf);
+    destroyBuf(entry.uBuf);
   };
 
   const uploadBuf = (buf, data, offset = 0) => {
@@ -627,12 +831,12 @@ export async function createStageRenderer(options = {}) {
 
   // Fallback 1x1 textures so every bind group is always complete.
   const createSolidTex = (rgba, texFormat = 'rgba8unorm', label = 'fallback') => {
-    const tex = device.createTexture({
+    const tex = trackTex(device.createTexture({
       label,
       size: [1, 1, 1],
       format: texFormat,
       usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-    });
+    }), true);
     device.queue.writeTexture(
       { texture: tex },
       rgba,
@@ -643,12 +847,12 @@ export async function createStageRenderer(options = {}) {
   };
 
   const createSolidCube = (rgba, texFormat = 'rgba8unorm', label = 'fallback-cube') => {
-    const tex = device.createTexture({
+    const tex = trackTex(device.createTexture({
       label,
       size: [1, 1, 6],
       format: texFormat,
       usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-    });
+    }), true);
     const faceBytes = new Uint8Array(rgba.byteLength * 6);
     for (let f = 0; f < 6; f++) faceBytes.set(rgba, f * rgba.byteLength);
     device.queue.writeTexture(
@@ -1534,18 +1738,27 @@ export async function createStageRenderer(options = {}) {
   function registerMesh(idOrHash, desc) {
     const idHash = hashName(idOrHash);
     if (Array.isArray(desc.submeshes)) {
+      const prev = meshes.get(idHash);
+      if (prev) for (const e of prev) destroyMeshEntry(e);
       meshes.set(idHash, desc.submeshes.map((sub, i) => createMeshEntry(idHash, sub, i)));
     } else if (desc.append && meshes.has(idHash)) {
       const list = meshes.get(idHash);
       list.push(createMeshEntry(idHash, desc, list.length));
     } else {
+      const prev = meshes.get(idHash);
+      if (prev) for (const e of prev) destroyMeshEntry(e);
       meshes.set(idHash, [createMeshEntry(idHash, desc, 0)]);
     }
     return idHash;
   }
 
   function unregisterMesh(idOrHash) {
-    meshes.delete(hashName(idOrHash));
+    const idHash = hashName(idOrHash);
+    const prev = meshes.get(idHash);
+    if (prev) {
+      for (const e of prev) destroyMeshEntry(e);
+      meshes.delete(idHash);
+    }
   }
 
   async function uploadTexture(key, source) {
@@ -1554,12 +1767,12 @@ export async function createStageRenderer(options = {}) {
       const fmt = source.format || 'rgba8unorm';
       const bytes = toBytesView(source.data);
       const bpp = fmt === 'rgba16float' ? 8 : (fmt === 'rgba32float' ? 16 : 4);
-      const tex = device.createTexture({
+      const tex = trackTex(device.createTexture({
         label: `tex-${key}`,
         size: [source.width, source.height, 1],
         format: fmt,
         usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-      });
+      }));
       device.queue.writeTexture(
         { texture: tex },
         bytes,
@@ -1575,30 +1788,35 @@ export async function createStageRenderer(options = {}) {
       }
       const w = bitmap.width || 1;
       const h = bitmap.height || 1;
-      const tex = device.createTexture({
+      const tex = trackTex(device.createTexture({
         label: `tex-${key}`,
         size: [w, h, 1],
         format: 'rgba8unorm',
         usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST | TEX_USAGE.RENDER_ATTACHMENT,
-      });
+      }));
       device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex }, [w, h]);
       record = { tex, view: tex.createView() };
     }
+    const prev = textures.get(key);
+    if (prev && prev !== record) destroyTex(prev.tex);
     textures.set(key, record);
     return record;
   }
 
   async function uploadKtx2(slot, bytes) {
+    if (slot !== 'brdf' && slot !== 'irradiance' && slot !== 'radiance') {
+      throw new Error(`Unknown KTX2 IBL slot=${slot}`);
+    }
     const decoded = await decodeKtx2(bytes);
     const isCube = decoded.faces === 6;
     const depthOrLayers = isCube ? 6 : 1;
-    const tex = device.createTexture({
+    const tex = trackTex(device.createTexture({
       label: `ibl-${slot}`,
       size: [decoded.width, decoded.height, depthOrLayers],
       mipLevelCount: decoded.mips.length,
       format: decoded.format,
       usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
-    });
+    }));
     for (let lv = 0; lv < decoded.mips.length; lv++) {
       const mw = Math.max(1, decoded.width >> lv);
       const mh = Math.max(1, decoded.height >> lv);
@@ -1614,10 +1832,16 @@ export async function createStageRenderer(options = {}) {
       tex,
       view: tex.createView(isCube ? { dimension: 'cube' } : undefined),
     };
-    if (slot === 'brdf') iblBrdf = record;
-    else if (slot === 'irradiance') iblIrr = record;
-    else if (slot === 'radiance') iblRad = record;
-    else throw new Error(`Unknown KTX2 IBL slot=${slot}`);
+    if (slot === 'brdf') {
+      destroyTex(iblBrdf?.tex);
+      iblBrdf = record;
+    } else if (slot === 'irradiance') {
+      destroyTex(iblIrr?.tex);
+      iblIrr = record;
+    } else {
+      destroyTex(iblRad?.tex);
+      iblRad = record;
+    }
     rebuildIblBindGroups();
     return record;
   }
@@ -1670,6 +1894,25 @@ export async function createStageRenderer(options = {}) {
       decodeStageFrame(stageBytes, decodedFrame);
       if (decodedFrame.error) throw new Error(decodedFrame.error);
 
+      const setObjectUniform = (key, vals) => {
+        if (!vals || vals.length === 0 || !allFinite(vals)) {
+          throw new Error(`Invalid object uniform override for key=${key}`);
+        }
+        if (!objectUniforms.has(key) && objectUniforms.size >= MAX_OBJECT_UNIFORMS) {
+          objectUniforms.delete(objectUniforms.keys().next().value);
+        }
+        objectUniforms.set(key, vals);
+      };
+
+      // Validate overrides before mutating retained state.
+      if (input.uniformOverrides) {
+        for (const [k, v] of Object.entries(input.uniformOverrides)) {
+          if (!v || v.length === 0 || !allFinite(v)) {
+            throw new Error(`Invalid uniform override for key=${k}`);
+          }
+        }
+      }
+
       // Apply KST1 UNIFORMS commands (targetKind 1 = FoundryFilm post, 0 = procedural object).
       for (let i = 0; i < decodedFrame.uniforms.length; i++) {
         const u = decodedFrame.uniforms[i];
@@ -1677,12 +1920,12 @@ export async function createStageRenderer(options = {}) {
           const n = Math.min(u.values.length, filmState.length);
           for (let j = 0; j < n; j++) filmState[j] = u.values[j];
         } else {
-          objectUniforms.set(u.idHash, u.values);
+          setObjectUniform(u.idHash, u.values);
         }
       }
       if (input.uniformOverrides) {
         for (const [k, v] of Object.entries(input.uniformOverrides)) {
-          objectUniforms.set(toIdHash(k), v);
+          setObjectUniform(toIdHash(k), v);
         }
       }
 
@@ -1718,12 +1961,20 @@ export async function createStageRenderer(options = {}) {
 
       // Select first directional light (kind === 0) for primary grounded shadow slot 0
       // (never a point light's [0,-1,0]), and first spot light (kind === 2) for slot 1.
+      const lightCount = Math.min(decodedFrame.lights.length, SHADER_STRIDES.MAX_DYNAMIC_LIGHTS);
       let keyLight = null;
       let spotLight = null;
-      for (let i = 0; i < decodedFrame.lights.length; i++) {
+      let shadowIdx0 = NO_SHADOW_INDEX;
+      let shadowIdx1 = NO_SHADOW_INDEX;
+      for (let i = 0; i < lightCount; i++) {
         const L = decodedFrame.lights[i];
-        if (!keyLight && L.kind === 0) keyLight = L;
-        else if (!spotLight && L.kind === 2) spotLight = L;
+        if (!keyLight && L.kind === 0) {
+          keyLight = L;
+          shadowIdx0 = i;
+        } else if (!spotLight && L.kind === 2) {
+          spotLight = L;
+          shadowIdx1 = i;
+        }
       }
       const l0Dir = keyLight ? keyLight.dir : defaultKeyDir;
       tmpLightEye[0] = -l0Dir[0] * 12;
@@ -1751,9 +2002,10 @@ export async function createStageRenderer(options = {}) {
       frameData[52] = 0.14; frameData[53] = 0.17; frameData[54] = 0.24; frameData[55] = 0.78; // ambient + envIntensity
       frameData[56] = 0.027; frameData[57] = 0.047; frameData[58] = 0.086; frameData[59] = 0.038; // fog rgb + density
 
-      const lightCount = Math.min(decodedFrame.lights.length, SHADER_STRIDES.MAX_DYNAMIC_LIGHTS);
       frameDataU32[60] = lightCount;
-      frameDataU32[61] = Math.min(lightCount, 2);
+      frameDataU32[61] = (shadowIdx0 !== NO_SHADOW_INDEX ? 1 : 0) + (shadowIdx1 !== NO_SHADOW_INDEX ? 1 : 0);
+      frameDataU32[62] = shadowIdx0;
+      frameDataU32[63] = shadowIdx1;
 
       // Offset 64..191: 8 dynamic lights * 16 floats (FRAME_UNIFORM_BYTES = 768).
       for (let i = 0; i < lightCount; i++) {
@@ -1767,35 +2019,27 @@ export async function createStageRenderer(options = {}) {
       }
       uploadBuf(frameBuf, frameData);
 
-      // Upload VFX flat buffers from shimu/scene3d/particles
+      // Upload VFX flat buffers from shimu/scene3d/particles (clamped to complete rows & capacity)
       const particleFloats = input.particles || null;
-      const particleCount = particleFloats
-        ? Math.min(input.particleCount ?? Math.floor(particleFloats.length / SHADER_STRIDES.PARTICLE_FLOATS), maxParticles)
-        : 0;
+      const particleCount = clampRowCount(particleFloats, SHADER_STRIDES.PARTICLE_FLOATS, input.particleCount, maxParticles);
       if (particleCount > 0) {
         uploadBuf(particleBuf, particleFloats.subarray(0, particleCount * SHADER_STRIDES.PARTICLE_FLOATS));
       }
 
       const ribbonFloats = input.ribbons || null;
-      const ribbonVertCount = ribbonFloats
-        ? Math.min(input.ribbonVertexCount ?? Math.floor(ribbonFloats.length / SHADER_STRIDES.RIBBON_VERT_FLOATS), maxRibbonVerts)
-        : 0;
+      const ribbonVertCount = clampRowCount(ribbonFloats, SHADER_STRIDES.RIBBON_VERT_FLOATS, input.ribbonVertexCount, maxRibbonVerts);
       if (ribbonVertCount > 0) {
         uploadBuf(ribbonBuf, ribbonFloats.subarray(0, ribbonVertCount * SHADER_STRIDES.RIBBON_VERT_FLOATS));
       }
 
       const decalFloats = input.decals || null;
-      const decalCount = decalFloats
-        ? Math.min(input.decalCount ?? Math.floor(decalFloats.length / SHADER_STRIDES.DECAL_FLOATS), maxDecals)
-        : 0;
+      const decalCount = clampRowCount(decalFloats, SHADER_STRIDES.DECAL_FLOATS, input.decalCount, maxDecals);
       if (decalCount > 0) {
         uploadBuf(decalBuf, decalFloats.subarray(0, decalCount * SHADER_STRIDES.DECAL_FLOATS));
       }
 
       const contactInkFloats = input.contactInks || null;
-      const contactInkCount = contactInkFloats
-        ? Math.min(input.contactInkCount ?? Math.floor(contactInkFloats.length / SHADER_STRIDES.CONTACT_INK_FLOATS), SHADER_STRIDES.MAX_CONTACT_INKS)
-        : 0;
+      const contactInkCount = clampRowCount(contactInkFloats, SHADER_STRIDES.CONTACT_INK_FLOATS, input.contactInkCount, SHADER_STRIDES.MAX_CONTACT_INKS);
       if (contactInkCount > 0) {
         uploadBuf(contactInkBuf, contactInkFloats.subarray(0, contactInkCount * SHADER_STRIDES.CONTACT_INK_FLOATS));
       }
@@ -2172,15 +2416,25 @@ export async function createStageRenderer(options = {}) {
   }
 
   function destroy() {
+    if (typeof device.removeEventListener === 'function') {
+      device.removeEventListener('uncapturederror', onUncapturedError);
+    }
     for (const buf of dynamicBuffers) buf?.destroy?.();
+    dynamicBuffers.clear();
     hdrTarget?.tex?.destroy?.();
     depthTarget?.tex?.destroy?.();
     bloomA?.tex?.destroy?.();
     bloomB?.tex?.destroy?.();
     shadow0?.tex?.destroy?.();
     shadow1?.tex?.destroy?.();
+    for (const tex of ownedTextures) tex?.destroy?.();
+    ownedTextures.clear();
+    fallbackTextures.clear();
     meshes.clear();
     textures.clear();
+    objectUniforms.clear();
+    jointOffsets.clear();
+    visibleModels.length = 0;
     diag.ready = false;
     publishDiag();
   }
