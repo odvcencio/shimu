@@ -19,7 +19,8 @@ const VIS_COMPUTE = globalThis.GPUShaderStage?.COMPUTE ?? 0x4;
 function asF32(input, label) {
   if (input instanceof Float32Array) return input;
   if (ArrayBuffer.isView(input)) {
-    return new Float32Array(input.buffer, input.byteOffset, Math.floor(input.byteLength / 4));
+    if (input.byteLength % 4) throw new RangeError(`${label} must contain whole floats`);
+    return new Float32Array(input.buffer, input.byteOffset, input.byteLength / 4);
   }
   if (input instanceof ArrayBuffer) return new Float32Array(input);
   if (Array.isArray(input)) return Float32Array.from(input);
@@ -27,7 +28,7 @@ function asF32(input, label) {
 }
 
 function assertFinite(v, label) {
-  if (typeof v !== 'number' || !Number.isFinite(v)) {
+  if (typeof v !== 'number' || !Number.isFinite(Math.fround(v))) {
     throw new RangeError(`${label} must be finite (got ${v})`);
   }
   return v;
@@ -57,7 +58,8 @@ function normalizeBindingEntry(b, kind) {
     throw new RangeError(`Invalid binding index: ${binding}`);
   }
   const entry = { binding, visibility: parseVisibility(b.visibility, kind) };
-  const t = String(b.type || b.kind || 'uniform').toLowerCase();
+  const t = String(b.type || b.kind || b.buffer?.type ||
+    (b.texture ? 'texture' : b.sampler ? 'sampler' : b.storageTexture ? 'storage-texture' : 'uniform')).toLowerCase();
   if (t === 'uniform' || b.buffer?.type === 'uniform') {
     entry.buffer = {
       type: 'uniform',
@@ -70,6 +72,10 @@ function normalizeBindingEntry(b, kind) {
     };
   } else if (t === 'sampler' || b.sampler) {
     entry.sampler = { type: b.sampler?.type || 'filtering' };
+  } else if (t === 'texture-depth' || t === 'texture-depth-array') {
+    entry.texture = { sampleType: 'depth', viewDimension: t === 'texture-depth' ? '2d' : '2d-array' };
+  } else if (t === 'texture-cube' || t === 'texture-unfilterable') {
+    entry.texture = t === 'texture-cube' ? { viewDimension: 'cube' } : { sampleType: 'unfilterable-float' };
   } else if (t === 'texture' || b.texture) {
     entry.texture = {
       sampleType: b.texture?.sampleType || 'float',
@@ -139,7 +145,8 @@ export function createSelenaBVHBuffers(device, nodesInput, trianglesInput, label
     refit(nextNodesRaw, nextTrisRaw) {
       if (destroyed) throw new Error('BVH buffers already destroyed');
       const next = validate(nextNodesRaw, nextTrisRaw);
-      if (next.nodes.byteLength > nodeCapacity) {
+      // Selena traverses arrayLength(&nodes), so spare capacity exposes stale leaves.
+      if (next.nodes.byteLength !== nodeCapacity) {
         nodeBuffer.destroy?.();
         nodeCapacity = next.nodes.byteLength;
         nodeBuffer = device.createBuffer({
@@ -148,7 +155,7 @@ export function createSelenaBVHBuffers(device, nodesInput, trianglesInput, label
           usage: USAGE_STORAGE | USAGE_COPY_DST,
         });
       }
-      if (next.tris.byteLength > triCapacity) {
+      if (next.tris.byteLength !== triCapacity) {
         triangleBuffer.destroy?.();
         triCapacity = next.tris.byteLength;
         triangleBuffer = device.createBuffer({
@@ -232,22 +239,26 @@ export function createSelenaPassPipeline(device, options = {}) {
   if (!device) throw new TypeError('WebGPU device is required');
   const {
     plan,
-    wgsl,
+    wgsl: source,
     defaults = null,
     format = 'rgba16float',
-    vertexBuffers = [],
+    vertexBuffers,
     primitive = undefined,
     blend = undefined,
     depthStencil = undefined,
     label = plan?.name || 'selena-pass',
   } = options;
   if (!plan || typeof plan !== 'object') throw new TypeError('Selena plan object is required');
+  // Selena emits complete stage descriptors under render/compute. Also
+  // accept the original flat descriptor and explicit overrides.
+  const kind = String(plan.kind).toLowerCase() === 'compute' || (!plan.kind && !plan.render && plan.compute) ? 'compute' : 'render';
+  const stage = plan[kind] || plan;
+  const wgsl = source ?? stage.source;
   if (typeof wgsl !== 'string' || !wgsl.trim()) throw new TypeError('WGSL source string is required');
 
-  const kind = String(plan.kind || 'render').toLowerCase() === 'compute' ? 'compute' : 'render';
-  const groupDefs = Array.isArray(plan.groups)
-    ? plan.groups
-    : (Array.isArray(plan.bindings) ? [{ group: 0, entries: plan.bindings }] : []);
+  const groupDefs = Array.isArray(stage.groups)
+    ? stage.groups.map((group, i) => Array.isArray(group) ? { group: i, entries: group } : group)
+    : (Array.isArray(stage.bindings) ? [{ group: 0, entries: stage.bindings }] : []);
 
   const maxGroup = groupDefs.reduce((m, g) => Math.max(m, g.group ?? 0), groupDefs.length ? 0 : -1);
   const bindGroupLayouts = [];
@@ -280,7 +291,7 @@ export function createSelenaPassPipeline(device, options = {}) {
     pipeline = device.createComputePipeline({
       label: `${label}-compute`,
       layout: pipelineLayout,
-      compute: { module, entryPoint: plan.entryPoints?.compute || plan.entryPoint || 'cs_main' },
+      compute: { module, entryPoint: plan.entryPoints?.compute || plan.entryPoint || stage.kernels?.[0]?.name || 'cs_main' },
     });
   } else {
     pipeline = device.createRenderPipeline({
@@ -288,12 +299,12 @@ export function createSelenaPassPipeline(device, options = {}) {
       layout: pipelineLayout,
       vertex: {
         module,
-        entryPoint: plan.entryPoints?.vertex || 'vs_main',
-        buffers: vertexBuffers,
+        entryPoint: plan.entryPoints?.vertex || stage.vertex || 'vs_main',
+        buffers: vertexBuffers ?? stage.buffers ?? [],
       },
       fragment: {
         module,
-        entryPoint: plan.entryPoints?.fragment || 'fs_main',
+        entryPoint: plan.entryPoints?.fragment || stage.fragment || 'fs_main',
         targets: [{ format, ...(blend ? { blend } : {}) }],
       },
       ...(primitive ? { primitive } : {}),

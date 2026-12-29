@@ -167,3 +167,38 @@ test('createSelenaPassPipeline builds explicit layouts (zero layout:auto) and sa
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Selena v1 plans supply stage sources, nested groups, entries and vertex attributes', () => {
+  const mock = makeMockDevice();
+  const compute = {
+    source: SAMPLE_COMPUTE_WGSL.replace('cs_main', 'traceArena'),
+    kernels: [{ name: 'traceArena', workgroupSize: [64, 1, 1] }],
+    groups: [[{ binding: 0, kind: 'read-only-storage' }, { binding: 1, kind: 'read-only-storage' }, { binding: 2, kind: 'storage' }]],
+  };
+  const plan = { schema: 'selena.kuda.v1', layout: { kind: 'compute' }, compute };
+  const result = createSelenaPassPipeline(mock.device, { plan });
+  assert.equal(result.kind, 'compute');
+  assert.equal(mock.pipelines[0].desc.compute.entryPoint, 'traceArena');
+  assert.deepEqual(mock.bgls[0].entries.map(e => e.buffer.type), ['read-only-storage', 'read-only-storage', 'storage']);
+  const render = {
+    source: '@vertex fn vertexMain() {} @fragment fn fragmentMain() {}',
+    vertex: 'vertexMain', fragment: 'fragmentMain',
+    buffers: [{ arrayStride: 32, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+    groups: [[{ binding: 0, kind: 'uniform' }, { binding: 1, kind: 'texture-cube' }]],
+  };
+  createSelenaPassPipeline(mock.device, { plan: { schema: 'selena.kuda.v1', layout: { kind: 'surface' }, render } });
+  assert.equal(mock.pipelines[1].desc.vertex.entryPoint, 'vertexMain');
+  assert.equal(mock.pipelines[1].desc.fragment.entryPoint, 'fragmentMain');
+  assert.equal(mock.pipelines[1].desc.vertex.buffers, render.buffers);
+  assert.equal(mock.bgls[1].entries[1].texture.viewDimension, 'cube');
+});
+
+test('BVH inputs need whole floats and shrinking must remove obsolete shader-visible nodes', () => {
+  const { device } = makeMockDevice();
+  const tris = new Float32Array(12);
+  assert.throws(() => createSelenaBVHBuffers(device, new Uint8Array(33), tris), RangeError);
+  const bvh = createSelenaBVHBuffers(device, new Float32Array(24), tris);
+  bvh.refit(new Float32Array(8), tris);
+  assert.equal(bvh.nodeBuffer.size, 32);
+  assert.throws(() => packSelenaVolumeUniforms({ density: 1e100 }), RangeError);
+});
