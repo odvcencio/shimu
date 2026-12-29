@@ -128,3 +128,53 @@ test('createAudioWorkletBridge degrades gracefully when AudioWorklet is unavaila
   assert.equal(bridge.play(makeCueBytes(6, 1)), false);
   bridge.dispose();
 });
+
+test('a failed unlock is retryable and each binding can be removed separately', async () => {
+  let attempts = 0;
+  class Context {
+    audioWorklet = { async addModule() {
+      attempts++;
+      if (attempts === 1) throw new Error('transient');
+    } };
+    async close() {}
+  }
+  const bridge = createAudioWorkletBridge({
+    AudioContextCtor: Context, AudioWorkletNodeCtor: class { connect() {} }, workletUrl: '/processor.js',
+  });
+  const target = () => ({
+    listeners: new Map(),
+    addEventListener(name, fn) { this.listeners.set(name, fn); },
+    removeEventListener(name) { this.listeners.delete(name); },
+  });
+  const first = target(), second = target();
+  const remove = bridge.bindUnlock(first);
+  bridge.bindUnlock(second);
+  remove();
+  assert.equal(first.listeners.size, 0);
+  assert.equal(second.listeners.size, 2);
+  await second.listeners.get('keydown')();
+  assert.equal(second.listeners.size, 2);
+  await second.listeners.get('pointerdown')();
+  assert.equal(attempts, 2);
+  assert.equal(second.listeners.size, 0);
+  assert.equal(bridge.getState().ready, true);
+  bridge.dispose();
+});
+
+test('disposing while the processor loads closes once and suppresses late callbacks', async () => {
+  let resolve, closes = 0, errors = 0;
+  class Context {
+    audioWorklet = { addModule: () => new Promise(done => { resolve = done; }) };
+    async close() { closes++; }
+  }
+  const bridge = createAudioWorkletBridge({
+    AudioContextCtor: Context, AudioWorkletNodeCtor: class {}, workletUrl: '/processor.js',
+    onError() { errors++; },
+  });
+  const pending = bridge.unlock();
+  bridge.dispose();
+  resolve();
+  assert.equal(await pending, false);
+  assert.equal(closes, 1);
+  assert.equal(errors, 0);
+});

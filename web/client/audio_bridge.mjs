@@ -85,7 +85,10 @@ export function createAudioWorkletBridge(options = {}) {
   const AudioCtxCtor = options.AudioContextCtor ?? globalThis.AudioContext ?? globalThis.webkitAudioContext ?? null;
   const WorkletNodeCtor = options.AudioWorkletNodeCtor ?? globalThis.AudioWorkletNode ?? null;
   const fetchFn = options.fetchFn ?? globalThis.fetch;
-  const storage = options.storage ?? globalThis.localStorage ?? null;
+  let storage = options.storage;
+  if (storage === undefined && storageKey) {
+    try { storage = globalThis.localStorage; } catch { storage = null; }
+  }
   const setTimer = options.setTimeoutFn ?? globalThis.setTimeout;
   const clearTimer = options.clearTimeoutFn ?? globalThis.clearTimeout;
 
@@ -141,7 +144,9 @@ export function createAudioWorkletBridge(options = {}) {
       if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
         await ctx.resume();
       }
+      if (disposed) return false;
       await ctx.audioWorklet.addModule(workletUrl);
+      if (disposed) return false;
 
       let wasmModule = options.wasmModule ?? null;
       if (!wasmModule && kernelWasmUrl && typeof fetchFn === 'function') {
@@ -153,11 +158,7 @@ export function createAudioWorkletBridge(options = {}) {
         wasmModule = await WebAssembly.compile(bytes);
       }
 
-      if (disposed) {
-        await ctx.close?.();
-        ctx = null;
-        return false;
-      }
+      if (disposed) return false;
 
       node = new WorkletNodeCtor(ctx, processorName, {
         numberOfInputs: 0,
@@ -193,6 +194,7 @@ export function createAudioWorkletBridge(options = {}) {
       onReady?.({ ctx, node, gainNode });
       return true;
     } catch (err) {
+      if (disposed) return false;
       reportError(err);
       if (ctx) {
         try { await ctx.close?.(); } catch { /* ignore */ }
@@ -214,27 +216,29 @@ export function createAudioWorkletBridge(options = {}) {
       return Promise.resolve(true);
     }
     if (!unlockPromise) {
-      unlockPromise = initWorklet();
+      unlockPromise = initWorklet().finally(() => { unlockPromise = null; });
     }
     return unlockPromise;
   }
 
   function bindUnlock(target) {
-    if (!target?.addEventListener) return () => {};
-    const handler = () => {
-      unlock();
-      for (const fn of gestureCleanups) fn();
-      gestureCleanups.length = 0;
-    };
+    if (disposed || !target?.addEventListener) return () => {};
     const evts = ['pointerdown', 'keydown'];
-    for (const ev of evts) {
-      target.addEventListener(ev, handler, true);
-      gestureCleanups.push(() => target.removeEventListener?.(ev, handler, true));
-    }
-    return () => {
-      for (const fn of gestureCleanups) fn();
-      gestureCleanups.length = 0;
+    const remove = () => {
+      for (const ev of evts) target.removeEventListener?.(ev, handler, true);
+      const i = gestureCleanups.indexOf(remove);
+      if (i >= 0) gestureCleanups.splice(i, 1);
     };
+    const handler = async () => {
+      // A blocked resume or a transient module failure can be retried
+      // on the next user gesture.
+      if (await unlock()) {
+        while (gestureCleanups.length) gestureCleanups.pop()();
+      }
+    };
+    for (const ev of evts) target.addEventListener(ev, handler, true);
+    gestureCleanups.push(remove);
+    return remove;
   }
 
   function play(cueRecord16) {
@@ -297,11 +301,11 @@ export function createAudioWorkletBridge(options = {}) {
       clearTimer(duckTimer);
       duckTimer = 0;
     }
-    for (const fn of gestureCleanups) fn();
-    gestureCleanups.length = 0;
+    while (gestureCleanups.length) gestureCleanups.pop()();
+    if (node?.port) node.port.onmessage = null;
     try { node?.disconnect?.(); } catch { /* ignore */ }
     try { gainNode?.disconnect?.(); } catch { /* ignore */ }
-    try { ctx?.close?.(); } catch { /* ignore */ }
+    try { Promise.resolve(ctx?.close?.()).catch(() => {}); } catch { /* already closed */ }
     node = null;
     gainNode = null;
     ctx = null;
