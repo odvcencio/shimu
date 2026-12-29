@@ -1,30 +1,57 @@
-# Traps and security
+# Security defaults
 
-Shimu pairs defensive HTTP headers and safe static path handling with `shimu.web.traps`, a scanner-path trap that responds `404` and records per-IP hit counts in DeltaDB RESP.
+Some protection is on without any work from you. This chapter lists it, and shows the one thing to add yourself: an early answer for scanners.
 
-## Scanner trap (`shimu.web.traps`)
+## Answer scanners early
 
-Call `HandleTrap` before normal route dispatch:
+Programs on the internet try the same paths on every server, such as `/.env` and `/wp-login.php`. `traps.Check` answers those with a plain 404 and counts the visit. Call it before your own routes. The templates do this already.
 
 ```kuda
-import shimu.web.traps
+import (
+    "std/http"
+    "github.com/odvcencio/deltadb/client" as deltadb
+    shimu.web.traps
+)
 
-if traps.HandleTrap(fd, &respCfg, clientIP, target, http.IsHead(method)) {
-    return
+func Handle(res: &http.Response, req: &http.Request, store: &deltadb.Config) -> bool uses /net:rw, /clock:ro {
+    if traps.Check(res, req, store) {
+        return true
+    }
+    return res.OK(b"Hello\n")
 }
 ```
 
-`IsTrapPath` URL-decodes the leading path segment (up to 256 B), strips duplicate leading slashes, and matches case-insensitively on component boundaries so legitimate paths like `/admin.php-guide` or `/.github` are never caught.
+The answer is always 404, with headers that forbid caching and indexing. It stays 404 when the database is down or not set up. Only the count is lost. In code that has no `http.Response`, call `traps.HandleTrap` with the socket, the address of the visitor and the path.
 
-Probed paths include `/.env`, `/.env.*`, `/.git`, `/.svn`, `/.aws`, `/.ssh`, `/wp-admin`, `/wp-login.php`, `/wp-config.php`, `/phpmyadmin`, `/xmlrpc.php`, `/admin.php`, `/cgi-bin`, `/actuator`, `/vendor/phpunit`, `/config.php`, `/backup.sql`, `/phpinfo.php`, `/server-status`, `/etc/passwd`, and `/.docker/config.json`.
+These paths and everything below them are traps:
 
-## Bounded counter keys
+- `/.env`, `/.env.*`, `/.git`, `/.svn`, `/.aws`, `/.ssh`, `/.docker/config.json`
+- `/wp-admin`, `/wp-login.php`, `/wp-config.php`, `/xmlrpc.php`, `/vendor/phpunit`
+- `/admin.php`, `/config.php`, `/phpinfo.php`, `/phpmyadmin`, `/backup.sql`
+- `/cgi-bin`, `/actuator`, `/server-status`, `/etc/passwd`
 
-`RecordHit(cfg, clientIP, path, ttlSec)` keys counters by peer address (`shimu:trap:<ip>`) rather than attacker-controlled URLs, validates IPv4/IPv6 characters strictly, caps `ttlSec` to `86400`, and returns `-1` on storage failure. `HandleTrap` always fails closed with `404 Not found`, `Cache-Control: no-store`, and `X-Robots-Tag: noindex`.
+The check decodes the first 256 bytes of the path, skips repeated slashes at the start, ignores case and compares whole names. So `/%2Egit` is caught, and `/.github` and `/admin.php-guide` are not.
 
-## HTTP and filesystem safety
+## Count visits safely
 
-- `http.HeadWith` attaches baseline security headers without forcing a wildcard CORS origin.
-- `static.SafeJoin` rejects `..`, backslashes, NUL/control bytes, double slashes, and hidden dotfiles.
-- `web.SafeValue` rejects CR/LF header injection on cookies, ETags, `Location`, and `Cache-Control`.
-- `KDB_HTML` (opcode `6`) is restricted to server-authored sanitized fragments; text, attributes, classes, styles, and list items never pass through `innerHTML`.
+`traps.RecordHit` counts by the address of the visitor, in the key `shimu:trap:<ip>`. The path that a scanner chose never becomes part of a key, so it cannot fill your database.
+
+It accepts only the characters of an IP address, and an expiry from 1 to 86,400 seconds. It returns -1 when it refuses or when the database fails, and 0 when no database is set up. `Check` uses one hour.
+
+## Know the defaults
+
+| Where | What it does |
+| --- | --- |
+| Every response | Sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and a `Referrer-Policy`. No other site gets access through CORS unless you add it. |
+| Files | Refuses paths with `..`, a backslash, a control byte, a double slash or a name that starts with a dot |
+| Headers | Refuses a cookie, `ETag`, `Location` or `Cache-Control` value that contains a line break |
+| Templates | Escape every `{{name}}` for HTML |
+| Live patches | Never use `innerHTML`, except for the HTML operation with the sanitizer that you pass |
+| Forms | Need a signed session and a token, and stop at your size limit |
+
+## Finish the setup
+
+1. Serve the app over HTTPS. The templates switch to secure cookies when the address is not `127.0.0.1`.
+2. Set `SHIMU_SECRET` to 32 random bytes, so that sessions survive a restart. A shorter value stops the app at the start, and only the first 32 bytes of a longer one count.
+3. Set `SHIMU_TOKEN` if strangers must not write to `/api/v1/items`.
+4. Keep the database on a private network. Its protocols are not encrypted.
