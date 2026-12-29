@@ -70,6 +70,18 @@ You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) 0.18.0 or ne
 
 [See the mobile layout](assets/nightwatch-mobile.png).
 
+### Watch changes and measure a local build
+
+With Node 22 or later installed and `SHIMU_PATH` pointing to this checkout, run `PORT=8080 shimu dev --watch`. The loopback server rebuilds when a source file changes. It switches to the next process when the app reports its listening port. An unsuccessful build keeps the last good process and shows the compiler message in the browser. Editing public CSS refreshes styles in place. Other public files trigger a reload without a server build.
+
+The optional watcher handles HTTP for apps that accept `--addr 127.0.0.1:0` and print `Listening on port N`. Use `shimu dev` for a direct connection to the app, including WebSocket upgrades. The plain command and production applications have no Node dependency.
+
+```sh
+shimu bench /healthz 100 4 250
+```
+
+This command builds and starts its own local app. It makes 100 requests with four concurrent workers and exits unsuccessfully on any failed request or a 95th percentile above 250 ms. The JSON result includes requests per second and the median, 95th and 99th percentiles in milliseconds. Use a read-only path and local test data. Startup and compilation time are excluded.
+
 ### Add a page
 
 A folder under `app/` is a URL. Stop the server with Ctrl+C, then add `/about`:
@@ -277,6 +289,14 @@ func Handle(res: &http.Response, req: &http.Request) -> bool uses /net:rw, /fs:r
 ```
 
 The folder also has path matching (`net/route`, `net/router`), a request queue with worker tasks and streamed page regions (`net/server`), WebSocket rooms and matchmaking (`net/ws`), event streams that resume (`net/sse`), 16-seat rooms with entity ownership (`net/room`), and input checks for predicted play (`net/prediction`).
+
+### Admit requests and shut down gracefully
+
+Keep one `server.Lifecycle` on the dispatch loop. Call `Start(traceparent, now_ms)` before handing work to a handler. Reject a request when the result is empty. Each admitted span carries a trace context for `telemetry.FormatTraceParent` and a unique completion token. After writing the response, call `Finish(&span, status, now_ms)` once. Use monotonic milliseconds throughout.
+
+The lifecycle tracks 64 simultaneous requests, completions, rejected work, server errors and a duration histogram. Export its `registry` with `WritePrometheus` or `WriteJSON`. A single owner must serialize access.
+
+When the process receives a shutdown request, call `Drain(deadline_ms)` and close the listener. Readiness turns false immediately. Keep processing admitted work while `State(now_ms)` is `Draining`. Exit on `Complete` or close the remaining sockets on `Expired`. The caller owns the signal handler and the sockets.
 
 ## Draw 3D scenes: `scene3d/`
 

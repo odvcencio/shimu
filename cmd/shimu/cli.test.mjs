@@ -292,6 +292,69 @@ test("game ships the tested Kuda package as a freestanding browser client", asyn
   assert.throws(() => run(dir, "check"), error => error.stdout.includes("Missing client/main.kd"))
 })
 
+test("loopback benchmark checks response status and the p95 budget", () => {
+  const dir = join(tmp, "bench app")
+  run(root, "new", dir, "--template", "api", "--name", "checkbench")
+  const data = JSON.parse(run(dir, "bench", "/healthz", "8", "2", "10000"))
+  assert.equal(data.count, 8)
+  assert.equal(data.passed, true)
+  assert.ok(data.p99_ms >= data.p95_ms && data.p95_ms >= data.p50_ms)
+  assert.throws(() => run(dir, "bench", "/healthz", "3", "1", "0.000001"), err => !JSON.parse(err.stdout).passed)
+  assert.throws(() => run(dir, "bench", "/missing", "2"), err => JSON.parse(err.stdout).errors === 2)
+  assert.throws(() => run(dir, "bench", "https://example.org"))
+})
+
+test("watch keeps the current app through a failed build and recovers", { timeout: 30000 }, async () => {
+  const dir = join(tmp, "watch app")
+  run(root, "new", dir, "--template", "fullstack", "--name", "checkwatch")
+  const watch = spawn(cli, ["dev", "--watch"], { cwd: dir, env: { ...env, PORT: "0" }, detached: true })
+  const signal = AbortSignal.timeout(20000)
+  const abort = new AbortController()
+  try {
+    const [log] = await once(watch.stdout, "data", { signal })
+    const origin = /http:\/\/127\.0\.0\.1:\d+/.exec(log.toString())[0]
+    const html = await (await fetch(origin, { signal })).text()
+    assert.match(html, /\/_shimu\/dev\/client\.js/)
+    const stream = await fetch(origin + "/_shimu/dev/events", { signal: AbortSignal.any([signal, abort.signal]) })
+    const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader()
+    let rest = ""
+    async function waitFor(mode) {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) throw new Error("event stream closed")
+        rest += value
+        while (rest.includes("\n\n")) {
+          const end = rest.indexOf("\n\n")
+          const line = rest.slice(0, end)
+          rest = rest.slice(end + 2)
+          if (line.startsWith("data: ")) {
+            const event = JSON.parse(line.slice(6))
+            if (event.mode === mode) return event
+          }
+        }
+      }
+    }
+    const main = join(dir, "main.kd")
+    const source = readFileSync(main, "utf8")
+    writeFileSync(main, "invalid kuda")
+    const error = await waitFor("error")
+    assert.ok(error.message.length > 0)
+    assert.equal((await fetch(origin + "/healthz", { signal })).status, 200)
+    writeFileSync(main, source)
+    await waitFor("reload")
+    writeFileSync(join(dir, "public/style.css"), "p { color: red }")
+    await waitFor("css")
+    assert.equal((await fetch(origin + "/healthz", { signal })).status, 200)
+  } finally {
+    abort.abort()
+    if (watch.exitCode === null && !watch.signalCode) {
+      const exit = once(watch, "exit")
+      process.kill(-watch.pid, "SIGTERM")
+      await exit
+    }
+  }
+})
+
 test("static files revalidate equal-size edits and compressed representations", async () => {
   const dir = join(tmp, "static")
   run(root, "new", dir, "--template", "game")
