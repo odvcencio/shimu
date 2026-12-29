@@ -1,0 +1,502 @@
+// shimu.physics.world — Zero-alloc deterministic rigid-body world (X-axis SAP + impulse solver).
+// Pure Kuda with zero std.math / OS deps; builds directly for freestanding wasm32 (0 imports).
+pkg shimu.physics.world
+
+const BODY_STATIC: u8 = 0u8
+
+const BODY_KINEMATIC: u8 = 1u8
+
+const BODY_DYNAMIC: u8 = 2u8
+
+const SHAPE_AABB: u8 = 0u8
+
+const SHAPE_SPHERE: u8 = 1u8
+
+const MAX_BODIES: usize = 64
+
+const MAX_PAIRS: usize = 256
+
+struct Body {
+    active: bool,
+    kind: u8,
+    shape: u8,
+    id: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    mass: f64,
+    inv_mass: f64,
+    restitution: f64,
+    friction: f64,
+    layer: u32,
+    mask: u32,
+}
+
+struct Pair {
+    a: u32,
+    b: u32,
+}
+
+struct Contact {
+    hit: bool,
+    a: u32,
+    b: u32,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    depth: f64,
+}
+
+struct SapEntry {
+    body_idx: u32,
+    min_x: f64,
+}
+
+struct WorldState {
+    count: u32,
+    gravity_x: f64,
+    gravity_y: f64,
+    gravity_z: f64,
+}
+
+func pwAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+func pwMin(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func pwMax(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func pwClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func pwSqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    var g = 1.0
+    if x > 1.0 {
+        g = x * 0.5
+    }
+    var i: u32 = 0u32
+    while i < 24u32 {
+        let next = 0.5 * (g + x / g)
+        if pwAbs(next - g) <= 1.0e-15 * next {
+            return next
+        }
+        g = next
+        i += 1u32
+    }
+    return g
+}
+
+func WorldInit(mut ws: []mut WorldState, mut bodies: []mut Body, gx: f64, gy: f64, gz: f64) {
+    if ws.len > 0 {
+        ws[0] = WorldState.{ count: 0u32, gravity_x: gx, gravity_y: gy, gravity_z: gz }
+    }
+    var i: usize = 0
+    while i < bodies.len {
+        bodies[i].active = false
+        i += 1
+    }
+}
+
+func addBody(mut ws: []mut WorldState, mut bodies: []mut Body, kind: u8, shape: u8, px: f64, py: f64, pz: f64, hx: f64, hy: f64, hz: f64, mass: f64, restitution: f64, friction: f64, layer: u32, mask: u32) -> i32 {
+    if ws.len == 0 {
+        return -1i32
+    }
+    let idx = ws[0].count as usize
+    if idx >= bodies.len || idx >= MAX_BODIES {
+        return -1i32
+    }
+    var inv = 0.0
+    var eff_mass = mass
+    if kind == BODY_DYNAMIC && mass > 0.0 {
+        inv = 1.0 / mass
+    } else {
+        eff_mass = 0.0
+    }
+    bodies[idx] = Body.{ active: true, kind: kind, shape: shape, id: (idx as u32) + 1u32, px: px, py: py, pz: pz, hx: hx, hy: hy, hz: hz, mass: eff_mass, inv_mass: inv, restitution: pwClamp(restitution, 0.0, 1.0), friction: pwClamp(friction, 0.0, 1.0), layer: layer, mask: mask }
+    ws[0].count = (idx as u32) + 1u32
+    return idx as i32
+}
+
+func WorldAddAABB(mut ws: []mut WorldState, mut bodies: []mut Body, kind: u8, px: f64, py: f64, pz: f64, hx: f64, hy: f64, hz: f64, mass: f64, restitution: f64, friction: f64, layer: u32, mask: u32) -> i32 {
+    return addBody(ws, bodies, kind, SHAPE_AABB, px, py, pz, pwMax(0.0, hx), pwMax(0.0, hy), pwMax(0.0, hz), mass, restitution, friction, layer, mask)
+}
+
+func WorldAddSphere(mut ws: []mut WorldState, mut bodies: []mut Body, kind: u8, px: f64, py: f64, pz: f64, radius: f64, mass: f64, restitution: f64, friction: f64, layer: u32, mask: u32) -> i32 {
+    let r = pwMax(0.0, radius)
+    return addBody(ws, bodies, kind, SHAPE_SPHERE, px, py, pz, r, r, r, mass, restitution, friction, layer, mask)
+}
+
+func bodyMinX(b: Body) -> f64 {
+    return b.px - b.hx
+}
+
+func bodyMaxX(b: Body) -> f64 {
+    return b.px + b.hx
+}
+
+func bodiesCanCollide(a: Body, b: Body) -> bool {
+    if !a.active || !b.active {
+        return false
+    }
+    if a.kind == BODY_STATIC && b.kind == BODY_STATIC {
+        return false
+    }
+    return (a.mask & b.layer) != 0u32 && (b.mask & a.layer) != 0u32
+}
+
+func sapLess(a: SapEntry, b: SapEntry) -> bool {
+    if a.min_x != b.min_x {
+        return a.min_x < b.min_x
+    }
+    return a.body_idx < b.body_idx
+}
+
+// BroadphasePairs runs a deterministic X-axis Sweep-and-Prune across bodies[0..count].
+// Writes canonically ordered (min, max) pairs to out_pairs and returns pair count.
+func BroadphasePairs(bodies: []Body, count: usize, mut scratch: []mut SapEntry, mut out_pairs: []mut Pair) -> usize {
+    var n = count
+    if n > bodies.len {
+        n = bodies.len
+    }
+    if n > scratch.len {
+        n = scratch.len
+    }
+    var m: usize = 0
+    var i: usize = 0
+    while i < n {
+        if bodies[i].active {
+            scratch[m] = SapEntry.{ body_idx: i as u32, min_x: bodyMinX(bodies[i]) }
+            m += 1
+        }
+        i += 1
+    }
+    // Insertion sort by (min_x, body_idx) — deterministic and fast for <= 64 bodies.
+    i = 1
+    while i < m {
+        let key = scratch[i]
+        var j = i
+        while j > 0 && sapLess(key, scratch[j - 1]) {
+            scratch[j] = scratch[j - 1]
+            j -= 1
+        }
+        scratch[j] = key
+        i += 1
+    }
+    var out_n: usize = 0
+    i = 0
+    while i < m {
+        let ia = scratch[i].body_idx as usize
+        let a = bodies[ia]
+        let max_ax = bodyMaxX(a)
+        var j = i + 1
+        while j < m {
+            if scratch[j].min_x > max_ax {
+                break
+            }
+            let ib = scratch[j].body_idx as usize
+            let b = bodies[ib]
+            if bodiesCanCollide(a, b) {
+                let ya = a.py + a.hy >= b.py - b.hy && a.py - a.hy <= b.py + b.hy
+                let za = a.pz + a.hz >= b.pz - b.hz && a.pz - a.hz <= b.pz + b.hz
+                if ya && za && out_n < out_pairs.len && out_n < MAX_PAIRS {
+                    var p_a = ia as u32
+                    var p_b = ib as u32
+                    if p_a > p_b {
+                        let tmp = p_a
+                        p_a = p_b
+                        p_b = tmp
+                    }
+                    out_pairs[out_n] = Pair.{ a: p_a, b: p_b }
+                    out_n += 1
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return out_n
+}
+
+func contactSphereSphere(a: Body, b: Body, ia: u32, ib: u32) -> Contact {
+    let dx = b.px - a.px
+    let dy = b.py - a.py
+    let dz = b.pz - a.pz
+    let rsum = a.hx + b.hx
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 >= rsum * rsum {
+        return Contact.{ hit: false }
+    }
+    let d = pwSqrt(d2)
+    if d > 1.0e-12 {
+        return Contact.{ hit: true, a: ia, b: ib, nx: dx / d, ny: dy / d, nz: dz / d, depth: rsum - d }
+    }
+    return Contact.{ hit: true, a: ia, b: ib, nx: 0.0, ny: 1.0, nz: 0.0, depth: rsum }
+}
+
+func contactSphereAABB(s: Body, box: Body, ia: u32, ib: u32, flip: bool) -> Contact {
+    let qx = pwClamp(s.px, box.px - box.hx, box.px + box.hx)
+    let qy = pwClamp(s.py, box.py - box.hy, box.py + box.hy)
+    let qz = pwClamp(s.pz, box.pz - box.hz, box.pz + box.hz)
+    let dx = qx - s.px
+    let dy = qy - s.py
+    let dz = qz - s.pz
+    let d2 = dx * dx + dy * dy + dz * dz
+    var nx = 0.0
+    var ny = 1.0
+    var nz = 0.0
+    var depth = 0.0
+    if d2 > 1.0e-12 {
+        if d2 >= s.hx * s.hx {
+            return Contact.{ hit: false }
+        }
+        let d = pwSqrt(d2)
+        nx = dx / d
+        ny = dy / d
+        nz = dz / d
+        depth = s.hx - d
+    } else {
+        // Sphere center lies inside AABB: push out along shallowest axis.
+        let ox = box.hx - pwAbs(s.px - box.px)
+        let oy = box.hy - pwAbs(s.py - box.py)
+        let oz = box.hz - pwAbs(s.pz - box.pz)
+        if ox <= oy && ox <= oz {
+            if s.px >= box.px {
+                nx = -1.0
+            } else {
+                nx = 1.0
+            }
+            ny = 0.0
+            nz = 0.0
+            depth = ox + s.hx
+        } else if oy <= oz {
+            nx = 0.0
+            if s.py >= box.py {
+                ny = -1.0
+            } else {
+                ny = 1.0
+            }
+            nz = 0.0
+            depth = oy + s.hx
+        } else {
+            nx = 0.0
+            ny = 0.0
+            if s.pz >= box.pz {
+                nz = -1.0
+            } else {
+                nz = 1.0
+            }
+            depth = oz + s.hx
+        }
+    }
+    if flip {
+        return Contact.{ hit: true, a: ib, b: ia, nx: -nx, ny: -ny, nz: -nz, depth: depth }
+    }
+    return Contact.{ hit: true, a: ia, b: ib, nx: nx, ny: ny, nz: nz, depth: depth }
+}
+
+func contactAABBAABB(a: Body, b: Body, ia: u32, ib: u32) -> Contact {
+    let dx = b.px - a.px
+    let dy = b.py - a.py
+    let dz = b.pz - a.pz
+    let ox = (a.hx + b.hx) - pwAbs(dx)
+    if ox <= 0.0 {
+        return Contact.{ hit: false }
+    }
+    let oy = (a.hy + b.hy) - pwAbs(dy)
+    if oy <= 0.0 {
+        return Contact.{ hit: false }
+    }
+    let oz = (a.hz + b.hz) - pwAbs(dz)
+    if oz <= 0.0 {
+        return Contact.{ hit: false }
+    }
+    if oy <= ox && oy <= oz {
+        var ny = 1.0
+        if dy < 0.0 {
+            ny = -1.0
+        }
+        return Contact.{ hit: true, a: ia, b: ib, nx: 0.0, ny: ny, nz: 0.0, depth: oy }
+    }
+    if ox <= oz {
+        var nx = 1.0
+        if dx < 0.0 {
+            nx = -1.0
+        }
+        return Contact.{ hit: true, a: ia, b: ib, nx: nx, ny: 0.0, nz: 0.0, depth: ox }
+    }
+    var nz = 1.0
+    if dz < 0.0 {
+        nz = -1.0
+    }
+    return Contact.{ hit: true, a: ia, b: ib, nx: 0.0, ny: 0.0, nz: nz, depth: oz }
+}
+
+func NarrowphaseContact(a: Body, b: Body, ia: u32, ib: u32) -> Contact {
+    if a.shape == SHAPE_SPHERE && b.shape == SHAPE_SPHERE {
+        return contactSphereSphere(a, b, ia, ib)
+    }
+    if a.shape == SHAPE_SPHERE && b.shape == SHAPE_AABB {
+        return contactSphereAABB(a, b, ia, ib, false)
+    }
+    if a.shape == SHAPE_AABB && b.shape == SHAPE_SPHERE {
+        return contactSphereAABB(b, a, ib, ia, true)
+    }
+    return contactAABBAABB(a, b, ia, ib)
+}
+
+func resolveImpulse(mut bodies: []mut Body, c: Contact) {
+    let ia = c.a as usize
+    let ib = c.b as usize
+    var a = bodies[ia]
+    var b = bodies[ib]
+    let inv_sum = a.inv_mass + b.inv_mass
+    if inv_sum <= 0.0 {
+        return
+    }
+    let rvx = b.vx - a.vx
+    let rvy = b.vy - a.vy
+    let rvz = b.vz - a.vz
+    let vel_n = rvx * c.nx + rvy * c.ny + rvz * c.nz
+    if vel_n < 0.0 {
+        let e = pwMin(a.restitution, b.restitution)
+        let j = -(1.0 + e) * vel_n / inv_sum
+        let ix = j * c.nx
+        let iy = j * c.ny
+        let iz = j * c.nz
+        a.vx -= ix * a.inv_mass
+        a.vy -= iy * a.inv_mass
+        a.vz -= iz * a.inv_mass
+        b.vx += ix * b.inv_mass
+        b.vy += iy * b.inv_mass
+        b.vz += iz * b.inv_mass
+        // Tangential Coulomb friction impulse.
+        let rvx2 = b.vx - a.vx
+        let rvy2 = b.vy - a.vy
+        let rvz2 = b.vz - a.vz
+        let vn2 = rvx2 * c.nx + rvy2 * c.ny + rvz2 * c.nz
+        var tx = rvx2 - vn2 * c.nx
+        var ty = rvy2 - vn2 * c.ny
+        var tz = rvz2 - vn2 * c.nz
+        let tlen = pwSqrt(tx * tx + ty * ty + tz * tz)
+        if tlen > 1.0e-12 {
+            tx /= tlen
+            ty /= tlen
+            tz /= tlen
+            let mu = pwSqrt(a.friction * b.friction)
+            var jt = -(rvx2 * tx + rvy2 * ty + rvz2 * tz) / inv_sum
+            let max_jt = mu * j
+            jt = pwClamp(jt, -max_jt, max_jt)
+            a.vx -= jt * tx * a.inv_mass
+            a.vy -= jt * ty * a.inv_mass
+            a.vz -= jt * tz * a.inv_mass
+            b.vx += jt * tx * b.inv_mass
+            b.vy += jt * ty * b.inv_mass
+            b.vz += jt * tz * b.inv_mass
+        }
+    }
+    bodies[ia] = a
+    bodies[ib] = b
+}
+
+func resolvePosition(mut bodies: []mut Body, c: Contact) {
+    let ia = c.a as usize
+    let ib = c.b as usize
+    let inv_sum = bodies[ia].inv_mass + bodies[ib].inv_mass
+    if inv_sum <= 0.0 || c.depth <= 0.005 {
+        return
+    }
+    let corr = (c.depth - 0.005) * 0.45 / inv_sum
+    bodies[ia].px -= c.nx * corr * bodies[ia].inv_mass
+    bodies[ia].py -= c.ny * corr * bodies[ia].inv_mass
+    bodies[ia].pz -= c.nz * corr * bodies[ia].inv_mass
+    bodies[ib].px += c.nx * corr * bodies[ib].inv_mass
+    bodies[ib].py += c.ny * corr * bodies[ib].inv_mass
+    bodies[ib].pz += c.nz * corr * bodies[ib].inv_mass
+}
+
+// SolveStep integrates gravity, runs deterministic SAP broadphase, resolves
+// contacts over `iterations` impulse passes plus positional correction, and
+// advances body positions. Returns the number of contacts detected this step.
+func SolveStep(mut ws: []mut WorldState, mut bodies: []mut Body, mut scratch: []mut SapEntry, mut pairs: []mut Pair, dt: f64, iterations: u32) -> usize {
+    if ws.len == 0 || dt <= 0.0 {
+        return 0
+    }
+    let n = ws[0].count as usize
+    var i: usize = 0
+    while i < n && i < bodies.len {
+        if bodies[i].active && bodies[i].kind == BODY_DYNAMIC {
+            bodies[i].vx += ws[0].gravity_x * dt
+            bodies[i].vy += ws[0].gravity_y * dt
+            bodies[i].vz += ws[0].gravity_z * dt
+        }
+        i += 1
+    }
+    let npairs = BroadphasePairs(bodies, n, scratch, pairs)
+    var iters = iterations
+    if iters == 0u32 {
+        iters = 1u32
+    }
+    var contact_count: usize = 0
+    var it: u32 = 0u32
+    while it < iters {
+        var pi: usize = 0
+        var iter_contacts: usize = 0
+        while pi < npairs {
+            let ia = pairs[pi].a as usize
+            let ib = pairs[pi].b as usize
+            let c = NarrowphaseContact(bodies[ia], bodies[ib], pairs[pi].a, pairs[pi].b)
+            if c.hit {
+                iter_contacts += 1
+                resolveImpulse(bodies, c)
+                if it == 0u32 {
+                    resolvePosition(bodies, c)
+                }
+            }
+            pi += 1
+        }
+        if it == 0u32 {
+            contact_count = iter_contacts
+        }
+        it += 1u32
+    }
+    i = 0
+    while i < n && i < bodies.len {
+        if bodies[i].active && bodies[i].kind != BODY_STATIC {
+            bodies[i].px += bodies[i].vx * dt
+            bodies[i].py += bodies[i].vy * dt
+            bodies[i].pz += bodies[i].vz * dt
+        }
+        i += 1
+    }
+    return contact_count
+}
