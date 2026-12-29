@@ -27,6 +27,8 @@ export const KIND_DECAL = 7;
 export const KIND_POSTFX = 8;
 export const KIND_MORPH = 9;
 export const MORPH_MAX_WEIGHTS = 8;
+export const KIND_ATMOSPHERE = 10;
+export const ATMOSPHERE_SIZE = 40;
 
 export const COMMAND_PAYLOAD_SIZES = Object.freeze({
   [KIND_CAMERA]: 36,
@@ -38,6 +40,7 @@ export const COMMAND_PAYLOAD_SIZES = Object.freeze({
   [KIND_DECAL]: 28,
   [KIND_POSTFX]: 24,
   [KIND_MORPH]: 12, // base; + 4 * weight_count (<= 8)
+  [KIND_ATMOSPHERE]: 40,
 });
 
 // FNV-1a-32 byte hash matching shimu.scene3d.stage.HashName & shimu.web.kdb.HashID.
@@ -125,9 +128,15 @@ export function decodeStageFrame(input, out = null) {
     decals: [],
     morphs: [],
     postfx: null,
+    atmosphere: null,
     error: null,
     _cam: { pos: [0, 0, 0], target: [0, 0, 0], fov: 45, near: 0.1, far: 100 },
     _postfx: { bloomThresh: 0, bloomStrength: 0, exposure: 1, contrast: 1, saturation: 1, vignette: 0 },
+    _atmosphere: {
+      ambientRgb: [0.14, 0.17, 0.24], envIntensity: 0.78,
+      fogRgb: [0.027, 0.047, 0.086], fogDensity: 0.038,
+      fogHeightFalloff: 0, fogStart: 0,
+    },
     _modelPool: [],
     _lightPool: [],
     _uniformPool: [],
@@ -147,6 +156,7 @@ export function decodeStageFrame(input, out = null) {
   frame.decals.length = 0;
   frame.morphs.length = 0;
   frame.postfx = null;
+  frame.atmosphere = null;
   frame.error = null;
 
   if (bytes.byteLength < STAGE_HEADER_SIZE) {
@@ -452,6 +462,36 @@ export function decodeStageFrame(input, out = null) {
         frame.morphs.push(mp);
         break;
       }
+      case KIND_ATMOSPHERE: {
+        if (len !== ATMOSPHERE_SIZE) { frame.error = `Invalid ATMOSPHERE payload len=${len}`; return frame; }
+        const atm = frame._atmosphere || (frame._atmosphere = {
+          ambientRgb: [0.14, 0.17, 0.24], envIntensity: 0.78,
+          fogRgb: [0.027, 0.047, 0.086], fogDensity: 0.038,
+          fogHeightFalloff: 0, fogStart: 0,
+        });
+        atm.ambientRgb[0] = dv.getFloat32(p, true);
+        atm.ambientRgb[1] = dv.getFloat32(p + 4, true);
+        atm.ambientRgb[2] = dv.getFloat32(p + 8, true);
+        atm.envIntensity = dv.getFloat32(p + 12, true);
+        atm.fogRgb[0] = dv.getFloat32(p + 16, true);
+        atm.fogRgb[1] = dv.getFloat32(p + 20, true);
+        atm.fogRgb[2] = dv.getFloat32(p + 24, true);
+        atm.fogDensity = dv.getFloat32(p + 28, true);
+        atm.fogHeightFalloff = dv.getFloat32(p + 32, true);
+        atm.fogStart = dv.getFloat32(p + 36, true);
+        if (
+          !allFinite(atm.ambientRgb) || !allFinite(atm.fogRgb) ||
+          !Number.isFinite(atm.envIntensity) || atm.envIntensity < 0 ||
+          !Number.isFinite(atm.fogDensity) || atm.fogDensity < 0 ||
+          !Number.isFinite(atm.fogHeightFalloff) || atm.fogHeightFalloff < 0 ||
+          !Number.isFinite(atm.fogStart) || atm.fogStart < 0
+        ) {
+          frame.error = 'Invalid ATMOSPHERE parameters';
+          return frame;
+        }
+        frame.atmosphere = atm;
+        break;
+      }
       default: {
         frame.error = `Unknown KST1 command kind=${kind} at op ${i}`;
         return frame;
@@ -733,6 +773,135 @@ function packOrthoZO(left, right, bottom, top, near, far, out) {
   return out;
 }
 
+// Compact IEEE-754 float32 -> float16 encoder for built-in procedural IBL fallbacks.
+const _f32Buf = new ArrayBuffer(4);
+const _f32View = new Float32Array(_f32Buf);
+const _u32View = new Uint32Array(_f32Buf);
+function f32ToF16(val) {
+  _f32View[0] = val;
+  const x = _u32View[0];
+  const sign = (x >>> 16) & 0x8000;
+  let exp = ((x >>> 23) & 0xff) - 112;
+  let mant = x & 0x7fffff;
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    mant = (mant | 0x800000) >>> (1 - exp);
+    return sign | ((mant + 0x1000) >>> 13);
+  }
+  if (exp >= 31) return sign | 0x7bff;
+  // Rounding can carry into the exponent, even when its low bit is set.
+  const rounded = (mant + 0xfff + ((mant >>> 13) & 1)) >>> 13;
+  return sign | Math.min(0x7bff, (exp << 10) + rounded);
+}
+
+// Generates a 32x32 rg16float GGX split-sum BRDF LUT (zero external files).
+export function generateProceduralBrdfLut(size = 32) {
+  const data = new Uint16Array(size * size * 2);
+  const sampleCount = 32;
+  for (let y = 0; y < size; y++) {
+    const rough = Math.max((y + 0.5) / size, 0.04);
+    const a = rough * rough;
+    const k = a * 0.5;
+    for (let x = 0; x < size; x++) {
+      const ndv = Math.max((x + 0.5) / size, 0.001);
+      const vx = Math.sqrt(Math.max(1 - ndv * ndv, 0));
+      const vz = ndv;
+      let scale = 0;
+      let bias = 0;
+      for (let i = 0; i < sampleCount; i++) {
+        // Van der Corput radical inverse (base 2)
+        let bits = i;
+        bits = ((bits << 16) | (bits >>> 16)) >>> 0;
+        bits = (((bits & 0x55555555) << 1) | ((bits & 0xaaaaaaaa) >>> 1)) >>> 0;
+        bits = (((bits & 0x33333333) << 2) | ((bits & 0xcccccccc) >>> 2)) >>> 0;
+        bits = (((bits & 0x0f0f0f0f) << 4) | ((bits & 0xf0f0f0f0) >>> 4)) >>> 0;
+        bits = (((bits & 0x00ff00ff) << 8) | ((bits & 0xff00ff00) >>> 8)) >>> 0;
+        const xi1 = (i + 0.5) / sampleCount;
+        const xi2 = bits * 2.3283064365386963e-10;
+        const phi = 2 * Math.PI * xi1;
+        const cosT = Math.sqrt((1 - xi2) / (1 + (a * a - 1) * xi2));
+        const sinT = Math.sqrt(Math.max(1 - cosT * cosT, 0));
+        const hx = Math.cos(phi) * sinT;
+        const hy = Math.sin(phi) * sinT;
+        const hz = cosT;
+        const vdh = Math.max(vx * hx + vz * hz, 0);
+        const lz = 2 * vdh * hz - vz;
+        if (lz > 0) {
+          const g1 = ndv / (ndv * (1 - k) + k);
+          const g2 = lz / (lz * (1 - k) + k);
+          const gVis = (g1 * g2 * vdh) / Math.max(hz * ndv, 1e-5);
+          const fc = Math.pow(1 - vdh, 5);
+          scale += (1 - fc) * gVis;
+          bias += fc * gVis;
+        }
+      }
+      const idx = (y * size + x) * 2;
+      data[idx] = f32ToF16(Math.min(Math.max(scale / sampleCount, 0), 1));
+      data[idx + 1] = f32ToF16(Math.min(Math.max(bias / sampleCount, 0), 1));
+    }
+  }
+  return new Uint8Array(data.buffer);
+}
+
+// Evaluates procedural warm-key / cool-sky / molten-floor studio-Foundry environment radiance.
+function sampleFoundryEnv(dx, dy, dz, blur) {
+  const len = Math.hypot(dx, dy, dz) || 1;
+  const x = dx / len, y = dy / len, z = dz / len;
+  // Cool steel-blue sky zenith vs deep molten furnace floor bounce.
+  const skyT = Math.max(0, Math.min(1, y * 0.5 + 0.5));
+  const floorGlow = Math.pow(Math.max(0, -y), 1.4);
+  let r = 0.08 * (1 - skyT) + 0.14 * skyT + 0.85 * floorGlow;
+  let g = 0.06 * (1 - skyT) + 0.22 * skyT + 0.26 * floorGlow;
+  let b = 0.10 * (1 - skyT) + 0.42 * skyT + 0.06 * floorGlow;
+  // Warm golden-amber furnace key lobe (+Z/+Y/-X)
+  const keyDot = Math.max(0, x * 0.36 + y * 0.58 + z * 0.73);
+  const keyExp = 18 * (1 - blur * 0.82) + 2;
+  const keyLobe = Math.pow(keyDot, keyExp) * (1.85 - blur * 0.85);
+  r += keyLobe * 1.0;
+  g += keyLobe * 0.74;
+  b += keyLobe * 0.46;
+  // Cool cyan opposing studio rim lobe (-X/+Y/-Z)
+  const rimDot = Math.max(0, -x * 0.74 + y * 0.38 - z * 0.55);
+  const rimExp = 12 * (1 - blur * 0.78) + 2;
+  const rimLobe = Math.pow(rimDot, rimExp) * (0.95 - blur * 0.4);
+  r += rimLobe * 0.26;
+  g += rimLobe * 0.58;
+  b += rimLobe * 0.96;
+  // Back furnace arch ember band near horizon (-Z)
+  const arch = Math.pow(Math.max(0, -z), 3) * Math.exp(-y * y * 6);
+  r += arch * 1.15;
+  g += arch * 0.34;
+  b += arch * 0.08;
+  return [r, g, b];
+}
+
+// Generates a 6-face rgba16float cubemap mip (WebGPU face order: +X, -X, +Y, -Y, +Z, -Z).
+export function generateProceduralFoundryCubeMip(size = 16, blur = 0.0) {
+  const data = new Uint16Array(size * size * 6 * 4);
+  let cursor = 0;
+  for (let face = 0; face < 6; face++) {
+    for (let y = 0; y < size; y++) {
+      const v = (2 * (y + 0.5)) / size - 1;
+      for (let x = 0; x < size; x++) {
+        const u = (2 * (x + 0.5)) / size - 1;
+        let dx = 0, dy = 0, dz = 0;
+        if (face === 0) { dx = 1; dy = -v; dz = -u; }
+        else if (face === 1) { dx = -1; dy = -v; dz = u; }
+        else if (face === 2) { dx = u; dy = 1; dz = v; }
+        else if (face === 3) { dx = u; dy = -1; dz = -v; }
+        else if (face === 4) { dx = u; dy = -v; dz = 1; }
+        else { dx = -u; dy = -v; dz = -1; }
+        const [r, g, b] = sampleFoundryEnv(dx, dy, dz, blur);
+        data[cursor++] = f32ToF16(r);
+        data[cursor++] = f32ToF16(g);
+        data[cursor++] = f32ToF16(b);
+        data[cursor++] = f32ToF16(1.0);
+      }
+    }
+  }
+  return new Uint8Array(data.buffer);
+}
+
 // ---------------------------------------------------------------------------
 // Bitflag constants matching WebGPU globals (fallback for Node mock tests)
 // ---------------------------------------------------------------------------
@@ -905,7 +1074,7 @@ export async function createStageRenderer(options = {}) {
     device.queue.writeBuffer(buf, offset, padded.buffer, 0, aligned);
   };
 
-  // Fallback 1x1 textures so every bind group is always complete.
+  // Fallback 1x1 textures + built-in procedural split-sum Foundry IBL (cleanly overridden by uploadKtx2 / setIBL).
   const createSolidTex = (rgba, texFormat = 'rgba8unorm', label = 'fallback') => {
     const tex = trackTex(device.createTexture({
       label,
@@ -922,21 +1091,43 @@ export async function createStageRenderer(options = {}) {
     return { tex, view: tex.createView() };
   };
 
-  const createSolidCube = (rgba, texFormat = 'rgba8unorm', label = 'fallback-cube') => {
+  const createProceduralBrdf = () => {
+    const sz = 32;
+    const bytes = generateProceduralBrdfLut(sz);
     const tex = trackTex(device.createTexture({
-      label,
-      size: [1, 1, 6],
-      format: texFormat,
+      label: 'brdf-procedural',
+      size: [sz, sz, 1],
+      format: 'rg16float',
       usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
     }), true);
-    const faceBytes = new Uint8Array(rgba.byteLength * 6);
-    for (let f = 0; f < 6; f++) faceBytes.set(rgba, f * rgba.byteLength);
     device.queue.writeTexture(
       { texture: tex },
-      faceBytes,
-      { bytesPerRow: rgba.byteLength, rowsPerImage: 1 },
-      [1, 1, 6],
+      bytes,
+      { bytesPerRow: sz * 4, rowsPerImage: sz },
+      [sz, sz, 1],
     );
+    return { tex, view: tex.createView() };
+  };
+
+  const createProceduralCube = (label, baseSize, mipCount) => {
+    const tex = trackTex(device.createTexture({
+      label,
+      size: [baseSize, baseSize, 6],
+      mipLevelCount: mipCount,
+      format: 'rgba16float',
+      usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
+    }), true);
+    for (let lv = 0; lv < mipCount; lv++) {
+      const sz = Math.max(1, baseSize >> lv);
+      const blur = mipCount > 1 ? lv / (mipCount - 1) : 1.0;
+      const bytes = generateProceduralFoundryCubeMip(sz, blur);
+      device.queue.writeTexture(
+        { texture: tex, mipLevel: lv },
+        bytes,
+        { bytesPerRow: sz * 8, rowsPerImage: sz },
+        [sz, sz, 6],
+      );
+    }
     return { tex, view: tex.createView({ dimension: 'cube' }) };
   };
 
@@ -944,9 +1135,9 @@ export async function createStageRenderer(options = {}) {
   const fallbackBlack = createSolidTex(new Uint8Array([0, 0, 0, 255]), 'rgba8unorm', 'black');
   const fallbackNormal = createSolidTex(new Uint8Array([128, 128, 255, 255]), 'rgba8unorm', 'flat-normal');
   const fallbackClear = createSolidTex(new Uint8Array([0, 0, 0, 0]), 'rgba8unorm', 'clear');
-  const fallbackBrdf = createSolidTex(new Uint8Array([0, 0, 0, 0]), 'rg16float', 'brdf-fallback');
-  const fallbackIrr = createSolidCube(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]), 'rgba16float', 'irr-fallback');
-  const fallbackRad = createSolidCube(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]), 'rgba16float', 'rad-fallback');
+  const fallbackBrdf = createProceduralBrdf();
+  const fallbackIrr = createProceduralCube('irr-procedural', 16, 1);
+  const fallbackRad = createProceduralCube('rad-procedural', 16, 5);
 
   let iblBrdf = fallbackBrdf;
   let iblIrr = fallbackIrr;
@@ -1974,6 +2165,12 @@ export async function createStageRenderer(options = {}) {
     return record;
   }
 
+  async function setIBL(bundle = {}) {
+    if (bundle.brdf) await uploadKtx2('brdf', bundle.brdf);
+    if (bundle.irradiance) await uploadKtx2('irradiance', bundle.irradiance);
+    if (bundle.radiance) await uploadKtx2('radiance', bundle.radiance);
+  }
+
   async function uploadDecalAtlas(albedoSource, emissiveSource) {
     if (disposed) return;
     if (albedoSource) await uploadTexture('decal-albedo', albedoSource);
@@ -2171,8 +2368,19 @@ export async function createStageRenderer(options = {}) {
       frameData.set(shadowVP1, 32);
       frameData[48] = cam.pos[0]; frameData[49] = cam.pos[1]; frameData[50] = cam.pos[2];
       frameData[51] = filmState[11]; // heatTime
-      frameData[52] = 0.14; frameData[53] = 0.17; frameData[54] = 0.24; frameData[55] = 0.78; // ambient + envIntensity
-      frameData[56] = 0.027; frameData[57] = 0.047; frameData[58] = 0.086; frameData[59] = 0.038; // fog rgb + density
+      const atm = decodedFrame.atmosphere;
+      if (atm) {
+        frameData[52] = atm.ambientRgb[0]; frameData[53] = atm.ambientRgb[1]; frameData[54] = atm.ambientRgb[2];
+        frameData[55] = atm.envIntensity;
+        frameData[56] = atm.fogRgb[0]; frameData[57] = atm.fogRgb[1]; frameData[58] = atm.fogRgb[2];
+        frameData[59] = atm.fogDensity;
+        frameData[77] = atm.fogHeightFalloff; // uFrame.lights[0].extra.y
+        frameData[78] = atm.fogStart; // uFrame.lights[0].extra.z
+      } else {
+        frameData[52] = 0.14; frameData[53] = 0.17; frameData[54] = 0.24; frameData[55] = 0.78; // ambient + envIntensity
+        frameData[56] = 0.027; frameData[57] = 0.047; frameData[58] = 0.086; frameData[59] = 0.038; // fog rgb + density
+        frameData[77] = 0; frameData[78] = 0;
+      }
 
       frameDataU32[60] = lightCount;
       frameDataU32[61] = (shadowIdx0 !== NO_SHADOW_INDEX ? 1 : 0) + (shadowIdx1 !== NO_SHADOW_INDEX ? 1 : 0);
@@ -2644,6 +2852,7 @@ export async function createStageRenderer(options = {}) {
     unregisterMesh,
     uploadTexture,
     uploadKtx2,
+    setIBL,
     uploadDecalAtlas,
     render,
     getDiagnostics: () => ({ ...diag }),
