@@ -12,9 +12,9 @@ func tag(header: browser.Value, offset: f64, name: str) {
 
 // The audio thread reserves 44 bytes before the samples. Expose only
 // initialized frames, even when Stop is pressed early.
-func wave(buffer: browser.Value, frames: f64, rate: f64) -> browser.Value {
+func wave(buffer: browser.Value, offset: f64, frames: f64, rate: f64) -> browser.Value {
     let env = browser.Global()
-    let header = browser.New(env.DataView, buffer)
+    let header = browser.New(env.DataView, buffer, offset)
     let size = frames * 2
     tag(header, 0, "RIFF")
     header.setUint32(4, 36 + size, true)
@@ -29,7 +29,7 @@ func wave(buffer: browser.Value, frames: f64, rate: f64) -> browser.Value {
     header.setUint16(34, 16, true)
     tag(header, 36, "data")
     header.setUint32(40, size, true)
-    let bytes = browser.New(env.Uint8Array, buffer, 0, 44 + size)
+    let bytes = browser.New(env.Uint8Array, buffer, offset, 44 + size)
     return browser.New(env.Blob, browser.Array(bytes), browser.Object.{ type: "audio/wav" })
 }
 
@@ -443,11 +443,40 @@ func close_job(ui: browser.Value, job: browser.Value) {
     }
 }
 
-// Panel-local event. Its detail is a WAV Blob while a take is available,
-// then null on discard. Calibration and canceled recordings emit nothing.
+// Event detail is one WAV Blob or an array in input order, then null
+// on discard. Calibration and canceled recordings emit nothing.
 func notify_take(ui: browser.Value, take: browser.Value) {
     let env = browser.Global()
     ui.panel.dispatchEvent(browser.New(env.CustomEvent, "shimu-take", browser.Object.{ detail: take }))
+}
+
+func inputs_locked(ui: browser.Value, busy: bool) {
+    ui.device.disabled = busy
+    if ui.channels {
+        ui.channels.disabled = busy
+    }
+    if ui.wired {
+        ui.wired.disabled = busy
+    }
+    if ui.loopInput {
+        ui.loopInput.disabled = busy
+    }
+}
+
+// Keep a single preview URL live, even for an eight-input take.
+func preview(ui: browser.Value, index: f64) {
+    let env = browser.Global()
+    if ui.url {
+        ui.review.pause()
+        env.URL.revokeObjectURL(ui.url)
+    }
+    ui.url = env.URL.createObjectURL(ui.waves[index])
+    ui.review.src = ui.url
+    ui.save.href = ui.url
+    ui.save.download = ui.download
+    if ui.waves.length > 1 {
+        ui.save.download = "input-" + (index + 1) + ".wav"
+    }
 }
 
 func clear(ui: browser.Value, message: str) {
@@ -474,6 +503,11 @@ func clear(ui: browser.Value, message: str) {
         ui.save.hidden = true
         env.URL.revokeObjectURL(ui.url)
         ui.url = null
+        ui.waves = null
+        if ui.channel {
+            ui.channel.hidden = true
+            ui.channel.length = 0
+        }
         notify_take(ui, null)
     }
     ui.peak.value = 0
@@ -489,7 +523,7 @@ func clear(ui: browser.Value, message: str) {
     ui.stop.disabled = true
     ui.cancel.textContent = "Cancel"
     ui.cancel.disabled = true
-    ui.device.disabled = false
+    inputs_locked(ui, false)
     ui.status.textContent = message
 }
 
@@ -519,7 +553,21 @@ func stop(ui: browser.Value, job: browser.Value, message: str) {
 }
 
 func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
+    if report.missing || (job.discrete && report.inputs != job.needed) {
+        no_channel(ui, job)
+        return
+    }
     if job.calibrating {
+        if job.wired && !job.sent {
+            // Never emit a wired probe until the worklet has seen the
+            // requested discrete input, including for channel one.
+            job.sent = report.first + browser.Global().Math.round(0.20 * job.rate)
+            if report.buffer || job.sent <= job.context.currentTime * job.rate {
+                clear(ui, "Input clock started too late. Retry the wired check.")
+                return
+            }
+            job.tone.start(job.sent / job.rate)
+        }
         if report.buffer {
             measured(ui, job, report)
         } else {
@@ -556,18 +604,40 @@ func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
     if job.punch && !finish_punch(ui, job, report) {
         return
     }
-    let take = wave(report.buffer, frames, job.rate)
-    ui.url = env.URL.createObjectURL(take)
+    let waves = browser.Array()
+    var i = 0
+    while i < job.channels {
+        waves.push(wave(report.buffer, job.stride * i, frames, job.rate))
+        if job.channels > 1 {
+            let option = env.document.createElement("option")
+            option.value = i + 1
+            option.textContent = "Input " + (i + 1)
+            ui.channel.add(option)
+        }
+        i += 1
+    }
+    ui.waves = waves
+    preview(ui, 0)
     close_job(ui, job)
-    ui.review.src = ui.url
     ui.review.hidden = false
-    ui.save.href = ui.url
     ui.save.hidden = false
     ui.cancel.textContent = "Discard take"
     ui.stop.disabled = true
     ui.peak.value = 0
     ui.status.textContent = job.reason
-    notify_take(ui, take)
+    if job.channels > 1 {
+        ui.channel.hidden = false
+        notify_take(ui, waves)
+    } else {
+        notify_take(ui, waves[0])
+    }
+}
+
+func no_channel(ui: browser.Value, job: browser.Value) {
+    clear(ui, "Input " + job.needed + " unavailable. Choose an interface with enough channels or a lower input count.")
+    if job.wired {
+        ui.roundtrip.dataset.roundtripError = "channels"
+    }
 }
 
 func connect(ui: browser.Value, job: browser.Value) {
@@ -580,7 +650,8 @@ func connect(ui: browser.Value, job: browser.Value) {
     }
     job.rate = rate
     ui.rate.value = rate + " Hz"
-    let track = job.stream.getAudioTracks()[0]
+    let tracks = job.stream.getAudioTracks()
+    let track = tracks[0]
     if !track || track.readyState != "live" {
         clear(ui, "Input disconnected. Try again.")
         return
@@ -588,13 +659,33 @@ func connect(ui: browser.Value, job: browser.Value) {
     track.onended = | event: browser.Value | {
         stop(ui, job, "Input disconnected. Partial take ready.")
     }
+    let options = browser.Object.{ channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0 }
+    if job.discrete {
+        if tracks.length != 1 || !track.getSettings {
+            no_channel(ui, job)
+            return
+        }
+        let settings = track.getSettings()
+        if job.device && job.device != settings.deviceId {
+            clear(ui, "Selected audio interface unavailable. Choose the input again.")
+            return
+        }
+        if !env.Number.isSafeInteger(settings.channelCount) || settings.channelCount < job.needed {
+            no_channel(ui, job)
+            return
+        }
+        // Explicit speaker layouts can upmix mono to stereo. A discrete
+        // clamped input preserves channel indices without adding planes.
+        options.channelCount = job.needed
+        options.channelCountMode = "clamped-max"
+        options.channelInterpretation = "discrete"
+    }
     if track.getSettings {
         let latency = track.getSettings().latency
         if env.Number.isFinite(latency) && latency >= 0 {
             ui.latency.value = (latency * 1000).toFixed(1) + " ms"
         }
     }
-    let options = browser.Object.{ channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0 }
     let node = browser.New(env.AudioWorkletNode, ctx, "shimu-capture", options)
     job.node = node
     let done = browser.New(env.Promise, | resolve: browser.Value, reject: browser.Value | {
@@ -615,8 +706,8 @@ func connect(ui: browser.Value, job: browser.Value) {
             update(ui, job, data)
         }
     }).catch(job.failed)
-    // The first of five minutes or 16 million mono samples ends the take.
-    var capacity = env.Math.min(ui.seconds * rate, 16000000)
+    // Share the 16 million sample limit across all simultaneous inputs.
+    var capacity = env.Math.min(ui.seconds * rate, 16000000 / job.channels)
     if job.calibrating {
         prepare(job)
         capacity = env.Math.ceil(rate * 1.32)
@@ -632,12 +723,15 @@ func connect(ui: browser.Value, job: browser.Value) {
         job.capacity = capacity
         ui.status.textContent = "Arming input…"
     }
-    let buffer = browser.New(env.ArrayBuffer, 44 + 2 * capacity)
+    job.stride = 44 + 2 * capacity
+    let buffer = browser.New(env.ArrayBuffer, job.stride * job.channels)
     job.source = ctx.createMediaStreamSource(job.stream)
     job.source.connect(node)
     let frame = env.Math.round(ctx.currentTime * rate)
-    node.port.postMessage(browser.Object.{ buffer: buffer, frame: frame }, browser.Array(buffer))
-    if job.calibrating {
+    node.port.postMessage(browser.Object.{ buffer: buffer, frame: frame, channels: job.channels, first: job.first }, browser.Array(buffer))
+    if job.wired {
+        ui.status.textContent = "Checking loopback on input " + job.needed + "…"
+    } else if job.calibrating {
         job.sent = frame + env.Math.round(0.20 * rate)
         job.tone.start(job.sent / rate)
         ui.status.textContent = "Measuring round trip…"
@@ -646,11 +740,36 @@ func connect(ui: browser.Value, job: browser.Value) {
     }
 }
 
-func begin(ui: browser.Value, calibrating: bool, punch: bool) {
+func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool) {
     let env = browser.Global()
     let job = browser.Object.{ stopping: false, reason: "Recording limit reached. Take ready." }
     job.calibrating = calibrating
     job.punch = punch
+    job.device = ui.device.value
+    job.wired = wired
+    job.channels = 1
+    job.first = 0
+    if wired {
+        let input = env.Number(ui.loopInput.value)
+        if !env.Number.isSafeInteger(input) || input < 1 || input > 8 {
+            ui.status.textContent = "Choose loopback input 1 to 8."
+            return
+        }
+        job.first = input - 1
+    } else if !calibrating && ui.channels {
+        let n = env.Number(ui.channels.value)
+        if n != 1 && n != 2 && n != 4 && n != 8 {
+            ui.status.textContent = "Choose 1, 2, 4 or 8 inputs."
+            return
+        }
+        if n > 1 && !ui.channel {
+            ui.status.textContent = "This panel supports one input only."
+            return
+        }
+        job.channels = n
+    }
+    job.needed = job.first + job.channels
+    job.discrete = wired || job.channels > 1
     if punch && !select_punch(ui, job) {
         return
     }
@@ -668,7 +787,7 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool) {
         reset_delay(ui, "Measuring…")
     }
     ui.start.disabled = true
-    ui.device.disabled = true
+    inputs_locked(ui, true)
     ui.cancel.disabled = false
     ui.status.textContent = "Waiting for microphone access…"
     job.timeout = | event: browser.Value | {
@@ -685,6 +804,11 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool) {
             var message = "Recorder unavailable. Try again."
             if problem && problem.name == "NotAllowedError" {
                 message = "Microphone access denied. Check site permissions."
+            } else if problem && problem.name == "OverconstrainedError" && job.discrete && problem.constraint != "deviceId" {
+                no_channel(ui, job)
+                return
+            } else if problem && problem.name == "NotReadableError" {
+                message = "Audio input is busy or disconnected. Close other recording apps and retry."
             } else if problem && (problem.name == "NotFoundError" || problem.name == "OverconstrainedError") {
                 message = "Input unavailable. Choose another microphone."
                 refresh(ui)
@@ -704,8 +828,11 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool) {
         let ctx = browser.New(env.AudioContext)
         job.context = ctx
         let audio = browser.Object.{ channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-        if ui.device.value {
-            audio.deviceId = browser.Object.{ exact: ui.device.value }
+        if job.discrete {
+            audio.channelCount = browser.Object.{ min: job.needed, ideal: 8 }
+        }
+        if job.device {
+            audio.deviceId = browser.Object.{ exact: job.device }
         }
         let access = env.navigator.mediaDevices.getUserMedia(browser.Object.{ audio: audio, video: false })
         let input = access.then(| stream: browser.Value | {
@@ -742,6 +869,10 @@ func attach(panel: browser.Value) {
     ui.device = panel.querySelector("[data-device]")
     ui.start = panel.querySelector("[data-start]")
     ui.calibrate = panel.querySelector("[data-calibrate]")
+    ui.wired = panel.querySelector("[data-calibrate-wired]")
+    ui.loopInput = panel.querySelector("[data-loop-input]")
+    ui.channels = panel.querySelector("[data-channels]")
+    ui.channel = panel.querySelector("[data-review-channel]")
     ui.punch = panel.querySelector("[data-punch]")
     ui.compensate = panel.querySelector("[data-punch-compensate]")
     ui.roundtrip = panel.querySelector("[data-roundtrip]")
@@ -759,12 +890,21 @@ func attach(panel: browser.Value) {
     if !ui.path || !ui.device || !ui.start || !ui.stop || !ui.cancel || !ui.status || !ui.peak || !ui.elapsed || !ui.frames || !ui.rate || !ui.dropped || !ui.latency || !ui.review || !ui.save {
         return
     }
+    ui.download = ui.save.download
+    if ui.channel {
+        ui.channel.onchange = | event: browser.Value | {
+            let index = ui.channel.selectedIndex
+            if ui.waves && index >= 0 && index < ui.waves.length {
+                preview(ui, index)
+            }
+        }
+    }
     let requested = env.Number(panel.dataset.maxSeconds)
     if env.Number.isSafeInteger(requested) && requested > 0 {
         ui.seconds = env.Math.min(requested, ui.seconds)
     }
     clear(ui, "Ready")
-    if ui.calibrate && ui.roundtrip {
+    if ui.roundtrip && (ui.calibrate || ui.wired) {
         reset_delay(ui, "Not measured")
         ui.device.onchange = | event: browser.Value | {
             path_changed(ui)
@@ -773,22 +913,35 @@ func attach(panel: browser.Value) {
         if player {
             player.addEventListener("shimu-sinkchange", ui.device.onchange)
         }
-        ui.calibrate.onclick = | click: browser.Value | {
-            if click.isTrusted && !ui.active && !ui.url {
-                begin(ui, true, false)
+        if ui.channels {
+            ui.channels.onchange = ui.device.onchange
+        }
+        if ui.wired && ui.loopInput {
+            ui.loopInput.onchange = ui.device.onchange
+            ui.wired.onclick = | click: browser.Value | {
+                if click.isTrusted && !ui.active && !ui.url {
+                    begin(ui, true, false, true)
+                }
+            }
+        }
+        if ui.calibrate {
+            ui.calibrate.onclick = | click: browser.Value | {
+                if click.isTrusted && !ui.active && !ui.url {
+                    begin(ui, true, false, false)
+                }
             }
         }
     }
     if ui.punch {
         ui.punch.onclick = | click: browser.Value | {
             if click.isTrusted && !ui.active && !ui.url {
-                begin(ui, false, true)
+                begin(ui, false, true, false)
             }
         }
     }
     ui.start.onclick = | click: browser.Value | {
         if click.isTrusted && !ui.active && !ui.url {
-            begin(ui, false, false)
+            begin(ui, false, false, false)
         }
     }
     ui.stop.onclick = | click: browser.Value | {
