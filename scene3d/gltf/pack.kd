@@ -1,0 +1,225 @@
+// Zero-allocation 128-byte little-endian PrimDesc record packer matching the
+// web/client/gltf_bridge.mjs binary ABI. Keeps GLB JSON parsing and descriptor
+// layout entirely inside freestanding Kuda/WASM code.
+pkg shimu.scene3d.gltf
+
+const (
+    PRIM_DESC_BYTES: usize = 128
+    PRIM_FLAG_SKINNED: u32 = 1u32
+    PRIM_FLAG_U32_INDICES: u32 = 2u32
+    PRIM_FLAG_U8_JOINTS: u32 = 4u32
+    PRIM_FLAG_DOUBLE_SIDED: u32 = 8u32
+    PRIM_FLAG_BASE_COLOR_EMBEDDED: u32 = 16u32
+    PRIM_FLAG_MR_EMBEDDED: u32 = 32u32
+    PRIM_FLAG_NORMAL_EMBEDDED: u32 = 64u32
+    PRIM_FLAG_EMISSIVE_EMBEDDED: u32 = 128u32
+    PRIM_FLAG_U8_INDICES: u32 = 256u32
+)
+
+// Host reservation per parsed asset. Keep the slot size stable as fields
+// change. The native layout test checks the budget against GltfAsset.
+func gltf_asset_size() -> u32 {
+    return 1048576u32
+}
+
+func packPutU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func packPutF32LE(mut buf: []mut u8, off: usize, v: f32) {
+    packPutU32LE(buf, off, math.f32_bits(v))
+}
+
+func packTexRef(asset: &GltfAsset, glb_abs: u32, tex_idx: i32, mut desc_out: []mut u8, off: usize) -> bool {
+    var ptr: u32 = 0u32
+    var length: u32 = 0u32
+    var embedded = false
+    if tex_idx >= 0 && (tex_idx as usize) < asset.texture_count {
+        let src = asset.textures[tex_idx as usize].source
+        if src >= 0 && (src as usize) < asset.image_count {
+            let img = asset.images[src as usize]
+            if img.buffer_view >= 0 && (img.buffer_view as usize) < asset.view_count {
+                let bv = asset.views[img.buffer_view as usize]
+                ptr = glb_abs + ((asset.bin_offset + bv.byte_offset) as u32)
+                length = bv.byte_length as u32
+                embedded = true
+            } else if img.uri_length > 0 {
+                ptr = glb_abs + (img.uri_offset as u32)
+                length = img.uri_length as u32
+            }
+        }
+    }
+    packPutU32LE(desc_out, off, ptr)
+    packPutU32LE(desc_out, off + 4, length)
+    return embedded
+}
+
+// Write one 128-byte LE PrimDesc record per primitive up to the capacity of
+// desc_out. Returns the number of packed descriptors.
+//
+// Layout (bytes, little-endian):
+//   +0   u32 vertex_count        +4   u32 index_count
+//   +8   u32 flags               +12  u32 pos_abs
+//   +16  u32 norm_abs            +20  u32 uv_abs
+//   +24  u32 joints_abs          +28  u32 weights_abs
+//   +32  u32 indices_abs
+//   +36  f32 base_color[4]       +52  f32 metallic
+//   +56  f32 roughness           +60  f32 emissive[3]
+//   +72  u32 base_color_tex_ptr  +76  u32 base_color_tex_len
+//   +80  u32 mr_tex_ptr          +84  u32 mr_tex_len
+//   +88  u32 normal_tex_ptr      +92  u32 normal_tex_len
+//   +96  u32 emissive_tex_ptr    +100 u32 emissive_tex_len
+//   +104 u32 slot_hash           +108 u32 mat_kind
+//   +112 u32 tangent_abs         +116..+119 reserved for normal scale
+//   +120..125 u8 strides for pos, norm, uv, joints, weights, tangent
+//   +126..127 u8 normalized uv and weight widths (1 or 2)
+// Zero stride means tightly packed. A zero width means float32.
+func PackPrimDescs(glb_abs: u32, slot_hash: u32, asset: &GltfAsset, mut desc_out: []mut u8) -> i32 {
+    if asset.bin_offset > 0xffffffffusize - (glb_abs as usize) || asset.bin_length > 0xffffffffusize - (glb_abs as usize) - asset.bin_offset {
+        return -GLB_LIMIT
+    }
+    let bin_abs = glb_abs + (asset.bin_offset as u32)
+    var count = asset.primitive_count
+    let max_fit = desc_out.len / PRIM_DESC_BYTES
+    if count > max_fit {
+        count = max_fit
+    }
+    var i: usize = 0
+    while i < count {
+        let p = asset.primitives[i]
+        let o = i * PRIM_DESC_BYTES
+        var z: usize = 0
+        while z < PRIM_DESC_BYTES {
+            desc_out[o + z] = 0u8
+            z += 1
+        }
+        // The renderer consumes triangle lists. Report other topologies
+        // instead of interpreting their index streams as triangles.
+        if p.mode != 4u32 {
+            return -GLB_UNSUPPORTED
+        }
+        let attrs = [p.pos, p.norm, p.uv, p.joints, p.weights, p.tangent]
+        for j in 0..6 {
+            if attrs[j] >= 0 {
+                let a = asset.accessors[attrs[j] as usize]
+                let width = componentBytes(a.component_type)
+                if a.stride != a.components * width {
+                    desc_out[o + 120 + j] = a.stride as u8
+                }
+                if j == 3 {
+                    if a.normalized || (a.component_type != COMP_UBYTE && a.component_type != COMP_USHORT) {
+                        return -GLB_UNSUPPORTED
+                    }
+                } else if a.component_type != COMP_FLOAT {
+                    if (j != 2 && j != 4) || !a.normalized || (a.component_type != COMP_UBYTE && a.component_type != COMP_USHORT) {
+                        return -GLB_UNSUPPORTED
+                    }
+                    if j == 2 {
+                        desc_out[o + 126] = width as u8
+                    } else {
+                        desc_out[o + 127] = width as u8
+                    }
+                }
+            }
+        }
+        if p.tangent >= 0 {
+            packPutU32LE(desc_out, o + 112, bin_abs + (p.tangent_offset as u32))
+        }
+        var flags: u32 = 0u32
+        if p.joints >= 0 && p.weights >= 0 {
+            flags |= PRIM_FLAG_SKINNED
+            if (p.joints as usize) < asset.accessor_count && asset.accessors[p.joints as usize].component_type == COMP_UBYTE {
+                flags |= PRIM_FLAG_U8_JOINTS
+            }
+        }
+        if p.indices >= 0 && (p.indices as usize) < asset.accessor_count && asset.accessors[p.indices as usize].component_type == COMP_UINT {
+            flags |= PRIM_FLAG_U32_INDICES
+        } else if p.indices >= 0 && (p.indices as usize) < asset.accessor_count && asset.accessors[p.indices as usize].component_type == COMP_UBYTE {
+            flags |= PRIM_FLAG_U8_INDICES
+        }
+        var pos_abs: u32 = 0u32
+        var norm_abs: u32 = 0u32
+        var uv_abs: u32 = 0u32
+        var joints_abs: u32 = 0u32
+        var weights_abs: u32 = 0u32
+        var indices_abs: u32 = 0u32
+        if p.pos >= 0 {
+            pos_abs = bin_abs + (p.pos_offset as u32)
+        }
+        if p.norm >= 0 {
+            norm_abs = bin_abs + (p.norm_offset as u32)
+        }
+        if p.uv >= 0 {
+            uv_abs = bin_abs + (p.uv_offset as u32)
+        }
+        if p.joints >= 0 {
+            joints_abs = bin_abs + (p.joints_offset as u32)
+        }
+        if p.weights >= 0 {
+            weights_abs = bin_abs + (p.weights_offset as u32)
+        }
+        if p.indices >= 0 {
+            indices_abs = bin_abs + (p.indices_offset as u32)
+        }
+        packPutU32LE(desc_out, o, p.vertex_count as u32)
+        packPutU32LE(desc_out, o + 4, p.index_count as u32)
+        packPutU32LE(desc_out, o + 12, pos_abs)
+        packPutU32LE(desc_out, o + 16, norm_abs)
+        packPutU32LE(desc_out, o + 20, uv_abs)
+        packPutU32LE(desc_out, o + 24, joints_abs)
+        packPutU32LE(desc_out, o + 28, weights_abs)
+        packPutU32LE(desc_out, o + 32, indices_abs)
+        if p.material >= 0 && (p.material as usize) < asset.material_count {
+            let m = asset.materials[p.material as usize]
+            if m.double_sided {
+                flags |= PRIM_FLAG_DOUBLE_SIDED
+            }
+            packPutF32LE(desc_out, o + 36, m.base_color_factor[0])
+            packPutF32LE(desc_out, o + 40, m.base_color_factor[1])
+            packPutF32LE(desc_out, o + 44, m.base_color_factor[2])
+            packPutF32LE(desc_out, o + 48, m.base_color_factor[3])
+            packPutF32LE(desc_out, o + 52, m.metallic_factor)
+            packPutF32LE(desc_out, o + 56, m.roughness_factor)
+            packPutF32LE(desc_out, o + 60, m.emissive_factor[0])
+            packPutF32LE(desc_out, o + 64, m.emissive_factor[1])
+            packPutF32LE(desc_out, o + 68, m.emissive_factor[2])
+            if packTexRef(asset, glb_abs, m.base_color_tex, desc_out, o + 72) {
+                flags |= PRIM_FLAG_BASE_COLOR_EMBEDDED
+            }
+            if packTexRef(asset, glb_abs, m.metallic_roughness_tex, desc_out, o + 80) {
+                flags |= PRIM_FLAG_MR_EMBEDDED
+            }
+            if packTexRef(asset, glb_abs, m.normal_tex, desc_out, o + 88) {
+                flags |= PRIM_FLAG_NORMAL_EMBEDDED
+            }
+            if packTexRef(asset, glb_abs, m.emissive_tex, desc_out, o + 96) {
+                flags |= PRIM_FLAG_EMISSIVE_EMBEDDED
+            }
+        } else {
+            packPutF32LE(desc_out, o + 36, 1.0f32)
+            packPutF32LE(desc_out, o + 40, 1.0f32)
+            packPutF32LE(desc_out, o + 44, 1.0f32)
+            packPutF32LE(desc_out, o + 48, 1.0f32)
+            packPutF32LE(desc_out, o + 52, 0.0f32)
+            packPutF32LE(desc_out, o + 56, 0.8f32)
+        }
+        packPutU32LE(desc_out, o + 8, flags)
+        packPutU32LE(desc_out, o + 104, slot_hash)
+        packPutU32LE(desc_out, o + 108, 0u32)
+        i += 1
+    }
+    return count as i32
+}
+
+// Parse GLB bytes into asset and pack up to desc_out.len / 128 PrimDesc records.
+// Returns the packed primitive count (>= 0), or a negative GLB error code.
+func LoadAndPackPrimDescs(glb: []u8, glb_abs: u32, slot_hash: u32, mut asset: &mut GltfAsset, mut desc_out: []mut u8) -> i32 {
+    let err = ParseGLB(glb, asset)
+    if err != 0 {
+        return -err
+    }
+    return PackPrimDescs(glb_abs, slot_hash, asset, desc_out)
+}
