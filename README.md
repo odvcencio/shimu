@@ -350,7 +350,8 @@ the order shown.
   <fieldset disabled>
     <legend>Playback monitor</legend>
     <p>Base latency <span data-base-latency>Unknown</span>
-       Output latency <span data-output-latency>Unknown</span></p>
+       Output latency <span data-output-latency>Unknown</span>
+       Underruns <span data-underruns>Unknown</span></p>
     <label>Gain <input type="range" min="0" max="200" value="100"></label>
     <output>100%</output>
     <label><input type="checkbox"> Mute</label>
@@ -373,8 +374,14 @@ The monitor requests interactive latency. The two optional latency fields
 show the browser's estimates in milliseconds when the monitor connects
 and when playback starts. Base latency covers Web Audio processing and
 output latency covers delivery to the device. Each field shows `Unknown`
-if its estimate is unavailable. These estimates do not measure round-trip
-latency.
+if its estimate is unavailable. Measuring round-trip latency requires
+a separate loopback test.
+
+The optional `data-underruns` field shows the cumulative count for the
+monitor's audio context. It updates as playback advances. Browsers without
+[playback statistics](https://developer.mozilla.org/en-US/docs/Web/API/AudioPlaybackStats)
+show `Unknown`. A seek or a media buffering event alone leaves the count
+unchanged.
 
 To follow playback on a timeline, set `data-shimu-timeline` to the
 player's ID on the timeline container. Set `data-frames` to its total
