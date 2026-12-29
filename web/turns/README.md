@@ -104,15 +104,28 @@ The buttons also work with the keyboard, through access keys. In Chrome on Windo
 
 A page without scripts cannot read the analog sticks of a gamepad. A native program can: pass a snapshot to `controller.Sample`, then call `controller.WriteWindow`.
 
+## Add walking controls
+
+1. Keep one `Walk` per viewer. Call `StartWalk(&mut walk, now)` when the stream connects. Use the same monotonic clock in milliseconds for each step.
+2. Put `WalkControls` outside other forms. Check each request with `Current` before passing it to `WalkInput`.
+3. While `NextWalk` returns true, advance the simulation by 20 ms per call. The player can move, look and jump together. Stop clears all input. Keep walking expires after eight seconds, even when the browser loses focus.
+
+## Send frames with a fixed palette
+
+Call `Prepare` once with representative RGB pixels and up to 256 colours to keep exact. Pass that palette to `PublishIndexed` when `Due` returns true. As with `Publish`, a frame stays in the output buffer until `Flush` finishes sending it.
+
+Each row uses one byte per pixel and one filter byte. For N = (width + 1) × height, allow N + ceil(9 × N / 8) + 860 bytes for scratch space and ceil(9 × N / 8) + 956 bytes for the output buffer.
+
 ## Know the limits
 
 - The rooms are in the memory of one process. A restart ends every visit.
 - The package is for Linux servers.
-- Kuda 0.18.0 cannot build it. It reports `unknown type: http.FileTransfer`. Use a newer compiler.
+- Use a compiler with the [Kuda browser media changes](https://github.com/odvcencio/kuda/pull/322) from `feat/cicada-selfhost`. Kuda 0.18.0 and the 0.19.0 build from `main` lack `http.FileTransfer`.
 
 Run its tests from the Shimu folder:
 
 ```sh
 kuda test web/turns
 kuda test input/controller
+kuda test scene3d/softview
 ```
