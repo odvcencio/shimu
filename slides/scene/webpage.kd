@@ -1,0 +1,260 @@
+// Sandboxed HTTPS <WebPage> component with strict CSP frame-src allowlist
+// and static/blocked snapshot fallback.
+pkg shimu.slides.scene
+
+import std.text
+
+struct WebPageProps {
+    src: []u8,
+    title: []u8,
+    width: u32,
+    height: u32,
+    allow_scripts: bool,
+    allow_same_origin: bool,
+    allow_popups: bool,
+    scroll: bool,
+    snapshot_src: []u8,
+    framing_blocked: bool,
+    static_export: bool,
+}
+
+func isHostLabelChar(b: u8) -> bool {
+    return (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+}
+
+// Validates that raw is an absolute HTTPS URL without userinfo, backslashes,
+// whitespace, control chars, or malformed host/port. Writes canonical origin
+// (e.g. "https://example.com" or "https://example.com:8443") into origin_out.
+func ValidateWebPageURL(raw: []u8, mut origin_out: []mut u8) -> usize {
+    if raw.len < 9 {
+        return 0
+    }
+    // Reject whitespace, backslash, control chars
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b <= 32u8 || b == 127u8 || b == 92u8 {
+            return 0
+        }
+    }
+    // Require https:// (case-insensitive scheme)
+    if !equalFold(raw[0..8], b"https://") {
+        return 0
+    }
+    var auth_end = raw.len
+    for i in 8..raw.len {
+        let b = raw[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = raw[8..auth_end]
+    if authority.len == 0 {
+        return 0
+    }
+    // Reject userinfo (@)
+    for i in 0..authority.len {
+        if authority[i] == 64u8 {
+            return 0
+        }
+    }
+    // Split host and optional port
+    var host = authority
+    var port: []u8 = b""
+    var has_colon = false
+    var colon_idx: usize = 0
+    for i in 0..authority.len {
+        if authority[i] == 58u8 {
+            if has_colon {
+                // Reject raw IPv6 without brackets for strict allowlist discipline
+                return 0
+            }
+            has_colon = true
+            colon_idx = i
+        }
+    }
+    if has_colon {
+        host = authority[0..colon_idx]
+        port = authority[colon_idx + 1..authority.len]
+        if host.len == 0 || port.len == 0 || port.len > 5 {
+            return 0
+        }
+        var pnum: u32 = 0u32
+        for i in 0..port.len {
+            let d = port[i]
+            if d < 48u8 || d > 57u8 {
+                return 0
+            }
+            pnum = pnum * 10u32 + ((d - 48u8) as u32)
+        }
+        if pnum < 1u32 || pnum > 65535u32 {
+            return 0
+        }
+        if pnum == 443u32 {
+            port = b""
+        }
+    }
+    // Validate DNS labels (<=63 chars, [a-z0-9-], no leading/trailing dash)
+    var pos: usize = 0
+    while pos < host.len {
+        var dot = pos
+        while dot < host.len && host[dot] != 46u8 {
+            dot += 1
+        }
+        let lbl_len = dot - pos
+        if lbl_len == 0 || lbl_len > 63 {
+            return 0
+        }
+        if asciiLower(host[pos]) == 45u8 || asciiLower(host[dot - 1]) == 45u8 {
+            return 0
+        }
+        for j in pos..dot {
+            if !isHostLabelChar(asciiLower(host[j])) {
+                return 0
+            }
+        }
+        pos = dot + 1
+    }
+    if host[host.len - 1] == 46u8 {
+        return 0
+    }
+    let need = 8 + host.len + (if port.len > 0 { 1 + port.len } else { 0 })
+    if need > origin_out.len {
+        return 0
+    }
+    let prefix = b"https://"
+    for i in 0..8 {
+        origin_out[i] = prefix[i]
+    }
+    var n: usize = 8
+    for i in 0..host.len {
+        origin_out[n] = asciiLower(host[i])
+        n += 1
+    }
+    if port.len > 0 {
+        origin_out[n] = 58u8
+        n += 1
+        for i in 0..port.len {
+            origin_out[n] = port[i]
+            n += 1
+        }
+    }
+    return n
+}
+
+// Builds strict `frame-src` CSP directive from allowed HTTPS URLs/origins.
+// Empty allowlist fails closed to `frame-src 'none'`.
+func BuildFrameSrcCSP(urls: [][]u8, mut out: []mut u8) -> usize {
+    var w = NewBufWriter(out)
+    w.Raw(b"frame-src")
+    var count: usize = 0
+    var seen_buf: [2048]u8
+    var seen_len: usize = 0
+    var origin_buf: [256]u8
+    for i in 0..urls.len {
+        let olen = ValidateWebPageURL(urls[i], origin_buf[0..256])
+        if olen == 0 {
+            continue
+        }
+        let origin = origin_buf[0..olen]
+        // Dedup via newline-delimited seen buffer
+        var dup = false
+        var p: usize = 0
+        while p < seen_len {
+            var nl = p
+            while nl < seen_len && seen_buf[nl] != 10u8 {
+                nl += 1
+            }
+            if text.Equal(seen_buf[p..nl], origin) {
+                dup = true
+                break
+            }
+            p = nl + 1
+        }
+        if dup {
+            continue
+        }
+        if seen_len + olen + 1 <= seen_buf.len {
+            for j in 0..olen {
+                seen_buf[seen_len + j] = origin[j]
+            }
+            seen_buf[seen_len + olen] = 10u8
+            seen_len += olen + 1
+        }
+        w.Byte(32u8)
+        w.Raw(origin)
+        count += 1
+    }
+    if count == 0 {
+        w.Raw(b" 'none'")
+    }
+    return w.Finish()
+}
+
+// Builds minimal default-deny iframe sandbox attribute value.
+func BuildSandboxAttr(props: WebPageProps, mut out: []mut u8) -> usize {
+    var w = NewBufWriter(out)
+    var first = true
+    if props.allow_scripts {
+        w.Raw(b"allow-scripts")
+        first = false
+    }
+    if props.allow_same_origin {
+        if !first {
+            w.Byte(32u8)
+        }
+        w.Raw(b"allow-same-origin")
+        first = false
+    }
+    if props.allow_popups {
+        if !first {
+            w.Byte(32u8)
+        }
+        w.Raw(b"allow-popups")
+        first = false
+    }
+    return w.Finish()
+}
+
+func WriteWebPageHTML(props: WebPageProps, mut out: []mut u8) -> usize {
+    var origin_buf: [256]u8
+    let olen = ValidateWebPageURL(props.src, origin_buf[0..256])
+    if olen == 0 {
+        return 0
+    }
+    var w = NewBufWriter(out)
+    w.Raw(b"<figure class=\"shimu-webpage\" data-shimu-webpage=\"1\"")
+    w.Attr(b"data-origin", origin_buf[0..olen])
+    if props.width > 0u32 {
+        w.Raw(b" data-width=\"")
+        w.U64(props.width as u64)
+        w.Byte(34u8)
+    }
+    if props.height > 0u32 {
+        w.Raw(b" data-height=\"")
+        w.U64(props.height as u64)
+        w.Byte(34u8)
+    }
+    w.Raw(b">")
+    if (props.framing_blocked || props.static_export) && props.snapshot_src.len > 0 {
+        w.Raw(b"<img class=\"shimu-webpage-snapshot\" loading=\"lazy\"")
+        w.Attr(b"src", props.snapshot_src)
+        w.Attr(b"alt", props.title)
+        w.Raw(b"/>")
+    } else if props.framing_blocked {
+        w.Raw(b"<div class=\"shimu-webpage-blocked\" role=\"note\">Framing blocked by origin policy</div>")
+    } else {
+        var sb: [128]u8
+        let sblen = BuildSandboxAttr(props, sb[0..128])
+        w.Raw(b"<iframe loading=\"lazy\" referrerpolicy=\"no-referrer\"")
+        w.Attr(b"src", props.src)
+        w.Attr(b"title", props.title)
+        w.Attr(b"sandbox", sb[0..sblen])
+        if !props.scroll {
+            w.Raw(b" scrolling=\"no\"")
+        }
+        w.Raw(b"></iframe>")
+    }
+    w.Raw(b"</figure>")
+    return w.Finish()
+}

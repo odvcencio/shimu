@@ -1,0 +1,453 @@
+// Pure-Kuda OOXML .pptx ZIP writer (using std.xml) and ZIP/PPTX reader
+// (using std.flate for deflated entries + std.xml for slide text extraction).
+pkg shimu.slides.export
+
+import (
+    std.flate
+    std.text
+    std.xml
+)
+
+const MAX_ZIP_ENTRIES: usize = 64
+
+// Standard IEEE 802.3 CRC-32 (used by ZIP local/central headers).
+func Crc32IEEE(data: []u8) -> u32 {
+    var crc: u32 = 0xffffffffu32
+    for i in 0..data.len {
+        crc = crc ^ (data[i] as u32)
+        for _b in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1) ^ 0xedb88320u32
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    return crc ^ 0xffffffffu32
+}
+
+func putLE16(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8) & 0xffu32) as u8
+}
+
+func putLE32(mut dst: []mut u8, off: usize, v: u32) {
+    putLE16(dst, off, v & 0xffffu32)
+    putLE16(dst, off + 2, (v >> 16) & 0xffffu32)
+}
+
+func getLE16(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8)
+}
+
+func getLE32(src: []u8, off: usize) -> u32 {
+    return getLE16(src, off) | (getLE16(src, off + 2) << 16)
+}
+
+struct ZipEntryMeta {
+    name_off: usize,
+    name_len: usize,
+    local_off: u32,
+    crc: u32,
+    size: u32,
+}
+
+struct ZipWriter {
+    dst: []mut u8,
+    pos: usize,
+    entries: [64]ZipEntryMeta,
+    names: [2048]u8,
+    names_len: usize,
+    count: usize,
+    failed: bool,
+}
+
+func NewZipWriter(mut dst: []mut u8) -> ZipWriter {
+    var z: ZipWriter
+    z.dst = dst
+    z.pos = 0
+    z.names_len = 0
+    z.count = 0
+    z.failed = false
+    return z
+}
+
+func (z: &mut ZipWriter) AddStored(name: []u8, data: []u8) -> bool {
+    if z.failed || z.count >= MAX_ZIP_ENTRIES {
+        z.failed = true
+        return false
+    }
+    if z.names_len + name.len > z.names.len {
+        z.failed = true
+        return false
+    }
+    if z.pos + 30 + name.len + data.len > z.dst.len {
+        z.failed = true
+        return false
+    }
+    let crc = Crc32IEEE(data)
+    let local_off = z.pos as u32
+    let name_off = z.names_len
+    for i in 0..name.len {
+        z.names[name_off + i] = name[i]
+    }
+    z.names_len += name.len
+    z.entries[z.count] = ZipEntryMeta.{
+        name_off: name_off,
+        name_len: name.len,
+        local_off: local_off,
+        crc: crc,
+        size: data.len as u32,
+    }
+    z.count += 1
+    // Local file header (PK\x03\x04)
+    putLE32(z.dst, z.pos, 0x04034b50u32)
+    putLE16(z.dst, z.pos + 4, 20u32) // version needed
+    putLE16(z.dst, z.pos + 6, 0u32) // flags
+    putLE16(z.dst, z.pos + 8, 0u32) // method: STORE (0)
+    putLE16(z.dst, z.pos + 10, 0u32) // mod time
+    putLE16(z.dst, z.pos + 12, 0u32) // mod date
+    putLE32(z.dst, z.pos + 14, crc)
+    putLE32(z.dst, z.pos + 18, data.len as u32) // comp size
+    putLE32(z.dst, z.pos + 22, data.len as u32) // uncomp size
+    putLE16(z.dst, z.pos + 26, name.len as u32)
+    putLE16(z.dst, z.pos + 28, 0u32) // extra len
+    z.pos += 30
+    for i in 0..name.len {
+        z.dst[z.pos + i] = name[i]
+    }
+    z.pos += name.len
+    for i in 0..data.len {
+        z.dst[z.pos + i] = data[i]
+    }
+    z.pos += data.len
+    return true
+}
+
+func (z: &mut ZipWriter) Finish() -> usize {
+    if z.failed {
+        return 0
+    }
+    let cd_start = z.pos
+    for i in 0..z.count {
+        let e = z.entries[i]
+        if z.pos + 46 + e.name_len > z.dst.len {
+            z.failed = true
+            return 0
+        }
+        putLE32(z.dst, z.pos, 0x02014b50u32) // central dir header
+        putLE16(z.dst, z.pos + 4, 20u32) // version made by
+        putLE16(z.dst, z.pos + 6, 20u32) // version needed
+        putLE16(z.dst, z.pos + 8, 0u32)
+        putLE16(z.dst, z.pos + 10, 0u32) // STORE
+        putLE16(z.dst, z.pos + 12, 0u32)
+        putLE16(z.dst, z.pos + 14, 0u32)
+        putLE32(z.dst, z.pos + 16, e.crc)
+        putLE32(z.dst, z.pos + 20, e.size)
+        putLE32(z.dst, z.pos + 24, e.size)
+        putLE16(z.dst, z.pos + 28, e.name_len as u32)
+        putLE16(z.dst, z.pos + 30, 0u32) // extra
+        putLE16(z.dst, z.pos + 32, 0u32) // comment
+        putLE16(z.dst, z.pos + 34, 0u32) // disk
+        putLE16(z.dst, z.pos + 36, 0u32) // int attr
+        putLE32(z.dst, z.pos + 38, 0u32) // ext attr
+        putLE32(z.dst, z.pos + 42, e.local_off)
+        z.pos += 46
+        for k in 0..e.name_len {
+            z.dst[z.pos + k] = z.names[e.name_off + k]
+        }
+        z.pos += e.name_len
+    }
+    let cd_size = z.pos - cd_start
+    if z.pos + 22 > z.dst.len {
+        z.failed = true
+        return 0
+    }
+    // End of central directory (PK\x05\x06)
+    putLE32(z.dst, z.pos, 0x06054b50u32)
+    putLE16(z.dst, z.pos + 4, 0u32)
+    putLE16(z.dst, z.pos + 6, 0u32)
+    putLE16(z.dst, z.pos + 8, z.count as u32)
+    putLE16(z.dst, z.pos + 10, z.count as u32)
+    putLE32(z.dst, z.pos + 12, cd_size as u32)
+    putLE32(z.dst, z.pos + 16, cd_start as u32)
+    putLE16(z.dst, z.pos + 20, 0u32)
+    z.pos += 22
+    return z.pos
+}
+
+func formatSlidePath(prefix: []u8, num: usize, suffix: []u8, mut out: []mut u8) -> usize {
+    var o = newOutBuf(out)
+    o.raw(prefix)
+    o.u64val(num as u64)
+    o.raw(suffix)
+    return o.finish()
+}
+
+// Writes a pure-Kuda OOXML .pptx archive into caller-owned out buffer.
+// Uses std.xml for every XML part and strips notes unless opts.include_notes == true.
+func WritePPTX(opts: ExportOptions, slides: []SlideInput, mut out: []mut u8) -> usize {
+    if slides.len == 0 || slides.len > 16 {
+        return 0
+    }
+    var zip = NewZipWriter(out)
+    var xbuf: [8192]u8
+    var pbuf: [64]u8
+
+    // 1. [Content_Types].xml
+    var ct = xml.XmlInit(xbuf[0..8192])
+    xml.Decl(&mut ct)
+    xml.ElemBegin(&mut ct, b"Types")
+    xml.Attr(&mut ct, b"xmlns", b"http://schemas.openxmlformats.org/package/2006/content-types")
+    xml.ElemBegin(&mut ct, b"Default")
+    xml.Attr(&mut ct, b"Extension", b"rels")
+    xml.Attr(&mut ct, b"ContentType", b"application/vnd.openxmlformats-package.relationships+xml")
+    xml.ElemEnd(&mut ct, b"Default")
+    xml.ElemBegin(&mut ct, b"Default")
+    xml.Attr(&mut ct, b"Extension", b"xml")
+    xml.Attr(&mut ct, b"ContentType", b"application/xml")
+    xml.ElemEnd(&mut ct, b"Default")
+    xml.ElemBegin(&mut ct, b"Default")
+    xml.Attr(&mut ct, b"Extension", b"png")
+    xml.Attr(&mut ct, b"ContentType", b"image/png")
+    xml.ElemEnd(&mut ct, b"Default")
+    xml.ElemBegin(&mut ct, b"Override")
+    xml.Attr(&mut ct, b"PartName", b"/ppt/presentation.xml")
+    xml.Attr(&mut ct, b"ContentType", b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml")
+    xml.ElemEnd(&mut ct, b"Override")
+    for i in 0..slides.len {
+        let pn = formatSlidePath(b"/ppt/slides/slide", i + 1, b".xml", pbuf[0..64])
+        xml.ElemBegin(&mut ct, b"Override")
+        xml.Attr(&mut ct, b"PartName", pbuf[0..pn])
+        xml.Attr(&mut ct, b"ContentType", b"application/vnd.openxmlformats-officedocument.presentationml.slide+xml")
+        xml.ElemEnd(&mut ct, b"Override")
+        if opts.include_notes && slides[i].notes.len > 0 {
+            let npn = formatSlidePath(b"/ppt/notesSlides/notesSlide", i + 1, b".xml", pbuf[0..64])
+            xml.ElemBegin(&mut ct, b"Override")
+            xml.Attr(&mut ct, b"PartName", pbuf[0..npn])
+            xml.Attr(&mut ct, b"ContentType", b"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml")
+            xml.ElemEnd(&mut ct, b"Override")
+        }
+    }
+    xml.ElemEnd(&mut ct, b"Types")
+    let ct_res = xml.XmlText(&ct)
+    if ct_res.err != 0 || !zip.AddStored(b"[Content_Types].xml", ct_res.val) {
+        return 0
+    }
+
+    // 2. _rels/.rels
+    var rr = xml.XmlInit(xbuf[0..8192])
+    xml.Decl(&mut rr)
+    xml.ElemBegin(&mut rr, b"Relationships")
+    xml.Attr(&mut rr, b"xmlns", b"http://schemas.openxmlformats.org/package/2006/relationships")
+    xml.ElemBegin(&mut rr, b"Relationship")
+    xml.Attr(&mut rr, b"Id", b"rId1")
+    xml.Attr(&mut rr, b"Type", b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument")
+    xml.Attr(&mut rr, b"Target", b"ppt/presentation.xml")
+    xml.ElemEnd(&mut rr, b"Relationship")
+    xml.ElemEnd(&mut rr, b"Relationships")
+    let rr_res = xml.XmlText(&rr)
+    if rr_res.err != 0 || !zip.AddStored(b"_rels/.rels", rr_res.val) {
+        return 0
+    }
+
+    // 3. ppt/presentation.xml
+    var pr = xml.XmlInit(xbuf[0..8192])
+    xml.Decl(&mut pr)
+    xml.ElemBegin(&mut pr, b"p:presentation")
+    xml.Attr(&mut pr, b"xmlns:p", b"http://schemas.openxmlformats.org/presentationml/2006/main")
+    xml.Attr(&mut pr, b"xmlns:r", b"http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+    xml.ElemBegin(&mut pr, b"p:sldIdLst")
+    var id_buf: [16]u8
+    var rid_buf: [16]u8
+    for i in 0..slides.len {
+        let id_opt = text.FormatU64((256 + i) as u64, id_buf[0..16])
+        let rid_len = formatSlidePath(b"rId", i + 1, b"", rid_buf[0..16])
+        xml.ElemBegin(&mut pr, b"p:sldId")
+        if id_opt.is_some() {
+            xml.Attr(&mut pr, b"id", id_opt.val)
+        }
+        xml.Attr(&mut pr, b"r:id", rid_buf[0..rid_len])
+        xml.ElemEnd(&mut pr, b"p:sldId")
+    }
+    xml.ElemEnd(&mut pr, b"p:sldIdLst")
+    xml.ElemBegin(&mut pr, b"p:sldSz")
+    xml.Attr(&mut pr, b"cx", b"12192000")
+    xml.Attr(&mut pr, b"cy", b"6858000")
+    xml.ElemEnd(&mut pr, b"p:sldSz")
+    xml.ElemEnd(&mut pr, b"p:presentation")
+    let pr_res = xml.XmlText(&pr)
+    if pr_res.err != 0 || !zip.AddStored(b"ppt/presentation.xml", pr_res.val) {
+        return 0
+    }
+
+    // 4. ppt/_rels/presentation.xml.rels
+    var prels = xml.XmlInit(xbuf[0..8192])
+    xml.Decl(&mut prels)
+    xml.ElemBegin(&mut prels, b"Relationships")
+    xml.Attr(&mut prels, b"xmlns", b"http://schemas.openxmlformats.org/package/2006/relationships")
+    for i in 0..slides.len {
+        let rid_len = formatSlidePath(b"rId", i + 1, b"", rid_buf[0..16])
+        let t_len = formatSlidePath(b"slides/slide", i + 1, b".xml", pbuf[0..64])
+        xml.ElemBegin(&mut prels, b"Relationship")
+        xml.Attr(&mut prels, b"Id", rid_buf[0..rid_len])
+        xml.Attr(&mut prels, b"Type", b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide")
+        xml.Attr(&mut prels, b"Target", pbuf[0..t_len])
+        xml.ElemEnd(&mut prels, b"Relationship")
+    }
+    xml.ElemEnd(&mut prels, b"Relationships")
+    let prels_res = xml.XmlText(&prels)
+    if prels_res.err != 0 || !zip.AddStored(b"ppt/_rels/presentation.xml.rels", prels_res.val) {
+        return 0
+    }
+
+    // 5. Each slide XML (plus optional notesSlide + embedded PNG media)
+    for i in 0..slides.len {
+        let s = slides[i]
+        var sx = xml.XmlInit(xbuf[0..8192])
+        xml.Decl(&mut sx)
+        xml.ElemBegin(&mut sx, b"p:sld")
+        xml.Attr(&mut sx, b"xmlns:p", b"http://schemas.openxmlformats.org/presentationml/2006/main")
+        xml.Attr(&mut sx, b"xmlns:a", b"http://schemas.openxmlformats.org/drawingml/2006/main")
+        xml.ElemBegin(&mut sx, b"p:cSld")
+        xml.ElemBegin(&mut sx, b"p:spTree")
+        // Title shape
+        xml.ElemBegin(&mut sx, b"p:sp")
+        xml.ElemBegin(&mut sx, b"p:txBody")
+        xml.ElemBegin(&mut sx, b"a:p")
+        xml.ElemBegin(&mut sx, b"a:r")
+        xml.ElemBegin(&mut sx, b"a:t")
+        xml.Text(&mut sx, s.title)
+        xml.ElemEnd(&mut sx, b"a:t")
+        xml.ElemEnd(&mut sx, b"a:r")
+        xml.ElemEnd(&mut sx, b"a:p")
+        // Optional plain body paragraph
+        if s.plain_body.len > 0 {
+            xml.ElemBegin(&mut sx, b"a:p")
+            xml.ElemBegin(&mut sx, b"a:r")
+            xml.ElemBegin(&mut sx, b"a:t")
+            xml.Text(&mut sx, s.plain_body)
+            xml.ElemEnd(&mut sx, b"a:t")
+            xml.ElemEnd(&mut sx, b"a:r")
+            xml.ElemEnd(&mut sx, b"a:p")
+        }
+        xml.ElemEnd(&mut sx, b"p:txBody")
+        xml.ElemEnd(&mut sx, b"p:sp")
+        xml.ElemEnd(&mut sx, b"p:spTree")
+        xml.ElemEnd(&mut sx, b"p:cSld")
+        xml.ElemEnd(&mut sx, b"p:sld")
+        let sx_res = xml.XmlText(&sx)
+        let sp_len = formatSlidePath(b"ppt/slides/slide", i + 1, b".xml", pbuf[0..64])
+        if sx_res.err != 0 || !zip.AddStored(pbuf[0..sp_len], sx_res.val) {
+            return 0
+        }
+
+        if opts.include_notes && s.notes.len > 0 {
+            var nx = xml.XmlInit(xbuf[0..8192])
+            xml.Decl(&mut nx)
+            xml.ElemBegin(&mut nx, b"p:notes")
+            xml.Attr(&mut nx, b"xmlns:p", b"http://schemas.openxmlformats.org/presentationml/2006/main")
+            xml.Attr(&mut nx, b"xmlns:a", b"http://schemas.openxmlformats.org/drawingml/2006/main")
+            xml.ElemBegin(&mut nx, b"a:t")
+            xml.Text(&mut nx, s.notes)
+            xml.ElemEnd(&mut nx, b"a:t")
+            xml.ElemEnd(&mut nx, b"p:notes")
+            let nx_res = xml.XmlText(&nx)
+            let np_len = formatSlidePath(b"ppt/notesSlides/notesSlide", i + 1, b".xml", pbuf[0..64])
+            if nx_res.err != 0 || !zip.AddStored(pbuf[0..np_len], nx_res.val) {
+                return 0
+            }
+        }
+
+        if s.png_bytes.len > 0 {
+            let mp_len = formatSlidePath(b"ppt/media/image", i + 1, b".png", pbuf[0..64])
+            if !zip.AddStored(pbuf[0..mp_len], s.png_bytes) {
+                return 0
+            }
+        }
+    }
+    return zip.Finish()
+}
+
+// Extracts one ZIP entry by exact name, supporting both STORE (0) and DEFLATE (8)
+// via Kuda's std.flate.
+func ReadZipEntry(archive: []u8, target_name: []u8, mut out: []mut u8) -> usize {
+    var pos: usize = 0
+    while pos + 30 <= archive.len {
+        let sig = getLE32(archive, pos)
+        if sig != 0x04034b50u32 {
+            break
+        }
+        let method = getLE16(archive, pos + 8)
+        let comp_size = getLE32(archive, pos + 18) as usize
+        let name_len = getLE16(archive, pos + 26) as usize
+        let extra_len = getLE16(archive, pos + 28) as usize
+        let name_start = pos + 30
+        let data_start = name_start + name_len + extra_len
+        if data_start + comp_size > archive.len {
+            return 0
+        }
+        let name = archive[name_start..name_start + name_len]
+        if text.Equal(name, target_name) {
+            let payload = archive[data_start..data_start + comp_size]
+            if method == 0u32 {
+                if payload.len > out.len {
+                    return 0
+                }
+                for i in 0..payload.len {
+                    out[i] = payload[i]
+                }
+                return payload.len
+            }
+            if method == 8u32 {
+                var z: flate.Reader
+                flate.StartRaw(&mut z)
+                let res = flate.Unpack(&mut z, payload, out)
+                if res.err != 0 {
+                    return 0
+                }
+                return res.val
+            }
+            return 0
+        }
+        pos = data_start + comp_size
+    }
+    return 0
+}
+
+// Imports plain text runs (<a:t>...</a:t>) from a PPTX slide XML part into Shimu markdown.
+func ExtractPPTXSlideText(slide_xml: []u8, mut out: []mut u8) -> usize {
+    var o = newOutBuf(out)
+    var r = xml.NewXmlReader(slide_xml)
+    var in_text = false
+    var first = true
+    while true {
+        let tr = xml.Next(&mut r)
+        if tr.err != 0 {
+            break
+        }
+        let tok = tr.val
+        if tok.kind == xml.XmlKind.EOF {
+            break
+        }
+        if tok.kind == xml.XmlKind.Start && text.Equal(tok.name, b"a:t") {
+            in_text = true
+        } else if tok.kind == xml.XmlKind.End && text.Equal(tok.name, b"a:t") {
+            in_text = false
+        } else if tok.kind == xml.XmlKind.Text && in_text {
+            let trimmed = text.TrimAscii(tok.value)
+            if trimmed.len > 0 {
+                if first {
+                    o.raw(b"# ")
+                    o.raw(trimmed)
+                    o.raw(b"\n\n")
+                    first = false
+                } else {
+                    o.raw(trimmed)
+                    o.raw(b"\n")
+                }
+            }
+        }
+    }
+    return o.finish()
+}
