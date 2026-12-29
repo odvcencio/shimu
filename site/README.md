@@ -11,31 +11,18 @@ This folder is the source of [shimu.m31labs.dev](https://shimu.m31labs.dev): a l
 
 The server also answers `/healthz`, `/readyz`, `/robots.txt` and `/sitemap.xml`. The landing page and the chapters load no script.
 
-## Get the older compiler
-
-The native Kuda compiler cannot build this site yet. It stops with `KD5000 manifest parse error`, and it does not know Kuda Markup (`.kdm`) and `@mdpp_file`, which the site uses. [Compiler gaps](../COMPILER_GAPS.md) has the details.
-
-You need the Go-based compiler, its retired predecessor. Install its last release into a folder of its own, so that it does not replace your `kuda`. This takes Go and a network connection:
-
-```sh
-GOBIN="$HOME/kuda-markup" go install github.com/odvcencio/kuda/cmd/kuda@v0.15.1
-export KUDA_MARKUP_BIN="$HOME/kuda-markup/kuda"
-```
-
 ## Build and run
 
-Run these commands in `site/`:
+Use native Kuda with [package support for Kuda Markup](https://github.com/odvcencio/kuda/pull/398). From `site/`, run
 
 ```sh
 mkdir -p dist
-"$KUDA_MARKUP_BIN" check --no-cache .
-"$KUDA_MARKUP_BIN" build --no-cache --target=bin -o dist/shimu-site .
+kuda check pages
+kuda build -o dist/shimu-site .
 ./dist/shimu-site 127.0.0.1:8080
 ```
 
-Open http://127.0.0.1:8080/. Start the server from `site/`, because it reads `public/` from the current folder.
-
-After you change a chapter, build again and restart. The text is part of the program.
+Open http://127.0.0.1:8080/. Start the server from `site/` because it reads `public/` from the current folder. The server streams components from `pages/views.kdm` and embeds the nine Markdown chapters at compile time. Rebuild after editing either one.
 
 ## Update the demos
 

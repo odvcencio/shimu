@@ -12,6 +12,7 @@ Minimal pure-Kuda web showcase combining:
 kuda fmt --check examples/kdm_app/views.kdm
 kuda lint examples/kdm_app/views.kdm
 kuda check examples/kdm_app
+kuda test examples/kdm_app
 kuda build -o "${TMPDIR:-/tmp}/kdm-app" examples/kdm_app && "${TMPDIR:-/tmp}/kdm-app"
 kuda build --target=wasm32 examples/kdm_app/island "${TMPDIR:-/tmp}/counter.wasm"
 ```

@@ -59,14 +59,14 @@ func Badge(mut out: []mut u8, label: []u8) -> usize {
 }
 ```
 
-## Read older Kuda Markup
+## Stream Kuda Markup
 
-This site is built with an older kind of template, Kuda Markup. A `.kdm` file holds components, and each one becomes a function named `Render` plus its name.
+Put a `.kdm` file alongside the Kuda code in your package. A native compiler with package support for Kuda Markup checks the file when you build the directory.
 
 ```html
-package pages
+pkg pages
 
-component Hero(title: str) {
+stream component Hero(title: str) {
   <div class="hero">
     <h1>{title}</h1>
     <a href="/docs">Read the docs</a>
@@ -74,10 +74,8 @@ component Hero(title: str) {
 }
 ```
 
-**The native Kuda compiler does not build `.kdm` files.** They need the Go-based compiler, its retired predecessor. The same is true for `@mdpp_file`, which turned the Markdown of these chapters into HTML. Use HTML pages for new work, and keep these rules in mind when you read the source of this site:
+Call `WriteHero(&mut w, b"", title)` with the page's `http.ChunkWriter`, the slot contents and the title. The component writes into the existing response. You can keep writing other components and finish the response once at the end of the page. A plain `component` generates a `Render` function that takes a buffer.
 
-- Write a plain `&` in text. It is escaped for you, so `&amp;` would show up as `&amp;amp;`.
-- Give each request a buffer of its own. A buffer that requests share can mix two pages.
-- Use `component` inside a page. `@stream component` ends the response when it is done.
+See `examples/kdm_app` for a layout, lists, slots and a counter. The counter uses `data-shimu-click` to send an action to the Kuda WebAssembly module. The browser applies the resulting KDB frame to that island. Load `/_shimu/runtime/boot.js` as a module on the page that hosts it.
 
-`shimu.web.highlight` and `shimu.web.mdpp` color code and render Markdown while the server runs. They start the Go-based compiler as a program. Without it, both return the text escaped and unstyled.
+Use `@mdpp_file` to embed a Markdown file when compiling a page. The chapters on this site use it and load no script.

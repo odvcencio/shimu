@@ -557,7 +557,7 @@ node --test cmd/shimu/cli.test.mjs web/runtime/runtime.test.mjs
 - `examples/deltadb` writes to the database that `DELTADB_RESP_ADDR` and `DELTADB_PG_ADDR` name, so give it one that you can throw away.
 - `kuda verify --protocol net/server/handler.protocol net/server` checks how the request readers hand over work, and `web/store/handler.protocol` does the same for the order of a save.
 - The site serves copies of `web/kdb/kdb.js` and `web/runtime/engine.js` from `site/public/`. Copy them again after a change.
-- The documentation site, `examples/markup` and the older Facet demo (`cmd/shimu-server`) still need the Go-based compiler, the retired predecessor of `kuda`. [Compiler gaps](COMPILER_GAPS.md) says why.
+- [The site](site/README.md) and `examples/kdm_app` use native Kuda with [package support for Kuda Markup](https://github.com/odvcencio/kuda/pull/398). The older Facet demo still needs the browser runtime files listed in [Compiler gaps](COMPILER_GAPS.md).
 
 ## Read next
 
