@@ -1,0 +1,448 @@
+pkg selenaBridge
+
+import x.browser
+
+// WebGPU bridge for Selena-in-Kuda shader plans, BVH storage buffers, and
+// physical fiber / participating-media uniform packing. Always builds explicit
+// GPUPipelineLayouts (zero `layout: 'auto'`).
+@export("BVH_NODE_FLOATS")
+const BVH_NODE_FLOATS: f64 = 8
+
+@export("BVH_NODE_BYTES")
+const BVH_NODE_BYTES: f64 = 32
+
+@export("BVH_TRI_FLOATS")
+const BVH_TRI_FLOATS: f64 = 12
+
+@export("BVH_TRI_BYTES")
+const BVH_TRI_BYTES: f64 = 48
+
+@export("FIBER_UNIFORM_FLOATS")
+const FIBER_UNIFORM_FLOATS: f64 = 8
+
+@export("VOLUME_UNIFORM_FLOATS")
+const VOLUME_UNIFORM_FLOATS: f64 = 12
+
+const USAGE_STORAGE: browser.Value = browser.Get(browser.Global().GPUBufferUsage, "STORAGE") ?? 0x80
+
+const USAGE_COPY_DST: browser.Value = browser.Get(browser.Global().GPUBufferUsage, "COPY_DST") ?? 0x08
+
+const USAGE_UNIFORM: browser.Value = browser.Get(browser.Global().GPUBufferUsage, "UNIFORM") ?? 0x40
+
+const VIS_VERTEX: browser.Value = browser.Get(browser.Global().GPUShaderStage, "VERTEX") ?? 0x1
+
+const VIS_FRAGMENT: browser.Value = browser.Get(browser.Global().GPUShaderStage, "FRAGMENT") ?? 0x2
+
+const VIS_COMPUTE: browser.Value = browser.Get(browser.Global().GPUShaderStage, "COMPUTE") ?? 0x4
+
+func asF32(input: browser.Value, label: str) -> browser.Value {
+    let env = browser.Global()
+    if browser.IsInstance(input, env.Float32Array) {
+        return input
+    }
+    if env.ArrayBuffer.isView(input) {
+        if input.byteLength % 4 != 0 {
+            browser.Throw(browser.New(env.RangeError, env.String(label) + " must contain whole floats"))
+        }
+        return browser.New(env.Float32Array, input.buffer, input.byteOffset, input.byteLength / 4)
+    }
+    if browser.IsInstance(input, env.ArrayBuffer) {
+        return browser.New(env.Float32Array, input)
+    }
+    if env.Array.isArray(input) {
+        return env.Float32Array.from(input)
+    }
+    browser.Throw(browser.New(env.TypeError, env.String(label) + " must be a Float32Array, ArrayBuffer, or numeric array"))
+}
+
+func assertFinite(v: browser.Value, label: str) -> f64 {
+    let env = browser.Global()
+    if browser.Type(v) != "number" || !env.Number.isFinite(env.Math.fround(v)) {
+        browser.Throw(browser.New(env.RangeError, env.String(label) + " must be finite (got " + env.String(v) + ")"))
+    }
+    return v
+}
+
+func clampFinite(v: browser.Value, lo: f64, hi: f64, label: str) -> f64 {
+    let env = browser.Global()
+    let n = assertFinite(v, label)
+    return env.Math.max(lo, env.Math.min(hi, n))
+}
+
+func parseVisibility(vis: browser.Value, kind: browser.Value) -> f64 {
+    if browser.Type(vis) == "number" {
+        return vis
+    }
+    if browser.Type(vis) == "string" {
+        let s = vis.toLowerCase()
+        var mask = 0
+        if s.includes("vert") {
+            mask |= VIS_VERTEX
+        }
+        if s.includes("frag") {
+            mask |= VIS_FRAGMENT
+        }
+        if s.includes("comp") {
+            mask |= VIS_COMPUTE
+        }
+        if mask != 0 {
+            return mask
+        }
+    }
+    return if kind == "compute" {
+        VIS_COMPUTE
+    } else {
+        VIS_VERTEX | VIS_FRAGMENT
+    }
+}
+
+func bufferLayout(kind: str, buffer: browser.Value) -> browser.Value {
+    let layout = browser.Object.{ type: kind }
+    let minimum = browser.Get(buffer, "minBindingSize")
+    if minimum != browser.Undefined() {
+        layout.minBindingSize = minimum
+    }
+    return layout
+}
+
+func normalizeBindingEntry(b: browser.Value, kind: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let binding = b.binding
+    if !env.Number.isInteger(binding) || binding < 0 {
+        browser.Throw(browser.New(env.RangeError, "Invalid binding index: " + env.String(binding)))
+    }
+    let entry = browser.Object.{ binding: binding, visibility: parseVisibility(b.visibility, kind) }
+    let fallbackKind = if b.texture {
+        "texture"
+    } else if b.sampler {
+        "sampler"
+    } else if b.storageTexture {
+        "storage-texture"
+    } else {
+        "uniform"
+    }
+    let t = env.String(b["type"] || b.kind || browser.Get(b.buffer, "type") || fallbackKind).toLowerCase()
+    if t == "uniform" || browser.Get(b.buffer, "type") == "uniform" {
+        entry.buffer = bufferLayout("uniform", b.buffer)
+    } else if t == "storage" || t == "read-only-storage" || browser.Get(b.buffer, "type") {
+        let storageType = if b.readOnly || t == "read-only-storage" {
+            "read-only-storage"
+        } else {
+            browser.Get(b.buffer, "type") || "storage"
+        }
+        entry.buffer = bufferLayout(storageType, b.buffer)
+    } else if t == "sampler" || b.sampler {
+        entry.sampler = browser.Object.{ type: browser.Get(b.sampler, "type") || "filtering" }
+    } else if t == "texture-depth" || t == "texture-depth-array" {
+        entry.texture = browser.Object.{ sampleType: "depth", viewDimension: if t == "texture-depth" {
+            "2d"
+        } else {
+            "2d-array"
+        }
+        }
+    } else if t == "texture-cube" || t == "texture-unfilterable" {
+        entry.texture = if t == "texture-cube" {
+            browser.Object.{ viewDimension: "cube" }
+        } else {
+            browser.Object.{ sampleType: "unfilterable-float" }
+        }
+    } else if t == "texture" || b.texture {
+        entry.texture = browser.Object.{ sampleType: browser.Get(b.texture, "sampleType") || "float", viewDimension: browser.Get(b.texture, "viewDimension") || "2d" }
+    } else if t == "storage-texture" || b.storageTexture {
+        entry.storageTexture = browser.Object.{ access: browser.Get(b.storageTexture, "access") || "write-only", format: browser.Get(b.storageTexture, "format") || "rgba8unorm", viewDimension: browser.Get(b.storageTexture, "viewDimension") || "2d" }
+    } else {
+        browser.Throw(browser.New(env.RangeError, "Unsupported Selena binding type: " + env.String(t)))
+    }
+    return entry
+}
+
+func validateGeometry(nodesRaw: browser.Value, trisRaw: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let nodes = asF32(nodesRaw, "nodesF32")
+    let tris = asF32(trisRaw, "trianglesF32")
+    if nodes.length == 0 || nodes.length % BVH_NODE_FLOATS != 0 {
+        browser.Throw(browser.New(env.RangeError, "nodesF32 length (" + env.String(nodes.length) + ") must be a positive multiple of " + env.String(BVH_NODE_FLOATS)))
+    }
+    if tris.length == 0 || tris.length % BVH_TRI_FLOATS != 0 {
+        browser.Throw(browser.New(env.RangeError, "trianglesF32 length (" + env.String(tris.length) + ") must be a positive multiple of " + env.String(BVH_TRI_FLOATS)))
+    }
+    for i in 0..nodes.length {
+        assertFinite(nodes[i], "nodesF32[" + env.String(i) + "]")
+    }
+    for i in 0..tris.length {
+        assertFinite(tris[i], "trianglesF32[" + env.String(i) + "]")
+    }
+    return browser.Object.{ nodes: nodes, tris: tris }
+}
+
+func storageBuffer(device: browser.Value, label: str, size: f64) -> browser.Value {
+    return device.createBuffer(browser.Object.{ label: label, size: size, usage: USAGE_STORAGE | USAGE_COPY_DST })
+}
+
+// Validates and allocates Selena BVH GPU storage buffers matching SELENA_BVH.md:
+//   nodes:     2 x vec4<f32> (32 B) per node
+//   triangles: 3 x vec4<f32> (48 B) per triangle
+@export("createSelenaBVHBuffers")
+func CreateSelenaBVHBuffers(device: browser.Value, nodesInput: browser.Value, trianglesInput: browser.Value, givenLabel: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let label = if givenLabel == browser.Undefined() {
+        "selena-bvh"
+    } else {
+        givenLabel
+    }
+    if !device || browser.Type(device.createBuffer) != "function" {
+        browser.Throw(browser.New(env.TypeError, "Valid WebGPU device with createBuffer is required"))
+    }
+    let fields = validateGeometry(nodesInput, trianglesInput)
+    let nodes = fields.nodes
+    let tris = fields.tris
+    var nodeCapacity = nodes.byteLength
+    var triCapacity = tris.byteLength
+    var nodeBuffer = storageBuffer(device, env.String(label) + "-nodes", nodeCapacity)
+    var triangleBuffer = storageBuffer(device, env.String(label) + "-triangles", triCapacity)
+    device.queue.writeBuffer(nodeBuffer, 0, nodes)
+    device.queue.writeBuffer(triangleBuffer, 0, tris)
+    var nodeCount = nodes.length / BVH_NODE_FLOATS
+    var triangleCount = tris.length / BVH_TRI_FLOATS
+    var destroyed = false
+    let refit = |nextNodesRaw: browser.Value, nextTrisRaw: browser.Value| {
+        if destroyed {
+            browser.Throw(browser.New(env.Error, "BVH buffers already destroyed"))
+        }
+        let next = validateGeometry(nextNodesRaw, nextTrisRaw)
+        // Selena traverses arrayLength(&nodes), so spare capacity exposes stale leaves.
+        if next.nodes.byteLength != nodeCapacity {
+            browser.Invoke(nodeBuffer, "destroy")
+            nodeCapacity = next.nodes.byteLength
+            nodeBuffer = storageBuffer(device, env.String(label) + "-nodes", nodeCapacity)
+        }
+        if next.tris.byteLength != triCapacity {
+            browser.Invoke(triangleBuffer, "destroy")
+            triCapacity = next.tris.byteLength
+            triangleBuffer = storageBuffer(device, env.String(label) + "-triangles", triCapacity)
+        }
+        device.queue.writeBuffer(nodeBuffer, 0, next.nodes)
+        device.queue.writeBuffer(triangleBuffer, 0, next.tris)
+        nodeCount = next.nodes.length / BVH_NODE_FLOATS
+        triangleCount = next.tris.length / BVH_TRI_FLOATS
+    }
+    let destroy = |ignored: browser.Value| {
+        if destroyed {
+            return
+        }
+        destroyed = true
+        browser.Invoke(nodeBuffer, "destroy")
+        browser.Invoke(triangleBuffer, "destroy")
+    }
+    let api = browser.Object.{ refit: refit, destroy: destroy }
+    return env.Object.defineProperties(api, browser.Object.{ nodeBuffer: browser.Object.{ enumerable: true, configurable: true, get: |ignored: browser.Value| {
+        return nodeBuffer
+    } }, triangleBuffer: browser.Object.{ enumerable: true, configurable: true, get: |ignored: browser.Value| {
+        return triangleBuffer
+    } }, nodeCount: browser.Object.{ enumerable: true, configurable: true, get: |ignored: browser.Value| {
+        return nodeCount
+    } }, triangleCount: browser.Object.{ enumerable: true, configurable: true, get: |ignored: browser.Value| {
+        return triangleCount
+    } } })
+}
+
+// Packs Chiang hair/fur fiber parameters matching SELENA_FIBERS.md into 8 floats (32 B):
+//   [sigmaA.r, sigmaA.g, sigmaA.b, h, ior, betaM, betaN, alpha]
+@export("packSelenaFiberUniforms")
+func PackSelenaFiberUniforms(givenPreset: browser.Value, givenOut: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let preset = if givenPreset == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenPreset
+    }
+    let out = if givenOut == browser.Undefined() {
+        browser.New(env.Float32Array, FIBER_UNIFORM_FLOATS)
+    } else {
+        givenOut
+    }
+    if !browser.IsInstance(out, env.Float32Array) || out.length < FIBER_UNIFORM_FLOATS {
+        browser.Throw(browser.New(env.RangeError, "out must be Float32Array of at least " + env.String(FIBER_UNIFORM_FLOATS) + " floats"))
+    }
+    let sigma = preset.sigmaA ?? [0.24, 0.64, 1.3]
+    let optics = preset.optics ?? [preset.ior ?? 1.55, preset.betaM ?? 0.27, preset.betaN ?? 0.34, preset.alpha ?? 0.035]
+    out[0] = env.Math.max(0, assertFinite(sigma[0], "sigmaA[0]"))
+    out[1] = env.Math.max(0, assertFinite(sigma[1], "sigmaA[1]"))
+    out[2] = env.Math.max(0, assertFinite(sigma[2], "sigmaA[2]"))
+    out[3] = clampFinite(preset.h ?? 0, -1, 1, "h")
+    out[4] = clampFinite(optics[0], 1.0001, 3, "optics.ior")
+    out[5] = clampFinite(optics[1], 0.02, 1, "optics.betaM")
+    out[6] = clampFinite(optics[2], 0.02, 1, "optics.betaN")
+    out[7] = clampFinite(optics[3], -0.5, 0.5, "optics.alpha")
+    return out
+}
+
+// Packs homogeneous participating-media parameters matching SELENA_VOLUME.md into 12 floats (48 B):
+//   [abs.r, abs.g, abs.b, density, scat.r, scat.g, scat.b, g, emit.r, emit.g, emit.b, mediumDepth]
+@export("packSelenaVolumeUniforms")
+func PackSelenaVolumeUniforms(givenField: browser.Value, givenOut: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let field = if givenField == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenField
+    }
+    let out = if givenOut == browser.Undefined() {
+        browser.New(env.Float32Array, VOLUME_UNIFORM_FLOATS)
+    } else {
+        givenOut
+    }
+    if !browser.IsInstance(out, env.Float32Array) || out.length < VOLUME_UNIFORM_FLOATS {
+        browser.Throw(browser.New(env.RangeError, "out must be Float32Array of at least " + env.String(VOLUME_UNIFORM_FLOATS) + " floats"))
+    }
+    let abs = field.absorption ?? [0.03, 0.03, 0.03]
+    let scat = field.scattering ?? [0.25, 0.35, 0.47]
+    let emit = field.emission ?? [0, 0, 0]
+    out[0] = env.Math.max(0, assertFinite(abs[0], "absorption[0]"))
+    out[1] = env.Math.max(0, assertFinite(abs[1], "absorption[1]"))
+    out[2] = env.Math.max(0, assertFinite(abs[2], "absorption[2]"))
+    out[3] = env.Math.max(0, assertFinite(field.density ?? 1, "density"))
+    out[4] = env.Math.max(0, assertFinite(scat[0], "scattering[0]"))
+    out[5] = env.Math.max(0, assertFinite(scat[1], "scattering[1]"))
+    out[6] = env.Math.max(0, assertFinite(scat[2], "scattering[2]"))
+    out[7] = clampFinite(field.g ?? 0, -0.999, 0.999, "g")
+    out[8] = env.Math.max(0, assertFinite(emit[0], "emission[0]"))
+    out[9] = env.Math.max(0, assertFinite(emit[1], "emission[1]"))
+    out[10] = env.Math.max(0, assertFinite(emit[2], "emission[2]"))
+    out[11] = env.Math.max(0, assertFinite(field.mediumDepth ?? 5, "mediumDepth"))
+    return out
+}
+
+// Builds an explicit-layout WebGPU render or compute pipeline from Selena
+// reflection `plan.json` + emitted WGSL + optional `defaults.bin`.
+// Never uses `layout: 'auto'`.
+@export("createSelenaPassPipeline")
+func CreateSelenaPassPipeline(device: browser.Value, givenOptions: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let options = if givenOptions == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOptions
+    }
+    if !device {
+        browser.Throw(browser.New(env.TypeError, "WebGPU device is required"))
+    }
+    let plan = options.plan
+    let source = options.wgsl
+    let defaults = options.defaults ?? null
+    let format = if options.format == browser.Undefined() {
+        "rgba16float"
+    } else {
+        options.format
+    }
+    let vertexBuffers = options.vertexBuffers
+    let primitive = if options.primitive == browser.Undefined() {
+        browser.Undefined()
+    } else {
+        options.primitive
+    }
+    let blend = if options.blend == browser.Undefined() {
+        browser.Undefined()
+    } else {
+        options.blend
+    }
+    let depthStencil = if options.depthStencil == browser.Undefined() {
+        browser.Undefined()
+    } else {
+        options.depthStencil
+    }
+    let label = if options.label == browser.Undefined() {
+        browser.Get(plan, "name") || "selena-pass"
+    } else {
+        options.label
+    }
+    if !plan || browser.Type(plan) != "object" {
+        browser.Throw(browser.New(env.TypeError, "Selena plan object is required"))
+    }
+    // Selena emits complete stage descriptors under render/compute. Also
+    // accept the original flat descriptor and explicit overrides.
+    let kind = if env.String(plan.kind).toLowerCase() == "compute" || !plan.kind && !plan.render && plan.compute {
+        "compute"
+    } else {
+        "render"
+    }
+    let stage = plan[kind] || plan
+    let wgsl = source ?? stage.source
+    if browser.Type(wgsl) != "string" || !wgsl.trim() {
+        browser.Throw(browser.New(env.TypeError, "WGSL source string is required"))
+    }
+    let groupDefs = if env.Array.isArray(stage.groups) {
+        stage.groups.map(|group: browser.Value, i: browser.Value| {
+            return if env.Array.isArray(group) {
+                browser.Object.{ group: i, entries: group }
+            } else {
+                group
+            }
+        })
+    } else if env.Array.isArray(stage.bindings) {
+        [browser.Object.{ group: 0, entries: stage.bindings }]
+    } else {
+        []
+    }
+    let maxGroup = groupDefs.reduce(|m: browser.Value, g: browser.Value| {
+        return env.Math.max(m, g.group ?? 0)
+    }, if groupDefs.length {
+        0
+    } else {
+        -1
+    })
+    let bindGroupLayouts = []
+    for gi in 0..=maxGroup {
+        let def = groupDefs.find(|g: browser.Value| {
+            return (g.group ?? 0) == gi
+        })
+        let entries = (browser.Get(def, "entries") || browser.Get(def, "bindings") || []).map(|b: browser.Value| {
+            return normalizeBindingEntry(b, kind)
+        })
+        bindGroupLayouts.push(device.createBindGroupLayout(browser.Object.{ label: env.String(label) + "-bgl-" + env.String(gi), entries: entries }))
+    }
+    let pipelineLayout = device.createPipelineLayout(browser.Object.{ label: env.String(label) + "-layout", bindGroupLayouts: bindGroupLayouts })
+    let module = device.createShaderModule(browser.Object.{ label: env.String(label) + "-wgsl", code: wgsl })
+    var uniformBuffer = null
+    if defaults {
+        let bytes = if browser.IsInstance(defaults, env.Uint8Array) {
+            defaults
+        } else {
+            browser.New(env.Uint8Array, defaults.buffer || defaults, defaults.byteOffset || 0, defaults.byteLength)
+        }
+        if bytes.byteLength > 0 {
+            let aligned = bytes.byteLength + 15 & ~15
+            uniformBuffer = device.createBuffer(browser.Object.{ label: env.String(label) + "-defaults", size: aligned, usage: USAGE_UNIFORM | USAGE_COPY_DST })
+            device.queue.writeBuffer(uniformBuffer, 0, bytes)
+        }
+    }
+    var pipeline = browser.Undefined()
+    if kind == "compute" {
+        pipeline = device.createComputePipeline(browser.Object.{ label: env.String(label) + "-compute", layout: pipelineLayout, compute: browser.Object.{ module: module, entryPoint: browser.Get(plan.entryPoints, "compute") || plan.entryPoint || browser.Get(browser.Get(stage.kernels, 0), "name") || "cs_main" } })
+    } else {
+        let color = browser.Object.{ format: format }
+        if blend {
+            color.blend = blend
+        }
+        let vertex = browser.Object.{ module: module, entryPoint: browser.Get(plan.entryPoints, "vertex") || stage.vertex || "vs_main", buffers: vertexBuffers ?? stage.buffers ?? [] }
+        let fragment = browser.Object.{ module: module, entryPoint: browser.Get(plan.entryPoints, "fragment") || stage.fragment || "fs_main", targets: [color] }
+        let descriptor = browser.Object.{ label: env.String(label) + "-render", layout: pipelineLayout, vertex: vertex, fragment: fragment }
+        if primitive {
+            descriptor.primitive = primitive
+        }
+        if depthStencil {
+            descriptor.depthStencil = depthStencil
+        }
+        pipeline = device.createRenderPipeline(descriptor)
+    }
+    return browser.Object.{ kind: kind, pipeline: pipeline, pipelineLayout: pipelineLayout, bindGroupLayouts: bindGroupLayouts, module: module, uniformBuffer: uniformBuffer, createBindGroup: |groupIndex: browser.Value, entries: browser.Value| {
+        let layout = bindGroupLayouts[groupIndex]
+        if !layout {
+            browser.Throw(browser.New(env.RangeError, "Bind group " + env.String(groupIndex) + " out of range"))
+        }
+        return device.createBindGroup(browser.Object.{ label: env.String(label) + "-bg-" + env.String(groupIndex), layout: layout, entries: entries })
+    }, destroy: |ignored: browser.Value| {
+        browser.Invoke(uniformBuffer, "destroy")
+        uniformBuffer = null
+    } }
+}
