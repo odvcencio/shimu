@@ -83,6 +83,8 @@ struct RelayState {
     conf_n: u32,
     spec_cursor: u32,
     log_n: [2]u32,
+    // Exclusive end of a resend deferred while the peer was behind.
+    deferred_end: [2]u32,
     ack: [2]u32,
     delay: [2]u32,
     delay_set: [2]bool,
@@ -99,7 +101,8 @@ func RelayDefaultConfig(tag: u64, input_size: usize) -> RelayConfig {
     return RelayConfig.{ tag: tag, input_size: input_size, checksum_interval: 30u32, prediction_window: 8u32, max_input_delay: 3u32, input_slack: 8u32, ack_lag_slack: 30u32, spectator_delay_frames: 180u32 }
 }
 
-func RelayInit(mut st: []mut RelayState, mut cfg: RelayConfig) -> bool {
+func RelayInit(mut st: []mut RelayState, config: RelayConfig) -> bool {
+    var cfg = config
     if st.len == 0 || cfg.input_size == 0 || cfg.input_size > 16 {
         return false
     }
@@ -288,7 +291,8 @@ func relayRingOffset(input_size: usize, p: usize, frame: u32) -> usize {
 // RelayHandleInputPacket validates an incoming PT_INPUT packet from player (0 or 1),
 // logs new contiguous entries in ring, checks conflicts and checksum reports, and
 // writes an authoritative forwarded PT_INPUT packet to fwd_out (length in fwd_len[0]).
-// Returns true if the packet passed framing/future validation and produced a forward packet.
+// True means fwd_out contains a packet. Reserve 1200 bytes. Input can
+// still be logged when a shorter output buffer cannot hold the forward.
 func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player: usize, pkt: []u8, pkt_len: usize, mut fwd_out: []mut u8, mut fwd_len: []mut usize) -> bool {
     if fwd_len.len > 0 {
         fwd_len[0] = 0
@@ -298,6 +302,10 @@ func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player
     }
     let isz = st[0].cfg.input_size
     if isz == 0 || ring.len < 2 * RELAY_RING_FRAMES * isz {
+        return false
+    }
+    if pkt_len > pkt.len {
+        relayViolate(st, player, VIOLATION_BAD_PACKET, 0u32)
         return false
     }
     let hdr = DecodeHeader(pkt, pkt_len, 2u8 /* PT_INPUT */
@@ -320,14 +328,27 @@ func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player
     let frame = coreGetU32LE(pkt, 28)
     let ack = coreGetU32LE(pkt, 32)
     let start = coreGetU32LE(pkt, 36)
+    if (count as u32) > 0xffffffffu32 - start {
+        relayViolate(st, player, VIOLATION_BAD_PACKET, start)
+        return false
+    }
     let end = start + (count as u32)
     let q = 1 - player
     st[0].players[player].last_packet_tick = st[0].ticks
     let d = relayResolveDelay(st, player, hdr.delay, start)
-    let limit = st[0].log_n[q] + st[0].cfg.prediction_window + d + st[0].cfg.input_slack
-    if end > limit {
-        relayViolate(st, player, VIOLATION_FUTURE, start)
-        return false
+    let limit = (st[0].log_n[q] as u64) + (st[0].cfg.prediction_window as u64) + (d as u64) + (st[0].cfg.input_slack as u64)
+    var log_count = count
+    if (end as u64) > limit {
+        // A full ring can leave both resends longer than the prediction
+        // window. Process only the in-window prefix so acks can still flow.
+        // Keep count unchanged for the checksum offsets on the wire.
+        let full = st[0].log_n[player] - st[0].ack[q] == (RELAY_RING_FRAMES as u32)
+        let pending = st[0].deferred_end[player] > st[0].log_n[player]
+        if (!full && !pending) || start > st[0].ack[q] || (start as u64) > limit || ack > st[0].log_n[q] {
+            relayViolate(st, player, VIOLATION_FUTURE, start)
+            return false
+        }
+        log_count = (limit - (start as u64)) as usize
     }
     var trust = true
     if ack > st[0].log_n[q] {
@@ -341,7 +362,7 @@ func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player
     }
     // Log contiguous entries; compare duplicates byte-for-byte for conflicts.
     var i: usize = 0
-    while i < count {
+    while i < log_count {
         let f = start + (i as u32)
         let src_off = 43 + i * isz
         if f < st[0].log_n[player] {
@@ -362,6 +383,12 @@ func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player
                 }
             }
         } else if f == st[0].log_n[player] {
+            // Only overwrite acknowledged entries. Keep forwarding the
+            // oldest pending frame until a peer ack frees space. The peer
+            // will resend the remaining suffix with its next packet.
+            if f >= st[0].ack[q] && f - st[0].ack[q] >= (RELAY_RING_FRAMES as u32) {
+                break
+            }
             let roff = relayRingOffset(isz, player, f)
             var b: usize = 0
             while b < isz {
@@ -373,6 +400,9 @@ func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player
             st[0].players[player].last_log_tick = st[0].ticks
         }
         i += 1
+    }
+    if trust && end > st[0].log_n[player] && end > st[0].deferred_end[player] {
+        st[0].deferred_end[player] = end
     }
     var conf = st[0].log_n[0]
     if st[0].log_n[1] < conf {
@@ -412,7 +442,7 @@ func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player
     }
     // Build authoritative forward packet strictly from the relay's own ring.
     if fwd_out.len < 43 + nsums * 13 {
-        return true
+        return false
     }
     let f_start = st[0].ack[q]
     var f_count: usize = 0
@@ -428,7 +458,7 @@ func RelayHandleInputPacket(mut st: []mut RelayState, mut ring: []mut u8, player
     }
     let total = 43 + f_count * isz + nsums * 13
     if total > fwd_out.len {
-        return true
+        return false
     }
     EncodeHeader(st[0].cfg.tag, 2u8, hdr.delay, hdr.has_echo, hdr.seq, hdr.send_us, hdr.echo_us, hdr.hold_us, fwd_out)
     corePutU32LE(fwd_out, 28, frame)
