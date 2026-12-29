@@ -102,6 +102,8 @@ function createMockDevice() {
           label: desc.label,
           loadOps: desc.colorAttachments.map((a) => a.loadOp),
           depthLoadOp: desc.depthStencilAttachment?.depthLoadOp ?? null,
+          bindGroups: [],
+          vertexBuffers: [],
           draws: [],
           indirectDraws: [],
         };
@@ -111,8 +113,11 @@ function createMockDevice() {
           setPipeline: (p) => { active = p; },
           setBindGroup: (slot, bg) => {
             assert.equal(bg.layout, active.getBindGroupLayout(slot), `render layout mismatch in ${desc.label}`);
+            rec.bindGroups.push(bg);
           },
-          setVertexBuffer: () => {},
+          setVertexBuffer: (slot, buf) => {
+            rec.vertexBuffers.push({ slot, buf: buf?.label ?? buf });
+          },
           setIndexBuffer: () => {},
           draw: (v, i = 1) => rec.draws.push({ type: 'draw', v, i }),
           drawIndexed: (idx, i = 1) => rec.draws.push({ type: 'drawIndexed', idx, i }),
@@ -147,6 +152,15 @@ test('validateSelenaGraphPlan validates v1 schema and rejects invalid plans', ()
   assert.throws(() => validateSelenaGraphPlan({ ...valid, budgetBytes: -1 }));
   assert.throws(() => validateSelenaGraphPlan({ ...valid, passes: [{ ...valid.passes[0], shader: 'missing' }] }));
   assert.throws(() => validateSelenaGraphPlan({ ...valid, buffers: [{ ...valid.buffers[0], bytes: 17 * 1024 * 1024 }] }));
+  // Aggregate buffer bytes and targetBytes + bufferBytes checked against budgetBytes.
+  assert.throws(() => validateSelenaGraphPlan({ ...valid, budgetBytes: 8 }));
+  assert.throws(() => validateSelenaGraphPlan({ ...valid, budgetBytes: 100, targetBytes: 90 }));
+  // Indirect buffer size and count validated.
+  assert.throws(() => validateSelenaGraphPlan({
+    ...valid,
+    buffers: [{ name: 'args', type: 'u32', mode: 'storage', count: 4, bytes: 16, instance: false, indirect: true }],
+    passes: [{ ...valid.passes[0], kind: 'render', indexed: false, arguments: 'args', indirectCount: 2, inputs: [] }],
+  }));
 });
 
 test('Physical texture slot aliasing, once caching, conditional gating + alternate buffer, tiles(n), indirect, load/clear, resize & destroy', () => {
@@ -213,8 +227,8 @@ test('Physical texture slot aliasing, once caching, conditional gating + alterna
 
   const bundles = {
     comp: { wgsl: '@compute @workgroup_size(1) fn main() {}' },
-    rend: { wgsl: 'fn vs_main() {} fn fs_main() {}' },
-    post: { wgsl: 'fn vs_full() {} fn fs_main() {}' },
+    rend: { wgsl: 'fn vertexMain() {} fn fragmentMain() {}' },
+    post: { wgsl: 'fn vertexMain() {} fn fragmentMain() {}' },
   };
   const exec = createSelenaGraphExecutor(device, plan, bundles, { width: 500, height: 300 });
   const stats = exec.getStats();
@@ -276,6 +290,92 @@ test('Physical texture slot aliasing, once caching, conditional gating + alterna
   assert.ok(log.buffers.every((b) => b.destroyed));
 });
 
+test('Non-indexed indirect stride=16, per-batch materials, direct VB bind, reflected uniform size, resize once-invalidation, and failed encode safety', () => {
+  const { device, log } = createMockDevice();
+  const plan = {
+    kind: 'graph', version: 1, name: 'Hardening', maxSide: 512, budgetBytes: 16 * 1024 * 1024,
+    shaders: [
+      { alias: 'rend', plan: 'rend/plan.json', compute: false, target: 'rgba16float' },
+    ],
+    uniforms: [
+      { name: 'matA', shader: 'rend' },
+      { name: 'matB', shader: 'rend' },
+    ],
+    textures: [
+      { name: 'swapchain', format: 'surface', external: false, sampled: false, repeat: false },
+      { name: 'rt', format: 'rgba16float', external: false, sampled: true, repeat: false, physical: 0 },
+    ],
+    buffers: [
+      { name: 'drawsNonIdx', type: 'u32', mode: 'storage', count: 8, bytes: 32, instance: false, indirect: true },
+    ],
+    passes: [
+      {
+        name: 'bakeOnce', index: 0, kind: 'render', shader: 'rend', pipeline: 0,
+        once: true, conditional: false, alternate: false, needs: [], materials: ['matA'],
+        inputs: [], colors: ['rt'], load: false, clear: [0, 0, 0, 1], indexed: false,
+      },
+      {
+        name: 'batchDraw', index: 1, kind: 'render', shader: 'rend', pipeline: 0,
+        once: false, conditional: false, alternate: false, needs: [0], materials: ['matA', 'matB'],
+        inputs: [], colors: ['swapchain'], load: false, clear: [0, 0, 0, 1],
+        indexed: false, arguments: 'drawsNonIdx', indirectCount: 2,
+      },
+    ],
+  };
+  const bundles = {
+    rend: {
+      plan: {
+        render: {
+          source: '@vertex fn vertexMain() {} @fragment fn fragmentMain() {}',
+          vertex: 'vertexMain',
+          fragment: 'fragmentMain',
+          buffers: [{ name: 'vertices', arrayStride: 32, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+        },
+        layout: { uniformBlock: { size: 176 } },
+      },
+    },
+  };
+  const exec = createSelenaGraphExecutor(device, plan, bundles, { width: 256, height: 256 });
+  // Reflected uniform size 176 (aligned to 16), not default 256.
+  assert.equal(exec.uniformBuffers.get('matA').size, 176);
+  // Reflected vertex entry & vertex buffer layout populated.
+  const pipe = log.pipelines[0];
+  assert.equal(pipe.vertex.entryPoint, 'vertexMain');
+  assert.equal(pipe.fragment.entryPoint, 'fragmentMain');
+  assert.equal(pipe.vertex.buffers.length, 1);
+  assert.equal(pipe.vertex.buffers[0].arrayStride, 32);
+
+  // Failed encode (missing swapchainView) must NOT mark bakeOnce as completed!
+  assert.throws(() => exec.execute(device.createCommandEncoder(), { mesh: { vertexBuffers: [{ label: 'vb0' }] } }));
+  assert.equal(exec.getStats().completedOnceCount, 0);
+
+  // Valid frame executes both passes; direct draw binds vb0; indirect uses stride 16 (0 & 16) + binds matA then matB.
+  log.renderPasses.length = 0;
+  const r1 = exec.execute(device.createCommandEncoder(), {
+    swapchainView: { label: 'swap' },
+    mesh: { vertexBuffers: [{ label: 'vb0' }], vertexCount: 6 },
+  });
+  assert.equal(r1.executedPasses, 2);
+  assert.deepEqual(log.renderPasses[0].vertexBuffers, [{ slot: 0, buf: 'vb0' }]);
+  assert.deepEqual(log.renderPasses[1].indirectDraws.map((d) => d.off), [0, 16]);
+  assert.equal(log.renderPasses[1].bindGroups.length, 2);
+  assert.equal(log.renderPasses[1].bindGroups[0].entries[0].resource.buffer.label, 'selena-u-matA');
+  assert.equal(log.renderPasses[1].bindGroups[1].entries[0].resource.buffer.label, 'selena-u-matB');
+
+  // Frame 2 skips bakeOnce.
+  const r2 = exec.execute(device.createCommandEncoder(), { swapchainView: { label: 'swap' } });
+  assert.equal(r2.skippedOnce, 1);
+
+  // resize() invalidates bakeOnce for replaced rt slot and removes destroyed texture wrappers.
+  exec.resize(300, 200);
+  assert.equal(exec.getStats().completedOnceCount, 0);
+  const r3 = exec.execute(device.createCommandEncoder(), { swapchainView: { label: 'swap' } });
+  assert.equal(r3.skippedOnce, 0);
+  assert.equal(r3.executedPasses, 2);
+  exec.destroy();
+  assert.ok(log.textures.every((t) => t.destroyed));
+});
+
 test('Real scene3d/shaders/sample_graph.sel compiles via kuda selena, passes naga, and executes in selena_graph.mjs', { skip: !KUDA_BIN || !NAGA_BIN }, () => {
   const graphPath = path.join(REPO_ROOT, 'scene3d/shaders/sample_graph.sel');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shimu-sample-graph-'));
@@ -307,27 +407,29 @@ test('Real scene3d/shaders/sample_graph.sel compiles via kuda selena, passes nag
 
     const shaderBundles = {
       sample_pass: {
-        computeWgsl: fs.readFileSync(path.join(outDir, 'sample_pass/compute.wgsl'), 'utf8'),
-        renderWgsl: fs.readFileSync(path.join(outDir, 'sample_pass/render.wgsl'), 'utf8'),
-        computeEntry: 'place',
-        vertexEntry: 'vs_main',
-        fragmentEntry: 'fs_main',
+        plan: JSON.parse(fs.readFileSync(path.join(outDir, 'sample_pass/plan.json'), 'utf8')),
       },
       sample_resolve: {
-        renderWgsl: fs.readFileSync(path.join(outDir, 'sample_resolve/render.wgsl'), 'utf8'),
-        vertexEntry: 'vs_main',
-        fragmentEntry: 'fs_main',
+        plan: JSON.parse(fs.readFileSync(path.join(outDir, 'sample_resolve/plan.json'), 'utf8')),
       },
     };
     const { device, log } = createMockDevice();
     const exec = createSelenaGraphExecutor(device, plan, shaderBundles, { width: 1280, height: 720 });
+    // Verify real emitted entry points & vertex buffer layouts matched reflection.
+    const shadePipe = log.pipelines.find((p) => p.label === 'selena-pipe-shade');
+    assert.equal(shadePipe.vertex.entryPoint, 'vertexMain');
+    assert.equal(shadePipe.fragment.entryPoint, 'fragmentMain');
+    assert.equal(shadePipe.vertex.buffers.length, 2);
+    assert.equal(exec.uniformBuffers.get('view').size, 176);
     const res = exec.execute(device.createCommandEncoder(), {
       swapchainView: { label: 'swap' },
-      mesh: { indexBuffer: { label: 'idx' }, indexFormat: 'uint16', indexCount: 6 },
+      mesh: { vertexBuffers: [{ label: 'vb0' }], indexBuffer: { label: 'idx' }, indexFormat: 'uint16', indexCount: 6 },
     });
     assert.equal(res.executedPasses, 3);
     assert.deepEqual(log.computePasses.map((p) => p.label), ['arrange']);
     assert.deepEqual(log.renderPasses.map((p) => p.label), ['shade', 'finish']);
+    assert.ok(log.renderPasses[0].vertexBuffers.some((v) => v.slot === 0 && v.buf === 'vb0'));
+    assert.ok(log.renderPasses[0].vertexBuffers.some((v) => v.slot === 1 && v.buf === 'selena-buf-poses'));
     exec.destroy();
     assert.ok(log.textures.every((t) => t.destroyed));
     assert.ok(log.buffers.every((b) => b.destroyed));

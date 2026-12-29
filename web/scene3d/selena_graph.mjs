@@ -103,6 +103,7 @@ export function validateSelenaGraphPlan(plan) {
   }
 
   const bufferNames = new Set();
+  let totalBufferBytes = 0;
   for (let i = 0; i < plan.buffers.length; i++) {
     const buf = plan.buffers[i];
     if (!buf || typeof buf.name !== 'string' || !buf.name) {
@@ -118,6 +119,18 @@ export function validateSelenaGraphPlan(plan) {
       throw new RangeError(`Duplicate buffer name '${buf.name}'`);
     }
     bufferNames.add(buf.name);
+    totalBufferBytes += buf.bytes;
+    if (totalBufferBytes > plan.budgetBytes) {
+      throw new RangeError(`Aggregate buffer bytes (${totalBufferBytes}) exceed plan.budgetBytes (${plan.budgetBytes})`);
+    }
+  }
+  if (plan.targetBytes !== undefined) {
+    if (typeof plan.targetBytes !== 'number' || !Number.isFinite(plan.targetBytes) || plan.targetBytes < 0) {
+      throw new RangeError(`Invalid plan.targetBytes=${plan.targetBytes}`);
+    }
+    if (plan.targetBytes + totalBufferBytes > plan.budgetBytes) {
+      throw new RangeError(`Aggregate targetBytes + bufferBytes (${plan.targetBytes + totalBufferBytes}) exceed plan.budgetBytes (${plan.budgetBytes})`);
+    }
   }
 
   const uniformNames = new Set((plan.uniforms || []).map((u) => u?.name).filter(Boolean));
@@ -163,6 +176,17 @@ export function validateSelenaGraphPlan(plan) {
     if (p.arguments && !bufferNames.has(p.arguments)) {
       throw new RangeError(`Pass '${p.name}' indirect arguments buffer '${p.arguments}' not declared`);
     }
+    if (p.indirectCount !== undefined && !isFinitePosInt(p.indirectCount)) {
+      throw new RangeError(`Pass '${p.name}' invalid indirectCount=${p.indirectCount}`);
+    }
+    if (p.arguments) {
+      const argBufMeta = plan.buffers.find((b) => b.name === p.arguments);
+      const stride = p.indexed ? 20 : 16;
+      const count = p.indirectCount ?? 1;
+      if (argBufMeta && argBufMeta.bytes < count * stride) {
+        throw new RangeError(`Pass '${p.name}' indirect buffer '${p.arguments}' (${argBufMeta.bytes} B) smaller than ${count} * ${stride} B`);
+      }
+    }
     if (p.instances && !bufferNames.has(p.instances)) {
       throw new RangeError(`Pass '${p.name}' instance buffer '${p.instances}' not declared`);
     }
@@ -191,7 +215,9 @@ export function computeGraphDispatch(pass, width, height) {
 /**
  * Creates a WebGPU executor for a validated Selena v1 graph plan.
  *
- * `shaderBundles` maps `alias` -> `{ wgsl, computeWgsl?, vertexEntry?, fragmentEntry?, computeEntry?, vertexBuffers? }`.
+ * `shaderBundles` maps `alias` -> `{ wgsl?, renderWgsl?, computeWgsl?, plan?, vertexEntry?, fragmentEntry?, computeEntry?, vertexBuffers? }`.
+ * When `bundle.plan` (emitted `plan.json`) is supplied, entry points, vertex buffer layouts,
+ * WGSL source fallbacks, and uniform block sizes are read directly from reflection.
  * All bind-group & pipeline layouts are constructed explicitly (`0` `layout: 'auto'`).
  */
 export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, options = {}) {
@@ -203,7 +229,7 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
 
   const texMetaByName = new Map();
   const physicalSpecs = new Map(); // slot -> { format, fixedW, fixedH, sampled, isDepth, tex, view }
-  const ownedTextures = [];
+  const ownedTextures = new Set();
   const externalTextures = new Map(Object.entries(options.externalTextures || {}));
 
   for (const meta of plan.textures) {
@@ -237,8 +263,11 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
   const createPhysicalTexture = (spec, w, h, force = false) => {
     const tw = spec.fixedW || Math.min(maxSide, Math.max(1, w));
     const th = spec.fixedH || Math.min(maxSide, Math.max(1, h));
-    if (!force && spec.tex && spec.fixedW && spec.fixedH) return;
-    spec.tex?.destroy?.();
+    if (!force && spec.tex && spec.fixedW && spec.fixedH) return false;
+    if (spec.tex) {
+      spec.tex.destroy?.();
+      ownedTextures.delete(spec.tex);
+    }
     const tex = device.createTexture({
       label: `selena-phys-${spec.slot}`,
       size: [tw, th, 1],
@@ -249,7 +278,8 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
     spec.view = tex.createView();
     spec.w = tw;
     spec.h = th;
-    ownedTextures.push(tex);
+    ownedTextures.add(tex);
+    return true;
   };
 
   for (const spec of physicalSpecs.values()) {
@@ -278,7 +308,12 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
   // Declared uniform blocks (shared across passes referencing the same uniform name)
   const uniformBuffers = new Map();
   for (const uMeta of plan.uniforms || []) {
-    const size = Math.max(16, Math.ceil((uMeta.bytes ?? 256) / 16) * 16);
+    const reflectedBytes = shaderBundles[uMeta.shader]?.plan?.layout?.uniformBlock?.size;
+    const rawBytes = uMeta.bytes ?? reflectedBytes ?? 256;
+    if (!isFinitePosInt(rawBytes) || rawBytes > MAX_BUFFER_BYTES) {
+      throw new RangeError(`Invalid uniform bytes=${rawBytes} for '${uMeta.name}'`);
+    }
+    const size = Math.max(16, Math.ceil(rawBytes / 16) * 16);
     const buf = device.createBuffer({
       label: `selena-u-${uMeta.name}`,
       size,
@@ -310,7 +345,9 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
     if (!bundle) {
       throw new Error(`Missing shaderBundle for alias '${alias}'`);
     }
-    const code = isCompute ? (bundle.computeWgsl || bundle.wgsl) : (bundle.renderWgsl || bundle.wgsl);
+    const code = isCompute
+      ? (bundle.computeWgsl || bundle.wgsl || bundle.plan?.compute?.source)
+      : (bundle.renderWgsl || bundle.wgsl || bundle.plan?.render?.source);
     if (!code || typeof code !== 'string') {
       throw new Error(`Missing WGSL source for alias '${alias}' (${isCompute ? 'compute' : 'render'})`);
     }
@@ -369,10 +406,11 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
     let pipeline;
     if (pass.kind === 'compute') {
       const mod = getShaderModule(pass.shader, true);
+      const computeEntry = pass.kernel || bundle.computeEntry || bundle.plan?.compute?.kernels?.[0]?.name || 'main';
       pipeline = device.createComputePipeline({
         label: `selena-pipe-${pass.name}`,
         layout,
-        compute: { module: mod, entryPoint: pass.kernel || bundle.computeEntry || 'main' },
+        compute: { module: mod, entryPoint: computeEntry },
       });
     } else {
       const mod = getShaderModule(pass.shader, false);
@@ -380,17 +418,27 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
         const meta = texMetaByName.get(cName);
         return { format: resolveSurfaceFormat(meta?.format || swapFormat, swapFormat) };
       });
+      const vertexEntry = bundle.vertexEntry || bundle.plan?.render?.vertex || bundle.plan?.layout?.entryPoints?.vertex || 'vertexMain';
+      const fragmentEntry = bundle.fragmentEntry || bundle.plan?.render?.fragment || bundle.plan?.layout?.entryPoints?.fragment || 'fragmentMain';
+      const reflectedBuffers = Array.isArray(bundle.plan?.render?.buffers)
+        ? bundle.plan.render.buffers.map((b) => ({
+            arrayStride: b.arrayStride,
+            stepMode: b.stepMode || 'vertex',
+            attributes: b.attributes,
+          }))
+        : undefined;
+      const vertexBuffers = bundle.vertexBuffers ?? reflectedBuffers;
       const desc = {
         label: `selena-pipe-${pass.name}`,
         layout,
         vertex: {
           module: mod,
-          entryPoint: bundle.vertexEntry || (pass.kind === 'post' ? 'vs_full' : 'vs_main'),
-          ...(bundle.vertexBuffers ? { buffers: bundle.vertexBuffers } : {}),
+          entryPoint: vertexEntry,
+          ...(vertexBuffers && vertexBuffers.length > 0 ? { buffers: vertexBuffers } : {}),
         },
         fragment: {
           module: mod,
-          entryPoint: bundle.fragmentEntry || (pass.kind === 'post' ? 'fs_main' : 'fs_main'),
+          entryPoint: fragmentEntry,
           targets,
         },
         primitive: { topology: 'triangle-list' },
@@ -439,7 +487,7 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
     return true;
   };
 
-  const buildBindGroup = (pass, pipeRec, frameCtx, gatesDisabled) => {
+  const buildBindGroup = (pass, pipeRec, frameCtx, gatesDisabled, materialName = null) => {
     const bgEntries = [];
     const seen = new Set();
     const push = (e) => {
@@ -448,7 +496,7 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
       bgEntries.push(e);
     };
     if (pass.uniformField || (pass.materials && pass.materials.length > 0)) {
-      const uName = pass.materials?.[0];
+      const uName = materialName || pass.materials?.[0];
       const uBuf = (uName && uniformBuffers.get(uName)) || uniformBuffers.values().next().value;
       if (uBuf) push({ binding: 0, resource: { buffer: uBuf } });
     }
@@ -471,11 +519,26 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
     return device.createBindGroup({ layout: pipeRec.bgl, entries: bgEntries });
   };
 
+  const bindMeshBuffers = (rPass, pass, mesh) => {
+    if (mesh?.vertexBuffers) {
+      for (let vb = 0; vb < mesh.vertexBuffers.length; vb++) {
+        rPass.setVertexBuffer(vb, mesh.vertexBuffers[vb]);
+      }
+    }
+    if (pass.instances && buffers.has(pass.instances)) {
+      rPass.setVertexBuffer(mesh?.vertexBuffers?.length ?? 0, buffers.get(pass.instances).buffer);
+    }
+    if (pass.indexed && mesh?.indexBuffer) {
+      rPass.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat || 'uint16');
+    }
+  };
+
   function execute(encoder, frameCtx = {}) {
     let executedPasses = 0;
     let skippedOnce = 0;
     let skippedGated = 0;
     let conditionalDisabled = false;
+    const pendingOnce = [];
     for (const pass of plan.passes) {
       if (pass.conditional && !isGateEnabled(pass, frameCtx)) {
         conditionalDisabled = true;
@@ -522,22 +585,24 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
         rPass.setPipeline(pipeRec.pipeline);
         rPass.setBindGroup(0, bg);
         if (pass.arguments && buffers.has(pass.arguments)) {
-          const argBuf = buffers.get(pass.arguments).buffer;
+          const argBufMeta = buffers.get(pass.arguments);
+          const argBuf = argBufMeta.buffer;
           const mesh = frameCtx?.meshes?.[pass.name] || frameCtx?.mesh;
-          if (mesh?.vertexBuffers) {
-            for (let vb = 0; vb < mesh.vertexBuffers.length; vb++) {
-              rPass.setVertexBuffer(vb, mesh.vertexBuffers[vb]);
-            }
+          bindMeshBuffers(rPass, pass, mesh);
+          const stride = pass.indexed ? 20 : 16;
+          const count = pass.indirectCount ?? 1;
+          if (!isFinitePosInt(count) || argBufMeta.meta.bytes < count * stride) {
+            throw new RangeError(`Pass '${pass.name}' indirect draw count=${count} exceeds buffer '${pass.arguments}' (${argBufMeta.meta.bytes} B, stride=${stride})`);
           }
-          if (pass.instances && buffers.has(pass.instances)) {
-            rPass.setVertexBuffer(mesh?.vertexBuffers?.length ?? 0, buffers.get(pass.instances).buffer);
-          }
-          if (pass.indexed && mesh?.indexBuffer) {
-            rPass.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat || 'uint16');
-          }
-          const count = Math.max(1, pass.indirectCount ?? 1);
+          const materials = Array.isArray(pass.materials) ? pass.materials : [];
+          let boundMat = materials[0] ?? null;
           for (let k = 0; k < count; k++) {
-            const byteOff = k * 20;
+            const batchMat = materials.length > 0 ? materials[Math.min(k, materials.length - 1)] : null;
+            if (batchMat && batchMat !== boundMat) {
+              rPass.setBindGroup(0, buildBindGroup(pass, pipeRec, frameCtx, useFallback, batchMat));
+              boundMat = batchMat;
+            }
+            const byteOff = k * stride;
             if (pass.indexed && typeof rPass.drawIndexedIndirect === 'function') {
               rPass.drawIndexedIndirect(argBuf, byteOff);
             } else if (typeof rPass.drawIndirect === 'function') {
@@ -552,8 +617,8 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
           rPass.draw(3);
         } else {
           const mesh = frameCtx?.meshes?.[pass.name] || frameCtx?.mesh;
+          bindMeshBuffers(rPass, pass, mesh);
           if (mesh?.indexBuffer) {
-            rPass.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat || 'uint16');
             rPass.drawIndexed(mesh.indexCount ?? 3);
           } else {
             rPass.draw(mesh?.vertexCount ?? 3);
@@ -561,9 +626,10 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
         }
         rPass.end();
       }
-      if (pass.once) completedOnce.add(pass.index);
+      if (pass.once) pendingOnce.push(pass.index);
       executedPasses++;
     }
+    for (const idx of pendingOnce) completedOnce.add(idx);
     return { executedPasses, skippedOnce, skippedGated };
   }
 
@@ -577,8 +643,47 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
     if (nw === width && nh === height) return;
     width = nw;
     height = nh;
+    const resizedSlots = new Set();
     for (const spec of physicalSpecs.values()) {
-      createPhysicalTexture(spec, width, height, false);
+      if (createPhysicalTexture(spec, width, height, false)) {
+        resizedSlots.add(spec.slot);
+      }
+    }
+    if (resizedSlots.size > 0 && completedOnce.size > 0) {
+      // Invalidate once passes targeting or reading a resized slot, plus transitive dependents.
+      const invalidated = new Set();
+      const touchesResized = (pass) => {
+        for (const c of pass.colors || []) {
+          const m = texMetaByName.get(c);
+          if (m && resizedSlots.has(m.physical)) return true;
+        }
+        if (pass.depth) {
+          const m = texMetaByName.get(pass.depth);
+          if (m && resizedSlots.has(m.physical)) return true;
+        }
+        for (const inp of pass.inputs || []) {
+          if (inp.texture) {
+            const m = texMetaByName.get(inp.texture);
+            if (m && resizedSlots.has(m.physical)) return true;
+          }
+        }
+        return false;
+      };
+      for (const pass of plan.passes) {
+        if (pass.once && touchesResized(pass)) invalidated.add(pass.index);
+      }
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const pass of plan.passes) {
+          if (!pass.once || invalidated.has(pass.index)) continue;
+          if ((pass.needs || []).some((dep) => invalidated.has(dep))) {
+            invalidated.add(pass.index);
+            changed = true;
+          }
+        }
+      }
+      for (const idx of invalidated) completedOnce.delete(idx);
     }
   }
 
@@ -588,7 +693,7 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
     buffers.clear();
     uniformBuffers.clear();
     for (const tex of ownedTextures) tex?.destroy?.();
-    ownedTextures.length = 0;
+    ownedTextures.clear();
     for (const spec of physicalSpecs.values()) {
       spec.tex = null;
       spec.view = null;
