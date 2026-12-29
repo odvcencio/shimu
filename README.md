@@ -402,9 +402,9 @@ levels about 30 times per second.
 
 Serve the recorder and capture worklet from the page's origin over HTTPS
 or on localhost. The panel stays hidden when recording is unavailable.
-The browser requests microphone access when the user chooses **Record**,
-**Record selection** or **Measure round trip**. Device names may appear
-only after permission is granted.
+The browser requests input access when the user chooses to record or
+measure a round trip. Device names may appear only after permission is
+granted.
 
 ```html
 <section hidden data-shimu-record data-capture="/capture.js" data-max-seconds="60">
@@ -425,15 +425,63 @@ only after permission is granted.
 <script defer src="/record.js"></script>
 ```
 
-**Stop** makes a mono PCM16 WAV at the audio context's sample rate.
+**Stop** makes one mono PCM16 WAV per input at the audio context's sample rate.
 **Cancel** abandons a recording. The recorder never sends microphone audio
 to the speakers. The take stays in the browser. Allow `blob:` in `media-src` if the page
 sets a content security policy. Download the take before leaving the page
 or choosing **Discard take** to record again.
 
 Listen for `shimu-take` on the panel to use the finished take in your app.
-The event's `detail` is the WAV `Blob` on completion and `null` on discard.
-The recorder does not upload it. Cancellation and calibration emit no take.
+The event's `detail` is a WAV `Blob` for one input, an array of WAV `Blob`s in
+input order for multiple inputs, and `null` on discard. The recorder never
+uploads a take. Cancellation and calibration emit no take.
+
+Set `data-max-seconds` to a positive whole number for a shorter limit.
+Recording stops at that limit, five minutes or 16 million samples across
+all inputs, whichever comes first. At 48 kHz, eight inputs share about
+41.7 seconds. The dropped count includes gaps in the worklet clock and
+frames with nonfinite samples. Missing time becomes silence on every
+track. An invalid sample becomes silence on its own track. The panel
+shows the browser's input latency in milliseconds when available.
+
+### Record separate inputs
+
+Add both selects inside the recorder panel to capture inputs 1 through
+the chosen count on one interface. The browser must report those inputs
+on one audio track and deliver separate channels to the worklet.
+Shimu rejects a missing channel. Some browsers expose only one or two
+channels even when an interface has more.
+
+```html
+<label>Inputs <select data-channels>
+  <option>1</option><option>2</option><option>4</option><option>8</option>
+</select></label>
+<select hidden data-review-channel aria-label="Input to preview and download"></select>
+```
+
+Choose the interface, then choose the number of inputs. One capture clock
+keeps all WAVs the same length. After recording, choose a channel to
+preview and download. Switching channels keeps every WAV in the tab.
+**Discard take** releases the whole group. Without these controls, the
+panel records one mono WAV as before.
+
+The [offline channel test](web/audio/tests/channels/main.kd) checks channel
+order, a short final block, a selected input and rejection of a missing
+channel. Build it beside `capture.js` and serve both from the same directory.
+
+```sh
+kuda build --target=browser web/audio/tests/channels/main.kd "$out/channels.js"
+```
+
+```html
+<output data-channel-test>pending</output>
+<script defer src="channels.js"></script>
+```
+
+The output should read `pass`. The test uses an offline audio graph with
+synthetic samples and needs no microphone or speakers.
+
+### Measure the round trip
 
 The `data-calibrate` button and `data-roundtrip` output are optional.
 For a measurement, connect a loopback cable or let the microphone hear
@@ -447,12 +495,21 @@ sets `data-roundtrip-error` to `silent`, `weak`, `noise`, `clipped`, `ambiguous`
 `unstable`, `clock` or `range` for a rejected signal. The recorder discards
 the input after the check.
 
-Set `data-max-seconds` to a positive whole number for a shorter limit.
-Recording stops automatically at that limit, five minutes or 16 million
-frames, whichever comes first. The dropped count includes gaps in the
-worklet clock and nonfinite samples, which the recorder replaces with
-silence. Input latency comes from the microphone track settings in
-milliseconds, or shows `Unknown` if unavailable.
+For a wired measurement, add these controls to the same panel and keep
+the `data-roundtrip` output. Connect a line output to a line input and
+disable direct monitoring to avoid feedback. Choose the interface and
+the numbered return input before clicking **Measure wired loopback**.
+
+```html
+<label>Return input <input type="number" data-loop-input min="1" max="8" value="1"></label>
+<button type="button" data-calibrate-wired>Measure wired loopback</button>
+```
+
+The probe plays through the browser's current output only after the
+worklet receives the chosen input. Shimu checks that input alone.
+An unavailable return sets `data-roundtrip-error` to `channels`.
+Changing the interface, input count or return channel clears the estimate.
+A measurement never starts a recording.
 
 ### Record a selection
 
@@ -476,8 +533,9 @@ recording limit for the input lead-in and any delay. The optional checkbox
 becomes available after calibration. Checking it extends capture and
 moves the trim point later by the measured delay.
 
-The `shimu-take` event still carries the complete WAV, including the lead-in.
-Read the following attributes on the recorder panel when the event arrives.
+The `shimu-take` event carries each complete WAV, including the lead-in.
+All inputs share the same trim. Read these attributes on the recorder panel
+when the event arrives.
 They stay until discard and are absent for ordinary recordings.
 
 | Attribute | Meaning |
