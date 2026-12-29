@@ -525,10 +525,10 @@ streams one fader at normal speed in the main mix.
    Use a different key per fader. Supply the start and exclusive end
    in 48 kHz project frames.
 2. Have `request(start, end, gain, stream, first)` return a same-origin
-   URL. Open a renderer when the last argument is 1. Advance the same
+   URL. Open a renderer when `first` is 1. Advance the same
    renderer on subsequent requests. Return one interleaved pair of
    little-endian float32 samples per frame, left then right, with no
-   header. Each request covers at most 1,024 frames.
+   header. Each response contains at most 1,024 frames.
 3. Call `listen(percent)` with an integer from 0 to 200. Call `rest()`
    to follow the saved curve again. The server receives 201 for that
    state. The host schedules successive blocks on the monitor clock.
@@ -536,6 +536,18 @@ streams one fader at normal speed in the main mix.
    Call `resume()` on a user gesture if the audio context was suspended.
    Call `clear()` to stop the stream. Playback uses the original media
    while waiting for late audio or when monitoring fails.
+
+If your renderer can process elapsed frames without transmitting them,
+call `load(key, first, limit, request, notify, true)`. Shimu passes a sixth
+argument, `advance`, to `request`. While waiting for the first audible
+block, it can advance by up to seven whole 1,024-frame blocks. Otherwise
+`advance` is zero.
+
+Check that the renderer is at `start - advance` on each continuation.
+Process the elapsed frames with the requested gain so that filters,
+synths and automation stay in sync. Return only the samples in
+`[start, end)`. Keep the five-argument form of `load` for a renderer
+that requires every block in the response.
 
 ### Record a local WAV
 
