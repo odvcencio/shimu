@@ -1,0 +1,157 @@
+// End-aim look-at solver with angular clamps, deadzone, multi-bone weights,
+// and GoSX-compatible wrist swing/twist limiting (0-import, freestanding wasm32-safe).
+pkg shimu.animation.graph
+
+struct EndAimSpec {
+    chain_count: u32,
+    joints: [8]u32,
+    weights: [8]f64,
+    target_pos: [3]f64,
+    forward_local: [3]f64,
+    max_yaw: f64,
+    max_pitch: f64,
+    deadzone_rad: f64,
+    weight: f64,
+}
+
+struct EndAimResult {
+    applied_yaw: f64,
+    applied_pitch: f64,
+    active: bool,
+}
+
+func SolveEndAim(sk: []SkeletonDesc, mut pose: []mut JointPose, mut fk: []mut FKState, spec: EndAimSpec) -> EndAimResult {
+    var out = EndAimResult.{ applied_yaw: 0.0, applied_pitch: 0.0, active: false }
+    guard sk.len >= 1 && pose.len >= 1 && fk.len >= 1 else {
+        return out
+    }
+    var n = sk[0].count
+    if n > 64u32 {
+        n = 64u32
+    }
+    var cnt = spec.chain_count
+    if cnt > 8u32 {
+        cnt = 8u32
+    }
+    let w = agClamp(spec.weight, 0.0, 1.0)
+    if cnt == 0u32 || w <= 0.0 {
+        return out
+    }
+    let head_idx = spec.joints[(cnt - 1u32) as usize]
+    guard head_idx < n else {
+        return out
+    }
+    let head_pos = fk[0].world_pos[head_idx as usize]
+    let to_tgt_w = agSub3(spec.target_pos, head_pos)
+    if agLen3(to_tgt_w) < 0.000001 {
+        return out
+    }
+    let base_idx = spec.joints[0] as usize
+    guard spec.joints[0] < n else {
+        return out
+    }
+    let ref_rot = ikParentWorldRot(sk, fk, base_idx, n)
+    let dir_local = agNorm3(agQuatRotate(agQuatConj(ref_rot), to_tgt_w))
+    var fwd = agNorm3(spec.forward_local)
+    if agLen3(fwd) < 0.000001 {
+        fwd = [0.0, 0.0, 1.0]
+    }
+    // Extract signed yaw (about +Y) and pitch relative to fwd.
+    let fwd_yaw = agAtan2(fwd[0], fwd[2])
+    let tgt_yaw = agAtan2(dir_local[0], dir_local[2])
+    var yaw = tgt_yaw - fwd_yaw
+    let pi = 3.14159265358979323846
+    let two_pi = 6.28318530717958647692
+    while yaw > pi {
+        yaw -= two_pi
+    }
+    while yaw < -pi {
+        yaw += two_pi
+    }
+    let fwd_xz = agSqrt(fwd[0] * fwd[0] + fwd[2] * fwd[2])
+    let tgt_xz = agSqrt(dir_local[0] * dir_local[0] + dir_local[2] * dir_local[2])
+    var pitch = agAtan2(dir_local[1], tgt_xz) - agAtan2(fwd[1], fwd_xz)
+    let dz = agMax(0.0, spec.deadzone_rad)
+    let ang_mag = agSqrt(yaw * yaw + pitch * pitch)
+    if ang_mag <= dz {
+        return out
+    }
+    if dz > 0.0 {
+        let s = (ang_mag - dz) / ang_mag
+        yaw *= s
+        pitch *= s
+    }
+    if spec.max_yaw > 0.0 {
+        yaw = agClamp(yaw, -spec.max_yaw, spec.max_yaw)
+    }
+    if spec.max_pitch > 0.0 {
+        pitch = agClamp(pitch, -spec.max_pitch, spec.max_pitch)
+    }
+    yaw *= w
+    pitch *= w
+    var sum_w = 0.0
+    var i: u32 = 0u32
+    while i < cnt {
+        if spec.weights[i as usize] > 0.0 {
+            sum_w += spec.weights[i as usize]
+        }
+        i += 1u32
+    }
+    if sum_w <= 0.0 {
+        sum_w = cnt as f64
+    }
+    i = 0u32
+    while i < cnt {
+        let ji = spec.joints[i as usize]
+        if ji < n {
+            var bw = spec.weights[i as usize]
+            if bw <= 0.0 {
+                bw = 1.0
+            }
+            let frac = bw / sum_w
+            let q_yaw = agQuatAxisAngle([0.0, 1.0, 0.0], yaw * frac)
+            let q_pitch = agQuatAxisAngle([1.0, 0.0, 0.0], -pitch * frac)
+            let delta = agQuatMul(q_yaw, q_pitch)
+            pose[0].rot[ji as usize] = agQuatNormalize(agQuatMul(delta, pose[0].rot[ji as usize]))
+        }
+        i += 1u32
+    }
+    EvalFKSubtree(sk, pose, spec.joints[0], fk)
+    out.applied_yaw = yaw
+    out.applied_pitch = pitch
+    out.active = true
+    return out
+}
+
+struct WristAimLimits {
+    max_swing: f64,
+    max_twist: f64,
+    forearm_twist: f64,
+}
+
+struct WristAimResult {
+    local_rot: [4]f64,
+    mid_twist: f64,
+}
+
+func SolveWristEndAim(end_world: [4]f64, parent_world: [4]f64, rest_local: [4]f64, palm_local: [3]f64, twist_axis: [3]f64, normal: [3]f64, weight_in: f64, limits: WristAimLimits) -> WristAimResult {
+    let parent_inv = agQuatConj(parent_world)
+    var local = agQuatMul(parent_inv, end_world)
+    if weight_in <= 0.0 || agLen3(normal) < 0.000001 {
+        return WristAimResult.{ local_rot: local, mid_twist: 0.0 }
+    }
+    let weight = agClamp(weight_in, 0.0, 1.0)
+    let axis = agNorm3(twist_axis)
+    let palm = agQuatRotate(end_world, palm_local)
+    let turn = agQuatFromTo(palm, normal, 1.0)
+    let wanted = agQuatMul(parent_inv, agQuatMul(turn, end_world))
+    let st = agQuatSplitSwingTwist(agQuatMul(wanted, agQuatConj(rest_local)), axis)
+    var swing = st.swing
+    if agQuatAngle(swing) > limits.max_swing {
+        swing = agQuatScaleAngle(swing, limits.max_swing)
+    }
+    let kept = agClamp(st.twist, -limits.max_twist, limits.max_twist)
+    let mid_twist = agClamp(st.twist - kept, -limits.forearm_twist, limits.forearm_twist)
+    let aimed = agQuatNormalize(agQuatMul(agQuatAxisAngle(axis, kept), agQuatMul(swing, rest_local)))
+    return WristAimResult.{ local_rot: agQuatSlerp(local, aimed, weight), mid_twist: mid_twist * weight }
+}
