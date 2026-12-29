@@ -402,12 +402,15 @@ levels about 30 times per second.
 
 Serve the recorder and capture worklet from the page's origin over HTTPS
 or on localhost. The panel stays hidden when recording is unavailable.
-The browser requests microphone access when the user chooses **Record**.
-Device names may appear only after permission is granted.
+The browser requests microphone access when the user chooses **Record**
+or **Measure round trip**. Device names may appear only after permission
+is granted.
 
 ```html
 <section hidden data-shimu-record data-capture="/capture.js" data-max-seconds="60">
   <label>Input <select data-device><option value="">Default microphone</option></select></label>
+  <button type="button" data-calibrate>Measure round trip</button>
+  <output data-roundtrip>Not measured</output>
   <button type="button" data-start>Record</button>
   <button type="button" data-stop disabled>Stop</button>
   <button type="button" data-cancel disabled>Cancel</button>
@@ -423,10 +426,23 @@ Device names may appear only after permission is granted.
 ```
 
 **Stop** makes a mono PCM16 WAV at the audio context's sample rate.
-**Cancel** abandons a recording. The worklet has no speaker output and
-the take stays in the browser. Allow `blob:` in `media-src` if the page
+**Cancel** abandons a recording. The recorder never sends microphone audio
+to the speakers. The take stays in the browser. Allow `blob:` in `media-src` if the page
 sets a content security policy. Download the take before leaving the page
 or choosing **Discard take** to record again.
+
+Listen for `shimu-take` on the panel to use the finished take in your app.
+The event's `detail` is the WAV `Blob` on completion and `null` on discard.
+The recorder does not upload it. Cancellation and calibration emit no take.
+
+The `data-calibrate` button and `data-roundtrip` output are optional.
+For a measurement, connect a loopback cable or let the microphone hear
+the speakers. The recorder plays three short pulses at 2% of full scale
+and compares the return with the output clock. The displayed time includes
+the output, the path to the microphone and the input. Read
+`data-roundtrip-frames` and `data-roundtrip-rate` from the output for
+the measured frame count and sample rate. A missing or inconsistent return
+clears the values. The recording buffer is discarded after the check.
 
 Set `data-max-seconds` to a positive whole number for a shorter limit.
 Recording stops automatically at that limit, five minutes or 16 million

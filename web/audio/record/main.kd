@@ -33,6 +33,160 @@ func wave(buffer: browser.Value, frames: f64, rate: f64) -> browser.Value {
     return browser.New(env.Blob, browser.Array(bytes), browser.Object.{ type: "audio/wav" })
 }
 
+// Schedule three short, coded pulses on the capture context's frame clock.
+// Only this synthetic source connects to the output. The middle pulse has
+// the opposite polarity so a repeated ambient sound cannot pass by itself.
+func prepare(job: browser.Value) {
+    let env = browser.Global()
+    let rate = job.rate
+    let width = env.Math.max(2, env.Math.round(rate / 5000))
+    let spacing = env.Math.round(rate * 0.38)
+    let code = browser.New(env.Float32Array, 127)
+    let pulse = job.context.createBuffer(1, 2 * spacing + width * code.length, rate)
+    let values = pulse.getChannelData(0)
+    // Seven-bit maximum length sequence, polynomial x^7 + x^3 + 1.
+    var word = 127
+    var i = 0
+    while i < code.length {
+        code[i] = 2 * (word % 2) - 1
+        let bit = (word + env.Math.floor(word / 8)) % 2
+        word = env.Math.floor(word / 2) + 64 * bit
+        let at = i * width
+        values.fill(code[i] * 0.02, at, at + width)
+        values.fill(code[i] * -0.02, at + spacing, at + spacing + width)
+        values.fill(code[i] * 0.02, at + 2 * spacing, at + 2 * spacing + width)
+        i += 1
+    }
+    job.code = code
+    job.width = width
+    job.spacing = spacing
+    job.tone = job.context.createBufferSource()
+    job.tone.buffer = pulse
+    job.tone.connect(job.context.destination)
+}
+
+// A running sum gives the dot product with each constant-width chip in
+// two reads. Search every possible frame, accepting inverted paths too.
+// The signed result carries both the latency and the return polarity.
+func locate(job: browser.Value, sums: browser.Value, pcm: browser.Value, start: f64, floor: f64) -> f64 {
+    let env = browser.Global()
+    let width = job.width
+    let code = job.code
+    let size = width * code.length
+    let limit = env.Math.round(job.rate * 0.30)
+    if start < 0 || start + limit + size > pcm.byteLength / 2 {
+        return 0
+    }
+    let scores = browser.New(env.Float64Array, limit + 1)
+    var high = 0
+    var sign = 1
+    var best = 0
+    var lag = 0
+    while lag <= limit {
+        var dot = 0
+        var at = start + lag
+        var i = 0
+        while i < code.length {
+            dot += code[i] * (sums[at + width] - sums[at])
+            at += width
+            i += 1
+        }
+        let value = env.Math.abs(dot)
+        scores[lag] = value
+        if value > high {
+            best = lag
+            high = value
+            sign = env.Math.sign(dot)
+        }
+        lag += 1
+    }
+    if best == 0 || best == limit || high < size * floor {
+        return 0
+    }
+    // Reject a competing arrival outside the main correlation lobe.
+    var other = 0
+    while other <= limit {
+        if env.Math.abs(other - best) > width && scores[other] > high * 0.65 {
+            return 0
+        }
+        other += 1
+    }
+    var energy = 0
+    var j = start + best
+    while j < start + best + size {
+        let x = pcm.getInt16(2 * j, true)
+        energy += x * x
+        j += 1
+    }
+    // Require a normalized correlation of at least 0.5.
+    if high * high * 4 < energy * size {
+        return 0
+    }
+    return sign * best
+}
+
+func delay(job: browser.Value, report: browser.Value) -> f64 {
+    let env = browser.Global()
+    let start = job.sent - report.first
+    let warmup = env.Math.round(job.rate * 0.08)
+    if report.dropped != 0 || report.rewound || start < warmup || start >= report.frames {
+        return 0
+    }
+    let pcm = browser.New(env.DataView, report.buffer, 44)
+    let sums = browser.New(env.Float64Array, report.frames + 1)
+    var energy = 0
+    var i = 0
+    while i < report.frames {
+        let x = pcm.getInt16(i * 2, true)
+        if env.Math.abs(x) >= 32112 {
+            return 0
+        }
+        sums[i + 1] = sums[i] + x
+        if i >= start - warmup && i < start {
+            energy += x * x
+        }
+        i += 1
+    }
+    // Require at least 16 PCM steps and 2.5 times the pre-pulse noise.
+    let floor = env.Math.max(16, 2.5 * env.Math.sqrt(energy / warmup))
+    let a = locate(job, sums, pcm, start, floor)
+    let b = -locate(job, sums, pcm, start + job.spacing, floor)
+    let c = locate(job, sums, pcm, start + 2 * job.spacing, floor)
+    let low = env.Math.min(a, b, c)
+    let high = env.Math.max(a, b, c)
+    if a * b <= 0 || a * c <= 0 || high - low > job.rate * 0.0005 {
+        return 0
+    }
+    return env.Math.abs(a + b + c - low - high)
+}
+
+func reset_delay(ui: browser.Value, text: str) {
+    if ui.roundtrip {
+        ui.roundtrip.textContent = text
+        ui.roundtrip.removeAttribute("data-roundtrip-frames")
+        ui.roundtrip.removeAttribute("data-roundtrip-rate")
+    }
+}
+
+func measured(ui: browser.Value, job: browser.Value, report: browser.Value) {
+    let env = browser.Global()
+    // Stop the device before doing any correlation on the main thread.
+    release(job.stream)
+    job.stream = null
+    let frames = delay(job, report)
+    browser.New(env.Uint8Array, report.buffer).fill(0)
+    if frames == 0 {
+        clear(ui, "No reliable return. Check the loopback path.")
+        reset_delay(ui, "Unavailable")
+        return
+    }
+    clear(ui, "Calibration complete.")
+    let ms = (1000 * frames / job.rate).toFixed(2)
+    ui.roundtrip.textContent = ms + " ms · " + frames + " frames at " + job.rate + " Hz"
+    ui.roundtrip.dataset.roundtripFrames = frames
+    ui.roundtrip.dataset.roundtripRate = job.rate
+}
+
 // Device labels may only become visible after a successful permission grant.
 func refresh(ui: browser.Value) {
     let env = browser.Global()
@@ -77,7 +231,11 @@ func close_job(ui: browser.Value, job: browser.Value) {
     let env = browser.Global()
     ui.active = null
     env.clearTimeout(job.timer)
+    env.clearTimeout(job.cutoff)
     release(job.stream)
+    if job.tone {
+        job.tone.disconnect()
+    }
     if job.node {
         job.node.port.close()
     }
@@ -86,8 +244,18 @@ func close_job(ui: browser.Value, job: browser.Value) {
     }
 }
 
+// Panel-local event. Its detail is a WAV Blob while a take is available,
+// then null on discard. Calibration and canceled recordings emit nothing.
+func notify_take(ui: browser.Value, take: browser.Value) {
+    let env = browser.Global()
+    ui.panel.dispatchEvent(browser.New(env.CustomEvent, "shimu-take", browser.Object.{ detail: take }))
+}
+
 func clear(ui: browser.Value, message: str) {
     if ui.active {
+        if ui.active.calibrating {
+            reset_delay(ui, "Unavailable")
+        }
         close_job(ui, ui.active)
     }
     if ui.url {
@@ -100,6 +268,7 @@ func clear(ui: browser.Value, message: str) {
         ui.save.hidden = true
         env.URL.revokeObjectURL(ui.url)
         ui.url = null
+        notify_take(ui, null)
     }
     ui.peak.value = 0
     ui.frames.value = "0"
@@ -108,6 +277,9 @@ func clear(ui: browser.Value, message: str) {
     ui.rate.value = "—"
     ui.latency.value = "Unknown"
     ui.start.disabled = false
+    if ui.calibrate {
+        ui.calibrate.disabled = false
+    }
     ui.stop.disabled = true
     ui.cancel.textContent = "Cancel"
     ui.cancel.disabled = true
@@ -125,7 +297,7 @@ func stop(ui: browser.Value, job: browser.Value, message: str) {
     if ui.active != job || job.stopping {
         return
     }
-    if !job.node {
+    if job.calibrating || !job.node {
         clear(ui, "Input disconnected. Try again.")
         return
     }
@@ -140,6 +312,14 @@ func stop(ui: browser.Value, job: browser.Value, message: str) {
 }
 
 func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
+    if job.calibrating {
+        if report.buffer {
+            measured(ui, job, report)
+        } else {
+            ui.peak.value = report.peak
+        }
+        return
+    }
     let env = browser.Global()
     let frames = report.frames
     ui.frames.value = frames
@@ -169,6 +349,7 @@ func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
     ui.stop.disabled = true
     ui.peak.value = 0
     ui.status.textContent = job.reason
+    notify_take(ui, take)
 }
 
 func connect(ui: browser.Value, job: browser.Value) {
@@ -217,26 +398,47 @@ func connect(ui: browser.Value, job: browser.Value) {
         }
     }).catch(job.failed)
     // The first of five minutes or 16 million mono samples ends the take.
-    let capacity = env.Math.min(ui.seconds * rate, 16000000)
+    var capacity = env.Math.min(ui.seconds * rate, 16000000)
+    if job.calibrating {
+        prepare(job)
+        capacity = env.Math.ceil(rate * 1.32)
+    }
     let buffer = browser.New(env.ArrayBuffer, 44 + 2 * capacity)
     job.source = ctx.createMediaStreamSource(job.stream)
     job.source.connect(node)
     let frame = env.Math.round(ctx.currentTime * rate)
     node.port.postMessage(browser.Object.{ buffer: buffer, frame: frame }, browser.Array(buffer))
-    watch(job, 5000)
+    if job.calibrating {
+        job.sent = frame + env.Math.round(0.20 * rate)
+        job.tone.start(job.sent / rate)
+        ui.status.textContent = "Measuring round trip…"
+    } else {
+        watch(job, 5000)
+    }
 }
 
-func begin(ui: browser.Value) {
+func begin(ui: browser.Value, calibrating: bool) {
     let env = browser.Global()
     let job = browser.Object.{ stopping: false, reason: "Recording limit reached. Take ready." }
+    job.calibrating = calibrating
     ui.active = job
+    if ui.calibrate {
+        ui.calibrate.disabled = true
+    }
+    if calibrating {
+        reset_delay(ui, "Measuring…")
+    }
     ui.start.disabled = true
     ui.device.disabled = true
     ui.cancel.disabled = false
     ui.status.textContent = "Waiting for microphone access…"
     job.timeout = | event: browser.Value | {
         if ui.active == job {
-            clear(ui, "Recording timed out. Try again.")
+            if calibrating {
+                clear(ui, "Calibration timed out. Try again.")
+            } else {
+                clear(ui, "Recording timed out. Try again.")
+            }
         }
     }
     job.failed = | problem: browser.Value | {
@@ -273,8 +475,15 @@ func begin(ui: browser.Value) {
                 return
             }
             job.stream = stream
-            ui.status.textContent = "Starting recording…"
-            watch(job, 10000)
+            // The calibration cutoff starts on permission grant, including
+            // any wait for the worklet or the context. Progress cannot reset it.
+            if calibrating {
+                job.cutoff = env.setTimeout(job.timeout, 1800)
+                ui.status.textContent = "Starting calibration…"
+            } else {
+                ui.status.textContent = "Starting recording…"
+                watch(job, 10000)
+            }
             refresh(ui)
         }, reject)
         let worklet = ctx.audioWorklet.addModule(url.href)
@@ -290,8 +499,11 @@ func begin(ui: browser.Value) {
 func attach(panel: browser.Value) {
     let env = browser.Global()
     let ui = browser.Object.{ path: panel.dataset.capture, seconds: 300 }
+    ui.panel = panel
     ui.device = panel.querySelector("[data-device]")
     ui.start = panel.querySelector("[data-start]")
+    ui.calibrate = panel.querySelector("[data-calibrate]")
+    ui.roundtrip = panel.querySelector("[data-roundtrip]")
     ui.stop = panel.querySelector("[data-stop]")
     ui.cancel = panel.querySelector("[data-cancel]")
     ui.status = panel.querySelector("[role=status]")
@@ -311,9 +523,20 @@ func attach(panel: browser.Value) {
         ui.seconds = env.Math.min(requested, ui.seconds)
     }
     clear(ui, "Ready")
+    if ui.calibrate && ui.roundtrip {
+        reset_delay(ui, "Not measured")
+        ui.device.onchange = | event: browser.Value | {
+            reset_delay(ui, "Not measured")
+        }
+        ui.calibrate.onclick = | click: browser.Value | {
+            if click.isTrusted && !ui.active && !ui.url {
+                begin(ui, true)
+            }
+        }
+    }
     ui.start.onclick = | click: browser.Value | {
         if click.isTrusted && !ui.active && !ui.url {
-            begin(ui)
+            begin(ui, false)
         }
     }
     ui.stop.onclick = | click: browser.Value | {
@@ -322,7 +545,9 @@ func attach(panel: browser.Value) {
         }
     }
     ui.cancel.onclick = | click: browser.Value | {
-        if ui.url {
+        if ui.active && ui.active.calibrating {
+            clear(ui, "Calibration canceled.")
+        } else if ui.url {
             clear(ui, "Take discarded.")
         } else {
             clear(ui, "Recording canceled.")
@@ -336,6 +561,9 @@ func attach(panel: browser.Value) {
     let devices = env.navigator.mediaDevices
     if devices.addEventListener {
         devices.addEventListener("devicechange", | event: browser.Value | {
+            if !ui.active || !ui.active.calibrating {
+                reset_delay(ui, "Not measured")
+            }
             refresh(ui)
         })
     }
