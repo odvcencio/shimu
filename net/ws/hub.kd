@@ -1,0 +1,255 @@
+pkg shimu.net.ws
+
+import (
+    "std/core"
+    "x/web"
+)
+
+// One poll loop owns the hub and closes its sockets. The zero value is empty.
+// Roles are 0 (unassigned), 1 (P1), 2 (P2) and 3 (spectator).
+struct Hub {
+    active: u64,
+    fds: [64]i32,
+    room_id: [64]u32,
+    role: [64]u8,
+}
+
+func slotBit(slot: usize) -> u64 {
+    return 1u64 << (slot as u64)
+}
+
+func (hub: &Hub) occupied(slot: usize) -> bool {
+    return slot < hub.fds.len && (hub.active & slotBit(slot)) != 0
+}
+
+// Add uses the first free slot. A descriptor can belong to only one slot.
+func (hub: &mut Hub) Add(fd: i32, room_id: u32, role: u8) -> ?usize {
+    guard fd >= 0 && role <= 3 && hub.FindByFd(fd).is_none() else {
+        return none
+    }
+    for i in 0..hub.fds.len {
+        if !hub.occupied(i) {
+            hub.active |= slotBit(i)
+            hub.fds[i] = fd
+            hub.room_id[i] = room_id
+            hub.role[i] = role
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (hub: &mut Hub) Remove(slot: usize) {
+    guard hub.occupied(slot) else {
+        return
+    }
+    hub.active ^= slotBit(slot)
+    hub.fds[slot] = -1
+    hub.room_id[slot] = 0
+    hub.role[slot] = 0
+}
+
+func (hub: &Hub) FindByFd(fd: i32) -> ?usize {
+    for i in 0..hub.fds.len {
+        if hub.occupied(i) && hub.fds[i] == fd {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (hub: &Hub) roomMask(room_id: u32) -> u64 {
+    var mask: u64 = 0
+    for i in 0..hub.fds.len {
+        if hub.occupied(i) && hub.room_id[i] == room_id {
+            mask |= slotBit(i)
+        }
+    }
+    return mask
+}
+
+func (hub: &Hub) RoomCount(room_id: u32) -> usize {
+    return core.PopcountU64(hub.roomMask(room_id)) as usize
+}
+
+func (hub: &Hub) TotalCount() -> usize {
+    return core.PopcountU64(hub.active) as usize
+}
+
+func (hub: &Hub) PeerSlot(slot: usize) -> ?usize {
+    guard hub.occupied(slot) else {
+        return none
+    }
+    let role = hub.role[slot]
+    guard role == 1 || role == 2 else {
+        return none
+    }
+    let peer = 3u8 - role
+    for i in 0..hub.fds.len {
+        if hub.occupied(i) && hub.room_id[i] == hub.room_id[slot] && hub.role[i] == peer {
+            return some(i)
+        }
+    }
+    return none
+}
+
+// A zero timeout gives each socket one immediate write attempt.
+func tryWriteFrame(fd: i32, packet: []u8) -> bool uses /net:rw {
+    let sent = net.write_timeout(fd, packet, 0)
+    return sent.err == 0 && sent.val == packet.len
+}
+
+// Encode once per call. Count only complete writes. The caller owns cleanup.
+func (hub: &Hub) sendTo(mask: u64, op: u8, data: []u8) -> u32 uses /net:rw {
+    guard mask != 0 else {
+        return 0
+    }
+    var frame: [4096]u8
+    let n = web.WsEncode(frame[..], op, data, b"")
+    guard n <= frame.len else {
+        return 0
+    }
+    var sent: u32 = 0
+    for i in 0..hub.fds.len {
+        if (mask & slotBit(i)) != 0 && tryWriteFrame(hub.fds[i], frame[0..n]) {
+            sent += 1
+        }
+    }
+    return sent
+}
+
+func (hub: &Hub) BroadcastRoom(room_id: u32, op: u8, data: []u8) -> u32 uses /net:rw {
+    return hub.sendTo(hub.roomMask(room_id), op, data)
+}
+
+func (hub: &Hub) BroadcastAll(op: u8, data: []u8) -> u32 uses /net:rw {
+    return hub.sendTo(hub.active, op, data)
+}
+
+func (hub: &Hub) ForwardPeer(slot: usize, op: u8, data: []u8) -> bool uses /net:rw {
+    let peer = hub.PeerSlot(slot)
+    guard peer.is_some() else {
+        return false
+    }
+    return hub.sendTo(slotBit(peer.val), op, data) == 1
+}
+
+struct QueuePair {
+    p1_slot: usize,
+    p1_char: u8,
+    p2_slot: usize,
+    p2_char: u8,
+}
+
+// Each slot can wait once. Remove a disconnected client before reusing its slot.
+struct MatchQueue {
+    slots: [32]usize,
+    chars: [32]u8,
+    count: usize,
+}
+
+func (queue: &MatchQueue) Len() -> usize {
+    return queue.count
+}
+
+func (queue: &MatchQueue) Contains(slot: usize) -> bool {
+    for i in 0..queue.count {
+        if queue.slots[i] == slot {
+            return true
+        }
+    }
+    return false
+}
+
+func (queue: &mut MatchQueue) Enqueue(slot: usize, char_id: u8) -> bool {
+    guard queue.count < queue.slots.len && !queue.Contains(slot) else {
+        return false
+    }
+    queue.slots[queue.count] = slot
+    queue.chars[queue.count] = char_id
+    queue.count += 1
+    return true
+}
+
+func (queue: &mut MatchQueue) erase(start: usize, size: usize) {
+    queue.count -= size
+    for i in start..queue.count {
+        queue.slots[i] = queue.slots[i + size]
+        queue.chars[i] = queue.chars[i + size]
+    }
+}
+
+func (queue: &mut MatchQueue) Remove(slot: usize) {
+    for i in 0..queue.count {
+        if queue.slots[i] == slot {
+            queue.erase(i, 1)
+            return
+        }
+    }
+}
+
+func (queue: &mut MatchQueue) PopPair() -> ?QueuePair {
+    guard queue.count >= 2 else {
+        return none
+    }
+    let pair = QueuePair.{ p1_slot: queue.slots[0], p1_char: queue.chars[0], p2_slot: queue.slots[1], p2_char: queue.chars[1] }
+    queue.erase(0, 2)
+    return some(pair)
+}
+
+struct FrameResult {
+    state: i32,
+    op: u8,
+    length: usize,
+}
+
+// The unread wire bytes occupy input[start..end]. Drain complete frames
+// before feeding more data. Init resets the buffer for a new connection.
+struct FrameBuf {
+    input: [4096]u8,
+    start: usize,
+    end: usize,
+}
+
+func (buf: &mut FrameBuf) Init() {
+    buf.start = 0
+    buf.end = 0
+}
+
+// Reject overflow without changing the unread bytes. Compact only when needed.
+func (buf: &mut FrameBuf) Feed(data: []u8) -> bool {
+    let have = buf.end - buf.start
+    guard data.len <= buf.input.len - have else {
+        return false
+    }
+    if data.len > buf.input.len - buf.end {
+        for i in 0..have {
+            buf.input[i] = buf.input[buf.start + i]
+        }
+        buf.start = 0
+        buf.end = have
+    }
+    for i in 0..data.len {
+        buf.input[buf.end + i] = data[i]
+    }
+    buf.end += data.len
+    return true
+}
+
+// Only state 1 consumes a frame. State 0 needs more bytes, -1 rejects it.
+func (buf: &mut FrameBuf) NextFrame(mut payload: []mut u8) -> FrameResult {
+    // A masked frame with a 16-bit length needs eight bytes of overhead.
+    // Reject impossible lengths even if the caller supplies a larger slice.
+    var limit = payload.len
+    if limit > buf.input.len - 8 {
+        limit = buf.input.len - 8
+    }
+    let message = web.WsDecode(buf.input[buf.start..buf.end], true, payload[0..limit])
+    if message.state == 1 {
+        buf.start += message.used
+        if buf.start == buf.end {
+            buf.Init()
+        }
+    }
+    return FrameResult.{ state: message.state, op: message.op, length: message.length }
+}
