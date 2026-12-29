@@ -1,0 +1,354 @@
+// shimu.netplay — NET2 unreliable redundant input-frame codec (CRC32C),
+// WebRTC signaling state machine, and RFC 6298 RTT/jitter delay estimator.
+// Pure Kuda, zero-alloc, freestanding wasm32-safe (0 host imports).
+pkg shimu.netplay
+
+const NET2_MAGIC: u32 = 0x3254454eu32 // "NET2" LE
+
+const NET2_VERSION: u8 = 2u8
+
+const NET2_MAX_REDUNDANT: usize = 8
+
+const NET2_MAX_INPUT_BYTES: usize = 16
+
+const NET2_HEADER_LEN: usize = 32
+
+const RTC_STATE_IDLE: u8 = 0u8
+
+const RTC_STATE_OFFER_SENT: u8 = 1u8
+
+const RTC_STATE_ANSWER_SENT: u8 = 2u8
+
+const RTC_STATE_ICE_CONNECTING: u8 = 3u8
+
+const RTC_STATE_OPEN: u8 = 4u8
+
+const RTC_STATE_FALLBACK_RELAY: u8 = 5u8
+
+const RTC_STATE_CLOSED: u8 = 6u8
+
+const RTC_EV_SEND_OFFER: u8 = 1u8
+
+const RTC_EV_RECV_OFFER: u8 = 2u8
+
+const RTC_EV_SEND_ANSWER: u8 = 3u8
+
+const RTC_EV_RECV_ANSWER: u8 = 4u8
+
+const RTC_EV_ADD_ICE: u8 = 5u8
+
+const RTC_EV_CHANNEL_OPEN: u8 = 6u8
+
+const RTC_EV_TIMEOUT: u8 = 7u8
+
+const RTC_EV_ERROR: u8 = 8u8
+
+const RTC_EV_CLOSE: u8 = 9u8
+
+struct Net2Frame {
+    frame: u32,
+    len: u8,
+    data: [16]u8,
+}
+
+struct Net2Packet {
+    ok: bool,
+    checksum_valid: bool,
+    seq: u32,
+    ack_frame: u32,
+    ack_mask: u32,
+    send_us: u32,
+    echo_us: u32,
+    input_size: u8,
+    frame_count: u8,
+    frames: [8]Net2Frame,
+}
+
+struct RtcSignalState {
+    state: u8,
+    is_initiator: bool,
+    offer_seq: u32,
+    answer_seq: u32,
+    local_ice_count: u32,
+    remote_ice_count: u32,
+    elapsed_ms: u32,
+    timeout_ms: u32,
+    fallback_active: bool,
+    last_error: u8,
+}
+
+struct NetDelayEstimator {
+    initialized: bool,
+    srtt_ms: f64,
+    rttvar_ms: f64,
+    jitter_ms: f64,
+    last_rtt_ms: f64,
+    frame_ms: f64,
+    min_delay: u8,
+    max_delay: u8,
+    cur_delay: u8,
+}
+
+func n2PutU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func n2GetU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+// CRC32C computes the Castagnoli checksum (poly 0x82f63b78) over src[0..n].
+func CRC32C(src: []u8, n: usize) -> u32 {
+    var crc: u32 = 0xffffffffu32
+    var i: usize = 0
+    while i < n && i < src.len {
+        crc ^= src[i] as u32
+        var b: u32 = 0u32
+        while b < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0x82f63b78u32
+            } else {
+                crc >>= 1u32
+            }
+            b += 1u32
+        }
+        i += 1
+    }
+    return crc ^ 0xffffffffu32
+}
+
+// Net2Encode writes a NET2 redundant input packet with trailing CRC32C.
+// Layout (LE): magic u32@0, version u8@4, input_size u8@5, frame_count u8@6,
+// reserved u8@7, seq u32@8, ack_frame u32@12, ack_mask u32@16, send_us u32@20,
+// echo_us u32@24, reserved u32@28, frames[count] * (frame u32 + data[input_size]),
+// crc32c u32.
+func Net2Encode(seq: u32, ack_frame: u32, ack_mask: u32, send_us: u32, echo_us: u32, input_size: u8, frames: []Net2Frame, frame_count: usize, mut dst: []mut u8) -> usize {
+    let isz = input_size as usize
+    if isz == 0 || isz > NET2_MAX_INPUT_BYTES || frame_count > NET2_MAX_REDUNDANT || frame_count > frames.len {
+        return 0
+    }
+    let total = NET2_HEADER_LEN + frame_count * (4 + isz) + 4
+    if dst.len < total {
+        return 0
+    }
+    n2PutU32LE(dst, 0, NET2_MAGIC)
+    dst[4] = NET2_VERSION
+    dst[5] = input_size
+    dst[6] = frame_count as u8
+    dst[7] = 0u8
+    n2PutU32LE(dst, 8, seq)
+    n2PutU32LE(dst, 12, ack_frame)
+    n2PutU32LE(dst, 16, ack_mask)
+    n2PutU32LE(dst, 20, send_us)
+    n2PutU32LE(dst, 24, echo_us)
+    n2PutU32LE(dst, 28, 0u32)
+    var off = NET2_HEADER_LEN
+    var i: usize = 0
+    while i < frame_count {
+        n2PutU32LE(dst, off, frames[i].frame)
+        off += 4
+        var j: usize = 0
+        while j < isz {
+            dst[off + j] = frames[i].data[j]
+            j += 1
+        }
+        off += isz
+        i += 1
+    }
+    let crc = CRC32C(dst, off)
+    n2PutU32LE(dst, off, crc)
+    return off + 4
+}
+
+// Net2Decode validates header, length, and CRC32C checksum of a NET2 packet.
+func Net2Decode(src: []u8, n: usize) -> Net2Packet {
+    var pkt: Net2Packet
+    if n < NET2_HEADER_LEN + 4 || src.len < n {
+        return pkt
+    }
+    if n2GetU32LE(src, 0) != NET2_MAGIC || src[4] != NET2_VERSION {
+        return pkt
+    }
+    let isz = src[5] as usize
+    let count = src[6] as usize
+    if isz == 0 || isz > NET2_MAX_INPUT_BYTES || count > NET2_MAX_REDUNDANT {
+        return pkt
+    }
+    let expected_len = NET2_HEADER_LEN + count * (4 + isz) + 4
+    if n != expected_len {
+        return pkt
+    }
+    let got_crc = n2GetU32LE(src, n - 4)
+    let want_crc = CRC32C(src, n - 4)
+    if got_crc != want_crc {
+        pkt.checksum_valid = false
+        return pkt
+    }
+    pkt.ok = true
+    pkt.checksum_valid = true
+    pkt.seq = n2GetU32LE(src, 8)
+    pkt.ack_frame = n2GetU32LE(src, 12)
+    pkt.ack_mask = n2GetU32LE(src, 16)
+    pkt.send_us = n2GetU32LE(src, 20)
+    pkt.echo_us = n2GetU32LE(src, 24)
+    pkt.input_size = src[5]
+    pkt.frame_count = src[6]
+    var off = NET2_HEADER_LEN
+    var i: usize = 0
+    while i < count {
+        pkt.frames[i].frame = n2GetU32LE(src, off)
+        pkt.frames[i].len = src[5]
+        off += 4
+        var j: usize = 0
+        while j < isz {
+            pkt.frames[i].data[j] = src[off + j]
+            j += 1
+        }
+        off += isz
+        i += 1
+    }
+    return pkt
+}
+
+func RtcSignalInit(mut st: []mut RtcSignalState, is_initiator: bool, timeout_ms: u32) {
+    if st.len == 0 {
+        return
+    }
+    var t = timeout_ms
+    if t == 0u32 {
+        t = 5000u32
+    }
+    st[0] = RtcSignalState.{ state: RTC_STATE_IDLE, is_initiator: is_initiator, timeout_ms: t }
+}
+
+// RtcSignalStep advances the WebRTC signaling state machine and falls back to
+// relay cleanly on timeout or transport error before the channel opens.
+func RtcSignalStep(mut st: []mut RtcSignalState, ev: u8, dt_ms: u32) -> u8 {
+    if st.len == 0 {
+        return RTC_STATE_CLOSED
+    }
+    let s = st[0].state
+    if s == RTC_STATE_CLOSED {
+        return s
+    }
+    if ev == RTC_EV_CLOSE {
+        st[0].state = RTC_STATE_CLOSED
+        return RTC_STATE_CLOSED
+    }
+    if ev == RTC_EV_TIMEOUT || ev == RTC_EV_ERROR {
+        if s != RTC_STATE_OPEN {
+            st[0].state = RTC_STATE_FALLBACK_RELAY
+            st[0].fallback_active = true
+            st[0].last_error = ev
+        }
+        return st[0].state
+    }
+    if s != RTC_STATE_OPEN && s != RTC_STATE_FALLBACK_RELAY && s != RTC_STATE_IDLE {
+        st[0].elapsed_ms += dt_ms
+        if st[0].elapsed_ms >= st[0].timeout_ms {
+            st[0].state = RTC_STATE_FALLBACK_RELAY
+            st[0].fallback_active = true
+            st[0].last_error = RTC_EV_TIMEOUT
+            return st[0].state
+        }
+    }
+    if s == RTC_STATE_IDLE {
+        if ev == RTC_EV_SEND_OFFER && st[0].is_initiator {
+            st[0].offer_seq += 1u32
+            st[0].state = RTC_STATE_OFFER_SENT
+            st[0].elapsed_ms = 0u32
+        } else if ev == RTC_EV_RECV_OFFER && !st[0].is_initiator {
+            st[0].offer_seq += 1u32
+            st[0].state = RTC_STATE_ANSWER_SENT
+            st[0].elapsed_ms = 0u32
+        }
+    } else if s == RTC_STATE_OFFER_SENT {
+        if ev == RTC_EV_RECV_ANSWER {
+            st[0].answer_seq += 1u32
+            st[0].state = RTC_STATE_ICE_CONNECTING
+        } else if ev == RTC_EV_ADD_ICE {
+            st[0].remote_ice_count += 1u32
+        }
+    } else if s == RTC_STATE_ANSWER_SENT {
+        if ev == RTC_EV_SEND_ANSWER {
+            st[0].answer_seq += 1u32
+            st[0].state = RTC_STATE_ICE_CONNECTING
+        } else if ev == RTC_EV_ADD_ICE {
+            st[0].local_ice_count += 1u32
+        }
+    } else if s == RTC_STATE_ICE_CONNECTING {
+        if ev == RTC_EV_ADD_ICE {
+            st[0].remote_ice_count += 1u32
+        } else if ev == RTC_EV_CHANNEL_OPEN {
+            st[0].state = RTC_STATE_OPEN
+            st[0].fallback_active = false
+        }
+    }
+    return st[0].state
+}
+
+func DelayEstInit(mut est: []mut NetDelayEstimator, frame_ms: f64, min_delay: u8, max_delay: u8) {
+    if est.len == 0 {
+        return
+    }
+    var fm = frame_ms
+    if fm <= 0.0 {
+        fm = 16.6666667
+    }
+    var hi = max_delay
+    if hi < min_delay {
+        hi = min_delay
+    }
+    est[0] = NetDelayEstimator.{ initialized: false, frame_ms: fm, min_delay: min_delay, max_delay: hi, cur_delay: min_delay }
+}
+
+// DelayEstSample updates RFC 6298 SRTT/RTTVAR + jitter and returns the
+// recommended input delay in frames clamped to [min_delay, max_delay].
+func DelayEstSample(mut est: []mut NetDelayEstimator, rtt_ms: f64) -> u8 {
+    if est.len == 0 {
+        return 0u8
+    }
+    var r = rtt_ms
+    if r < 0.0 {
+        r = 0.0
+    }
+    if !est[0].initialized {
+        est[0].initialized = true
+        est[0].srtt_ms = r
+        est[0].rttvar_ms = r * 0.5
+        est[0].jitter_ms = 0.0
+        est[0].last_rtt_ms = r
+    } else {
+        var j = r - est[0].last_rtt_ms
+        if j < 0.0 {
+            j = -j
+        }
+        est[0].jitter_ms = est[0].jitter_ms * 0.75 + j * 0.25
+        var diff = est[0].srtt_ms - r
+        if diff < 0.0 {
+            diff = -diff
+        }
+        // RFC 6298: RTTVAR = (1 - beta)*RTTVAR + beta*|SRTT - R|
+        //           SRTT   = (1 - alpha)*SRTT + alpha*R
+        est[0].rttvar_ms = 0.75 * est[0].rttvar_ms + 0.25 * diff
+        est[0].srtt_ms = 0.875 * est[0].srtt_ms + 0.125 * r
+        est[0].last_rtt_ms = r
+    }
+    let one_way = 0.5 * est[0].srtt_ms + 2.0 * est[0].rttvar_ms
+    let raw = one_way / est[0].frame_ms
+    var d = raw as u32
+    if (d as f64) < raw {
+        d += 1u32
+    }
+    if d < (est[0].min_delay as u32) {
+        d = est[0].min_delay as u32
+    }
+    if d > (est[0].max_delay as u32) {
+        d = est[0].max_delay as u32
+    }
+    est[0].cur_delay = d as u8
+    return est[0].cur_delay
+}
