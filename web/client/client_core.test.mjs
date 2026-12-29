@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 
 import {
   WASM_PAGE_BYTES,
@@ -195,6 +196,10 @@ test('KST1Writer round-trips all 10 commands through decodeStageFrame', () => {
   assert.equal(dv.getUint16(4, true), STAGE_VERSION);
   assert.equal(dv.getUint32(8, true), 1234);
   assert.equal(dv.getUint16(12, true), 10);
+  // These ten commands encoded by scene3d/stage/stage.kd for wasm32.
+  assert.equal(w.subarray().byteLength, 516);
+  assert.equal(createHash('sha256').update(w.subarray()).digest('hex'),
+    'fa4b2ebe31b20366d52e70db3a026c6ccca37c1c9e1036d05a2c3dbe1de8ada0');
 
   const decoded = decodeStageFrame(w.subarray());
   assert.equal(decoded.error, null);
