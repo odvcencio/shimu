@@ -120,7 +120,7 @@ Each row uses one byte per pixel and one filter byte. For N = (width + 1) × hei
 
 - The rooms are in the memory of one process. A restart ends every visit.
 - The package is for Linux servers.
-- Use a compiler with the [Kuda browser media changes](https://github.com/odvcencio/kuda/pull/322) from `feat/cicada-selfhost`. Kuda 0.18.0 and the 0.19.0 build from `main` lack `http.FileTransfer`.
+- Build Kuda from `main` at [#346](https://github.com/odvcencio/kuda/pull/346) or later. It includes `http.FileTransfer` and the nonblocking socket calls. If the compiler reports `unknown type: http.FileTransfer`, rebuild it with its bundled standard library.
 
 Run its tests from the Shimu folder:
 
