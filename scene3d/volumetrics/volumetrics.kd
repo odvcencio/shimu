@@ -1,0 +1,318 @@
+// Volumetric fog & god-ray field matching Selena's SELENA_VOLUME.md math:
+// up to 8 overlapping zones (Furnace God-Ray Cone, Floor Heat Haze, Beast Surge Plume,
+// Counter-Hit Dust Cloud), GPU uniform packer, and CPU PhaseHG / VolumeComposite.
+// Pure Kuda, zero alloc, zero std.math/OS deps (0-import freestanding wasm32-safe).
+pkg shimu.scene3d.volumetrics
+
+const MAX_VOLUME_ZONES: usize = 8
+
+const ZONE_GOD_RAY: u8 = 0u8
+
+const ZONE_HEAT_HAZE: u8 = 1u8
+
+const ZONE_BEAST_PLUME: u8 = 2u8
+
+const ZONE_DUST_CLOUD: u8 = 3u8
+
+// 5 vec4s (20 floats) per zone -> 160 floats total for 8 zones.
+const FLOATS_PER_ZONE: usize = 20
+
+const VOLUME_UNIFORM_FLOATS: usize = 160
+
+struct VolumeZone {
+    active: bool,
+    kind: u8,
+    center: [3]f32,
+    axis: [3]f32,
+    radius: f32,
+    height: f32,
+    density: f32,
+    anisotropy_g: f32,
+    absorption: [3]f32,
+    scattering: [3]f32,
+    emission: [3]f32,
+    life: f32,
+    max_life: f32,
+}
+
+struct VolumeField {
+    count: u8,
+    zones: [8]VolumeZone,
+}
+
+struct VolumeRayState {
+    radiance: [3]f64,
+    transmittance: [3]f64,
+}
+
+func volClamp64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x != x || x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func volMax64(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func volMin64(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func volSqrt64(x: f64) -> f64 {
+    if x <= 0.0 || x != x {
+        return 0.0
+    }
+    var g = x
+    if g < 1.0 {
+        g = 1.0
+    }
+    var i: i32 = 0
+    while i < 24 {
+        g = 0.5 * (g + x / g)
+        i += 1
+    }
+    return g
+}
+
+func volExp64(x: f64) -> f64 {
+    if x != x {
+        return 0.0
+    }
+    if x > 700.0 {
+        return 1.0e304
+    }
+    if x < -700.0 {
+        return 0.0
+    }
+    let ln2 = 0.6931471805599453
+    let scaled = x * 1.4426950408889634
+    var k = scaled as i64
+    if scaled < 0.0 && (k as f64) > scaled {
+        k -= 1
+    }
+    let r = x - (k as f64) * ln2
+    var term = 1.0
+    var sum = 1.0
+    var n: i64 = 1
+    while n <= 12 {
+        term = term * r / (n as f64)
+        sum += term
+        n += 1
+    }
+    var scale = 1.0
+    var rem = k
+    while rem > 0 {
+        scale *= 2.0
+        rem -= 1
+    }
+    while rem < 0 {
+        scale *= 0.5
+        rem += 1
+    }
+    return sum * scale
+}
+
+// --- Exact SELENA_VOLUME.md CPU reference math ---
+// PhaseHG evaluates Henyey-Greenstein phase function per steradian (clamps g to +-0.999).
+func PhaseHG(cos_theta: f64, g_in: f64) -> f64 {
+    let inv_4pi = 0.07957747154594767
+    let g = volClamp64(g_in, -0.999, 0.999)
+    if g == 0.0 {
+        return inv_4pi
+    }
+    let g2 = g * g
+    let ct = volClamp64(cos_theta, -1.0, 1.0)
+    let denom = volMax64(1.0 + g2 - 2.0 * g * ct, 1.0e-12)
+    return inv_4pi * (1.0 - g2) / (denom * volSqrt64(denom))
+}
+
+func VolumeExtinction(absorption: [3]f64, scattering: [3]f64, density: f64) -> [3]f64 {
+    let d = volMax64(density, 0.0)
+    return [(volMax64(absorption[0], 0.0) + volMax64(scattering[0], 0.0)) * d, (volMax64(absorption[1], 0.0) + volMax64(scattering[1], 0.0)) * d, (volMax64(absorption[2], 0.0) + volMax64(scattering[2], 0.0)) * d]
+}
+
+func VolumeTransmittance(sigma_t: [3]f64, distance: f64) -> [3]f64 {
+    let d = volMax64(distance, 0.0)
+    return [volExp64(-volMax64(sigma_t[0], 0.0) * d), volExp64(-volMax64(sigma_t[1], 0.0) * d), volExp64(-volMax64(sigma_t[2], 0.0) * d)]
+}
+
+func volSourceChannel(sigma_t: f64, source: f64, d: f64) -> f64 {
+    let st = volMax64(sigma_t, 0.0)
+    let x = st * d
+    if x < 0.05 {
+        // Taylor series matching Selena's thin-cell cancellation-free formula.
+        return source * d * (1.0 - x * (0.5 - x * (0.16666666666666666 - x * 0.041666666666666664)))
+    }
+    return source * (1.0 - volExp64(-x)) / st
+}
+
+func VolumeSource(sigma_t: [3]f64, source: [3]f64, distance: f64) -> [3]f64 {
+    let d = volMax64(distance, 0.0)
+    return [volSourceChannel(sigma_t[0], source[0], d), volSourceChannel(sigma_t[1], source[1], d), volSourceChannel(sigma_t[2], source[2], d)]
+}
+
+func VolumeComposite(color: [3]f64, sigma_t: [3]f64, source: [3]f64, medium_depth: f64, surface_depth: f64) -> [3]f64 {
+    let d = volMax64(volMin64(medium_depth, surface_depth), 0.0)
+    let s = VolumeSource(sigma_t, source, d)
+    let t = VolumeTransmittance(sigma_t, d)
+    return [s[0] + t[0] * color[0], s[1] + t[1] * color[1], s[2] + t[2] * color[2]]
+}
+
+func VolumeStart() -> VolumeRayState {
+    return VolumeRayState.{ radiance: [0.0, 0.0, 0.0], transmittance: [1.0, 1.0, 1.0] }
+}
+
+func VolumeStepRay(mut ray: []mut VolumeRayState, sigma_t: [3]f64, source: [3]f64, step_len: f64) -> bool {
+    guard ray.len >= 1 && step_len >= 0.0 && step_len == step_len else {
+        return false
+    }
+    let s = VolumeSource(sigma_t, source, step_len)
+    let t = VolumeTransmittance(sigma_t, step_len)
+    ray[0].radiance = [ray[0].radiance[0] + ray[0].transmittance[0] * s[0], ray[0].radiance[1] + ray[0].transmittance[1] * s[1], ray[0].radiance[2] + ray[0].transmittance[2] * s[2]]
+    ray[0].transmittance = [ray[0].transmittance[0] * t[0], ray[0].transmittance[1] * t[1], ray[0].transmittance[2] * t[2]]
+    return true
+}
+
+// --- VolumeField (8 overlapping Foundry/Beast volumetric zones) ---
+func VolumeInit(mut vf: []mut VolumeField) {
+    guard vf.len >= 1 else {
+        return
+    }
+    vf[0] = VolumeField.{ count: 0u8 }
+}
+
+func VolumeSetZone(mut vf: []mut VolumeField, idx: usize, zone: VolumeZone) -> bool {
+    guard vf.len >= 1 && idx < MAX_VOLUME_ZONES else {
+        return false
+    }
+    vf[0].zones[idx] = zone
+    if (idx + 1) > (vf[0].count as usize) {
+        vf[0].count = (idx as u8) + 1u8
+    }
+    return true
+}
+
+func MakeGodRayZone(center: [3]f32, radius: f32, height: f32, density: f32) -> VolumeZone {
+    return VolumeZone.{ active: true, kind: ZONE_GOD_RAY, center: center, axis: [0.0f32, -1.0f32, 0.2f32], radius: radius, height: height, density: density, anisotropy_g: 0.65f32, absorption: [0.05f32, 0.08f32, 0.14f32], scattering: [0.38f32, 0.24f32, 0.12f32], emission: [0.16f32, 0.08f32, 0.02f32], life: 0.0f32, max_life: 0.0f32 }
+}
+
+func MakeHeatHazeZone(center: [3]f32, radius: f32, height: f32, density: f32) -> VolumeZone {
+    return VolumeZone.{ active: true, kind: ZONE_HEAT_HAZE, center: center, axis: [0.0f32, 1.0f32, 0.0f32], radius: radius, height: height, density: density, anisotropy_g: 0.25f32, absorption: [0.04f32, 0.06f32, 0.10f32], scattering: [0.22f32, 0.14f32, 0.08f32], emission: [0.06f32, 0.025f32, 0.006f32], life: 0.0f32, max_life: 0.0f32 }
+}
+
+func MakeBeastPlumeZone(center: [3]f32, radius: f32, duration_s: f32) -> VolumeZone {
+    return VolumeZone.{ active: true, kind: ZONE_BEAST_PLUME, center: center, axis: [0.0f32, 1.0f32, 0.0f32], radius: radius, height: radius * 2.2f32, density: 1.0f32, anisotropy_g: 0.45f32, absorption: [0.12f32, 0.18f32, 0.30f32], scattering: [0.65f32, 0.38f32, 0.12f32], emission: [0.42f32, 0.18f32, 0.04f32], life: duration_s, max_life: duration_s }
+}
+
+func MakeDustCloudZone(center: [3]f32, radius: f32, duration_s: f32) -> VolumeZone {
+    return VolumeZone.{ active: true, kind: ZONE_DUST_CLOUD, center: center, axis: [0.0f32, 1.0f32, 0.0f32], radius: radius, height: radius * 1.1f32, density: 0.72f32, anisotropy_g: 0.30f32, absorption: [0.16f32, 0.14f32, 0.12f32], scattering: [0.36f32, 0.32f32, 0.28f32], emission: [0.0f32, 0.0f32, 0.0f32], life: duration_s, max_life: duration_s }
+}
+
+func VolumeStep(mut vf: []mut VolumeField, dt: f32) {
+    guard vf.len >= 1 && dt > 0.0f32 && dt == dt else {
+        return
+    }
+    var i: usize = 0
+    while i < MAX_VOLUME_ZONES {
+        if vf[0].zones[i].active && vf[0].zones[i].max_life > 0.0f32 {
+            vf[0].zones[i].life -= dt
+            if vf[0].zones[i].life <= 0.0f32 {
+                vf[0].zones[i].life = 0.0f32
+                vf[0].zones[i].active = false
+            }
+        }
+        i += 1
+    }
+}
+
+func zoneEffectiveDensity(z: VolumeZone) -> f32 {
+    if !z.active {
+        return 0.0f32
+    }
+    if z.max_life > 0.0f32 {
+        return z.density * (z.life / z.max_life)
+    }
+    return z.density
+}
+
+// VolumeDensityAt evaluates overlapping radial/vertical falloff across active zones.
+func VolumeDensityAt(vf: []VolumeField, px: f32, py: f32, pz: f32) -> f32 {
+    guard vf.len >= 1 else {
+        return 0.0f32
+    }
+    var total = 0.0f32
+    var i: usize = 0
+    while i < MAX_VOLUME_ZONES {
+        let z = vf[0].zones[i]
+        let eff = zoneEffectiveDensity(z)
+        if eff > 0.0f32 && z.radius > 0.001f32 && z.height > 0.001f32 {
+            let dx = px - z.center[0]
+            let dy = py - z.center[1]
+            let dz = pz - z.center[2]
+            let r2 = dx * dx + dz * dz
+            let rad2 = z.radius * z.radius
+            if r2 < rad2 && dy >= -z.height && dy <= z.height {
+                let hr = 1.0f32 - r2 / rad2
+                var vy = dy
+                if vy < 0.0f32 {
+                    vy = -vy
+                }
+                let hy = 1.0f32 - vy / z.height
+                total += eff * hr * hy
+            }
+        }
+        i += 1
+    }
+    return total
+}
+
+// PackVolumeUniformsF32 writes 8 x 20 = 160 floats (5 vec4s per zone, 16B aligned).
+func PackVolumeUniformsF32(vf: []VolumeField, mut out: []mut f32) -> usize {
+    guard vf.len >= 1 && out.len >= VOLUME_UNIFORM_FLOATS else {
+        return 0
+    }
+    var i: usize = 0
+    while i < MAX_VOLUME_ZONES {
+        let z = vf[0].zones[i]
+        let base = i * FLOATS_PER_ZONE
+        let eff = zoneEffectiveDensity(z)
+        // vec4 0: center.xyz, radius
+        out[base + 0] = z.center[0]
+        out[base + 1] = z.center[1]
+        out[base + 2] = z.center[2]
+        out[base + 3] = z.radius
+        // vec4 1: axis.xyz, height
+        out[base + 4] = z.axis[0]
+        out[base + 5] = z.axis[1]
+        out[base + 6] = z.axis[2]
+        out[base + 7] = z.height
+        // vec4 2: absorption.rgb, effective_density
+        out[base + 8] = z.absorption[0]
+        out[base + 9] = z.absorption[1]
+        out[base + 10] = z.absorption[2]
+        out[base + 11] = eff
+        // vec4 3: scattering.rgb, anisotropy_g
+        out[base + 12] = z.scattering[0]
+        out[base + 13] = z.scattering[1]
+        out[base + 14] = z.scattering[2]
+        out[base + 15] = z.anisotropy_g
+        // vec4 4: emission.rgb, kind_f32
+        out[base + 16] = z.emission[0]
+        out[base + 17] = z.emission[1]
+        out[base + 18] = z.emission[2]
+        out[base + 19] = z.kind as f32
+        i += 1
+    }
+    return VOLUME_UNIFORM_FLOATS
+}
