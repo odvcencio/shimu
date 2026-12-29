@@ -1,0 +1,335 @@
+// shimu.game.flow — Non-reentrant top-level game state stack (boot, title,
+// lobby, play, pause, results) tying pause and input contexts cleanly.
+// Zero-alloc, pure Kuda; builds directly for freestanding wasm32 (0 imports).
+pkg shimu.game.flow
+
+const STATE_NONE: u8 = 0u8
+
+const STATE_BOOT: u8 = 1u8
+
+const STATE_TITLE: u8 = 2u8
+
+const STATE_LOBBY: u8 = 3u8
+
+const STATE_PLAY: u8 = 4u8
+
+const STATE_PAUSE: u8 = 5u8
+
+const STATE_RESULTS: u8 = 6u8
+
+const FLOW_EVENT_ENTER: u8 = 1u8
+
+const FLOW_EVENT_EXIT: u8 = 2u8
+
+const FLOW_EVENT_SUSPEND: u8 = 3u8
+
+const FLOW_EVENT_RESUME: u8 = 4u8
+
+const FLOW_OP_PUSH: u8 = 1u8
+
+const FLOW_OP_POP: u8 = 2u8
+
+const FLOW_OP_REPLACE: u8 = 3u8
+
+const FLOW_OP_RESET: u8 = 4u8
+
+const FLOW_MAX_STATES: usize = 16
+
+const FLOW_MAX_STACK: usize = 16
+
+const FLOW_MAX_QUEUE: usize = 16
+
+// StateDef configures one top-level flow state.
+struct StateDef {
+    id: u8,
+    input_context: u32,
+    pause: bool,
+    pausable: bool,
+    pause_on_blur: bool,
+    used: bool,
+}
+
+// FlowEvent records one ordered lifecycle transition into a caller buffer.
+struct FlowEvent {
+    kind: u8,
+    state_id: u8,
+    other_id: u8,
+}
+
+struct FlowOp {
+    kind: u8,
+    state_id: u8,
+}
+
+// FlowState holds registered state definitions, active stack, and op queue.
+struct FlowState {
+    defs: [16]StateDef,
+    def_count: usize,
+    stack: [16]u8,
+    stack_len: usize,
+    queue: [16]FlowOp,
+    queue_head: usize,
+    queue_len: usize,
+    pause_state: u8,
+    running: bool,
+    hidden: bool,
+}
+
+// Init clears FlowState and configures the state pushed on blur/hide.
+func Init(mut f: []mut FlowState, pause_state: u8) {
+    if f.len == 0 {
+        return
+    }
+    var fresh: FlowState
+    fresh.pause_state = pause_state
+    if fresh.pause_state == STATE_NONE {
+        fresh.pause_state = STATE_PAUSE
+    }
+    f[0] = fresh
+}
+
+func findDef(f: FlowState, state_id: u8) -> i32 {
+    var i: usize = 0
+    while i < f.def_count {
+        if f.defs[i].used && f.defs[i].id == state_id {
+            return i as i32
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Register adds or replaces a state definition without altering the stack.
+func Register(mut f: []mut FlowState, def: StateDef) -> bool {
+    if f.len == 0 || def.id == STATE_NONE {
+        return false
+    }
+    let idx = findDef(f[0], def.id)
+    if idx >= 0 {
+        var entry = def
+        entry.used = true
+        f[0].defs[idx as usize] = entry
+        return true
+    }
+    if f[0].def_count >= FLOW_MAX_STATES {
+        return false
+    }
+    var entry = def
+    entry.used = true
+    let slot = f[0].def_count
+    f[0].defs[slot] = entry
+    f[0].def_count += 1
+    return true
+}
+
+// Top returns the active state ID, or STATE_NONE when the stack is empty.
+func Top(f: FlowState) -> u8 {
+    if f.stack_len == 0 {
+        return STATE_NONE
+    }
+    return f.stack[f.stack_len - 1]
+}
+
+// Depth returns the current stack depth.
+func Depth(f: FlowState) -> usize {
+    return f.stack_len
+}
+
+// Has reports whether state_id appears anywhere on the stack.
+func Has(f: FlowState, state_id: u8) -> bool {
+    var i: usize = 0
+    while i < f.stack_len {
+        if f.stack[i] == state_id {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// ShouldPause reports whether simulation should pause (hidden or stacked pause state).
+func ShouldPause(f: FlowState) -> bool {
+    if f.hidden {
+        return true
+    }
+    var i: usize = 0
+    while i < f.stack_len {
+        let idx = findDef(f, f.stack[i])
+        if idx >= 0 && f.defs[idx as usize].pause {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// ActiveInputContext returns the top-most non-zero input_context on the stack.
+func ActiveInputContext(f: FlowState) -> u32 {
+    var i = f.stack_len
+    while i > 0 {
+        i -= 1
+        let idx = findDef(f, f.stack[i])
+        if idx >= 0 && f.defs[idx as usize].input_context != 0u32 {
+            return f.defs[idx as usize].input_context
+        }
+    }
+    return 0u32
+}
+
+func emitFlowEvent(mut out_events: []mut FlowEvent, emitted: usize, kind: u8, state_id: u8, other_id: u8) -> usize {
+    if emitted < out_events.len {
+        out_events[emitted] = FlowEvent.{ kind: kind, state_id: state_id, other_id: other_id }
+    }
+    return emitted + 1
+}
+
+func enqueueOp(mut f: []mut FlowState, kind: u8, state_id: u8) -> bool {
+    if f[0].queue_len >= FLOW_MAX_QUEUE {
+        return false
+    }
+    let tail = (f[0].queue_head + f[0].queue_len) % FLOW_MAX_QUEUE
+    f[0].queue[tail] = FlowOp.{ kind: kind, state_id: state_id }
+    f[0].queue_len += 1
+    return true
+}
+
+func applyOp(mut f: []mut FlowState, op: FlowOp, mut out_events: []mut FlowEvent, emitted_in: usize) -> usize {
+    var emitted = emitted_in
+    let prev = Top(f[0])
+    if op.kind == FLOW_OP_PUSH {
+        if f[0].stack_len >= FLOW_MAX_STACK {
+            return emitted
+        }
+        if prev != STATE_NONE {
+            emitted = emitFlowEvent(out_events, emitted, FLOW_EVENT_SUSPEND, prev, op.state_id)
+        }
+        let slot = f[0].stack_len
+        f[0].stack[slot] = op.state_id
+        f[0].stack_len += 1
+        emitted = emitFlowEvent(out_events, emitted, FLOW_EVENT_ENTER, op.state_id, prev)
+    } else if op.kind == FLOW_OP_POP {
+        if f[0].stack_len == 0 {
+            return emitted
+        }
+        let old = f[0].stack[f[0].stack_len - 1]
+        f[0].stack_len -= 1
+        let next_top = Top(f[0])
+        emitted = emitFlowEvent(out_events, emitted, FLOW_EVENT_EXIT, old, next_top)
+        if next_top != STATE_NONE {
+            emitted = emitFlowEvent(out_events, emitted, FLOW_EVENT_RESUME, next_top, old)
+        }
+    } else if op.kind == FLOW_OP_REPLACE {
+        if f[0].stack_len > 0 {
+            let old = f[0].stack[f[0].stack_len - 1]
+            f[0].stack_len -= 1
+            emitted = emitFlowEvent(out_events, emitted, FLOW_EVENT_EXIT, old, op.state_id)
+        }
+        let slot = f[0].stack_len
+        f[0].stack[slot] = op.state_id
+        f[0].stack_len += 1
+        emitted = emitFlowEvent(out_events, emitted, FLOW_EVENT_ENTER, op.state_id, prev)
+    } else if op.kind == FLOW_OP_RESET {
+        while f[0].stack_len > 0 {
+            let old = f[0].stack[f[0].stack_len - 1]
+            f[0].stack_len -= 1
+            var next_id = op.state_id
+            if f[0].stack_len > 0 {
+                next_id = f[0].stack[f[0].stack_len - 1]
+            }
+            emitted = emitFlowEvent(out_events, emitted, FLOW_EVENT_EXIT, old, next_id)
+        }
+        f[0].stack[0] = op.state_id
+        f[0].stack_len = 1
+        emitted = emitFlowEvent(out_events, emitted, FLOW_EVENT_ENTER, op.state_id, prev)
+    }
+    return emitted
+}
+
+func runOp(mut f: []mut FlowState, kind: u8, state_id: u8, mut out_events: []mut FlowEvent) -> i32 {
+    if f.len == 0 {
+        return -1
+    }
+    if kind == FLOW_OP_PUSH || kind == FLOW_OP_REPLACE || kind == FLOW_OP_RESET {
+        if findDef(f[0], state_id) < 0 {
+            return -2
+        }
+    }
+    if kind == FLOW_OP_POP && f[0].stack_len == 0 && f[0].queue_len == 0 {
+        return -3
+    }
+    if !enqueueOp(f, kind, state_id) {
+        return -5
+    }
+    if f[0].running {
+        return 0
+    }
+    f[0].running = true
+    var emitted: usize = 0
+    while f[0].queue_len > 0 {
+        let head = f[0].queue_head
+        let op = f[0].queue[head]
+        f[0].queue_head = (head + 1) % FLOW_MAX_QUEUE
+        f[0].queue_len -= 1
+        emitted = applyOp(f, op, out_events, emitted)
+    }
+    f[0].queue_head = 0
+    f[0].running = false
+    if emitted > out_events.len {
+        return out_events.len as i32
+    }
+    return emitted as i32
+}
+
+// Push puts state_id on top, suspending the previous top state.
+func Push(mut f: []mut FlowState, state_id: u8, mut out_events: []mut FlowEvent) -> i32 {
+    return runOp(f, FLOW_OP_PUSH, state_id, out_events)
+}
+
+// Pop removes the top state and resumes the one beneath it.
+func Pop(mut f: []mut FlowState, mut out_events: []mut FlowEvent) -> i32 {
+    return runOp(f, FLOW_OP_POP, STATE_NONE, out_events)
+}
+
+// Replace swaps the top state for state_id without disturbing lower entries.
+func Replace(mut f: []mut FlowState, state_id: u8, mut out_events: []mut FlowEvent) -> i32 {
+    return runOp(f, FLOW_OP_REPLACE, state_id, out_events)
+}
+
+// Reset exits every state top-first, then enters state_id on a fresh stack.
+func Reset(mut f: []mut FlowState, state_id: u8, mut out_events: []mut FlowEvent) -> i32 {
+    return runOp(f, FLOW_OP_RESET, state_id, out_events)
+}
+
+// Blur pushes pause_state if the top state sets pause_on_blur.
+func Blur(mut f: []mut FlowState, mut out_events: []mut FlowEvent) -> i32 {
+    if f.len == 0 {
+        return -1
+    }
+    let top_id = Top(f[0])
+    if top_id == STATE_NONE {
+        return 0
+    }
+    let idx = findDef(f[0], top_id)
+    if idx < 0 || !f[0].defs[idx as usize].pause_on_blur {
+        return 0
+    }
+    if findDef(f[0], f[0].pause_state) < 0 || Has(f[0], f[0].pause_state) {
+        return 0
+    }
+    return Push(f, f[0].pause_state, out_events)
+}
+
+// SetHidden toggles visibility; hiding pauses and also acts like Blur.
+func SetHidden(mut f: []mut FlowState, hidden: bool, mut out_events: []mut FlowEvent) -> i32 {
+    if f.len == 0 {
+        return -1
+    }
+    if hidden == f[0].hidden {
+        return 0
+    }
+    f[0].hidden = hidden
+    if hidden {
+        return Blur(f, out_events)
+    }
+    return 0
+}
