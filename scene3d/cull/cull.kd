@@ -1,0 +1,218 @@
+// shimu.scene3d.cull provides pure-Kuda WebGPU [0, 1] Gribb-Hartmann frustum
+// extraction, sphere/AABB visibility culling, batch visibility masks, and
+// distance-based LOD selection.
+//
+// Zero heap allocation, zero std.math imports, freestanding wasm32-clean.
+pkg shimu.scene3d.cull
+
+struct Plane {
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    d: f32,
+}
+
+// Six inward-pointing normalized clip planes:
+// [0] left, [1] right, [2] bottom, [3] top, [4] near (z >= 0), [5] far (z <= w).
+struct Frustum {
+    planes: [6]Plane,
+}
+
+func cullIsFinite(x: f32) -> bool {
+    return (x == x) && ((x - x) == 0.0f32)
+}
+
+func cullSqrt(x: f32) -> f32 {
+    if !cullIsFinite(x) || x <= 0.0f32 {
+        return 0.0f32
+    }
+    return math.sqrt(x)
+}
+
+func normPlane(nx: f32, ny: f32, nz: f32, d: f32) -> Plane {
+    var p: Plane
+    let len_sq = nx * nx + ny * ny + nz * nz
+    if !cullIsFinite(len_sq) || len_sq <= 0.000000000001f32 {
+        return p
+    }
+    let inv = 1.0f32 / cullSqrt(len_sq)
+    p.nx = nx * inv
+    p.ny = ny * inv
+    p.nz = nz * inv
+    p.d = d * inv
+    return p
+}
+
+// ExtractFrustum extracts six normalized inward-pointing planes from a
+// column-major WebGPU [0, 1] view-projection matrix using Gribb-Hartmann.
+func ExtractFrustum(vp: [16]f32) -> Frustum {
+    // Column-major matrix rows:
+    //   row r = (vp[r], vp[4+r], vp[8+r], vp[12+r])
+    let r0x = vp[0]
+    let r0y = vp[4]
+    let r0z = vp[8]
+    let r0w = vp[12]
+    let r1x = vp[1]
+    let r1y = vp[5]
+    let r1z = vp[9]
+    let r1w = vp[13]
+    let r2x = vp[2]
+    let r2y = vp[6]
+    let r2z = vp[10]
+    let r2w = vp[14]
+    let r3x = vp[3]
+    let r3y = vp[7]
+    let r3z = vp[11]
+    let r3w = vp[15]
+    var f: Frustum
+    // Left:   row3 + row0
+    f.planes[0] = normPlane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w)
+    // Right:  row3 - row0
+    f.planes[1] = normPlane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w)
+    // Bottom: row3 + row1
+    f.planes[2] = normPlane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w)
+    // Top:    row3 - row1
+    f.planes[3] = normPlane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w)
+    // Near:   row2 (WebGPU clip z >= 0)
+    f.planes[4] = normPlane(r2x, r2y, r2z, r2w)
+    // Far:    row3 - row2 (WebGPU clip z <= w)
+    f.planes[5] = normPlane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w)
+    return f
+}
+
+func planeDist(p: Plane, x: f32, y: f32, z: f32) -> f32 {
+    return p.nx * x + p.ny * y + p.nz * z + p.d
+}
+
+// FrustumContainsSphere returns true when a bounding sphere intersects or lies
+// inside the frustum. Returns false on non-finite inputs or negative radius.
+func FrustumContainsSphere(f: Frustum, cx: f32, cy: f32, cz: f32, radius: f32) -> bool {
+    if !cullIsFinite(cx) || !cullIsFinite(cy) || !cullIsFinite(cz) || !cullIsFinite(radius) || radius < 0.0f32 {
+        return false
+    }
+    var i: usize = 0
+    while i < 6 {
+        if planeDist(f.planes[i], cx, cy, cz) < -radius {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// FrustumContainsAABB returns true when an axis-aligned bounding box intersects
+// or lies inside the frustum using the positive-vertex (p-vertex) plane test.
+func FrustumContainsAABB(f: Frustum, min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32) -> bool {
+    if !cullIsFinite(min_x) || !cullIsFinite(min_y) || !cullIsFinite(min_z) || !cullIsFinite(max_x) || !cullIsFinite(max_y) || !cullIsFinite(max_z) {
+        return false
+    }
+    if max_x < min_x || max_y < min_y || max_z < min_z {
+        return false
+    }
+    var i: usize = 0
+    while i < 6 {
+        let p = f.planes[i]
+        var px = min_x
+        if p.nx >= 0.0f32 {
+            px = max_x
+        }
+        var py = min_y
+        if p.ny >= 0.0f32 {
+            py = max_y
+        }
+        var pz = min_z
+        if p.nz >= 0.0f32 {
+            pz = max_z
+        }
+        if planeDist(p, px, py, pz) < 0.0f32 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// BatchCullBounds tests `count` packed bounding spheres ([cx, cy, cz, radius])
+// and writes 1u8 (visible) or 0u8 (culled) to `out_visible`. Returns visible count.
+func BatchCullBounds(f: Frustum, spheres: []f32, mut out_visible: []mut u8, count: usize) -> u32 {
+    var limit = count
+    let avail_s = spheres.len / 4
+    if avail_s < limit {
+        limit = avail_s
+    }
+    if out_visible.len < limit {
+        limit = out_visible.len
+    }
+    var visible: u32 = 0u32
+    var i: usize = 0
+    while i < limit {
+        let base = i * 4
+        let ok = FrustumContainsSphere(f, spheres[base], spheres[base + 1], spheres[base + 2], spheres[base + 3])
+        if ok {
+            out_visible[i] = 1u8
+            visible += 1u32
+        } else {
+            out_visible[i] = 0u8
+        }
+        i += 1
+    }
+    return visible
+}
+
+// SelectLOD picks LOD tier 0..thresholds.len based on effective camera distance
+// (distance minus object bounding radius). Larger distance selects coarser LOD.
+func SelectLOD(cam_x: f32, cam_y: f32, cam_z: f32, obj_x: f32, obj_y: f32, obj_z: f32, radius: f32, thresholds: []f32) -> u32 {
+    if !cullIsFinite(cam_x) || !cullIsFinite(cam_y) || !cullIsFinite(cam_z) || !cullIsFinite(obj_x) || !cullIsFinite(obj_y) || !cullIsFinite(obj_z) || !cullIsFinite(radius) {
+        return thresholds.len as u32
+    }
+    let dx = obj_x - cam_x
+    let dy = obj_y - cam_y
+    let dz = obj_z - cam_z
+    let squared = dx * dx + dy * dy + dz * dz
+    if !cullIsFinite(squared) {
+        return thresholds.len as u32
+    }
+    let dist = cullSqrt(squared)
+    var r = radius
+    if r < 0.0f32 {
+        r = 0.0f32
+    }
+    var eff = dist - r
+    if eff < 0.0f32 {
+        eff = 0.0f32
+    }
+    var level: u32 = 0u32
+    var i: usize = 0
+    while i < thresholds.len {
+        if cullIsFinite(thresholds[i]) && eff >= thresholds[i] {
+            level += 1u32
+        }
+        i += 1
+    }
+    return level
+}
+
+// SelectLODWithHysteresis prevents flickering near LOD boundaries by requiring
+// an object currently at `current_lod` to move past `thresholds[k] - margin`
+// to promote back to a finer tier or past `thresholds[k] + margin` to demote.
+func SelectLODWithHysteresis(dist: f32, current_lod: u32, margin: f32, thresholds: []f32) -> u32 {
+    if !cullIsFinite(dist) || !cullIsFinite(margin) || margin < 0.0f32 {
+        return current_lod
+    }
+    var level: u32 = 0u32
+    var i: usize = 0
+    while i < thresholds.len {
+        let th = thresholds[i]
+        if cullIsFinite(th) {
+            var cutoff = th + margin
+            if (i as u32) < current_lod {
+                cutoff = th - margin
+            }
+            if dist >= cutoff {
+                level += 1u32
+            }
+        }
+        i += 1
+    }
+    return level
+}
