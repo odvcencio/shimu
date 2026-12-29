@@ -1,22 +1,105 @@
-# KDB v1 wire protocol
+# Live patches with KDB
 
-**KDB v1** (*Kuda DOM Binary*) is a compact, little-endian binary protocol for streaming DOM patches from freestanding zero-import WebAssembly or server events without JSON serialization or a virtual DOM.
+KDB, short for Kuda DOM Binary, changes parts of a page that is already open. The server or a WebAssembly module writes a small binary frame, and a short script applies it. The [KDB studio](/kdb) lets you press every operation and see its bytes.
 
-## Frame header (8 bytes)
+## Write a frame
 
-Every frame begins with an 8-byte header:
+Mark the elements that may change with `data-kdb`:
 
-| Offset | Type | Field | Description |
-| --- | --- | --- | --- |
-| `0` | `u32le` | `magic` | `0x3142444b` (`"KDB1"`, bytes `4b 44 42 31`) |
-| `4` | `u16le` | `flags_ver` | Low byte = version (`1`); high byte = flags (`0x10` = revision follows) |
-| `6` | `u16le` | `op_count` | Number of packed operations in this frame |
+```html
+<p data-kdb="status">Waiting</p>
+<progress data-kdb="bar" max="10"></progress>
+```
 
-When `flags & 0x10 != 0` (`flags_ver = 0x1001`), a 4-byte `revision: u32le` immediately follows at byte offset `8`, and operations start at offset `12`. Otherwise operations start at offset `8`.
+Then name them in Kuda. `HashID` turns a name into the number that travels in the frame.
 
-## Operation header (12 bytes)
+```kuda
+import shimu.web.kdb
 
-Each operation starts with a `@wire(size = 12, align = 4)` header followed contiguously by `key[0..key_len]` and `val[0..val_len]` with no padding:
+func Progress(mut out: []mut u8, revision: u32) -> usize {
+    var frame: kdb.Writer
+    guard frame.Init(out) && frame.SetRevision(revision) else {
+        return 0
+    }
+    frame.Text(kdb.HashID(b"status"), b"Halfway")
+    frame.Attr(kdb.HashID(b"bar"), b"value", b"5")
+    return frame.Finish()
+}
+```
+
+The result is the length of the frame: 49 bytes here. It is 0 if the buffer was too small.
+
+## Apply it in the browser
+
+`web/kdb/kdb.js` is one module without dependencies. Copy it to `public/`. In Nightwatch, also add its path to the list of files in `server/dashboard.kd`.
+
+```js
+import { applyKdb } from "/kdb.js"
+
+const reply = await fetch("/progress")
+applyKdb(await reply.arrayBuffer())
+```
+
+Text, attributes, classes, styles and list rows never pass through `innerHTML`. The one operation that carries HTML calls the function you pass as `opts.sanitize`. If you pass none, the HTML is shown as text.
+
+## Read a frame in Kuda
+
+`Reader` checks the frame before you see an operation. `NextOp` returns `none` at the end.
+
+```kuda
+import shimu.web.kdb
+
+func CountTexts(frame: []u8) -> usize {
+    var reader: kdb.Reader
+    guard reader.ParseHeader(frame) else {
+        return 0
+    }
+    var texts: usize = 0
+    while true {
+        let next = reader.NextOp()
+        guard next.is_some() else {
+            break
+        }
+        if next.val.op == kdb.KDB_TEXT {
+            texts += 1
+        }
+    }
+    return texts
+}
+```
+
+`next.val.Key(frame)` and `next.val.Val(frame)` return the name and the value of an operation.
+
+## Look up an operation
+
+| Code | Method | Key | Value | What the browser does |
+| --- | --- | --- | --- | --- |
+| `1` | `Text` | empty | text | Replaces the text |
+| `2` | `Attr` | attribute | text | Sets the attribute. With flag `1` and an empty value, removes it. |
+| `3` | `Prop` | property | text | Sets the property. `true` and `false` become booleans. |
+| `4` | `Class` | class | text | Adds the class. `0` or `-` removes it, and `toggle` switches it. |
+| `5` | `Style` | CSS property | text | Sets the property, or removes it if the value is empty |
+| `6` | `Html` | empty | HTML | Calls `opts.sanitize`, or shows the value as text |
+| `7` | `Remove` | empty | empty | Removes the element |
+| `8` | `AppendText` | empty | text | Adds text at the end |
+| `9` | `Signal` | name | text | Calls `opts.onSignal` and sends a `kdb:signal` event |
+| `10` | `MorphList` | tag, `li` if empty | rows, one per line | Replaces the children with one element per row |
+
+`Prop` ignores `__proto__`, `constructor` and `prototype`.
+
+## Read the bytes
+
+You need this only to write your own encoder. All numbers are little-endian, and nothing is padded.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 bytes | `4b 44 42 31`, the letters `KDB1` |
+| 4 | 1 byte | Version, `1` |
+| 5 | 1 byte | Flags. `0x10` means that a revision follows. |
+| 6 | 2 bytes | Number of operations |
+| 8 | 4 bytes | Revision, only with flag `0x10` |
+
+Each operation has a header of 12 bytes, followed by the key and the value.
 
 ```kuda
 @wire(size = 12, align = 4)
@@ -29,55 +112,18 @@ struct OpHeader {
 }
 ```
 
-Target IDs are hashed with FNV-1a-32 using `for b in s`:
+`target_id` is the 32-bit FNV-1a hash of the name:
 
 ```kuda
-const (
-    FNV_OFFSET: u32 = 2166136261u32
-    FNV_PRIME: u32 = 16777619u32
-)
-
-func HashID(s: []u8) -> u32 {
-    var h: u32 = FNV_OFFSET
-    for b in s {
-        h = h ^ (b as u32)
-        h = h * FNV_PRIME
+func HashID(name: []u8) -> u32 {
+    var hash: u32 = 2166136261u32
+    for b in name {
+        hash = (hash ^ (b as u32)) * 16777619u32
     }
-    return h
+    return hash
 }
 ```
 
-## Receiver methods (`Writer`, `Reader`, `Op`)
+## Know the limit on WebAssembly
 
-In Kuda 0.13.0, `kdb.Writer` and `kdb.Reader` expose idiomatic receiver methods alongside the backward-compatible free functions (`kdb.Text`, `kdb.NextOp`, etc.):
-
-```kuda
-kw.SetRevision(2u32)
-kw.Text(b"status", b"Synced")
-kw.Signal(b"counter", b"rev", b"200")
-let frameLen = kw.Finish()
-
-// Decoding with ?Op optional
-if !kr.NextOp(&mut op) { return }
-let key = op.Key(frame)
-let val = op.Val(frame)
-```
-
-## Opcodes (1..10)
-
-| Code | Name | Key | Value | Browser action |
-| --- | --- | --- | --- | --- |
-| `1` | `KDB_TEXT` | empty | UTF-8 text | `el.textContent = val` |
-| `2` | `KDB_ATTR` | attr name | attr value | `el.setAttribute(key, val)` |
-| `3` | `KDB_PROP` | prop name | `"1"` / `"0"` | `el[key] = (val === "1")` |
-| `4` | `KDB_CLASS` | class name | `"1"` / `"0"` | `el.classList.toggle(key, on)` |
-| `5` | `KDB_STYLE` | CSS prop | CSS value | `el.style[key] = val` |
-| `6` | `KDB_HTML` | empty | sanitized HTML | Trusted template slot only |
-| `7` | `KDB_REMOVE` | empty | empty | Hide or remove target node |
-| `8` | `KDB_APPEND_TEXT` | empty | UTF-8 suffix | `el.textContent += val` |
-| `9` | `KDB_SIGNAL` | signal name | scalar value | Update bound signal readout |
-| `10` | `KDB_MORPH_LIST` | tag (`li`) | newline rows | Replace children safely |
-
-## Live studio
-
-Try every opcode interactively and inspect live `4b 44 42 31` hex frames in the [KDB v1 Studio](/kdb).
+The `Writer` works on the server. The native Kuda compiler cannot build it for WebAssembly yet, because it uses methods and fixed byte orders. The studio on this site has a small writer of its own.

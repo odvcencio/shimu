@@ -1,120 +1,202 @@
-# Kuda compiler and library gaps
+# Compiler gaps
 
-The first reports used Kuda 0.10.2 (fac6f45) and ftlc 0.4.23 on x86-64 Linux.
-The commands below use `K=kuda`. Diagnostics quote the relevant lines.
+Shimu is written in Kuda, and a few parts of it need something the native Kuda compiler does not do yet. This page lists those gaps for people who work on Shimu. Each one has the smallest program that shows it, the command to run and the exact message, so you can check whether the gap is still there.
 
-## SHIMU-GAP-001 · FIXED in feat/shimu-web-net-primitives
+The messages come from `kuda 0.18.0 (pure-Kuda native compiler, linux/amd64)`. To try a program, save it in an empty folder and run the command from there.
 
-The original file build omitted local package linkage. With the root manifest and
-`bytes/bytes.kd` in this tree, the original probe in `examples/studio/selftest.kd` was
+| Gap | What waits for it in Shimu |
+| --- | --- |
+| [Kuda Markup components](#kuda-markup-components) | The documentation site in `site/`, and `examples/markup` |
+| [Markdown at compile time](#markdown-at-compile-time) | The documentation site in `site/`, and `examples/markup` |
+| [Language features on WebAssembly](#language-features-on-webassembly) | `web/kdb`, `scene3d/galaxy`, `scene3d/kgpu` and `det/rng` in the browser |
+| [Browser runtime files](#browser-runtime-files) | `boot.js` and `gpu.js` of the Facet example |
+| [`as_bytes` on a fixed array](#as_bytes-on-a-fixed-array) | Nothing: `buf[..]` does the same |
 
-```kuda
-pkg studio
-import shimu.bytes
-func main() -> i32 {
-    var buf: [32]u8
-    let n = bytes.Put(buf[..], 0, b"abc")
-    return n as i32
+Until the first four close, those parts are built with the Go-based compiler, the retired predecessor of `kuda`. [The site's README](site/README.md) says how.
+
+## Kuda Markup components
+
+A `.kdm` file holds HTML components that compile to Kuda functions. The native compiler finds the file and stops.
+
+`hello.kdm`:
+
+```html
+package main
+
+component Hello() {
+  <p>Hello</p>
 }
 ```
 
-`$K build -o .kuda/proof/q examples/studio/selftest.kd` reported
+`page.kd`:
 
-```text
-FTLC[generic] error: 5:17 use of undeclared identifier 'bytes__Put' (examples/studio/selftest.kd)
+```kuda
+pkg gap
+
+// Leaves out RenderHello, which hello.kdm defines.
+func Page(mut out: []mut u8) -> usize {
+    return RenderHello(out, b"", b"")
+}
 ```
 
-The wasm32 file build also returned success with only main in the receipt.
-The new build resolves the enclosing package. The following commands produce
-byte-identical file and directory outputs on each target.
+```text
+$ kuda check .
+KD2415 not supported by the native compiler yet: the .kdm component ./hello.kdm
+```
+
+New apps do not need this. `shimu new` makes HTML files with `{{name}}` fields, and the `shimu` command turns those into Kuda.
+
+## Markdown at compile time
+
+`@mdpp` turns a Markdown literal into HTML bytes while the program compiles, and `@mdpp_file` does the same with a file. Save this as `note.kd`.
+
+```kuda
+pkg gap
+
+func Note() -> []u8 {
+    // The native compiler refuses this line.
+    return @mdpp("# Hello")
+}
+```
+
+```text
+$ kuda check .
+./note.kd:5:13: KD2415 at byte 89: not supported by the native compiler yet: the intrinsic @mdpp
+```
+
+## Language features on WebAssembly
+
+A build with `--target=wasm32` accepts functions over numbers, slices, fixed arrays and plain structs. `kuda check` passes on each program below, and the WebAssembly build then stops with `lowering failed` and no line number. That makes these gaps slow to find in a larger package.
+
+A method with a receiver:
+
+```kuda
+struct Counter {
+    n: u32,
+}
+
+func (c: &mut Counter) Add() -> u32 {
+    c.n += 1u32
+    return c.n
+}
+
+func Press() -> u32 {
+    var counter: Counter
+    return counter.Add()
+}
+```
+
+```text
+$ kuda build --target=wasm32 press.kd press.wasm
+kuda: lowering failed (4 errors)
+```
+
+An optional result:
+
+```kuda
+func find(x: u32) -> ?u32 {
+    if x == 0u32 {
+        return none
+    }
+    return some(x)
+}
+
+func Pick(x: u32) -> u32 {
+    return find(x) ?? 7u32
+}
+```
+
+```text
+$ kuda build --target=wasm32 pick.kd pick.wasm
+kuda: lowering failed (1 errors)
+```
+
+A field with a fixed byte order, such as `u32le`:
+
+```kuda
+struct Head {
+    magic: u32le,
+}
+
+func Magic(x: u32) -> u32 {
+    let head = Head.{ magic: x as u32le }
+    return head.magic as u32
+}
+```
+
+```text
+$ kuda build --target=wasm32 magic.kd magic.wasm
+kuda: lowering failed (1 errors)
+```
+
+A package that ships with the compiler, such as `std.text`:
+
+```kuda
+import std.text
+
+func Put(mut out: []mut u8) -> usize {
+    return text.Put(out, 0, b"abc")
+}
+```
+
+```text
+$ kuda build --target=wasm32 put.kd put.wasm
+kuda: lowering failed (1 errors)
+```
+
+One gap gives no message at all. `@export` should set the name that JavaScript sees, and the build ignores it. `site/scene/` and `examples/shimu-app` depend on such names.
+
+```kuda
+@export("add_two")
+func AddTwo(x: u32) -> u32 {
+    return x + 2u32
+}
+```
+
+```text
+$ kuda build --target=wasm32 add.kd add.wasm
+$ node -p 'WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync("add.wasm")))'
+[ { name: 'AddTwo', kind: 'function' } ]
+```
+
+Packages meant for the browser avoid all five: they use free functions over `[]mut State`, plain integers, no `std` imports, and the Kuda names of their functions. [`game/runtime/runtime.kd`](game/runtime/runtime.kd) and [`netplay/wasm_core.kd`](netplay/wasm_core.kd) are good models.
+
+## Browser runtime files
+
+The [Facet example](examples/shimu-app/client.kd) loads two script files that the Go-based compiler generated with `--target=js`. The native compiler has no such target.
+
+```text
+$ kuda build --target=js --browser-runtime -o boot.js
+kuda: unknown flag "--browser-runtime" for "kuda build"
+```
+
+New apps use the modules in [`web/runtime/`](web/runtime) instead, which are ordinary JavaScript files. To run the example, build its three browser files with the Go-based compiler and the server with `kuda`, then open <http://127.0.0.1:8080/>. Set `KUDA_MARKUP_BIN` to the path of the Go-based compiler first.
 
 ```sh
 mkdir -p dist
-for t in c23 wasm32
-do
-    "$K" build --no-cache --target="$t" -o "dist/file.$t" examples/shimu-app/client.kd
-    "$K" build --no-cache --target="$t" -o "dist/dir.$t" examples/shimu-app
-    cmp "dist/file.$t" "dist/dir.$t"
-done
+"$KUDA_MARKUP_BIN" build --target=js --browser-runtime -o dist/boot.js
+"$KUDA_MARKUP_BIN" build --target=js --gpu-runtime -o dist/gpu.js
+"$KUDA_MARKUP_BIN" build --target=wasm32 -o dist/client.wasm examples/shimu-app/client.kd
+kuda build -o dist/shimu-server cmd/shimu-server
+./dist/shimu-server
 ```
 
-## Fixed while building the protocol and client probes
+## `as_bytes` on a fixed array
 
-- **WASM32 fixed-array slicing · FIXED in feat/shimu-web-net-primitives.**
-  `var buf: [64]u8` followed by `buf[..]` used to emit an invalid
-  `i64.shr_u` on the array address. The compiler now lowers the known
-  element count. The client and HMAC vectors exercise this path.
-- **Imported nominal types · FIXED in feat/shimu-web-net-primitives.**
-  The incremental checker now resolves imported parameters such as
-  `&mut crypto.Sha1State` and fields of imported results such as
-  `web.Parse(...).state` in the declaring package.
-- **Freestanding OS calls · FIXED in feat/shimu-web-net-primitives.**
-  WASM32 previously synthesized host imports for native sockets and
-  `rand.fill`. Freestanding C23 and WASM32 now return errno 95.
+Save this as `size.kd`.
 
-## SHIMU-GAP-002 · FIXED in feat/shimu-gosx-round2
+```kuda
+pkg gap
 
-The old file checker reported `KD2002` on `island.Dispatch` and `island.Label`
-when the client imported `shimu.web.dom as island`. It now finds the enclosing
-manifest and checks the same package graph as a directory build. The current
-client links both `island.Update` and `kgpu.Frame`.
-
-```sh
-"$K" check --no-cache examples/shimu-app/client.kd
-# pkgs=11 funcs=250 diags=0
+func Size() -> usize {
+    var buf: [32]u8
+    // The native compiler refuses this line. Write buf[..] instead.
+    let whole = buf.as_bytes()
+    return whole.len
+}
 ```
-
-## SHIMU-GAP-003 · FIXED in feat/shimu-gosx-round2
-
-The file runner used to emit undeclared `island__Dispatch` and
-`island__Label` calls. It now resolves local imports and runs the client's
-native event checks.
-
-```sh
-"$K" run --no-cache examples/shimu-app/client.kd
-# exit 0
-```
-
-## Two more fixes in feat/shimu-gosx-round2
-
-- An inferred imported struct literal such as
-  `var signal = web.SharedSignal.{subscribers: 3}` lost its package in
-  the checker. The checker now resolves `signal.subscribers`.
-- Given `var buf: [32]u8`, lowering `buf.as_bytes()` now passes the
-  complete fixed array as a slice. The web tests exercise both targets.
-
-## SHIMU-GAP-004 · FIXED in odvcencio/kuda PR #114 (cacd351)
-
-`verify` previously read one source file, omitting definitions from imported
-packages and failing with `is a directory` on a package directory. It now
-resolves the enclosing package via `enclosingPackage` / `isKudaProject` and
-compiles the package graph with `Target: 0` (skipping DCE so `verify`/`test`
-blocks and private contract functions are preserved), while keeping standalone
-single-file `kuda verify` and `.kdm` routing unchanged.
-
-On `examples/shimu-app/client.kd` and `examples/shimu-app`, both commands now
-resolve the exact same project graph and report identical `KD4202` capability
-enforcement findings (because `Target: 0` includes imported `x.web` and
-`x.scene3d` host-tree helpers beyond `kuda.toml [capabilities]`):
 
 ```text
-$ kuda verify --json examples/shimu-app/client.kd
-kuda verify: KD4202: function x_web__DomTree_open_island requires /dom/island:rw, which exceeds kuda.toml [capabilities]
-kuda verify: KD4202: function x_web__DomTree_open_nav requires /dom/nav:rw, which exceeds kuda.toml [capabilities]
-kuda verify: KD4202: function x_scene3d__GpuTree_open_ctl requires /gpu/ctl:ctl, which exceeds kuda.toml [capabilities]
-kuda verify: KD4202: function x_scene3d__GpuTree_open_buf requires /gpu/buf:rw, which exceeds kuda.toml [capabilities]
-kuda verify: KD4202: function x_scene3d__GpuTree_open_submit requires /gpu/submit:wo, which exceeds kuda.toml [capabilities]
-# exit 1
-
-$ kuda verify --json examples/shimu-app
-# identical 5 KD4202 lines, exit 1
+$ kuda check .
+./size.kd:6:21: KD2415 at byte 141: not supported by the native compiler yet: the method as_bytes of [32]u8
 ```
-
-Note: when verifying `examples/scene3d_wasm/main.kd` in `odvcencio/kuda`,
-project-wide `verify` also surfaces 9 pre-existing `slice_bounds` contract
-counterexamples inside imported `x.scene3d` (`x_scene3d__word`,
-`x_scene3d__put`, and `x_scene3d__crc32c`). `kudac/cli_parity_test.go`
-compares standalone single-file copies for `kudac` parity (matching `kuda check`).
-
-Check the linked functions and their effects in
-`dist/client.wasm.kdreceipt.json` after each build.
