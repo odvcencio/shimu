@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { once } from "node:events"
+import { createServer } from "node:net"
+import { setTimeout as delay } from "node:timers/promises"
+import { execFileSync, spawn } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -52,4 +55,71 @@ test("the native galaxy exports 640 deterministic instance records", t => {
   assert.equal(galaxy.galaxy_step(0), 640)
   assert.deepEqual(snapshot(), a)
   assert.equal(galaxy.galaxy_read(a.length), 0)
+})
+
+const chapters = ["getting-started", "routing-ssr", "kdm-components", "kdb-wire",
+  "auth-oauth", "deltadb-cms", "traps-security", "scene3d-webgpu", "cli-templates"]
+
+test("the native site serves all chapters and fresh browser modules from dist", async t => {
+  execFileSync(process.env.KUDA_BIN || "kuda", ["run", "scripts/deploy.kd", "--", "--build-only"], { cwd: site })
+  const port = createServer().listen(0, "127.0.0.1")
+  await once(port, "listening")
+  const addr = "127.0.0.1:" + port.address().port
+  await new Promise(resolve => port.close(resolve))
+  const server = spawn("./shimu-site", [addr], { cwd: join(site, "dist"), stdio: "inherit" })
+  const exit = once(server, "exit")
+  t.after(async () => {
+    if (server.exitCode === null) server.kill()
+    await exit
+  })
+  const get = async path => {
+    const res = await fetch("http://" + addr + path)
+    assert.equal(res.status, 200, path)
+    return res
+  }
+  for (let i = 0; i < 100; i++) {
+    try {
+      assert.equal(await (await get("/readyz")).text(), "ok\n")
+      break
+    } catch (err) {
+      if (i === 99 || err.cause?.code !== "ECONNREFUSED") throw err
+      await delay(20)
+    }
+  }
+  assert.equal(await (await get("/healthz")).text(), "ok\n")
+  for (const path of ["/", "/docs", ...chapters.map(s => "/docs/" + s)]) {
+    const html = await (await get(path)).text()
+    assert.match(html, /<h1[ >]/, path)
+    assert.doesNotMatch(html, /<script\b/i, path)
+    assert.match(html, /<\/html>/, path)
+  }
+  assert.equal((await fetch("http://" + addr + "/missing")).status, 404)
+  const inspector = await (await get("/kdb")).text()
+  assert.match(inspector, /kdb-inspector\.js/)
+  assert.match(inspector, /href="\/kdb\/islands"/)
+  assert.doesNotMatch(inspector, /boot\.js|client\.wasm/)
+  const studio = await (await get("/kdb/islands")).text()
+  assert.doesNotMatch(studio, /kdb-inspector\.js/)
+  assert.equal(studio.match(/data-shimu-island="\/client.wasm"/g)?.length, 2)
+  assert.equal(studio.match(/data-shimu-initial="3"/g)?.length, 2)
+  assert.equal(studio.match(/data-shimu-load="visible"/g)?.length, 2)
+  assert.equal(studio.match(/<output [^>]*>3<\/output>/g)?.length, 2)
+  assert.match(studio, /First counter/)
+  assert.match(studio, /Second counter/)
+  assert.match(studio, /\/_shimu\/runtime\/boot.js/)
+  assert.match(await (await get("/kdb-inspector.js")).text(), /_shimu\/kdb\/kdb.js/)
+  const source = path => readFileSync(join(site, "../web", path))
+  assert.deepEqual(Buffer.from(await (await get("/engine.js")).arrayBuffer()), source("runtime/engine.js"))
+  assert.match(await (await get("/scene3d")).text(), /galaxy-host.js/)
+  for (const path of ["runtime/boot.js", "runtime/island.js", "runtime/islands.js", "kdb/kdb.js"]) {
+    const res = await get("/_shimu/" + path)
+    assert.match(res.headers.get("content-type"), /javascript/)
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), source(path))
+  }
+  for (const file of ["client", "kdb_demo", "galaxy"]) {
+    const res = await get("/" + file + ".wasm")
+    assert.match(res.headers.get("content-type"), /application\/wasm/)
+    const mod = await WebAssembly.compile(await res.arrayBuffer())
+    assert.deepEqual(WebAssembly.Module.imports(mod), [])
+  }
 })

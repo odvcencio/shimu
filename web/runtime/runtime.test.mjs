@@ -121,13 +121,13 @@ test("pause, visibility, back/forward cache and teardown control the only animat
   assert.deepEqual(seen, [0, 0.02, 0, 0])
 })
 
-test("published modules match source and each route stays within its JS and WASM budget", () => {
+test("site routes stay within their JS and WASM budgets", () => {
   const asset = name => read("../../site/public/" + name)
-  assert.deepEqual(asset("kdb.js"), read("../kdb/kdb.js"))
-  assert.deepEqual(asset("engine.js"), read("./engine.js"))
-  assert.ok(asset("kdb.js").length <= 1536)
-  assert.ok(asset("kdb-inspector.js").length + asset("kdb.js").length <= 4096)
-  assert.ok(asset("galaxy-host.js").length + asset("engine.js").length <= 12288)
+  const codec = read("../kdb/kdb.js").length
+  assert.ok(codec <= 1536)
+  assert.ok(asset("kdb-inspector.js").length + codec <= 4096)
+  assert.ok(asset("galaxy-host.js").length + read("./engine.js").length <= 12288)
+  assert.ok(read("./boot.js").length + read("./islands.js").length + read("./island.js").length + codec <= 10240)
   for (const [file, bytes, own, other] of [
     ["kdb_demo.wasm", 6144, "kdb_emit", "galaxy_step"],
     ["galaxy.wasm", 32768, "galaxy_step", "kdb_emit"]

@@ -7,6 +7,7 @@ This folder is the source of [shimu.m31labs.dev](https://shimu.m31labs.dev): a l
 | `/` | Landing page | `pages/views.kdm`, `pages/render.kd` |
 | `/docs`, `/docs/<name>` | Nine chapters | `pages/content/*.md`, with the titles in `pages/docs.kd` |
 | `/kdb` | KDB studio | `pages/views.kdm`, `scene/kdb/`, `public/kdb-inspector.js` |
+| `/kdb/islands` | Independent counters | `pages/views.kdm`, `client/islands.kd` |
 | `/scene3d` | Galaxy | `pages/views.kdm`, `scene/galaxy/`, `public/galaxy-host.js` |
 
 The server also answers `/healthz`, `/readyz`, `/robots.txt` and `/sitemap.xml`. The landing page and the chapters load no script.
@@ -16,30 +17,23 @@ The server also answers `/healthz`, `/readyz`, `/robots.txt` and `/sitemap.xml`.
 Use native Kuda with [package support for Kuda Markup](https://github.com/odvcencio/kuda/pull/398). From `site/`, run
 
 ```sh
-mkdir -p dist
-kuda check pages
-kuda build -o dist/shimu-site .
-./dist/shimu-site 127.0.0.1:8080
+kuda run scripts/deploy.kd -- --build-only
+(cd dist && ./shimu-site 127.0.0.1:8080)
 ```
 
-Open http://127.0.0.1:8080/. Start the server from `site/` because it reads `public/` from the current folder. The server streams components from `pages/views.kdm` and embeds the nine Markdown chapters at compile time. Rebuild after editing either one.
+Open http://127.0.0.1:8080/. The script builds the server, embeds all nine Markdown chapters and copies the browser assets into `dist/public/`. It compiles fresh WebAssembly modules for the inspector, the counters and the galaxy. The server reads `public/` from its working directory, so start it inside `dist/`.
 
-## Update the demos
+On `/kdb/islands`, both counters render through the same streamed component in `pages/views.kdm`. Each gets its own title through a slot and a starting number through a typed prop. The browser loads `client.wasm` when a counter comes into view. Each instance keeps its own state in `client/islands.kd`.
 
-Use the native compiler with WebAssembly record methods and `std.math` linking for both demos. Build the package directory so Kuda resolves imports. The tests build fresh modules and run them without a JavaScript host.
-
-`public/` holds copies of two scripts and two compiled modules. Refresh them after a change in `../web/kdb/`, `../web/runtime/engine.js`, `../scene3d/galaxy/` or `scene/`:
+Run the local checks from `site/` to rebuild, visit every chapter over loopback and exercise the WebAssembly modules.
 
 ```sh
-cp ../web/kdb/kdb.js ../web/runtime/engine.js public/
-"${KUDA_BIN:-kuda}" build --target=wasm32 scene/kdb public/kdb_demo.wasm
-"${KUDA_BIN:-kuda}" build --target=wasm32 scene/galaxy public/galaxy.wasm
 node --test scene/wasm.test.mjs
 ```
 
 ## Deploy
 
-`scripts/deploy.kd` lists the steps: build the site, make the container image, push it, apply `k8s/` to the cluster, wait, and fetch `/healthz` from the live site. **The later steps change the live site**, so read the file before you run any of them.
+Without `--build-only` or `--dry-run`, `scripts/deploy.kd` also builds and pushes the container image, applies `k8s/` to the cluster, waits for rollout and fetches `/healthz` from the live site. **The later steps change the live site**, so read the file before you run any of them.
 
 The script does not start from this folder today. It needs the capabilities `/proc:exec` and `/env:ro`, and `kuda.toml` here does not allow them:
 
