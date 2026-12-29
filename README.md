@@ -402,9 +402,9 @@ levels about 30 times per second.
 
 Serve the recorder and capture worklet from the page's origin over HTTPS
 or on localhost. The panel stays hidden when recording is unavailable.
-The browser requests microphone access when the user chooses **Record**
-or **Measure round trip**. Device names may appear only after permission
-is granted.
+The browser requests microphone access when the user chooses **Record**,
+**Record selection** or **Measure round trip**. Device names may appear
+only after permission is granted.
 
 ```html
 <section hidden data-shimu-record data-capture="/capture.js" data-max-seconds="60">
@@ -442,7 +442,10 @@ and compares the return with the output clock. The displayed time includes
 the output, the path to the microphone and the input. Read
 `data-roundtrip-frames` and `data-roundtrip-rate` from the output for
 the measured frame count and sample rate. A missing or inconsistent return
-clears the values. The recording buffer is discarded after the check.
+clears the values. The panel shows why a measurement failed. The output
+sets `data-roundtrip-error` to `silent`, `weak`, `noise`, `clipped`, `ambiguous`,
+`unstable`, `clock` or `range` for a rejected signal. The recorder discards
+the input after the check.
 
 Set `data-max-seconds` to a positive whole number for a shorter limit.
 Recording stops automatically at that limit, five minutes or 16 million
@@ -450,6 +453,43 @@ frames, whichever comes first. The dropped count includes gaps in the
 worklet clock and nonfinite samples, which the recorder replaces with
 silence. Input latency comes from the microphone track settings in
 milliseconds, or shows `Unknown` if unavailable.
+
+### Record a selection
+
+For a punch-in, point `<audio id="player">` at just the selected audio and
+add these controls inside the recorder panel. This example starts two
+seconds into a 48 kHz project and records one second. The end is exclusive.
+
+```html
+<button type="button" data-punch data-punch-start="96000" data-punch-end="144000">
+  Record selection
+</button>
+<label><input type="checkbox" data-punch-compensate disabled>
+  Use measured round trip
+</label>
+```
+
+**Record selection** waits for input, plays the selection once at normal
+speed from time zero, then stops. The recorder estimates the playback
+start from the browser's media and input clocks. Leave room within the
+recording limit for the input lead-in and any delay. The optional checkbox
+becomes available after calibration. Checking it extends capture and
+moves the trim point later by the measured delay.
+
+The `shimu-take` event still carries the complete WAV, including the lead-in.
+Read the following attributes on the recorder panel when the event arrives.
+They stay until discard and are absent for ordinary recordings.
+
+| Attribute | Meaning |
+|---|---|
+| `data-punch-at` | Selection start in 48 kHz project frames |
+| `data-punch-frames` | Project frames to place, capped at the selection length |
+| `data-punch-trim` | Input frames to skip at the start of the WAV |
+| `data-punch-length` | Input frames to use after that offset |
+| `data-punch-partial` | `true` if the take ends early, otherwise `false` |
+
+**Stop** keeps the portion captured inside the selection. **Cancel**
+discards the take. Both pause playback and restore the player's loop setting.
 
 ### Process a block in Kuda
 
