@@ -1,0 +1,349 @@
+// Deterministic 3D uniform spatial hash grid over caller-owned cell-head
+// and entry arrays (0-import, freestanding wasm32-safe, zero allocations).
+pkg shimu.scene3d.spatial
+
+const SP_EMPTY: i32 = -1i32
+
+struct SpatialGridState {
+    cell_size: f32,
+    inv_cell_size: f32,
+    next_entry: usize,
+    entry_cap: usize,
+    bucket_count: usize,
+    overflow: u32,
+}
+
+struct SpatialEntry {
+    body_id: u32,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    next_idx: i32,
+}
+
+func spFinite(x: f32) -> bool {
+    return (x - x) == 0.0f32
+}
+
+func spFinite3(v: [3]f32) -> bool {
+    return spFinite(v[0]) && spFinite(v[1]) && spFinite(v[2])
+}
+
+func spFloorToI32(x: f32) -> i32 {
+    let t = x as i32
+    if (t as f32) > x {
+        return t - 1i32
+    }
+    return t
+}
+
+// Leave room for the loop increment and avoid trapping float conversions.
+func spCellCoord(world: f32, inv_cell: f32) -> i32 {
+    let cell = world * inv_cell
+    if cell >= 2147483648.0f32 {
+        return 2147483647i32
+    }
+    if cell <= -2147483648.0f32 {
+        return -2147483647i32 - 1i32
+    }
+    return spFloorToI32(cell)
+}
+
+// Divide the remaining capacity one axis at a time. Even a box spanning
+// the entire coordinate range cannot wrap a product or an i32 difference.
+func spFits(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, budget: usize) -> bool {
+    if x0 < -2147483647i32 || y0 < -2147483647i32 || z0 < -2147483647i32 || x1 == 2147483647i32 || y1 == 2147483647i32 || z1 == 2147483647i32 {
+        return false
+    }
+    let nx = ((x1 as i64) - (x0 as i64) + 1i64) as usize
+    let ny = ((y1 as i64) - (y0 as i64) + 1i64) as usize
+    let nz = ((z1 as i64) - (z0 as i64) + 1i64) as usize
+    return nx <= budget && ny <= budget / nx && nz <= (budget / nx) / ny
+}
+
+func SpatialHashCell(ix: i32, iy: i32, iz: i32, bucket_count: usize) -> usize {
+    if bucket_count == 0usize {
+        return 0usize
+    }
+    let ux = ix as u32
+    let uy = iy as u32
+    let uz = iz as u32
+    let h = (ux * 73856093u32) ^ (uy * 19349663u32) ^ (uz * 83492791u32)
+    return (h as usize) % bucket_count
+}
+
+func spAABBOverlap(ax0: f32, ay0: f32, az0: f32, ax1: f32, ay1: f32, az1: f32, bx0: f32, by0: f32, bz0: f32, bx1: f32, by1: f32, bz1: f32) -> bool {
+    return ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0 && az0 <= bz1 && az1 >= bz0
+}
+
+func spClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func spAABBSphereOverlap(min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32, cx: f32, cy: f32, cz: f32, r2: f32) -> bool {
+    let px = spClamp(cx, min_x, max_x)
+    let py = spClamp(cy, min_y, max_y)
+    let pz = spClamp(cz, min_z, max_z)
+    let dx = cx - px
+    let dy = cy - py
+    let dz = cz - pz
+    return (dx * dx + dy * dy + dz * dz) <= r2
+}
+
+func spContainsID(ids: []u32, count: usize, id: u32) -> bool {
+    var i: usize = 0usize
+    while i < count {
+        if ids[i] == id {
+            return true
+        }
+        i += 1usize
+    }
+    return false
+}
+
+// Initializes grid parameters and clears all bucket heads.
+func InitSpatialGrid(mut state: []mut SpatialGridState, mut heads: []mut i32, cell_size: f32, entry_cap: usize) -> bool {
+    if state.len == 0usize || heads.len == 0usize || !spFinite(cell_size) || cell_size <= 0.0f32 {
+        return false
+    }
+    let inv = 1.0f32 / cell_size
+    if !spFinite(inv) || inv <= 0.0f32 {
+        return false
+    }
+    state[0] = SpatialGridState.{ cell_size: cell_size, inv_cell_size: inv, next_entry: 0usize, entry_cap: entry_cap, bucket_count: heads.len, overflow: 0u32 }
+    ClearGrid(state, heads)
+    return true
+}
+
+// Resets all cell heads and resets the entry bump cursor in O(bucket_count).
+func ClearGrid(mut state: []mut SpatialGridState, mut heads: []mut i32) {
+    var i: usize = 0usize
+    while i < heads.len {
+        heads[i] = SP_EMPTY
+        i += 1usize
+    }
+    if state.len > 0usize {
+        state[0].next_entry = 0usize
+        state[0].bucket_count = heads.len
+        state[0].overflow = 0u32
+    }
+}
+
+// Atomically inserts a body's AABB into every overlapped grid cell.
+// Returns false without partial insertion on invalid bounds or full capacity.
+func InsertBody(mut state: []mut SpatialGridState, mut heads: []mut i32, mut entries: []mut SpatialEntry, body_id: u32, min_p: [3]f32, max_p: [3]f32) -> bool {
+    if state.len == 0usize || heads.len == 0usize || entries.len == 0usize {
+        return false
+    }
+    if !spFinite3(min_p) || !spFinite3(max_p) {
+        return false
+    }
+    if max_p[0] < min_p[0] || max_p[1] < min_p[1] || max_p[2] < min_p[2] {
+        return false
+    }
+    let inv = state[0].inv_cell_size
+    if !spFinite(inv) || inv <= 0.0f32 {
+        return false
+    }
+    let x0 = spCellCoord(min_p[0], inv)
+    let y0 = spCellCoord(min_p[1], inv)
+    let z0 = spCellCoord(min_p[2], inv)
+    let x1 = spCellCoord(max_p[0], inv)
+    let y1 = spCellCoord(max_p[1], inv)
+    let z1 = spCellCoord(max_p[2], inv)
+    var cap = entries.len
+    if state[0].entry_cap > 0usize && state[0].entry_cap < entries.len {
+        cap = state[0].entry_cap
+    }
+    if cap > 2147483647usize {
+        cap = 2147483647usize
+    }
+    if state[0].bucket_count != heads.len || state[0].next_entry > cap || !spFits(x0, y0, z0, x1, y1, z1, cap - state[0].next_entry) {
+        state[0].overflow = 1u32
+        return false
+    }
+    let buckets = heads.len
+    var iz = z0
+    while iz <= z1 {
+        var iy = y0
+        while iy <= y1 {
+            var ix = x0
+            while ix <= x1 {
+                let bucket = SpatialHashCell(ix, iy, iz, buckets)
+                let idx = state[0].next_entry
+                entries[idx] = SpatialEntry.{ body_id: body_id, min_x: min_p[0], min_y: min_p[1], min_z: min_p[2], max_x: max_p[0], max_y: max_p[1], max_z: max_p[2], next_idx: heads[bucket] }
+                heads[bucket] = idx as i32
+                state[0].next_entry = idx + 1usize
+                ix += 1i32
+            }
+            iy += 1i32
+        }
+        iz += 1i32
+    }
+    return true
+}
+
+// Queries all unique body IDs whose stored AABBs overlap [min_p, max_p].
+func QueryAABB(state: SpatialGridState, heads: []i32, entries: []SpatialEntry, min_p: [3]f32, max_p: [3]f32, mut out_ids: []mut u32) -> usize {
+    if heads.len == 0usize || entries.len == 0usize || out_ids.len == 0usize {
+        return 0usize
+    }
+    if !spFinite3(min_p) || !spFinite3(max_p) || !spFinite(state.inv_cell_size) || state.inv_cell_size <= 0.0f32 {
+        return 0usize
+    }
+    if max_p[0] < min_p[0] || max_p[1] < min_p[1] || max_p[2] < min_p[2] {
+        return 0usize
+    }
+    let inv = state.inv_cell_size
+    let x0 = spCellCoord(min_p[0], inv)
+    let y0 = spCellCoord(min_p[1], inv)
+    let z0 = spCellCoord(min_p[2], inv)
+    let x1 = spCellCoord(max_p[0], inv)
+    let y1 = spCellCoord(max_p[1], inv)
+    let z1 = spCellCoord(max_p[2], inv)
+    let buckets = heads.len
+    var found: usize = 0usize
+    // A very large query is cheaper as one pass over the live entries.
+    if heads.len != state.bucket_count || !spFits(x0, y0, z0, x1, y1, z1, buckets) {
+        var i: usize = 0usize
+        while i < state.next_entry && i < entries.len && found < out_ids.len {
+            let e = entries[i]
+            if spAABBOverlap(e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z, min_p[0], min_p[1], min_p[2], max_p[0], max_p[1], max_p[2]) && !spContainsID(out_ids[..], found, e.body_id) {
+                out_ids[found] = e.body_id
+                found += 1usize
+            }
+            i += 1usize
+        }
+        return found
+    }
+    var iz = z0
+    while iz <= z1 {
+        var iy = y0
+        while iy <= y1 {
+            var ix = x0
+            while ix <= x1 {
+                let bucket = SpatialHashCell(ix, iy, iz, buckets)
+                var cur = heads[bucket]
+                while cur != SP_EMPTY {
+                    let ci = cur as usize
+                    if ci >= entries.len || ci >= state.next_entry {
+                        break
+                    }
+                    let e = entries[ci]
+                    if spAABBOverlap(e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z, min_p[0], min_p[1], min_p[2], max_p[0], max_p[1], max_p[2]) {
+                        if !spContainsID(out_ids[..], found, e.body_id) {
+                            if found < out_ids.len {
+                                out_ids[found] = e.body_id
+                                found += 1usize
+                            } else {
+                                return found
+                            }
+                        }
+                    }
+                    if e.next_idx >= cur {
+                        break
+                    }
+                    cur = e.next_idx
+                }
+                ix += 1i32
+            }
+            iy += 1i32
+        }
+        iz += 1i32
+    }
+    return found
+}
+
+// Queries all unique body IDs whose stored AABBs intersect the sphere (center, radius).
+func QuerySphere(state: SpatialGridState, heads: []i32, entries: []SpatialEntry, center: [3]f32, radius: f32, mut out_ids: []mut u32) -> usize {
+    if heads.len == 0usize || entries.len == 0usize || out_ids.len == 0usize {
+        return 0usize
+    }
+    if !spFinite3(center) || !spFinite(radius) || radius < 0.0f32 || !spFinite(state.inv_cell_size) || state.inv_cell_size <= 0.0f32 {
+        return 0usize
+    }
+    let inv = state.inv_cell_size
+    let r2 = radius * radius
+    let x0 = spCellCoord(center[0] - radius, inv)
+    let y0 = spCellCoord(center[1] - radius, inv)
+    let z0 = spCellCoord(center[2] - radius, inv)
+    let x1 = spCellCoord(center[0] + radius, inv)
+    let y1 = spCellCoord(center[1] + radius, inv)
+    let z1 = spCellCoord(center[2] + radius, inv)
+    let buckets = heads.len
+    var found: usize = 0usize
+    // A very large query is cheaper as one pass over the live entries.
+    if heads.len != state.bucket_count || !spFits(x0, y0, z0, x1, y1, z1, buckets) {
+        var i: usize = 0usize
+        while i < state.next_entry && i < entries.len && found < out_ids.len {
+            let e = entries[i]
+            if spAABBSphereOverlap(e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z, center[0], center[1], center[2], r2) && !spContainsID(out_ids[..], found, e.body_id) {
+                out_ids[found] = e.body_id
+                found += 1usize
+            }
+            i += 1usize
+        }
+        return found
+    }
+    var iz = z0
+    while iz <= z1 {
+        var iy = y0
+        while iy <= y1 {
+            var ix = x0
+            while ix <= x1 {
+                let bucket = SpatialHashCell(ix, iy, iz, buckets)
+                var cur = heads[bucket]
+                while cur != SP_EMPTY {
+                    let ci = cur as usize
+                    if ci >= entries.len || ci >= state.next_entry {
+                        break
+                    }
+                    let e = entries[ci]
+                    if spAABBSphereOverlap(e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z, center[0], center[1], center[2], r2) {
+                        if !spContainsID(out_ids[..], found, e.body_id) {
+                            if found < out_ids.len {
+                                out_ids[found] = e.body_id
+                                found += 1usize
+                            } else {
+                                return found
+                            }
+                        }
+                    }
+                    if e.next_idx >= cur {
+                        break
+                    }
+                    cur = e.next_idx
+                }
+                ix += 1i32
+            }
+            iy += 1i32
+        }
+        iz += 1i32
+    }
+    return found
+}
+
+// End-to-end scalar probe for freestanding WASM verification.
+func SpatialBroadphaseProbe(query_radius: f32) -> u32 {
+    var state: [1]SpatialGridState
+    var heads: [32]i32
+    var entries: [32]SpatialEntry
+    var out_ids: [8]u32
+    if !InitSpatialGrid(state[..], heads[..], 2.0f32, 32usize) {
+        return 0u32
+    }
+    InsertBody(state[..], heads[..], entries[..], 1u32, [-1.5f32, -0.5f32, -0.5f32], [1.5f32, 0.5f32, 0.5f32])
+    InsertBody(state[..], heads[..], entries[..], 2u32, [4.0f32, 0.0f32, 0.0f32], [5.0f32, 1.0f32, 1.0f32])
+    InsertBody(state[..], heads[..], entries[..], 3u32, [10.0f32, 0.0f32, 0.0f32], [11.0f32, 1.0f32, 1.0f32])
+    let n = QuerySphere(state[0], heads[..], entries[..], [0.0f32, 0.0f32, 0.0f32], query_radius, out_ids[..])
+    return n as u32
+}
