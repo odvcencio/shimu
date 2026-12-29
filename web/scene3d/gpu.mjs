@@ -437,7 +437,7 @@ export function decodeStageFrame(input, out = null) {
         const mp = mpPool[mpIdx] || (mpPool[mpIdx] = {
           idHash: 0, dissolve: 0, weightCount: 0, weights: new Float32Array(weightCount),
         });
-        if (mp.weights.length !== weightCount) mp.weights = new Float32Array(weightCount);
+        if (mp.weights.length < weightCount) mp.weights = new Float32Array(weightCount);
         for (let j = 0; j < weightCount; j++) {
           const val = dv.getFloat32(p + 12 + j * 4, true);
           if (!Number.isFinite(val)) {

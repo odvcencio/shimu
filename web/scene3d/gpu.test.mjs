@@ -1401,3 +1401,47 @@ test('All 13 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Selena shader parity tokens, PBR morph discard, SurgeVortex alpha clamp, and morph pool reuse', () => {
+  const checks = [
+    ['post', ['fs_post', 'agxTonemap', 'shockCenter', 'beastPulse', 'speedLines', 'impactFlash', 'heatTime']],
+    ['pbr', ['fs_main', 'morphDissolve', 'morphPulse', 'discard;']],
+    ['surgeVfx', ['fs_surge_vortex', 'fs_surge_ring', 'fs_furnace_shaft', '0.56']],
+    ['contactShadow', ['vs_contact_shadow', 'fs_contact_shadow']],
+    ['contactInk', ['vs_contact_ink', 'fs_contact_ink']],
+    ['emberCompute', ['simulateEmbers', '@workgroup_size(64)']],
+    ['emberRender', ['vs_ember', 'fs_ember']],
+  ];
+  for (const [key, tokens] of checks) {
+    assert.ok(SHADERS[key], `missing SHADERS.${key}`);
+    for (const t of tokens) {
+      assert.ok(SHADERS[key].includes(t), `SHADERS.${key} missing ${t}`);
+    }
+  }
+  const vfxSelPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../scene3d/shaders/vfx_selena.sel');
+  const vfxSel = fs.readFileSync(vfxSelPath, 'utf8');
+  assert.ok(vfxSel.includes('vFade * intensity, 0.0, 0.56)'), 'vfx_selena.sel SurgeVortex alpha clamp must match shaders.mjs (0.56)');
+
+  // Alternating morph weight counts 4/8/4/8/4 must reuse the backing Float32Array (grow-only pool).
+  const mkM = (idHash, dissolve, weights) => ({
+    kind: KIND_MORPH,
+    payload: makePayload(12 + weights.length * 4, (dv) => {
+      dv.setUint32(0, idHash, true);
+      dv.setFloat32(4, dissolve, true);
+      dv.setUint32(8, weights.length, true);
+      weights.forEach((w, i) => dv.setFloat32(12 + i * 4, w, true));
+    }),
+  });
+  let frame;
+  const refs = [];
+  for (const n of [4, 8, 4, 8, 4]) {
+    const bytes = buildKst1Frame(1, [mkM(1, 0.25, new Array(n).fill(0.5))]);
+    frame = decodeStageFrame(bytes, frame);
+    assert.equal(frame.error, null);
+    assert.equal(frame.morphs[0].weightCount, n);
+    refs.push(frame.morphs[0].weights);
+  }
+  assert.strictEqual(refs[1], refs[2]);
+  assert.strictEqual(refs[2], refs[3]);
+  assert.strictEqual(refs[3], refs[4]);
+});
