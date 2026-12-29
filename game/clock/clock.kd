@@ -16,6 +16,7 @@ struct ClockState {
     slow_ticks: u64,
     slow_scale: f64,
     time_scale: f64,
+    scale_fraction: f64,
     half_remainder: bool,
     jitter_snap: bool,
     paused: bool,
@@ -26,6 +27,8 @@ struct StepPlan {
     sim_steps: u32,
     frozen_steps: u32,
     alpha: f64,
+    lag_ns: i64,
+    dropped_ns: i64,
 }
 
 // CadenceState tracks a slower multi-rate schedule (every N ticks or interval).
@@ -80,6 +83,9 @@ func ClockValid(c: ClockState) -> bool {
         return false
     }
     if c.slow_ticks > 0u64 && !(c.slow_scale > 0.0) {
+        return false
+    }
+    if !(c.scale_fraction >= 0.0 && c.scale_fraction < 1.0) {
         return false
     }
     if isNaNF64(c.time_scale) || c.time_scale < 0.0 {
@@ -210,58 +216,84 @@ func SnapDelta(mut c: []mut ClockState, delta_ns: i64, step_ns: i64) -> i64 {
     return out
 }
 
-// Advance accumulates delta_ns (with optional jitter snap and time/slow-mo
-// scaling) and returns the number of simulation and frozen hitstop steps to
-// execute, capped at max_steps to prevent spiral-of-death catch-up.
+// Advance keeps the original drop policy for interactive callers.
 func Advance(mut c: []mut ClockState, delta_ns: i64, max_steps: u32) -> StepPlan {
+    return AdvanceFrame(c, delta_ns, max_steps, false)
+}
+
+// With carry enabled, a replay or network client can drain the backlog
+// over several frames. Alpha only describes the fractional part of a step.
+// Pausing retains the entire backlog without running or discarding it.
+func AdvanceFrame(mut c: []mut ClockState, delta_ns: i64, max_steps: u32, carry: bool) -> StepPlan {
     var plan: StepPlan
     if c.len == 0 || c[0].fixed_step_ns <= 0i64 {
         return plan
     }
     let step = c[0].fixed_step_ns
-    if c[0].paused {
-        plan.alpha = (c[0].accum_ns as f64) / (step as f64)
-        return plan
-    }
-    var d = delta_ns
-    if d < 0i64 {
-        d = 0i64
-    }
-    if c[0].jitter_snap {
-        d = SnapDelta(c, d, step)
-    }
-    let scale = EffectiveScale(c[0])
-    var scaled: i64 = 0i64
-    if d > 0i64 && scale > 0.0 {
-        let sf = (d as f64) * scale
-        if sf >= (MAX_DURATION_NS as f64) {
-            scaled = MAX_DURATION_NS
-        } else {
-            scaled = sf as i64
+    if !c[0].paused {
+        var d = delta_ns
+        if d < 0i64 {
+            d = 0i64
+        }
+        if c[0].jitter_snap {
+            d = SnapDelta(c, d, step)
+        }
+        let scale = EffectiveScale(c[0])
+        var scaled: i64 = 0i64
+        if scale == 1.0 {
+            // Keep integer nanoseconds exact, including above 2^53.
+            scaled = d
+        } else if d > 0i64 && scale > 0.0 {
+            let exact = (d as f64) * scale + c[0].scale_fraction
+            if exact >= (MAX_DURATION_NS as f64) {
+                scaled = MAX_DURATION_NS
+                c[0].scale_fraction = 0.0
+                let excess = exact - (MAX_DURATION_NS as f64)
+                if excess >= (MAX_DURATION_NS as f64) {
+                    plan.dropped_ns = MAX_DURATION_NS
+                } else {
+                    plan.dropped_ns = excess as i64
+                }
+            } else {
+                scaled = exact as i64
+                c[0].scale_fraction = exact - (scaled as f64)
+            }
+        }
+        let room = MAX_DURATION_NS - c[0].accum_ns
+        if scaled > room {
+            plan.dropped_ns = gatherNs(plan.dropped_ns, scaled - room)
+        }
+        c[0].accum_ns = gatherNs(c[0].accum_ns, scaled)
+        var due = c[0].accum_ns / step
+        if due > (max_steps as i64) {
+            due = max_steps as i64
+        }
+        c[0].accum_ns -= due * step
+        // Frozen slots come first. Batch the same bookkeeping as
+        // TakeFrozen and Updated even when draining a long stall.
+        var frozen = due as u64
+        if frozen > c[0].hitstop_ticks {
+            frozen = c[0].hitstop_ticks
+        }
+        c[0].hitstop_ticks -= frozen
+        plan.frozen_steps = frozen as u32
+        plan.sim_steps = (due as u32) - plan.frozen_steps
+        c[0].tick += plan.sim_steps as u64
+        if c[0].slow_ticks > 0u64 {
+            if c[0].slow_ticks <= (plan.sim_steps as u64) {
+                CancelSlowMo(c)
+            } else {
+                c[0].slow_ticks -= plan.sim_steps as u64
+            }
+        }
+        if !carry && c[0].accum_ns >= step {
+            plan.dropped_ns = gatherNs(plan.dropped_ns, c[0].accum_ns)
+            c[0].accum_ns = 0i64
         }
     }
-    c[0].accum_ns = gatherNs(c[0].accum_ns, scaled)
-    var taken: u32 = 0u32
-    while c[0].accum_ns >= step && taken < max_steps {
-        c[0].accum_ns -= step
-        if TakeFrozen(c) {
-            plan.frozen_steps += 1u32
-        } else {
-            Updated(c)
-            c[0].tick += 1u64
-            plan.sim_steps += 1u32
-        }
-        taken += 1u32
-    }
-    if taken == max_steps && c[0].accum_ns >= step {
-        c[0].accum_ns = 0i64
-    }
-    plan.alpha = (c[0].accum_ns as f64) / (step as f64)
-    if plan.alpha < 0.0 {
-        plan.alpha = 0.0
-    } else if plan.alpha > 1.0 {
-        plan.alpha = 1.0
-    }
+    let partial = c[0].accum_ns % step
+    plan.lag_ns = c[0].accum_ns - partial
+    plan.alpha = (partial as f64) / (step as f64)
     return plan
 }
 

@@ -1,0 +1,117 @@
+pkg shimu.net.server
+
+import std.http
+
+// Each worker receives its own request bytes. A worker can answer the request
+// directly or transfer the socket and bytes to one state owner with Forward.
+const RequestLimit: usize = 16384
+
+func Receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> ?http.Request uses /net:rw {
+    let r = http.Receive(fd, buf, timeoutMs)
+    if r.err == 0 {
+        return some(r.val)
+    }
+    let status: usize = match r {
+        http.RequestErr.Malformed => 400,
+        http.ReceiveErr.Timeout => 408,
+        http.ReceiveErr.TooLarge => 413,
+        _ => 0,
+    }
+    if status != 0 {
+        http.SendJSON(fd, status, b"Cache-Control: no-store\r\n", b"{}")
+    }
+    return none
+}
+
+// A single writer holds gate only while copying a complete frame. Channels
+// carry scalars, so pack the bytes eight at a time. No worker stack escapes.
+// A zero header signals the end of one worker. A request always has bytes.
+func Forward(gate: chan<u8>, queue: chan<u64>, req: &http.Request) {
+    let permit = <-gate
+    frame(queue, req.fd, req.raw)
+    gate <- permit
+}
+
+func frame(queue: chan<u64>, fd: i32, raw: []u8) {
+    queue <- ((fd as u64) << 32) | (raw.len as u64)
+    var i: usize = 0
+    while i < raw.len {
+        var word: u64 = 0
+        for j in 0..8 {
+            if i == raw.len {
+                break
+            }
+            word |= (raw[i] as u64) << (j * 8)
+            i += 1
+        }
+        queue <- word
+    }
+}
+
+func Finish(gate: chan<u8>, queue: chan<u64>) {
+    let permit = <-gate
+    frame(queue, 0, b"")
+    gate <- permit
+}
+
+// Take is paired with Forward. On success the caller owns the fd. Drain an
+// oversized frame completely so a short scratch buffer cannot desync the queue.
+func Take(queue: chan<u64>, mut buf: []mut u8) -> ?http.Request uses /net:rw {
+    while true {
+        let header = <-queue
+        if header == 0 {
+            return none
+        }
+        let fd = (header >> 32) as i32
+        let n = (header & 0xffffffffu64) as usize
+        var i: usize = 0
+        while i < n {
+            let word = <-queue
+            for j in 0..8 {
+                if i == n {
+                    break
+                }
+                if i < buf.len {
+                    buf[i] = (word >> (j * 8)) as u8
+                }
+                i += 1
+            }
+        }
+        if n <= buf.len {
+            let req = http.Decode(fd, buf[0..n])
+            if req.err == 0 {
+                return some(req.val)
+            }
+        }
+        http.SendJSON(fd, 500, b"Cache-Control: no-store\r\n", b"{}")
+        net.close(fd)
+    }
+    return none
+}
+
+// The acceptor owns the listener, and the workers own all accepted sockets.
+// Bound the backlog in userspace. On shutdown, sentinels follow queued work.
+// Set limit to zero to serve until the listener closes.
+func Accept(ln: &http.Listener, clients: chan<i32>, workers: usize, limit: usize) -> i32 uses /net:rw {
+    var accepted: usize = 0
+    var status: i32 = 0
+    while limit == 0 || accepted < limit {
+        let client = ln.AcceptClient(1000)
+        if client.err == 0 {
+            clients <- client.val
+            accepted += 1
+            continue
+        }
+        status = match client {
+            .Errno(code) => code,
+            _ => 0,
+        }
+        if status != 0 {
+            break
+        }
+    }
+    for i in 0..workers {
+        clients <- -1
+    }
+    return status
+}

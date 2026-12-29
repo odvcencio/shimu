@@ -2,6 +2,7 @@ pkg server
 
 import (
     "std/http"
+    shimu.net.server as runtime
     "std/json"
     "std/text"
     "github.com/odvcencio/deltadb/client" as deltadb
@@ -119,34 +120,27 @@ func postList(res: &http.Response, cfg: &cms.Config) uses /net:rw, /clock:ro {
     replyJSON(res, 200, out[0..w.pos])
 }
 
-func serve(fd: i32, cfg: &Config, items: &mut Items) uses /net:rw, /clock:ro, /fs:ro {
-    defer net.close(fd)
-    var buf: [16384]u8
-    let reqOpt = http.ReadRequest(fd, buf[..], 2500)
-    guard reqOpt.is_some() else {
-        http.SendJSON(fd, 400, b"Cache-Control: no-store\r\n", b"{}")
-        return
-    }
-    let req = reqOpt.val
-    let res = http.NewResponse(fd, &req)
-    if traps.Check(&res, &req, &cfg.kv) {
-        return
+// Read-only endpoints can respond while the owner is busy with a mutation.
+func independent(req: &http.Request, cfg: &Config) -> bool uses /net:rw, /clock:ro {
+    let res = http.NewResponse(req.fd, req)
+    if traps.Check(&res, req, &cfg.kv) {
+        return true
     }
     let unavailable = b"{\"error\":\"storage unavailable\"}"
     if req.Is(.Get, b"/healthz") {
         replyJSON(&res, 200, b"{\"ok\":true}")
-        return
+        return true
     }
     if req.Is(.Get, b"/readyz") {
         if cfg.kv.addr.len > 0 {
             let ping = cfg.kv.Ping()
             guard ping.err == 0 else {
                 replyJSON(&res, 503, unavailable)
-                return
+                return true
             }
         }
         replyJSON(&res, 200, b"{\"ok\":true}")
-        return
+        return true
     }
     if req.Is(.Get, b"/api/v1/status") {
         var id: [16]u8
@@ -155,8 +149,35 @@ func serve(fd: i32, cfg: &Config, items: &mut Items) uses /net:rw, /clock:ro, /f
         } else {
             replyJSON(&res, 200, b"{\"ok\":true,\"session\":false}")
         }
-        return
+        return true
     }
+    if req.Is(.Get, b"/api/v1/posts") && WithCMS() {
+        postList(&res, &cfg.posts)
+        return true
+    }
+    return false
+}
+
+func worker(clients: chan<i32>, gate: chan<u8>, queue: chan<u64>, cfg: &Config) uses /net:rw, /clock:ro {
+    var buf: [16384]u8
+    while true {
+        let fd = <-clients
+        if fd < 0 {
+            break
+        }
+        let req = runtime.Receive(fd, buf[..], 2500)
+        if req.is_some() && !independent(&req.val, cfg) {
+            runtime.Forward(gate, queue, &req.val)
+        } else {
+            net.close(fd)
+        }
+    }
+    runtime.Finish(gate, queue)
+}
+
+func handle(req: &http.Request, cfg: &Config, items: &mut Items, state: &mut Pages) uses /net:rw, /clock:ro, /fs:ro, /rand:ro {
+    let res = http.NewResponse(req.fd, req)
+    let unavailable = b"{\"error\":\"storage unavailable\"}"
     if req.Is(.Get, b"/api/v1/items") {
         guard items.Load(&cfg.kv) else {
             replyJSON(&res, 503, unavailable)
@@ -166,7 +187,7 @@ func serve(fd: i32, cfg: &Config, items: &mut Items) uses /net:rw, /clock:ro, /f
         return
     }
     if req.Is(.Post, b"/api/v1/items") {
-        if cfg.tokenVal.len > 0 && !oauth.IsAuthorized(&req, cfg.tokenVal) {
+        if cfg.tokenVal.len > 0 && !oauth.IsAuthorized(req, cfg.tokenVal) {
             replyJSON(&res, 401, b"{\"error\":\"unauthorized\"}")
             return
         }
@@ -190,17 +211,13 @@ func serve(fd: i32, cfg: &Config, items: &mut Items) uses /net:rw, /clock:ro, /f
         replyJSON(&res, 200, items.data[0..items.size])
         return
     }
-    if req.Is(.Get, b"/api/v1/posts") && WithCMS() {
-        postList(&res, &cfg.posts)
-        return
-    }
-    if req.IsGet() && page(&res, &req, cfg) {
+    if (req.IsGet() || req.IsPost()) && page(&res, req, cfg, state) {
         return
     }
     replyJSON(&res, 404, b"{\"error\":\"not found\"}")
 }
 
-func Listen(addr: str, cfg: &Config) -> i32 uses /net:rw, /clock:ro, /fs:ro, /io/stdout:wo {
+func Listen(addr: str, cfg: &Config) -> i32 uses /net:rw, /clock:ro, /fs:ro, /rand:ro, /io/stdout:wo {
     let lnRes = http.Bind(addr)
     guard lnRes.err == 0 else {
         return lnRes.err
@@ -212,12 +229,38 @@ func Listen(addr: str, cfg: &Config) -> i32 uses /net:rw, /clock:ro, /fs:ro, /io
         return portRes.err
     }
     println("Listening on port {}", portRes.val)
-    var items: Items
-    while true {
-        let client = ln.Accept(1000)
-        if client.is_some() {
-            serve(client.val, cfg, &mut items)
+    return Serve(&ln, cfg, 0)
+}
+
+// One task owns all mutable application data. The bounded queues apply
+// backpressure. A finite request limit drains both workers before returning.
+func Serve(ln: &http.Listener, cfg: &Config, limit: usize) -> i32 uses /net:rw, /clock:ro, /fs:ro, /rand:ro {
+    let clients = chan<i32>(4)
+    let gate = chan<u8>(1)
+    let queue = chan<u64>(128)
+    gate <- 1
+    var status: i32 = 0
+    par {
+        {
+            status = runtime.Accept(ln, clients, 2, limit)
+        }
+        { worker(clients, gate, queue, cfg) }
+        { worker(clients, gate, queue, cfg) }
+        {
+            var items: Items
+            var state: Pages
+            var buf: [16384]u8
+            var live: usize = 2
+            while live > 0 {
+                let req = runtime.Take(queue, buf[..])
+                if req.is_none() {
+                    live -= 1
+                    continue
+                }
+                handle(&req.val, cfg, &mut items, &mut state)
+                net.close(req.val.fd)
+            }
         }
     }
-    return 0
+    return status
 }
