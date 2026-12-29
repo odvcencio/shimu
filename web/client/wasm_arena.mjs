@@ -31,11 +31,11 @@ export function hashName(input) {
 }
 
 function isPow2(n) {
-  return Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
+  return Number.isSafeInteger(n) && n > 0 && n <= 1048576 && (n & (n - 1)) === 0;
 }
 
 function alignUp(offset, align) {
-  return (offset + (align - 1)) & ~(align - 1);
+  return Math.ceil(offset / align) * align;
 }
 
 // Loads a single WebAssembly module from a URL/Request, bytes, ArrayBuffer,
@@ -62,7 +62,8 @@ export async function loadWasmModule(source, imports = {}, signal) {
       const res = await WebAssembly.instantiateStreaming(resp.clone(), imports);
       return res.instance.exports;
     } catch (err) {
-      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      // Never run a start function twice after it has trapped.
+      if (!(err instanceof TypeError) || signal?.aborted) throw err;
       // Fall back to ArrayBuffer when response MIME or runtime forbids streaming compile.
     }
   }
@@ -119,7 +120,6 @@ export function createWasmArena(memory, spec) {
 
   const entries = Object.entries(spec);
   const layout = [];
-  let maxAlign = 16;
 
   for (let i = 0; i < entries.length; i++) {
     const [name, desc] = entries[i];
@@ -132,7 +132,7 @@ export function createWasmArena(memory, spec) {
     let align;
 
     if (Object.prototype.hasOwnProperty.call(desc, 'type')) {
-      const info = TYPED_ARRAY_SPECS[desc.type];
+      const info = Object.hasOwn(TYPED_ARRAY_SPECS, desc.type) && TYPED_ARRAY_SPECS[desc.type];
       if (!info) {
         throw new RangeError(`Unsupported typed slot "${desc.type}" for "${name}"`);
       }
@@ -161,19 +161,22 @@ export function createWasmArena(memory, spec) {
       throw new TypeError(`Slot "${name}" must specify either "bytes" or "type"+"count"`);
     }
 
-    if (align > maxAlign) maxAlign = align;
+    // Match scene3d/clientabi.ComputeArenaLayout, including tail padding.
+    if (!Number.isSafeInteger(byteLength)) throw new RangeError('invalid region size');
+    align = Math.max(16, align);
     layout.push({ name, Ctor, count, byteLength, align, ptr: 0 });
   }
 
   const currentBytes = memory.buffer.byteLength;
-  const base = alignUp(currentBytes, maxAlign);
+  const base = alignUp(currentBytes, 16);
   let cursor = base;
 
   for (let i = 0; i < layout.length; i++) {
     const slot = layout[i];
     cursor = alignUp(cursor, slot.align);
     slot.ptr = cursor;
-    cursor += slot.byteLength;
+    cursor += alignUp(slot.byteLength, slot.align);
+    if (cursor > 0xffffffff) throw new RangeError('arena exceeds wasm32 memory');
   }
 
   const totalBytes = cursor - base;
@@ -184,9 +187,9 @@ export function createWasmArena(memory, spec) {
   }
 
   const buf = memory.buffer;
-  const ptrs = {};
-  const sizes = {};
-  const views = {};
+  const ptrs = Object.create(null);
+  const sizes = Object.create(null);
+  const views = Object.create(null);
   for (let i = 0; i < layout.length; i++) {
     const slot = layout[i];
     ptrs[slot.name] = slot.ptr;

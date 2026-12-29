@@ -305,3 +305,30 @@ test('appendModelKST1, patchPostFxKST1, and patchAtmosphereKST1 mutate safely in
   assert.ok(Math.abs(decoded.atmosphere.fogRgb[2] - 0.1) < 1e-6);
   assert.ok(Math.abs(decoded.atmosphere.fogDensity - 0.02) < 1e-6);
 });
+
+test('SCB1 alignment and overflow match the Kuda planner before memory growth', () => {
+  const memory = new WebAssembly.Memory({ initial: 0 });
+  const plan = createWasmArena(memory, {
+    a: { bytes: 13 }, b: { bytes: 100, align: 64 }, c: { type: 'u8', count: 65500 },
+  });
+  assert.deepEqual([plan.ptrs.a, plan.ptrs.b, plan.ptrs.c], [0, 64, 192]);
+  assert.equal(plan.totalBytes, 65696);
+  assert.equal(plan.pages, 2);
+  assert.throws(() => createWasmArena(memory, { bad: { bytes: 0xffffffff } }), RangeError);
+  assert.throws(() => createWasmArena(memory, { bad: { bytes: 8, align: 2 ** 32 } }), RangeError);
+  assert.equal(memory.buffer.byteLength, 2 * WASM_PAGE_BYTES);
+});
+
+test('a malformed trailing command leaves every existing byte unchanged', () => {
+  const buf = new Uint8Array(512);
+  const w = new KST1Writer(buf);
+  assert.ok(w.begin(2));
+  assert.ok(w.postfx({ bloomThresh: 1, bloomStrength: 1, exposure: 1, contrast: 1, saturation: 1, vignette: 0 }));
+  assert.ok(w.model({ id: 'test' }));
+  const truncated = w.finish() - 4;
+  const before = buf.slice();
+  assert.equal(patchPostFxKST1(buf, truncated, { exposure: 2 }), false);
+  assert.equal(appendModelKST1(buf, truncated, { id: 'tail' }), 0);
+  assert.equal(patchAtmosphereKST1(buf, -1, { fogStart: 0 }), false);
+  assert.deepEqual(buf, before);
+});

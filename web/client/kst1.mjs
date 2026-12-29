@@ -71,16 +71,38 @@ function writeVecF32(dv, off, v, n) {
   for (let i = 0; i < n; i++) dv.setFloat32(off + i * 4, v[i], true);
 }
 
+const FIXED_SIZES = [null, CAMERA_SIZE, MODEL_SIZE, LIGHT_SIZE, null, null, BURST_SIZE,
+  DECAL_SIZE, POSTFX_SIZE, null, ATMOSPHERE_SIZE];
+
 function validateHeader(dv, frameLen, capacity) {
-  if (capacity < STAGE_HEADER_SIZE || frameLen < STAGE_HEADER_SIZE || frameLen > capacity) {
+  if (!Number.isSafeInteger(frameLen) || capacity < STAGE_HEADER_SIZE || frameLen < STAGE_HEADER_SIZE || frameLen > capacity) {
     return -1;
   }
   if (dv.getUint32(0, true) !== STAGE_MAGIC) return -1;
   if (dv.getUint16(4, true) !== STAGE_VERSION) return -1;
   if (dv.getUint16(6, true) !== 0 || dv.getUint16(14, true) !== 0) return -1;
   const opCount = dv.getUint16(12, true);
-  if (opCount === 0 && frameLen !== STAGE_HEADER_SIZE) return -1;
-  return opCount;
+  // Validate the whole command stream before a caller writes any byte.
+  let off = STAGE_HEADER_SIZE;
+  for (let i = 0; i < opCount; i++) {
+    if (off + COMMAND_HEADER_SIZE > frameLen || dv.getUint8(off + 1) !== 0) return -1;
+    const kind = dv.getUint8(off);
+    const len = dv.getUint16(off + 2, true);
+    off += COMMAND_HEADER_SIZE;
+    if (off + len > frameLen || (len & 3)) return -1;
+    if (kind === KIND_UNIFORMS) {
+      if (len <= UNIFORMS_BASE) return -1;
+    } else if (kind === KIND_RIBBON) {
+      if (len < RIBBON_BASE || len !== RIBBON_BASE + 12 * dv.getUint32(off + 24, true)) return -1;
+    } else if (kind === KIND_MORPH) {
+      if (len < MORPH_BASE || len > MORPH_BASE + MORPH_MAX_WEIGHTS * 4 ||
+          len !== MORPH_BASE + 4 * dv.getUint32(off + 8, true)) return -1;
+    } else if (FIXED_SIZES[kind] !== len) {
+      return -1;
+    }
+    off += len;
+  }
+  return off === frameLen ? opCount : -1;
 }
 
 function validateCamera(c) {
@@ -188,7 +210,8 @@ export class KST1Writer {
 
   reset(buffer, capacity) {
     const u8 = toBytesView(buffer);
-    const cap = capacity === undefined ? u8.byteLength : Math.min(u8.byteLength, capacity >>> 0);
+    if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 0)) throw new RangeError('invalid KST1 capacity');
+    const cap = capacity === undefined ? u8.byteLength : Math.min(u8.byteLength, capacity);
     this._u8 = u8;
     this._dv = new DataView(u8.buffer, u8.byteOffset, cap);
     this._cap = cap;
@@ -567,7 +590,8 @@ export class KST1Writer {
 // Returns the new frame byteLength on success, or 0 on error without mutating buf.
 export function appendModelKST1(buf, frameLen, modelDesc, capacity) {
   const u8 = toBytesView(buf);
-  const cap = capacity === undefined ? u8.byteLength : Math.min(u8.byteLength, capacity >>> 0);
+  if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 0)) return 0;
+  const cap = capacity === undefined ? u8.byteLength : Math.min(u8.byteLength, capacity);
   const dv = new DataView(u8.buffer, u8.byteOffset, cap);
   const opCount = validateHeader(dv, frameLen, cap);
   if (opCount < 0 || opCount >= MAX_OP_COUNT) return 0;
@@ -600,7 +624,7 @@ export function patchPostFxKST1(buf, frameLen, overrides) {
   }
 
   const u8 = toBytesView(buf);
-  if (frameLen > u8.byteLength) return false;
+  if (!Number.isSafeInteger(frameLen) || frameLen < STAGE_HEADER_SIZE || frameLen > u8.byteLength) return false;
   const dv = new DataView(u8.buffer, u8.byteOffset, frameLen);
   const opCount = validateHeader(dv, frameLen, frameLen);
   if (opCount < 0) return false;
@@ -650,7 +674,7 @@ export function patchAtmosphereKST1(buf, frameLen, overrides) {
   }
 
   const u8 = toBytesView(buf);
-  if (frameLen > u8.byteLength) return false;
+  if (!Number.isSafeInteger(frameLen) || frameLen < STAGE_HEADER_SIZE || frameLen > u8.byteLength) return false;
   const dv = new DataView(u8.buffer, u8.byteOffset, frameLen);
   const opCount = validateHeader(dv, frameLen, frameLen);
   if (opCount < 0) return false;
