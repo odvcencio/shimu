@@ -1,0 +1,337 @@
+// Pure-Kuda Selena render-graph host runtime helpers matching SELENA_GRAPHS.md
+// (0-import, freestanding wasm32-safe, zero allocations, zero std.math deps).
+pkg shimu.scene3d.graphhost
+
+const GRAPH_MAX_PASSES: u32 = 64u32
+
+const GRAPH_MAX_SLOTS: u32 = 64u32
+
+const GRAPH_MAX_BUFFER_BYTES: u64 = 16777216u64
+
+const GRAPH_HEADER_BYTES: usize = 32usize
+
+const GRAPH_WIRE_VERSION: u32 = 1u32
+
+// SGR1 magic bytes: 'S' (83), 'G' (71), 'R' (82), '1' (49).
+const GRAPH_MAGIC_0: u8 = 83u8
+
+const GRAPH_MAGIC_1: u8 = 71u8
+
+const GRAPH_MAGIC_2: u8 = 82u8
+
+const GRAPH_MAGIC_3: u8 = 49u8
+
+// Texture format IDs and bytes per pixel.
+const FMT_RGBA16FLOAT: u32 = 0u32
+
+const FMT_RGBA8UNORM: u32 = 1u32
+
+const FMT_DEPTH32FLOAT: u32 = 2u32
+
+const FMT_R16FLOAT: u32 = 3u32
+
+const FMT_R32FLOAT: u32 = 4u32
+
+const FMT_RG16FLOAT: u32 = 5u32
+
+// 64-pass gate bitmask backed by two u32 words for compact wasm32 codegen.
+struct GraphGateMask {
+    lo: u32,
+    hi: u32,
+}
+
+func InitGraphGateMask(all_enabled: bool) -> GraphGateMask {
+    if all_enabled {
+        return GraphGateMask.{ lo: 0xffffffffu32, hi: 0xffffffffu32 }
+    }
+    return GraphGateMask.{ lo: 0u32, hi: 0u32 }
+}
+
+func SetPassGate(mask: GraphGateMask, pass_idx: u32, enabled: bool) -> GraphGateMask {
+    if pass_idx >= GRAPH_MAX_PASSES {
+        return mask
+    }
+    var out = mask
+    if pass_idx < 32u32 {
+        let bit = 1u32 << pass_idx
+        if enabled {
+            out.lo |= bit
+        } else {
+            out.lo &= (bit ^ 0xffffffffu32)
+        }
+    } else {
+        let bit = 1u32 << (pass_idx - 32u32)
+        if enabled {
+            out.hi |= bit
+        } else {
+            out.hi &= (bit ^ 0xffffffffu32)
+        }
+    }
+    return out
+}
+
+func PassGateEnabled(mask: GraphGateMask, pass_idx: u32) -> bool {
+    if pass_idx >= GRAPH_MAX_PASSES {
+        return false
+    }
+    if pass_idx < 32u32 {
+        return ((mask.lo >> pass_idx) & 1u32) != 0u32
+    }
+    return ((mask.hi >> (pass_idx - 32u32)) & 1u32) != 0u32
+}
+
+func ActivePassCount(mask: GraphGateMask, pass_count: u32) -> u32 {
+    var limit = pass_count
+    if limit > GRAPH_MAX_PASSES {
+        limit = GRAPH_MAX_PASSES
+    }
+    var count: u32 = 0u32
+    var i: u32 = 0u32
+    while i < limit {
+        if PassGateEnabled(mask, i) {
+            count += 1u32
+        }
+        i += 1u32
+    }
+    return count
+}
+
+func ghCeilDiv(extent: u32, tile: u32) -> u32 {
+    if extent == 0u32 || tile == 0u32 {
+        return 0u32
+    }
+    return 1u32 + (extent - 1u32) / tile
+}
+
+// Compute dispatch workgroup counts honoring Selena's tiles(n) ceiling division.
+func ComputeTiledDispatch(width: u32, height: u32, dx: u32, dy: u32, dz: u32, tiled_x: bool, tiled_y: bool) -> [3]u32 {
+    var gx = dx
+    var gy = dy
+    if tiled_x {
+        gx = ghCeilDiv(width, dx)
+    }
+    if tiled_y {
+        gy = ghCeilDiv(height, dy)
+    }
+    return [gx, gy, dz]
+}
+
+func GraphTextureFormatBPP(format: u32) -> u64 {
+    if format == FMT_RGBA16FLOAT {
+        return 8u64
+    }
+    if format == FMT_RGBA8UNORM {
+        return 4u64
+    }
+    if format == FMT_DEPTH32FLOAT {
+        return 4u64
+    }
+    if format == FMT_R16FLOAT {
+        return 2u64
+    }
+    if format == FMT_R32FLOAT {
+        return 4u64
+    }
+    if format == FMT_RG16FLOAT {
+        return 4u64
+    }
+    return 0u64
+}
+
+func EstimateTextureSlotBytes(format: u32, width: u32, height: u32, max_side: u32) -> u64 {
+    let bpp = GraphTextureFormatBPP(format)
+    if bpp == 0u64 || width == 0u32 || height == 0u32 {
+        return 0u64
+    }
+    var w = width
+    var h = height
+    if max_side > 0u32 {
+        if w > max_side {
+            w = max_side
+        }
+        if h > max_side {
+            h = max_side
+        }
+    }
+    return (w as u64) * (h as u64) * bpp
+}
+
+// Texture target metadata for VRAM estimation. width/height == 0 follow surface size.
+struct GraphTextureDesc {
+    format: u32,
+    width: u32,
+    height: u32,
+    slot: u32,
+    external: u32,
+}
+
+func resolveTexBytes(desc: GraphTextureDesc, surface_w: u32, surface_h: u32, max_side: u32) -> u64 {
+    if desc.external != 0u32 {
+        return 0u64
+    }
+    var w = desc.width
+    var h = desc.height
+    if w == 0u32 {
+        w = surface_w
+    }
+    if h == 0u32 {
+        h = surface_h
+    }
+    return EstimateTextureSlotBytes(desc.format, w, h, max_side)
+}
+
+// Estimates total graph VRAM accounting for physical slot aliasing and excluding external targets.
+func EstimateGraphVRAM(textures: []GraphTextureDesc, buffer_bytes: []u64, surface_w: u32, surface_h: u32, max_side: u32) -> u64 {
+    var slot_bytes: [64]u64
+    var i: usize = 0usize
+    while i < textures.len {
+        let tex = textures[i]
+        if tex.external == 0u32 && tex.slot < GRAPH_MAX_SLOTS {
+            let bytes = resolveTexBytes(tex, surface_w, surface_h, max_side)
+            let s = tex.slot as usize
+            if bytes > slot_bytes[s] {
+                slot_bytes[s] = bytes
+            }
+        }
+        i += 1usize
+    }
+    var total: u64 = 0u64
+    var s: usize = 0usize
+    while s < 64usize {
+        total += slot_bytes[s]
+        s += 1usize
+    }
+    var b: usize = 0usize
+    while b < buffer_bytes.len {
+        total += buffer_bytes[b]
+        b += 1usize
+    }
+    return total
+}
+
+// Checks per-buffer 16 MiB cap, valid texture formats/slots, and total VRAM budget.
+func CheckGraphBudget(textures: []GraphTextureDesc, buffer_bytes: []u64, surface_w: u32, surface_h: u32, max_side: u32, vram_budget: u64) -> bool {
+    var b: usize = 0usize
+    while b < buffer_bytes.len {
+        if buffer_bytes[b] > GRAPH_MAX_BUFFER_BYTES {
+            return false
+        }
+        b += 1usize
+    }
+    var i: usize = 0usize
+    while i < textures.len {
+        let tex = textures[i]
+        if tex.external == 0u32 {
+            if tex.slot >= GRAPH_MAX_SLOTS {
+                return false
+            }
+            if GraphTextureFormatBPP(tex.format) == 0u64 {
+                return false
+            }
+        }
+        i += 1usize
+    }
+    var slot_bytes: [64]u64
+    i = 0usize
+    while i < textures.len {
+        let tex = textures[i]
+        if tex.external == 0u32 {
+            let bytes = resolveTexBytes(tex, surface_w, surface_h, max_side)
+            let s = tex.slot as usize
+            if bytes > slot_bytes[s] {
+                slot_bytes[s] = bytes
+            }
+        }
+        i += 1usize
+    }
+    var total: u64 = 0u64
+    var s: usize = 0usize
+    while s < 64usize {
+        let add = slot_bytes[s]
+        if add > vram_budget - total {
+            return false
+        }
+        total += add
+        s += 1usize
+    }
+    b = 0usize
+    while b < buffer_bytes.len {
+        let add = buffer_bytes[b]
+        if add > vram_budget - total {
+            return false
+        }
+        total += add
+        b += 1usize
+    }
+    return total <= vram_budget
+}
+
+// 32-byte little-endian SGR1 wire header sent from WASM to selena_graph.mjs.
+struct GraphFrameHeader {
+    valid: u32,
+    version: u32,
+    gate_lo: u32,
+    gate_hi: u32,
+    width: u32,
+    height: u32,
+    frame_index: u32,
+    pass_count: u32,
+}
+
+func ghPutU32LE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = (v & 255u32) as u8
+    out[off + 1usize] = ((v >> 8u32) & 255u32) as u8
+    out[off + 2usize] = ((v >> 16u32) & 255u32) as u8
+    out[off + 3usize] = ((v >> 24u32) & 255u32) as u8
+}
+
+func ghGetU32LE(inp: []u8, off: usize) -> u32 {
+    return (inp[off] as u32) | ((inp[off + 1usize] as u32) << 8u32) | ((inp[off + 2usize] as u32) << 16u32) | ((inp[off + 3usize] as u32) << 24u32)
+}
+
+func EncodeGraphFrameHeader(mut out: []mut u8, hdr: GraphFrameHeader) -> bool {
+    if out.len < GRAPH_HEADER_BYTES || hdr.pass_count > GRAPH_MAX_PASSES {
+        return false
+    }
+    out[0] = GRAPH_MAGIC_0
+    out[1] = GRAPH_MAGIC_1
+    out[2] = GRAPH_MAGIC_2
+    out[3] = GRAPH_MAGIC_3
+    ghPutU32LE(out, 4usize, GRAPH_WIRE_VERSION)
+    ghPutU32LE(out, 8usize, hdr.gate_lo)
+    ghPutU32LE(out, 12usize, hdr.gate_hi)
+    ghPutU32LE(out, 16usize, hdr.width)
+    ghPutU32LE(out, 20usize, hdr.height)
+    ghPutU32LE(out, 24usize, hdr.frame_index)
+    ghPutU32LE(out, 28usize, hdr.pass_count)
+    return true
+}
+
+func DecodeGraphFrameHeader(inp: []u8) -> GraphFrameHeader {
+    if inp.len < GRAPH_HEADER_BYTES {
+        return GraphFrameHeader.{  }
+    }
+    if inp[0] != GRAPH_MAGIC_0 || inp[1] != GRAPH_MAGIC_1 || inp[2] != GRAPH_MAGIC_2 || inp[3] != GRAPH_MAGIC_3 {
+        return GraphFrameHeader.{  }
+    }
+    let version = ghGetU32LE(inp, 4usize)
+    let pass_count = ghGetU32LE(inp, 28usize)
+    if version != GRAPH_WIRE_VERSION || pass_count > GRAPH_MAX_PASSES {
+        return GraphFrameHeader.{  }
+    }
+    return GraphFrameHeader.{ valid: 1u32, version: version, gate_lo: ghGetU32LE(inp, 8usize), gate_hi: ghGetU32LE(inp, 12usize), width: ghGetU32LE(inp, 16usize), height: ghGetU32LE(inp, 20usize), frame_index: ghGetU32LE(inp, 24usize), pass_count: pass_count }
+}
+
+// Scalar WASM helpers for direct JS/Node invocation.
+func GraphSlotBytesWasm(format: u32, width: u32, height: u32, max_side: u32) -> u64 {
+    return EstimateTextureSlotBytes(format, width, height, max_side)
+}
+
+func GraphTiledX(width: u32, dx: u32) -> u32 {
+    return ComputeTiledDispatch(width, 1u32, dx, 1u32, 1u32, true, false)[0]
+}
+
+func GraphGateToggleCount(lo: u32, hi: u32, pass_idx: u32, enabled: u32, pass_count: u32) -> u32 {
+    let m = SetPassGate(GraphGateMask.{ lo: lo, hi: hi }, pass_idx, enabled != 0u32)
+    return ActivePassCount(m, pass_count)
+}
