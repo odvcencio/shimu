@@ -1,0 +1,375 @@
+// CameraDirector: single owner of base camera, 16 bookmarks, smoothstep/cubic
+// blends, ReducedMotion cut/skip policy, 8-step Sequences, and ShakeState.
+// Event kinds: 0=none, 1=handoff_done, 2=seq_start, 3=seq_step, 4=seq_end, 5=seq_interrupted.
+// Zero top-level consts, zero heap allocations, freestanding wasm32-safe.
+pkg shimu.scene3d.camera
+
+struct BookmarkSlot {
+    active: bool,
+    id: u32,
+    pose: Pose,
+}
+
+struct BlendSpec {
+    duration: f64,
+    ease_kind: u32,
+}
+
+struct DirectorStep {
+    shot_id: u32,
+    has_pose: bool,
+    pose: Pose,
+    blend: BlendSpec,
+    hold: f64,
+}
+
+struct DirectorSequence {
+    id: u32,
+    steps: [8]DirectorStep,
+    step_count: u32,
+    loop: bool,
+    locked: bool,
+    return_blend: BlendSpec,
+    reduced_cuts: bool,
+}
+
+struct DirectorEvent {
+    kind: u8,
+    seq_id: u32,
+    index: u32,
+}
+
+struct CameraDirector {
+    base_pose: Pose,
+    cur_pose: Pose,
+    on_base: bool,
+    reduced_motion: bool,
+    shake_scale: f64,
+    shake: ShakeState,
+    bookmarks: [16]BookmarkSlot,
+    last: Pose,
+    from_pose: Pose,
+    blending: bool,
+    blend_t: f64,
+    blend: BlendSpec,
+    seq_active: bool,
+    seq: DirectorSequence,
+    step: u32,
+    step_hold: f64,
+    step_live: bool,
+    out_pose: Pose,
+    started: bool,
+    last_event: DirectorEvent,
+}
+
+func DirectorInit(mut d: []mut CameraDirector, base: Pose, shake_cfg: ShakeConfig) {
+    guard d.len >= 1 else {
+        return
+    }
+    var empty: CameraDirector
+    empty.base_pose = base
+    empty.cur_pose = base
+    empty.on_base = true
+    empty.shake_scale = 1.0
+    empty.shake = ShakeState.{ cfg: NormalizeShakeConfig(shake_cfg), trauma: 0.0, t: 0.0 }
+    d[0] = empty
+}
+
+func DirectorSetBase(mut d: []mut CameraDirector, base: Pose) {
+    guard d.len >= 1 else {
+        return
+    }
+    d[0].base_pose = base
+    d[0].cur_pose = base
+    d[0].on_base = true
+    d[0].seq_active = false
+    d[0].blending = false
+}
+
+func DirectorSetBasePose(mut d: []mut CameraDirector, base: Pose) {
+    guard d.len >= 1 else {
+        return
+    }
+    d[0].base_pose = base
+    if d[0].on_base {
+        d[0].cur_pose = base
+    }
+}
+
+func DirectorSetReducedMotion(mut d: []mut CameraDirector, reduced: bool) {
+    guard d.len >= 1 else {
+        return
+    }
+    d[0].reduced_motion = reduced
+}
+
+func DirectorSetShakeScale(mut d: []mut CameraDirector, scale: f64) {
+    guard d.len >= 1 else {
+        return
+    }
+    d[0].shake_scale = camClampScale(scale)
+}
+
+func DirectorBookmark(mut d: []mut CameraDirector, id: u32, pose: Pose) -> bool {
+    guard d.len >= 1 else {
+        return false
+    }
+    var free_idx: i32 = -1
+    var i: u32 = 0u32
+    while i < 16u32 {
+        let idx = i as usize
+        if d[0].bookmarks[idx].active && d[0].bookmarks[idx].id == id {
+            d[0].bookmarks[idx].pose = pose
+            return true
+        }
+        if !d[0].bookmarks[idx].active && free_idx < 0 {
+            free_idx = i as i32
+        }
+        i += 1u32
+    }
+    if free_idx < 0 {
+        return false
+    }
+    let fi = free_idx as usize
+    d[0].bookmarks[fi] = BookmarkSlot.{ active: true, id: id, pose: pose }
+    return true
+}
+
+func dirFindBookmark(d: CameraDirector, id: u32) -> i32 {
+    var i: u32 = 0u32
+    while i < 16u32 {
+        let idx = i as usize
+        if d.bookmarks[idx].active && d.bookmarks[idx].id == id {
+            return i as i32
+        }
+        i += 1u32
+    }
+    return -1
+}
+
+func dirStartBlend(mut d: []mut CameraDirector, b: BlendSpec) {
+    if d[0].reduced_motion || b.duration <= 0.0 || !d[0].started {
+        d[0].blending = false
+        return
+    }
+    d[0].from_pose = d[0].last
+    d[0].blend = b
+    d[0].blend_t = 0.0
+    d[0].blending = true
+}
+
+func dirEndSequence(mut d: []mut CameraDirector, interrupted: bool) {
+    if !d[0].seq_active {
+        return
+    }
+    var kind: u8 = 4u8
+    if interrupted {
+        kind = 5u8
+    }
+    let sid = d[0].seq.id
+    d[0].seq_active = false
+    d[0].last_event = DirectorEvent.{ kind: kind, seq_id: sid, index: d[0].step }
+}
+
+func dirBeginStep(mut d: []mut CameraDirector, i: u32) {
+    let st = d[0].seq.steps[i as usize]
+    d[0].step = i
+    d[0].step_hold = 0.0
+    d[0].step_live = false
+    if st.has_pose {
+        d[0].cur_pose = st.pose
+        d[0].on_base = false
+    } else {
+        let bi = dirFindBookmark(d[0], st.shot_id)
+        if bi >= 0 {
+            d[0].cur_pose = d[0].bookmarks[bi as usize].pose
+        } else {
+            d[0].cur_pose = d[0].last
+        }
+        d[0].on_base = false
+    }
+    dirStartBlend(d, st.blend)
+    if !d[0].blending {
+        d[0].step_live = true
+    }
+    d[0].last_event = DirectorEvent.{ kind: 3u8, seq_id: d[0].seq.id, index: i }
+}
+
+func DirectorTake(mut d: []mut CameraDirector, pose: Pose, blend: BlendSpec) {
+    guard d.len >= 1 else {
+        return
+    }
+    dirEndSequence(d, true)
+    d[0].cur_pose = pose
+    d[0].on_base = false
+    dirStartBlend(d, blend)
+}
+
+func DirectorRelease(mut d: []mut CameraDirector, blend: BlendSpec) {
+    guard d.len >= 1 else {
+        return
+    }
+    dirEndSequence(d, true)
+    d[0].cur_pose = d[0].base_pose
+    d[0].on_base = true
+    dirStartBlend(d, blend)
+}
+
+func DirectorGoTo(mut d: []mut CameraDirector, id: u32, blend: BlendSpec) -> bool {
+    guard d.len >= 1 else {
+        return false
+    }
+    let bi = dirFindBookmark(d[0], id)
+    if bi < 0 {
+        return false
+    }
+    DirectorTake(d, d[0].bookmarks[bi as usize].pose, blend)
+    return true
+}
+
+func DirectorPlay(mut d: []mut CameraDirector, seq: DirectorSequence) -> bool {
+    guard d.len >= 1 else {
+        return false
+    }
+    var count = seq.step_count
+    if count == 0u32 {
+        return false
+    }
+    if count > 8u32 {
+        count = 8u32
+    }
+    if d[0].reduced_motion && !seq.reduced_cuts {
+        dirEndSequence(d, false)
+        d[0].cur_pose = d[0].base_pose
+        d[0].on_base = true
+        d[0].blending = false
+        return false
+    }
+    d[0].seq = seq
+    d[0].seq.step_count = count
+    d[0].seq_active = true
+    d[0].last_event = DirectorEvent.{ kind: 2u8, seq_id: seq.id, index: 0u32 }
+    dirBeginStep(d, 0u32)
+    return true
+}
+
+func DirectorStop(mut d: []mut CameraDirector) {
+    guard d.len >= 1 else {
+        return
+    }
+    if !d[0].seq_active {
+        return
+    }
+    let ret = d[0].seq.return_blend
+    dirEndSequence(d, true)
+    d[0].cur_pose = d[0].base_pose
+    d[0].on_base = true
+    dirStartBlend(d, ret)
+}
+
+func DirectorInterrupt(mut d: []mut CameraDirector) -> bool {
+    guard d.len >= 1 else {
+        return false
+    }
+    if !d[0].seq_active || d[0].seq.locked {
+        return false
+    }
+    DirectorStop(d)
+    return true
+}
+
+func DirectorBusy(d: CameraDirector) -> bool {
+    return d.blending || !d.on_base || d.seq_active
+}
+
+func DirectorPlaying(d: CameraDirector) -> bool {
+    return d.seq_active
+}
+
+func DirectorAddTrauma(mut d: []mut CameraDirector, amount: f64) {
+    guard d.len >= 1 else {
+        return
+    }
+    if !camFinite(amount) || amount <= 0.0 || camClampScale(d[0].shake_scale) <= 0.0 {
+        return
+    }
+    d[0].shake.trauma = camMin(1.0, d[0].shake.trauma + amount)
+}
+
+func dirApplyShake(mut d: []mut CameraDirector, p: Pose, dt: f64) -> Pose {
+    let sr = ShakeStep(d[0].shake, dt, d[0].shake_scale)
+    d[0].shake = sr.state
+    let res = sr.out
+    if res.offset[0] == 0.0 && res.offset[1] == 0.0 && res.offset[2] == 0.0 && res.roll == 0.0 {
+        return p
+    }
+    let back = camVecNorm(camVecSub(p.position, p.target))
+    var right = camVecNorm(camVecCross([0.0, 1.0, 0.0], back))
+    if right[0] == 0.0 && right[1] == 0.0 && right[2] == 0.0 {
+        right = [1.0, 0.0, 0.0]
+    }
+    let up = camVecCross(back, right)
+    let delta = camVecAdd(camVecAdd(camVecScale(right, res.offset[0]), camVecScale(up, res.offset[1])), camVecScale(back, res.offset[2]))
+    return Pose.{ position: camVecAdd(p.position, delta), target: camVecAdd(p.target, delta), fov: p.fov, roll: p.roll + res.roll }
+}
+
+func DirectorUpdate(mut d: []mut CameraDirector, dt: f64) -> Pose {
+    var empty: Pose
+    guard d.len >= 1 else {
+        return empty
+    }
+    var step = dt
+    if !camFinite(step) || step < 0.0 {
+        step = 0.0
+    }
+    if d[0].reduced_motion && d[0].seq_active && !d[0].seq.reduced_cuts {
+        dirEndSequence(d, true)
+        d[0].cur_pose = d[0].base_pose
+        d[0].on_base = true
+        d[0].blending = false
+    }
+    if d[0].seq_active && d[0].step_live {
+        let cur_step = d[0].seq.steps[d[0].step as usize]
+        d[0].step_hold += step
+        if d[0].step_hold >= cur_step.hold {
+            let next = d[0].step + 1u32
+            if next < d[0].seq.step_count {
+                dirBeginStep(d, next)
+            } else if d[0].seq.loop {
+                dirBeginStep(d, 0u32)
+            } else {
+                let ret = d[0].seq.return_blend
+                dirEndSequence(d, false)
+                d[0].cur_pose = d[0].base_pose
+                d[0].on_base = true
+                dirStartBlend(d, ret)
+            }
+        }
+    }
+    var pose = d[0].base_pose
+    if !d[0].on_base {
+        pose = d[0].cur_pose
+    }
+    if d[0].blending {
+        d[0].blend_t += step
+        var k = 1.0
+        if d[0].blend.duration > 0.0 {
+            k = camMin(1.0, d[0].blend_t / d[0].blend.duration)
+        }
+        pose = PoseLerp(d[0].from_pose, pose, camEase(d[0].blend.ease_kind, k))
+        if k >= 1.0 {
+            d[0].blending = false
+            d[0].last_event = DirectorEvent.{ kind: 1u8, seq_id: d[0].seq.id, index: d[0].step }
+            if d[0].seq_active {
+                d[0].step_live = true
+            }
+        }
+    }
+    if d[0].seq_active && !d[0].blending {
+        d[0].step_live = true
+    }
+    d[0].last = pose
+    d[0].started = true
+    d[0].out_pose = dirApplyShake(d, pose, step)
+    return d[0].out_pose
+}
