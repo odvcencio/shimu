@@ -34,8 +34,16 @@ function uint(value) {
 // Validate the whole packet before applying its first operation.
 function patch(root, api, size) {
   if (!Number.isInteger(size) || size < 8 || size > 16384) throw new RangeError("Invalid island frame size")
-  const frame = new Uint8Array(size)
-  for (let i = 0; i < size; i++) frame[i] = api.shimu_byte(i)
+  let frame
+  if (typeof api.shimu_frame === "function") {
+    const [offset, length] = api.shimu_frame()
+    if (length !== size || !Number.isInteger(offset) || offset < 0) throw new RangeError("Invalid island slice")
+    // A DOM event can reenter dispatch. Snapshot before the next frame overwrites it.
+    frame = new Uint8Array(api.memory.buffer, offset, size).slice()
+  } else {
+    frame = new Uint8Array(size)
+    for (let i = 0; i < size; i++) frame[i] = api.shimu_byte(i)
+  }
   const view = new DataView(frame.buffer)
   if (view.getUint32(0, true) !== 0x3142444b || frame[4] !== 1 || (frame[5] & ~16)) throw new Error("Expected KDB1")
   let at = frame[5] & 16 ? 12 : 8
@@ -80,8 +88,8 @@ export function hydrate(root, load = loadIsland) {
         const module = await load(root.dataset.shimuIsland)
         if (signal.aborted) return
         const api = new WebAssembly.Instance(module, {}).exports
-        if (typeof api.shimu_dispatch !== "function" || typeof api.shimu_byte !== "function") {
-          throw new TypeError("Missing shimu_dispatch or shimu_byte")
+        if (typeof api.shimu_dispatch !== "function" || (typeof api.shimu_frame !== "function" && typeof api.shimu_byte !== "function")) {
+          throw new TypeError("Missing island dispatch or frame export")
         }
         function dispatch(action, value) {
           const size = api.shimu_dispatch(action, value)

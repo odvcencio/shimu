@@ -188,6 +188,12 @@ test("build installs isolated Kuda islands and releases stale instances", async 
   const module = new WebAssembly.Module(readFileSync(join(dir, "public/client.wasm")))
   assert.deepEqual(WebAssembly.Module.imports(module), [])
   assert.ok(existsSync(join(dirJS, "boot.js")))
+  const api = new WebAssembly.Instance(module, {}).exports
+  const size = api.shimu_dispatch(0, 42)
+  const [offset, length] = api.shimu_frame()
+  assert.equal(length, size)
+  const packet = new Uint8Array(api.memory.buffer, offset, length)
+  assert.deepEqual(packet, Uint8Array.from({ length }, (_, i) => api.shimu_byte(i)))
   const load = async () => module
   class Root extends EventTarget {
     dataset = { shimuInitial: "7" }
@@ -250,6 +256,20 @@ test("build installs isolated Kuda islands and releases stale instances", async 
   }
 
   delete a.dataset.shimuLoad
+  // An invalid slice must fail before applying a patch, even if the legacy API exists.
+  writeFileSync(join(dir, "client/islands.kd"), `pkg client
+var packet: [9]u8
+func shimu_dispatch(action: u32, value: u32) -> u32 { return 8u32 }
+func shimu_frame() -> []u8 { return packet[..] }
+func shimu_byte(i: u32) -> u32 { return 0u32 }
+`)
+  run(dir, "check")
+  const mismatch = new WebAssembly.Module(readFileSync(join(dir, "public/client.wasm")))
+  const badSlice = once(a, "shimu:error")
+  const disposeMismatch = hydrate(a, async () => mismatch)
+  assert.match((await badSlice)[0].detail.message, /Invalid island slice/)
+  assert.equal(a.output.textContent, "7")
+  disposeMismatch()
   writeFileSync(join(dir, "client/islands.kd"), `pkg client
 func shimu_dispatch(action: u32, value: u32) -> u32 { return 8u32 }
 func shimu_byte(i: u32) -> u32 { return 0u32 }
