@@ -1,0 +1,348 @@
+// Generic zero-allocation 3D ray picking and WebGPU [0, 1] screen unprojection
+// (0-import, freestanding wasm32-safe, zero std.math).
+pkg shimu.scene3d.picking
+
+struct Ray3 {
+    origin: [3]f32,
+    dir: [3]f32,
+}
+
+struct PickHit {
+    hit: bool,
+    index: i32,
+    t: f32,
+    u: f32,
+    v: f32,
+    point: [3]f32,
+    normal: [3]f32,
+}
+
+func pkAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func pkFinite(x: f32) -> bool {
+    return (x - x) == 0.0f32
+}
+
+func pkFinite3(v: [3]f32) -> bool {
+    return pkFinite(v[0]) && pkFinite(v[1]) && pkFinite(v[2])
+}
+
+func pkSqrt(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    var g = x
+    if g < 1.0f32 {
+        g = 1.0f32
+    }
+    var i = 0
+    while i < 12 {
+        g = 0.5f32 * (g + x / g)
+        i += 1
+    }
+    return g
+}
+
+func pkDot(a: [3]f32, b: [3]f32) -> f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+func pkAdd(a: [3]f32, b: [3]f32) -> [3]f32 {
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+func pkSub(a: [3]f32, b: [3]f32) -> [3]f32 {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+func pkScale(a: [3]f32, s: f32) -> [3]f32 {
+    return [a[0] * s, a[1] * s, a[2] * s]
+}
+
+func pkCross(a: [3]f32, b: [3]f32) -> [3]f32 {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+func pkNormalize(v: [3]f32) -> [3]f32 {
+    let l2 = pkDot(v, v)
+    if l2 <= 1.0e-12f32 || !pkFinite(l2) {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let inv = 1.0f32 / pkSqrt(l2)
+    return pkScale(v, inv)
+}
+
+func pkMiss() -> PickHit {
+    return PickHit.{ hit: false, index: -1, t: 0.0f32, u: 0.0f32, v: 0.0f32, point: [0.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 0.0f32] }
+}
+
+func pkRayPoint(ray: Ray3, t: f32) -> [3]f32 {
+    return pkAdd(ray.origin, pkScale(ray.dir, t))
+}
+
+func pkMulMat4Point(m: [16]f32, x: f32, y: f32, z: f32) -> [4]f32 {
+    // Column-major 4x4 layout: m[col * 4 + row].
+    let rx = m[0] * x + m[4] * y + m[8] * z + m[12]
+    let ry = m[1] * x + m[5] * y + m[9] * z + m[13]
+    let rz = m[2] * x + m[6] * y + m[10] * z + m[14]
+    let rw = m[3] * x + m[7] * y + m[11] * z + m[15]
+    return [rx, ry, rz, rw]
+}
+
+// Unprojects NDC (ndc_x, ndc_y) in [-1, 1] using WebGPU [0, 1] depth range.
+func UnprojectRay(ndc_x: f32, ndc_y: f32, inv_view_proj: [16]f32) -> Ray3 {
+    let empty = Ray3.{ origin: [0.0f32, 0.0f32, 0.0f32], dir: [0.0f32, 0.0f32, 0.0f32] }
+    if !pkFinite(ndc_x) || !pkFinite(ndc_y) {
+        return empty
+    }
+    let n4 = pkMulMat4Point(inv_view_proj, ndc_x, ndc_y, 0.0f32)
+    let f4 = pkMulMat4Point(inv_view_proj, ndc_x, ndc_y, 1.0f32)
+    if pkAbs(n4[3]) < 1.0e-7f32 || pkAbs(f4[3]) < 1.0e-7f32 {
+        return empty
+    }
+    if !pkFinite(n4[3]) || !pkFinite(f4[3]) {
+        return empty
+    }
+    let near_pt = [n4[0] / n4[3], n4[1] / n4[3], n4[2] / n4[3]]
+    let far_pt = [f4[0] / f4[3], f4[1] / f4[3], f4[2] / f4[3]]
+    if !pkFinite3(near_pt) || !pkFinite3(far_pt) {
+        return empty
+    }
+    let dir = pkNormalize(pkSub(far_pt, near_pt))
+    if pkDot(dir, dir) < 0.5f32 {
+        return empty
+    }
+    return Ray3.{ origin: near_pt, dir: dir }
+}
+
+func RayIntersectsSphere(ray: Ray3, center: [3]f32, radius: f32, t_min: f32, t_max: f32) -> PickHit {
+    if !pkFinite3(ray.origin) || !pkFinite3(ray.dir) || !pkFinite3(center) || !pkFinite(radius) || !pkFinite(t_min) || !pkFinite(t_max) {
+        return pkMiss()
+    }
+    if radius <= 0.0f32 || t_max < t_min {
+        return pkMiss()
+    }
+    let a = pkDot(ray.dir, ray.dir)
+    if a <= 1.0e-12f32 {
+        return pkMiss()
+    }
+    let oc = pkSub(ray.origin, center)
+    let h = pkDot(oc, ray.dir)
+    let c = pkDot(oc, oc) - radius * radius
+    let disc = h * h - a * c
+    if disc < 0.0f32 {
+        return pkMiss()
+    }
+    let sq = pkSqrt(disc)
+    var t = (-h - sq) / a
+    if t < t_min || t > t_max {
+        t = (-h + sq) / a
+        if t < t_min || t > t_max {
+            return pkMiss()
+        }
+    }
+    let pt = pkRayPoint(ray, t)
+    let nrm = pkNormalize(pkSub(pt, center))
+    return PickHit.{ hit: true, index: 0, t: t, u: 0.0f32, v: 0.0f32, point: pt, normal: nrm }
+}
+
+func RayIntersectsAABB(ray: Ray3, bmin: [3]f32, bmax: [3]f32, t_min: f32, t_max: f32) -> PickHit {
+    if !pkFinite3(ray.origin) || !pkFinite3(ray.dir) || !pkFinite3(bmin) || !pkFinite3(bmax) || !pkFinite(t_min) || !pkFinite(t_max) {
+        return pkMiss()
+    }
+    if t_max < t_min || bmin[0] > bmax[0] || bmin[1] > bmax[1] || bmin[2] > bmax[2] {
+        return pkMiss()
+    }
+    var lo = t_min
+    var hi = t_max
+    var enter_axis = -1
+    var enter_sign = 0.0f32
+    var exit_axis = -1
+    var exit_sign = 0.0f32
+    var axis = 0
+    while axis < 3 {
+        let d = ray.dir[axis]
+        let o = ray.origin[axis]
+        if pkAbs(d) < 1.0e-12f32 {
+            if o < bmin[axis] || o > bmax[axis] {
+                return pkMiss()
+            }
+        } else {
+            let inv = 1.0f32 / d
+            var t1 = (bmin[axis] - o) * inv
+            var t2 = (bmax[axis] - o) * inv
+            var s1 = -1.0f32
+            var s2 = 1.0f32
+            if t1 > t2 {
+                let tmp = t1
+                t1 = t2
+                t2 = tmp
+                s1 = 1.0f32
+                s2 = -1.0f32
+            }
+            if t1 > lo {
+                lo = t1
+                enter_axis = axis
+                enter_sign = s1
+            }
+            if t2 < hi {
+                hi = t2
+                exit_axis = axis
+                exit_sign = s2
+            }
+            if lo > hi {
+                return pkMiss()
+            }
+        }
+        axis += 1
+    }
+    var t_hit = lo
+    var nrm = [0.0f32, 0.0f32, 0.0f32]
+    if enter_axis >= 0 {
+        nrm[enter_axis] = enter_sign
+    } else if exit_axis >= 0 {
+        t_hit = hi
+        nrm[exit_axis] = exit_sign
+    } else {
+        t_hit = lo
+    }
+    if t_hit < t_min || t_hit > t_max {
+        return pkMiss()
+    }
+    let pt = pkRayPoint(ray, t_hit)
+    return PickHit.{ hit: true, index: 0, t: t_hit, u: 0.0f32, v: 0.0f32, point: pt, normal: nrm }
+}
+
+func RayIntersectsPlane(ray: Ray3, plane_point: [3]f32, plane_normal: [3]f32, t_min: f32, t_max: f32) -> PickHit {
+    if !pkFinite3(ray.origin) || !pkFinite3(ray.dir) || !pkFinite3(plane_point) || !pkFinite3(plane_normal) || !pkFinite(t_min) || !pkFinite(t_max) {
+        return pkMiss()
+    }
+    if t_max < t_min {
+        return pkMiss()
+    }
+    var n = pkNormalize(plane_normal)
+    if pkDot(n, n) < 0.5f32 {
+        return pkMiss()
+    }
+    let denom = pkDot(n, ray.dir)
+    if pkAbs(denom) < 1.0e-7f32 {
+        return pkMiss()
+    }
+    let t = pkDot(pkSub(plane_point, ray.origin), n) / denom
+    if t < t_min || t > t_max || !pkFinite(t) {
+        return pkMiss()
+    }
+    if denom > 0.0f32 {
+        n = pkScale(n, -1.0f32)
+    }
+    let pt = pkRayPoint(ray, t)
+    return PickHit.{ hit: true, index: 0, t: t, u: 0.0f32, v: 0.0f32, point: pt, normal: n }
+}
+
+// Moller-Trumbore ray-triangle intersection returning barycentric (u, v).
+func RayIntersectsTriangle(ray: Ray3, v0: [3]f32, v1: [3]f32, v2: [3]f32, t_min: f32, t_max: f32, cull_backface: bool) -> PickHit {
+    if !pkFinite3(ray.origin) || !pkFinite3(ray.dir) || !pkFinite3(v0) || !pkFinite3(v1) || !pkFinite3(v2) || !pkFinite(t_min) || !pkFinite(t_max) {
+        return pkMiss()
+    }
+    if t_max < t_min {
+        return pkMiss()
+    }
+    let e1 = pkSub(v1, v0)
+    let e2 = pkSub(v2, v0)
+    let p = pkCross(ray.dir, e2)
+    let det = pkDot(e1, p)
+    if cull_backface {
+        if det <= 1.0e-7f32 {
+            return pkMiss()
+        }
+    } else if pkAbs(det) <= 1.0e-7f32 {
+        return pkMiss()
+    }
+    let inv_det = 1.0f32 / det
+    let s = pkSub(ray.origin, v0)
+    let u = pkDot(s, p) * inv_det
+    if u < 0.0f32 || u > 1.0f32 {
+        return pkMiss()
+    }
+    let q = pkCross(s, e1)
+    let v = pkDot(ray.dir, q) * inv_det
+    if v < 0.0f32 || u + v > 1.0f32 {
+        return pkMiss()
+    }
+    let t = pkDot(e2, q) * inv_det
+    if t < t_min || t > t_max || !pkFinite(t) {
+        return pkMiss()
+    }
+    let pt = pkRayPoint(ray, t)
+    var nrm = pkNormalize(pkCross(e1, e2))
+    if !cull_backface && pkDot(nrm, ray.dir) > 0.0f32 {
+        nrm = pkScale(nrm, -1.0f32)
+    }
+    return PickHit.{ hit: true, index: 0, t: t, u: u, v: v, point: pt, normal: nrm }
+}
+
+func PickNearestAABB(ray: Ray3, mins: []f32, maxs: []f32, count: usize, t_min: f32, t_max: f32) -> PickHit {
+    var best = pkMiss()
+    var limit = count
+    if limit * 3usize > mins.len {
+        limit = mins.len / 3usize
+    }
+    if limit * 3usize > maxs.len {
+        limit = maxs.len / 3usize
+    }
+    var cur_max = t_max
+    var i: usize = 0usize
+    while i < limit {
+        let base = i * 3usize
+        let bmin = [mins[base], mins[base + 1usize], mins[base + 2usize]]
+        let bmax = [maxs[base], maxs[base + 1usize], maxs[base + 2usize]]
+        let h = RayIntersectsAABB(ray, bmin, bmax, t_min, cur_max)
+        if h.hit {
+            best = h
+            best.index = i as i32
+            cur_max = h.t
+        }
+        i += 1usize
+    }
+    return best
+}
+
+func PickNearestSphere(ray: Ray3, centers: []f32, radii: []f32, count: usize, t_min: f32, t_max: f32) -> PickHit {
+    var best = pkMiss()
+    var limit = count
+    if limit * 3usize > centers.len {
+        limit = centers.len / 3usize
+    }
+    if limit > radii.len {
+        limit = radii.len
+    }
+    var cur_max = t_max
+    var i: usize = 0usize
+    while i < limit {
+        let base = i * 3usize
+        let c = [centers[base], centers[base + 1usize], centers[base + 2usize]]
+        let h = RayIntersectsSphere(ray, c, radii[i], t_min, cur_max)
+        if h.hit {
+            best = h
+            best.index = i as i32
+            cur_max = h.t
+        }
+        i += 1usize
+    }
+    return best
+}
+
+// Scalar probe exported cleanly for freestanding wasm32 smoke checks.
+func PickingProbeSphereT(ox: f32, oz: f32, cz: f32, radius: f32) -> f32 {
+    let ray = Ray3.{ origin: [ox, 0.0f32, oz], dir: [0.0f32, 0.0f32, -1.0f32] }
+    let h = RayIntersectsSphere(ray, [0.0f32, 0.0f32, cz], radius, 0.0f32, 100.0f32)
+    if !h.hit {
+        return -1.0f32
+    }
+    return h.t
+}
