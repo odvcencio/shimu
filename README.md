@@ -441,8 +441,33 @@ browser's output picker or lists outputs the browser already permits.
 If neither is available, select headphones in your system sound settings.
 The recorder uses the selected output for pre-roll, loops and calibration.
 During recording the cue and destination stay fixed. You can still adjust
-monitor gain and mute. Reloading or opening another page resets the mix
-and output.
+monitor gain and mute.
+
+#### Give two performers different mixes
+
+Add these three buttons inside the same fieldset to give performers A
+and B independent levels, mutes and headphone choices.
+
+```html
+<button type="button" data-cue-bank="A" aria-pressed="true">Cue A</button>
+<button type="button" data-cue-bank="B" aria-pressed="false">Cue B</button>
+<button type="button" hidden data-cue-both>Use both cues</button>
+```
+
+1. Select **Cue A** and set the balance. With the monitor enabled, choose
+   the first output. Select **Use cue A** to listen.
+2. Select **Cue B** to edit the second balance. Choose a different output.
+   Switch between A and B to review settings without changing playback.
+3. Select **Use both cues** to send A and B to their own headphones.
+   Select **Use cue B** to hear B alone or **Use main mix** to return to
+   the main mix on the system output.
+
+Both cues start off. The page remembers each balance and output across
+switches. Navigation or reload resets them. If the browser cannot route
+two outputs, listen to one cue at a time. Playback follows the player's
+playhead. For punch-in and loop recording, both buffers start and stop
+on the same capture clock. The two devices can add different output
+delays. Calibration measures the primary path, A when both are active.
 
 ### Record a local WAV
 
