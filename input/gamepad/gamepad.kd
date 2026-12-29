@@ -1,0 +1,330 @@
+// Zero-alloc, deterministic gamepad normalization, radial/axial deadzone
+// scaling, hysteresis stick-to-dpad, analog trigger thresholding, and 16-button
+// remapping. Freestanding wasm32-safe (no std.math, no slice struct fields).
+pkg shimu.input.gamepad
+
+const GAMEPAD_MAX_BUTTONS: usize = 16
+
+const GAMEPAD_MAX_AXES: usize = 8
+
+const DPAD_LEFT: u8 = 1u8
+
+const DPAD_RIGHT: u8 = 2u8
+
+const DPAD_UP: u8 = 4u8
+
+const DPAD_DOWN: u8 = 8u8
+
+struct Vec2 {
+    x: f32,
+    y: f32,
+}
+
+struct GamepadConfig {
+    radial_deadzone: f32,
+    axial_deadzone: f32,
+    stick_press: f32,
+    stick_release: f32,
+    trigger_press: f32,
+    trigger_release: f32,
+    button_map: [16]u8,
+}
+
+struct GamepadSnapshot {
+    axes: [8]f32,
+    buttons: [16]f32,
+    axis_count: u8,
+    button_count: u8,
+    connected: bool,
+}
+
+struct GamepadState {
+    cfg: GamepadConfig,
+    dpad_held: u8,
+    digital_mask: u32,
+    prev_mask: u32,
+    pressed_mask: u32,
+    released_mask: u32,
+    norm_axes: [8]f32,
+    trigger_held: [2]bool,
+}
+
+func gpFinite(x: f32) -> bool {
+    return x == x && (x - x) == 0.0f32
+}
+
+func gpAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func gpClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !gpFinite(x) {
+        return 0.0f32
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func gpSqrt(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    var g = x
+    if g < 1.0f32 {
+        g = 1.0f32
+    }
+    var i: usize = 0
+    while i < 16 {
+        g = 0.5f32 * (g + (x / g))
+        i += 1
+    }
+    return g
+}
+
+func DefaultGamepadConfig() -> GamepadConfig {
+    var cfg: GamepadConfig
+    cfg.radial_deadzone = 0.15f32
+    cfg.axial_deadzone = 0.05f32
+    cfg.stick_press = 0.5f32
+    cfg.stick_release = 0.4f32
+    cfg.trigger_press = 0.5f32
+    cfg.trigger_release = 0.35f32
+    var i: usize = 0
+    while i < GAMEPAD_MAX_BUTTONS {
+        cfg.button_map[i] = i as u8
+        i += 1
+    }
+    return cfg
+}
+
+func NormalizeGamepadConfig(cfg: GamepadConfig) -> GamepadConfig {
+    var out = cfg
+    if !gpFinite(out.radial_deadzone) || out.radial_deadzone < 0.0f32 {
+        out.radial_deadzone = 0.15f32
+    }
+    if out.radial_deadzone >= 0.99f32 {
+        out.radial_deadzone = 0.99f32
+    }
+    if !gpFinite(out.axial_deadzone) || out.axial_deadzone < 0.0f32 {
+        out.axial_deadzone = 0.0f32
+    }
+    if out.axial_deadzone >= 0.99f32 {
+        out.axial_deadzone = 0.99f32
+    }
+    if !gpFinite(out.stick_press) || out.stick_press <= 0.0f32 || out.stick_press > 1.0f32 {
+        out.stick_press = 0.5f32
+    }
+    if !gpFinite(out.stick_release) || out.stick_release <= 0.0f32 || out.stick_release >= out.stick_press {
+        out.stick_release = out.stick_press * 0.8f32
+    }
+    if !gpFinite(out.trigger_press) || out.trigger_press <= 0.0f32 || out.trigger_press > 1.0f32 {
+        out.trigger_press = 0.5f32
+    }
+    if !gpFinite(out.trigger_release) || out.trigger_release <= 0.0f32 || out.trigger_release >= out.trigger_press {
+        out.trigger_release = out.trigger_press * 0.7f32
+    }
+    var i: usize = 0
+    while i < GAMEPAD_MAX_BUTTONS {
+        if (out.button_map[i] as usize) >= GAMEPAD_MAX_BUTTONS {
+            out.button_map[i] = i as u8
+        }
+        i += 1
+    }
+    return out
+}
+
+func GamepadInit(mut st: []mut GamepadState, cfg: GamepadConfig) {
+    if st.len == 0 {
+        return
+    }
+    st[0].cfg = NormalizeGamepadConfig(cfg)
+    st[0].dpad_held = 0u8
+    st[0].digital_mask = 0u32
+    st[0].prev_mask = 0u32
+    st[0].pressed_mask = 0u32
+    st[0].released_mask = 0u32
+    var i: usize = 0
+    while i < GAMEPAD_MAX_AXES {
+        st[0].norm_axes[i] = 0.0f32
+        i += 1
+    }
+    st[0].trigger_held[0] = false
+    st[0].trigger_held[1] = false
+}
+
+func GamepadSetRemap(mut st: []mut GamepadState, phys: u32, logical: u8) -> bool {
+    if st.len == 0 || (phys as usize) >= GAMEPAD_MAX_BUTTONS || (logical as usize) >= GAMEPAD_MAX_BUTTONS {
+        return false
+    }
+    st[0].cfg.button_map[phys as usize] = logical
+    return true
+}
+
+func ApplyAxialDeadzone(v: f32, deadzone: f32) -> f32 {
+    if !gpFinite(v) {
+        return 0.0f32
+    }
+    var dz = deadzone
+    if !gpFinite(dz) || dz < 0.0f32 {
+        dz = 0.0f32
+    }
+    if dz >= 0.99f32 {
+        dz = 0.99f32
+    }
+    let a = gpAbs(v)
+    if a <= dz {
+        return 0.0f32
+    }
+    var c = a
+    if c > 1.0f32 {
+        c = 1.0f32
+    }
+    let scaled = (c - dz) / (1.0f32 - dz)
+    if v < 0.0f32 {
+        return -scaled
+    }
+    return scaled
+}
+
+func ApplyRadialDeadzone(x: f32, y: f32, deadzone: f32) -> Vec2 {
+    if !gpFinite(x) || !gpFinite(y) {
+        return Vec2.{ x: 0.0f32, y: 0.0f32 }
+    }
+    var dz = deadzone
+    if !gpFinite(dz) || dz < 0.0f32 {
+        dz = 0.0f32
+    }
+    if dz >= 0.99f32 {
+        dz = 0.99f32
+    }
+    let mag = gpSqrt(x * x + y * y)
+    if mag <= dz {
+        return Vec2.{ x: 0.0f32, y: 0.0f32 }
+    }
+    var c = mag
+    if c > 1.0f32 {
+        c = 1.0f32
+    }
+    let scale = (c - dz) / (1.0f32 - dz) / mag
+    return Vec2.{ x: x * scale, y: y * scale }
+}
+
+func axisHysteresis(v: f32, was_neg: bool, was_pos: bool, press: f32, release: f32) -> u8 {
+    var bits: u8 = 0u8
+    if v <= -press || (was_neg && v <= -release) {
+        bits |= 1u8
+    }
+    if v >= press || (was_pos && v >= release) {
+        bits |= 2u8
+    }
+    return bits
+}
+
+func PollDigitalMask(mut st: []mut GamepadState, snap: GamepadSnapshot) -> u32 {
+    if st.len == 0 {
+        return 0u32
+    }
+    let prev = st[0].digital_mask
+    st[0].prev_mask = prev
+    if !snap.connected {
+        st[0].dpad_held = 0u8
+        st[0].digital_mask = 0u32
+        st[0].pressed_mask = 0u32
+        st[0].released_mask = prev
+        st[0].trigger_held[0] = false
+        st[0].trigger_held[1] = false
+        var z: usize = 0
+        while z < GAMEPAD_MAX_AXES {
+            st[0].norm_axes[z] = 0.0f32
+            z += 1
+        }
+        return 0u32
+    }
+    let cfg = st[0].cfg
+    var acount = snap.axis_count as usize
+    if acount > GAMEPAD_MAX_AXES {
+        acount = GAMEPAD_MAX_AXES
+    }
+    var ai: usize = 0
+    while ai < GAMEPAD_MAX_AXES {
+        st[0].norm_axes[ai] = 0.0f32
+        ai += 1
+    }
+    ai = 0
+    while ai + 1 < acount {
+        let rv = ApplyRadialDeadzone(snap.axes[ai], snap.axes[ai + 1], cfg.radial_deadzone)
+        st[0].norm_axes[ai] = ApplyAxialDeadzone(rv.x, cfg.axial_deadzone)
+        st[0].norm_axes[ai + 1] = ApplyAxialDeadzone(rv.y, cfg.axial_deadzone)
+        ai += 2
+    }
+    if ai < acount {
+        st[0].norm_axes[ai] = ApplyAxialDeadzone(snap.axes[ai], cfg.axial_deadzone)
+    }
+    // Hysteresis stick-to-dpad on left stick (axes 0, 1).
+    let prev_dpad = st[0].dpad_held
+    let hx = axisHysteresis(st[0].norm_axes[0], (prev_dpad & DPAD_LEFT) != 0u8, (prev_dpad & DPAD_RIGHT) != 0u8, cfg.stick_press, cfg.stick_release)
+    let hy = axisHysteresis(st[0].norm_axes[1], (prev_dpad & DPAD_UP) != 0u8, (prev_dpad & DPAD_DOWN) != 0u8, cfg.stick_press, cfg.stick_release)
+    var dpad: u8 = 0u8
+    if (hx & 1u8) != 0u8 {
+        dpad |= DPAD_LEFT
+    }
+    if (hx & 2u8) != 0u8 {
+        dpad |= DPAD_RIGHT
+    }
+    if (hy & 1u8) != 0u8 {
+        dpad |= DPAD_UP
+    }
+    if (hy & 2u8) != 0u8 {
+        dpad |= DPAD_DOWN
+    }
+    st[0].dpad_held = dpad
+    var bcount = snap.button_count as usize
+    if bcount > GAMEPAD_MAX_BUTTONS {
+        bcount = GAMEPAD_MAX_BUTTONS
+    }
+    var btns: u32 = 0u32
+    var bi: usize = 0
+    while bi < bcount {
+        let v = gpClamp(snap.buttons[bi], 0.0f32, 1.0f32)
+        var down = v >= 0.5f32
+        if bi == 6 || bi == 7 {
+            let ti = bi - 6
+            let was = st[0].trigger_held[ti]
+            down = v >= cfg.trigger_press || (was && v >= cfg.trigger_release)
+            st[0].trigger_held[ti] = down
+        }
+        if down {
+            let logical = cfg.button_map[bi] as u32
+            if logical < 16u32 {
+                btns |= (1u32 << logical)
+            }
+        }
+        bi += 1
+    }
+    // Standard mapping dpad buttons (12=Up, 13=Down, 14=Left, 15=Right) OR into high nibble.
+    if bcount > 12 && gpClamp(snap.buttons[12], 0.0f32, 1.0f32) >= 0.5f32 {
+        dpad |= DPAD_UP
+    }
+    if bcount > 13 && gpClamp(snap.buttons[13], 0.0f32, 1.0f32) >= 0.5f32 {
+        dpad |= DPAD_DOWN
+    }
+    if bcount > 14 && gpClamp(snap.buttons[14], 0.0f32, 1.0f32) >= 0.5f32 {
+        dpad |= DPAD_LEFT
+    }
+    if bcount > 15 && gpClamp(snap.buttons[15], 0.0f32, 1.0f32) >= 0.5f32 {
+        dpad |= DPAD_RIGHT
+    }
+    let mask = btns | ((dpad as u32) << 16u32)
+    st[0].digital_mask = mask
+    st[0].pressed_mask = mask & (0xffffffffu32 ^ prev)
+    st[0].released_mask = prev & (0xffffffffu32 ^ mask)
+    return mask
+}
