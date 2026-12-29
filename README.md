@@ -566,7 +566,8 @@ node --test cmd/shimu/cli.test.mjs web/runtime/runtime.test.mjs
 
 - `examples/deltadb` writes to the database that `DELTADB_RESP_ADDR` and `DELTADB_PG_ADDR` name, so give it one that you can throw away.
 - `kuda verify --protocol net/server/handler.protocol net/server` checks how the request readers hand over work, and `web/store/handler.protocol` does the same for the order of a save.
-- The site serves copies of `web/kdb/kdb.js` and `web/runtime/engine.js` from `site/public/`. Copy them again after a change.
+- Run `kuda run .` for the framework self-test. It needs [native Markdown and highlighting filters](https://github.com/odvcencio/kuda/pull/392). The test looks for `kuda` on `PATH`. Set `KUDA_BIN` to an absolute compiler path. If you still use `kuda-stage0` for the filters, point `KUDA_MARKUP_BIN` at that executable. This setting takes precedence for the two filters.
+- Edit `web/kdb/kdb.js` and `web/runtime/engine.js` in place. Run `kuda run scripts/deploy.kd -- --build-only` inside `site/` to stage the shared modules in `site/dist/public/` and rebuild without deploying.
 - [The site](site/README.md) and `examples/kdm_app` use native Kuda with [package support for Kuda Markup](https://github.com/odvcencio/kuda/pull/398). The older Facet demo still needs the browser runtime files listed in [Compiler gaps](COMPILER_GAPS.md).
 
 ## Read next
