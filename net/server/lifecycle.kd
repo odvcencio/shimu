@@ -1,0 +1,105 @@
+pkg shimu.net.server
+
+import shimu.web.telemetry
+
+// Serialize calls on the server's dispatch loop. Keep the span with its
+// request until the last response bytes have been written.
+struct RequestSpan {
+    trace: telemetry.TraceContext,
+    slot: usize,
+    sequence: u64,
+    started_ms: u64,
+}
+
+enum DrainState {
+    Serving,
+    Draining,
+    Complete,
+    Expired,
+}
+
+struct Lifecycle {
+    registry: telemetry.Registry,
+    draining: bool,
+    deadline_ms: u64,
+    active: usize,
+    serial: u64,
+    slots: [64]u64,
+}
+
+func (s: &Lifecycle) Ready() -> bool {
+    return !s.draining && s.active < s.slots.len
+}
+
+func (s: &mut Lifecycle) Start(parent: []u8, now_ms: u64) -> ?RequestSpan uses /rand:ro {
+    if !s.Ready() || s.serial == 0xffffffffffffffffu64 {
+        s.registry.CounterInc(b"shimu_requests_rejected_total")
+        return none
+    }
+    var next: RequestSpan
+    let incoming = telemetry.ParseTraceParent(parent)
+    if incoming.is_some() {
+        next.trace.trace_id = incoming.val.trace_id
+        next.trace.flags = incoming.val.flags & 1u8
+    } else if os.random(next.trace.trace_id[..]).err != 0 {
+        return none
+    }
+    if os.random(next.trace.parent_id[..]).err != 0 || !next.trace.IsValid() {
+        return none
+    }
+    for i in 0..s.slots.len {
+        if s.slots[i] == 0u64 {
+            s.serial += 1u64
+            s.slots[i] = s.serial
+            next.slot = i
+            next.sequence = s.serial
+            next.started_ms = now_ms
+            s.active += 1
+            s.registry.GaugeSet(b"shimu_requests_active", s.active as i64)
+            return some(next)
+        }
+    }
+    return none
+}
+
+// Ignore duplicate completions, including those for a now-reused slot.
+func (s: &mut Lifecycle) Finish(span: &RequestSpan, status: usize, now_ms: u64) -> bool {
+    guard span.slot < s.slots.len && span.sequence != 0u64 && s.slots[span.slot] == span.sequence else {
+        return false
+    }
+    s.slots[span.slot] = 0u64
+    s.active -= 1
+    var duration = 0u64
+    if now_ms >= span.started_ms {
+        duration = now_ms - span.started_ms
+    }
+    s.registry.GaugeSet(b"shimu_requests_active", s.active as i64)
+    s.registry.CounterInc(b"shimu_requests_total")
+    if status == 0 || status >= 500 {
+        s.registry.CounterInc(b"shimu_requests_failed_total")
+    }
+    s.registry.HistogramObserve(b"shimu_request_duration_ms", duration)
+    return true
+}
+
+// The owner closes the listener, then waits for Complete or closes the
+// remaining sockets on Expired. A later request can shorten the deadline.
+func (s: &mut Lifecycle) Drain(deadline_ms: u64) {
+    if !s.draining || deadline_ms < s.deadline_ms {
+        s.deadline_ms = deadline_ms
+    }
+    s.draining = true
+}
+
+func (s: &Lifecycle) State(now_ms: u64) -> DrainState {
+    if !s.draining {
+        return .Serving
+    }
+    if s.active == 0 {
+        return .Complete
+    }
+    if now_ms >= s.deadline_ms {
+        return .Expired
+    }
+    return .Draining
+}
