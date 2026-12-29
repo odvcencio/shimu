@@ -1,0 +1,268 @@
+// Pure-Kuda deterministic parity tape and frame-time budget tracker.
+// Zero allocations, zero OS/clock imports, freestanding wasm32-clean.
+pkg shimu.game.prove
+
+const PROVE_MAX_TICKS: usize = 512
+
+const PROVE_MAX_BUDGET_SAMPLES: usize = 256
+
+const PROVE_FNV_OFFSET: u64 = 14695981039346656037u64
+
+const PROVE_FNV_PRIME: u64 = 1099511628211u64
+
+// FNV-1a-64 hash over raw bytes.
+func ProveHashBytes(data: []u8) -> u64 {
+    var h: u64 = PROVE_FNV_OFFSET
+    var i: usize = 0
+    while i < data.len {
+        h = (h ^ (data[i] as u64)) * PROVE_FNV_PRIME
+        i += 1
+    }
+    return h
+}
+
+// Mix one u64 value into an existing FNV-1a-64 hash (little-endian byte order).
+func ProveHashMixU64(h: u64, val: u64) -> u64 {
+    var out = h
+    var b: u64 = 0u64
+    while b < 8u64 {
+        let byte_val = (val >> (b * 8u64)) & 255u64
+        out = (out ^ byte_val) * PROVE_FNV_PRIME
+        b += 1u64
+    }
+    return out
+}
+
+// One deterministic simulation tick entry.
+struct TapeEntry {
+    tick: u32,
+    pad: u32,
+    state_hash: u64,
+    input_hash: u64,
+}
+
+// Fixed-capacity parity tape (up to 512 ticks).
+struct ParityTape {
+    count: usize,
+    overflowed: bool,
+    entries: [512]TapeEntry,
+}
+
+// Initialize or clear a caller-owned ParityTape.
+func TapeInit(mut tape: []mut ParityTape) {
+    if tape.len == 0 {
+        return
+    }
+    tape[0].count = 0
+    tape[0].overflowed = false
+}
+
+// Record one tick's state hash and input checksum. Returns false on overflow.
+func TapeRecord(mut tape: []mut ParityTape, tick: u32, state_hash: u64, input_hash: u64) -> bool {
+    if tape.len == 0 {
+        return false
+    }
+    let idx = tape[0].count
+    if idx >= PROVE_MAX_TICKS {
+        tape[0].overflowed = true
+        return false
+    }
+    tape[0].entries[idx] = TapeEntry.{ tick: tick, pad: 0u32, state_hash: state_hash, input_hash: input_hash }
+    tape[0].count = idx + 1
+    return true
+}
+
+// Record a tick by hashing raw state and input byte buffers via FNV-1a-64.
+func TapeRecordBytes(mut tape: []mut ParityTape, tick: u32, state: []u8, input: []u8) -> bool {
+    return TapeRecord(tape, tick, ProveHashBytes(state), ProveHashBytes(input))
+}
+
+// Fold the entire recorded tape into a single deterministic digest.
+func TapeDigest(tape: []ParityTape) -> u64 {
+    if tape.len == 0 {
+        return PROVE_FNV_OFFSET
+    }
+    var h: u64 = PROVE_FNV_OFFSET
+    let n = tape[0].count
+    var i: usize = 0
+    while i < n {
+        let e = tape[0].entries[i]
+        h = ProveHashMixU64(h, e.tick as u64)
+        h = ProveHashMixU64(h, e.state_hash)
+        h = ProveHashMixU64(h, e.input_hash)
+        i += 1
+    }
+    return h
+}
+
+// DiffKind codes returned by CompareTapes.
+const DIFF_NONE: u32 = 0u32
+
+const DIFF_LENGTH: u32 = 1u32
+
+const DIFF_TICK_NUM: u32 = 2u32
+
+const DIFF_INPUT_HASH: u32 = 3u32
+
+const DIFF_STATE_HASH: u32 = 4u32
+
+// First divergence report comparing tape A against tape B.
+struct TapeDiff {
+    matched: bool,
+    kind: u32,
+    first_index: u32,
+    first_tick: u32,
+    a_hash: u64,
+    b_hash: u64,
+    checked: u32,
+    pad: u32,
+}
+
+// Compare two ParityTapes tick-by-tick and return the exact first divergence.
+func CompareTapes(a: []ParityTape, b: []ParityTape) -> TapeDiff {
+    if a.len == 0 || b.len == 0 {
+        return TapeDiff.{ matched: false, kind: DIFF_LENGTH, first_index: 0u32, first_tick: 0u32, a_hash: 0u64, b_hash: 0u64, checked: 0u32, pad: 0u32 }
+    }
+    let na = a[0].count
+    let nb = b[0].count
+    var lim = na
+    if nb < lim {
+        lim = nb
+    }
+    var i: usize = 0
+    while i < lim {
+        let ea = a[0].entries[i]
+        let eb = b[0].entries[i]
+        if ea.tick != eb.tick {
+            return TapeDiff.{ matched: false, kind: DIFF_TICK_NUM, first_index: i as u32, first_tick: ea.tick, a_hash: ea.tick as u64, b_hash: eb.tick as u64, checked: i as u32, pad: 0u32 }
+        }
+        if ea.input_hash != eb.input_hash {
+            return TapeDiff.{ matched: false, kind: DIFF_INPUT_HASH, first_index: i as u32, first_tick: ea.tick, a_hash: ea.input_hash, b_hash: eb.input_hash, checked: i as u32, pad: 0u32 }
+        }
+        if ea.state_hash != eb.state_hash {
+            return TapeDiff.{ matched: false, kind: DIFF_STATE_HASH, first_index: i as u32, first_tick: ea.tick, a_hash: ea.state_hash, b_hash: eb.state_hash, checked: i as u32, pad: 0u32 }
+        }
+        i += 1
+    }
+    if na != nb {
+        return TapeDiff.{ matched: false, kind: DIFF_LENGTH, first_index: lim as u32, first_tick: lim as u32, a_hash: na as u64, b_hash: nb as u64, checked: lim as u32, pad: 0u32 }
+    }
+    return TapeDiff.{ matched: true, kind: DIFF_NONE, first_index: 0u32, first_tick: 0u32, a_hash: 0u64, b_hash: 0u64, checked: lim as u32, pad: 0u32 }
+}
+
+// Frame-time budget tracker (integer microseconds, deterministic ring buffer).
+struct BudgetTracker {
+    budget_us: u64,
+    total_frames: u64,
+    over_budget_frames: u64,
+    sum_us: u64,
+    min_us: u64,
+    max_us: u64,
+    cursor: usize,
+    sample_count: usize,
+    samples_us: [256]u32,
+}
+
+// Computed summary statistics from BudgetTracker.
+struct BudgetSummary {
+    within_budget: bool,
+    pad: u32,
+    total_frames: u64,
+    over_budget_frames: u64,
+    mean_us: u64,
+    min_us: u64,
+    max_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+}
+
+// Initialize a BudgetTracker with a target per-frame budget in microseconds.
+func BudgetInit(mut bt: []mut BudgetTracker, budget_us: u64) {
+    if bt.len == 0 {
+        return
+    }
+    bt[0].budget_us = budget_us
+    bt[0].total_frames = 0u64
+    bt[0].over_budget_frames = 0u64
+    bt[0].sum_us = 0u64
+    bt[0].min_us = 0u64
+    bt[0].max_us = 0u64
+    bt[0].cursor = 0
+    bt[0].sample_count = 0
+}
+
+// Record one frame duration in microseconds.
+func BudgetRecord(mut bt: []mut BudgetTracker, frame_us: u64) {
+    if bt.len == 0 {
+        return
+    }
+    if bt[0].total_frames == 0u64 {
+        bt[0].min_us = frame_us
+        bt[0].max_us = frame_us
+    } else {
+        if frame_us < bt[0].min_us {
+            bt[0].min_us = frame_us
+        }
+        if frame_us > bt[0].max_us {
+            bt[0].max_us = frame_us
+        }
+    }
+    bt[0].total_frames += 1u64
+    bt[0].sum_us += frame_us
+    if frame_us > bt[0].budget_us {
+        bt[0].over_budget_frames += 1u64
+    }
+    var clamped: u32 = 4294967295u32
+    if frame_us < 4294967295u64 {
+        clamped = frame_us as u32
+    }
+    let pos = bt[0].cursor
+    bt[0].samples_us[pos] = clamped
+    bt[0].cursor = (pos + 1) % PROVE_MAX_BUDGET_SAMPLES
+    if bt[0].sample_count < PROVE_MAX_BUDGET_SAMPLES {
+        bt[0].sample_count += 1
+    }
+}
+
+func budgetPercentile(sorted: []u32, count: usize, num: usize, den: usize) -> u64 {
+    if count == 0 {
+        return 0u64
+    }
+    var idx = ((count - 1) * num) / den
+    if idx >= count {
+        idx = count - 1
+    }
+    return sorted[idx] as u64
+}
+
+// Compute mean/min/max/p95/p99 summary over the recorded ring buffer.
+// Caller supplies scratch buffer (length >= 256) to avoid stack pressure on wasm32.
+func BudgetSummarize(bt: []BudgetTracker, mut scratch: []mut u32) -> BudgetSummary {
+    if bt.len == 0 || bt[0].total_frames == 0u64 {
+        return BudgetSummary.{ within_budget: true, pad: 0u32, total_frames: 0u64, over_budget_frames: 0u64, mean_us: 0u64, min_us: 0u64, max_us: 0u64, p95_us: 0u64, p99_us: 0u64 }
+    }
+    var n = bt[0].sample_count
+    if scratch.len < n {
+        n = scratch.len
+    }
+    var i: usize = 0
+    while i < n {
+        scratch[i] = bt[0].samples_us[i]
+        i += 1
+    }
+    // Deterministic insertion sort (max 256 entries).
+    var s: usize = 1
+    while s < n {
+        let key = scratch[s]
+        var j = s
+        while j > 0 && scratch[j - 1] > key {
+            scratch[j] = scratch[j - 1]
+            j -= 1
+        }
+        scratch[j] = key
+        s += 1
+    }
+    let p95 = budgetPercentile(scratch, n, 95, 100)
+    let p99 = budgetPercentile(scratch, n, 99, 100)
+    return BudgetSummary.{ within_budget: bt[0].over_budget_frames == 0u64, pad: 0u32, total_frames: bt[0].total_frames, over_budget_frames: bt[0].over_budget_frames, mean_us: bt[0].sum_us / bt[0].total_frames, min_us: bt[0].min_us, max_us: bt[0].max_us, p95_us: p95, p99_us: p99 }
+}
