@@ -276,15 +276,15 @@ test('Physical texture slot aliasing, once caching, conditional gating + alterna
   assert.ok(log.buffers.every((b) => b.destroyed));
 });
 
-test('Real scene3d/shaders/foundry_graph.sel compiles via kuda selena, passes naga, and executes in selena_graph.mjs', { skip: !KUDA_BIN || !NAGA_BIN }, () => {
-  const graphPath = path.join(REPO_ROOT, 'scene3d/shaders/foundry_graph.sel');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shimu-foundry-graph-'));
+test('Real scene3d/shaders/sample_graph.sel compiles via kuda selena, passes naga, and executes in selena_graph.mjs', { skip: !KUDA_BIN || !NAGA_BIN }, () => {
+  const graphPath = path.join(REPO_ROOT, 'scene3d/shaders/sample_graph.sel');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shimu-sample-graph-'));
   try {
     execFileSync(KUDA_BIN, ['selena', '--check', graphPath], { stdio: 'pipe' });
     const planText = execFileSync(KUDA_BIN, ['selena', '--plan', graphPath], { encoding: 'utf8' });
     const plan = JSON.parse(planText);
     validateSelenaGraphPlan(plan);
-    assert.equal(plan.name, 'FoundryFrame');
+    assert.equal(plan.name, 'SampleFrame');
     assert.equal(plan.passes.length, 3);
 
     const outDir = path.join(tmpDir, 'out');
@@ -306,15 +306,15 @@ test('Real scene3d/shaders/foundry_graph.sel compiles via kuda selena, passes na
     }
 
     const shaderBundles = {
-      foundry_pass: {
-        computeWgsl: fs.readFileSync(path.join(outDir, 'foundry_pass/compute.wgsl'), 'utf8'),
-        renderWgsl: fs.readFileSync(path.join(outDir, 'foundry_pass/render.wgsl'), 'utf8'),
+      sample_pass: {
+        computeWgsl: fs.readFileSync(path.join(outDir, 'sample_pass/compute.wgsl'), 'utf8'),
+        renderWgsl: fs.readFileSync(path.join(outDir, 'sample_pass/render.wgsl'), 'utf8'),
         computeEntry: 'place',
         vertexEntry: 'vs_main',
         fragmentEntry: 'fs_main',
       },
-      foundry_resolve: {
-        renderWgsl: fs.readFileSync(path.join(outDir, 'foundry_resolve/render.wgsl'), 'utf8'),
+      sample_resolve: {
+        renderWgsl: fs.readFileSync(path.join(outDir, 'sample_resolve/render.wgsl'), 'utf8'),
         vertexEntry: 'vs_main',
         fragmentEntry: 'fs_main',
       },
