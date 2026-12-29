@@ -1,0 +1,299 @@
+// Zero-alloc deterministic tactical formations, optimal role assignment
+// (Hungarian O(N^3)), and hysteresis utility decision scoring.
+// Freestanding wasm32-safe (0 imports, no std.math, no slice struct fields).
+pkg shimu.game.teamai
+
+const FORM_LINE: u32 = 0u32
+
+const FORM_WEDGE: u32 = 1u32
+
+const FORM_COLUMN: u32 = 2u32
+
+const FORM_ARC: u32 = 3u32
+
+const FORM_RING: u32 = 4u32
+
+const MAX_ASSIGN: usize = 16
+
+const MAX_UTILITY: usize = 16
+
+func taSqrt(x: f64) -> f64 {
+    if x <= 0.0 || x != x {
+        return 0.0
+    }
+    var g = x
+    if g < 1.0 {
+        g = 1.0
+    }
+    var i: i32 = 0
+    while i < 24 {
+        g = 0.5 * (g + x / g)
+        i += 1
+    }
+    return g
+}
+
+func taSin(a: f64) -> f64 {
+    let pi = 3.141592653589793
+    let tau = 6.283185307179586
+    let half_pi = 1.5707963267948966
+    var x = a
+    while x > pi {
+        x -= tau
+    }
+    while x < -pi {
+        x += tau
+    }
+    if x > half_pi {
+        x = pi - x
+    } else if x < -half_pi {
+        x = -pi - x
+    }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    let x9 = x7 * x2
+    return x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0
+}
+
+func taCos(a: f64) -> f64 {
+    return taSin(a + 1.5707963267948966)
+}
+
+// FormationSlots writes world XZ positions for `count` slots in the given formation.
+// Forward vector (fwd_x, fwd_z) defines front; right vector is (-fwd_z, fwd_x).
+func FormationSlots(kind: u32, count: usize, origin_x: f64, origin_z: f64, fwd_x: f64, fwd_z: f64, spacing: f64, mut out_x: []mut f64, mut out_z: []mut f64) -> usize {
+    var n = count
+    if n > out_x.len {
+        n = out_x.len
+    }
+    if n > out_z.len {
+        n = out_z.len
+    }
+    if n == 0 {
+        return 0
+    }
+    var sp = spacing
+    if sp <= 0.0 || sp != sp {
+        sp = 1.0
+    }
+    var fx = fwd_x
+    var fz = fwd_z
+    let fl = taSqrt(fx * fx + fz * fz)
+    if fl > 1.0e-6 {
+        fx /= fl
+        fz /= fl
+    } else {
+        fx = 0.0
+        fz = 1.0
+    }
+    // Right perpendicular in XZ plane
+    let rx = -fz
+    let rz = fx
+    var i: usize = 0
+    while i < n {
+        let fi = i as f64
+        var lat = 0.0
+        var fwd = 0.0
+        if kind == FORM_LINE {
+            lat = (fi - 0.5 * ((n - 1) as f64)) * sp
+        } else if kind == FORM_COLUMN {
+            fwd = -fi * sp
+        } else if kind == FORM_WEDGE {
+            if i == 0 {
+                lat = 0.0
+                fwd = 0.0
+            } else {
+                let rank = ((i + 1) / 2) as f64
+                var side = 1.0
+                if (i % 2) == 0 {
+                    side = -1.0
+                }
+                lat = side * rank * sp
+                fwd = -rank * sp
+            }
+        } else if kind == FORM_ARC {
+            let rad = sp * (n as f64) * 0.5
+            let span = 2.0943951023931953 // 120 deg
+            var frac = 0.0
+            if n > 1 {
+                frac = fi / ((n - 1) as f64) - 0.5
+            }
+            let ang = frac * span
+            lat = taSin(ang) * rad
+            fwd = (taCos(ang) - 1.0) * rad
+        } else {
+            // FORM_RING
+            let rad = sp * (n as f64) / 6.283185307179586
+            let ang = (fi / (n as f64)) * 6.283185307179586
+            lat = taSin(ang) * rad
+            fwd = taCos(ang) * rad
+        }
+        out_x[i] = origin_x + rx * lat + fx * fwd
+        out_z[i] = origin_z + rz * lat + fz * fwd
+        i += 1
+    }
+    return n
+}
+
+// AssignSlots computes the globally optimal minimum-cost assignment (Hungarian
+// algorithm, deterministic tie-breaking) for up to 16 agents x 16 slots.
+// `cost_matrix` is row-major [agent * n_slots + slot].
+// Writes assigned slot index (or -1 if unassigned) into out_slot_for_agent[0..n_agents].
+// Returns total minimum assignment cost.
+func AssignSlots(n_agents: usize, n_slots: usize, cost_matrix: []f64, mut out_slot_for_agent: []mut i32) -> f64 {
+    if n_agents == 0 || n_slots == 0 || n_agents > MAX_ASSIGN || n_slots > MAX_ASSIGN {
+        return 0.0
+    }
+    guard cost_matrix.len >= n_agents * n_slots && out_slot_for_agent.len >= n_agents else {
+        return 0.0
+    }
+    var i: usize = 0
+    while i < n_agents {
+        out_slot_for_agent[i] = -1
+        i += 1
+    }
+    var dim = n_agents
+    if n_slots > dim {
+        dim = n_slots
+    }
+    // Pad rectangular matrix with a finite large cost above max real entry.
+    var max_cost = 0.0
+    i = 0
+    while i < n_agents * n_slots {
+        if cost_matrix[i] > max_cost {
+            max_cost = cost_matrix[i]
+        }
+        i += 1
+    }
+    let inf = max_cost * 100.0 + 1.0e6
+    // 1-indexed Hungarian arrays of size dim+1 (<= 17).
+    var u: [17]f64
+    var v: [17]f64
+    var p: [17]i32
+    var way: [17]i32
+    var minv: [17]f64
+    var used: [17]bool
+    i = 0
+    while i <= dim {
+        u[i] = 0.0
+        v[i] = 0.0
+        p[i] = 0
+        way[i] = 0
+        i += 1
+    }
+    var row: usize = 1
+    while row <= dim {
+        p[0] = row as i32
+        var j0: usize = 0
+        var j: usize = 0
+        while j <= dim {
+            minv[j] = 1.0e30
+            used[j] = false
+            j += 1
+        }
+        while true {
+            used[j0] = true
+            let i0 = p[j0] as usize
+            var delta = 1.0e30
+            var j1: usize = 0
+            j = 1
+            while j <= dim {
+                if !used[j] {
+                    var c = 0.0
+                    if i0 <= n_agents && j <= n_slots {
+                        c = cost_matrix[(i0 - 1) * n_slots + (j - 1)]
+                    }
+                    let cur = c - u[i0] - v[j]
+                    if cur < minv[j] {
+                        minv[j] = cur
+                        way[j] = j0 as i32
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j]
+                        j1 = j
+                    }
+                }
+                j += 1
+            }
+            j = 0
+            while j <= dim {
+                if used[j] {
+                    u[p[j] as usize] += delta
+                    v[j] -= delta
+                } else {
+                    minv[j] -= delta
+                }
+                j += 1
+            }
+            j0 = j1
+            if p[j0] == 0 {
+                break
+            }
+        }
+        while true {
+            let j1 = way[j0] as usize
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0 {
+                break
+            }
+        }
+        row += 1
+    }
+    var total = 0.0
+    var col: usize = 1
+    while col <= n_slots {
+        let ag = p[col]
+        if ag >= 1 && (ag as usize) <= n_agents {
+            let ai = (ag - 1) as usize
+            let si = col - 1
+            out_slot_for_agent[ai] = si as i32
+            let c = cost_matrix[ai * n_slots + si]
+            if c < inf {
+                total += c
+            }
+        }
+        col += 1
+    }
+    return total
+}
+
+// PickUtility selects the highest-scoring candidate (up to 16), adding a
+// non-negative hysteresis bonus to `current_idx` to suppress decision chatter.
+// Deterministic ties favor the lowest index.
+func PickUtility(count: usize, scores: []f64, current_idx: i32, hysteresis_bonus: f64) -> i32 {
+    var n = count
+    if n > scores.len {
+        n = scores.len
+    }
+    if n > MAX_UTILITY {
+        n = MAX_UTILITY
+    }
+    if n == 0 {
+        return -1
+    }
+    var bonus = hysteresis_bonus
+    if bonus < 0.0 || bonus != bonus {
+        bonus = 0.0
+    }
+    var best_idx: i32 = 0
+    var best_score = -1.0e30
+    var i: usize = 0
+    while i < n {
+        var s = scores[i]
+        if s != s {
+            s = -1.0e30
+        }
+        if (i as i32) == current_idx {
+            s += bonus
+        }
+        if i == 0 || s > best_score {
+            best_score = s
+            best_idx = i as i32
+        }
+        i += 1
+    }
+    return best_idx
+}
