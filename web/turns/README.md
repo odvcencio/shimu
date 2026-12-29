@@ -27,4 +27,10 @@ Use one `LivePad` for each active stream. `StartPad(&mut pad, now, 20, 120)` set
 
 The controller module uses Shimu's gamepad normalization. A native host can supply a standard snapshot to `controller.Sample` and call `controller.WriteWindow` for Kuda's seven controller fields. A browser without scripts can send the rendered controls through keyboard shortcuts. It has no direct access to analog sticks. Windows Chrome uses Alt with the number row. Use 8, 4, 2 and 6 for up, left, down and right. Use 1 and 3 for the two face buttons.
 
-Run `kuda test input/controller` and `kuda test web/turns` with the same bundled compiler.
+## Live walking
+
+Use a separate `Walk` for each active viewer. Call `StartWalk` when the stream connects. Render `WalkControls` outside other forms. Use `Current` to validate the room and turn before passing the input request and monotonic time in milliseconds to `WalkInput`. Call `NextWalk` until it returns false and advance the game by 20 ms for each successful call. Movement, looking and jumping can overlap. Stop clears the entire pad. Continuous travel expires after eight seconds.
+
+To stream a scene with a stable palette, call `Prepare` once with representative 24-bit RGB samples and any colours that must appear exactly. Pass the palette to `PublishIndexed`. It uses the same frame and backpressure rules as `Publish`. For a width W and height H, allow N = (W + 1) × H scanline bytes. Scratch space needs N + ceil(9N / 8) + 860 bytes. The outgoing packet needs ceil(9N / 8) + 956 bytes.
+
+Run `kuda test input/controller`, `kuda test web/turns` and `kuda test scene3d/softview` with the same bundled compiler.
