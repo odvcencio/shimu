@@ -1,0 +1,644 @@
+// shimu.scene3d.stage encodes one KST1 frame in a caller-owned buffer.
+// All offsets and lengths are bytes. Use little-endian DataView reads.
+// The frame starts with 16 bytes, then exactly op_count commands.
+//   0 magic u32 = 0x3154534b ("KST1")   4 version u16 = 1   6 flags u16 = 0
+//   8 tick u32                         12 op_count u16     14 reserved u16 = 0
+// Each command starts with a 4-byte header.
+//   0 kind u8   1 flags u8 (writer sets 0)   2 payload_len u16
+// Advance by 4 + payload_len. All payloads are multiples of four bytes.
+// Offsets below start at the payload. Each field is f32 unless marked u32.
+// Vectors are consecutive components in xyz or rgba order.
+//
+// 1 CAMERA (36)
+//   0 pos[3]   12 target[3]   24 fov   28 near   32 far
+// 2 MODEL (84)
+//   0 id_hash u32   4 visible u32   8 pos[3]   20 rot[3]   32 scale[3]
+//   44 opacity   48 clip_a u32   52 time_a   56 loop_a u32
+//   60 clip_b u32   64 time_b   68 loop_b u32   72 blend   76 hitstop_x
+//   80 reserved u32 = 0 (the fields use 80 bytes). Visibility and loops are 0 or 1.
+// 3 LIGHT (56)
+//   0 id_hash u32   4 kind u32 (0 directional, 1 point, 2 spot)
+//   8 pos[3]   20 dir[3]   32 rgb[3]   44 intensity   48 range   52 cone
+// 4 UNIFORMS (8 + 4*n, where n = (payload_len - 8) / 4)
+//   0 target_kind u32 (0 object, 1 post)   4 id_hash u32   8 values[n]
+// 5 RIBBON (28 + 12*pt_count)
+//   0 id_hash u32   4 width   8 rgba[4]   24 pt_count u32   28 pts[3*pt_count]
+// 6 BURST (88)
+//   0 kind u32 (0 point, 1 sphere, 2 disc, 3 spiral)   4 count u32   8 additive u32
+//   12 pos[3]   24 radius   28 life   32 scatter   36 wind[3]
+//   48 gravity   52 orbit   56 size0   60 size1   64 col0[3]   76 col1[3]
+// 7 DECAL (28)
+//   0 frame u32   4 x   8 y   12 z   16 size   20 rot   24 opacity
+// 8 POSTFX (24)
+//   0 bloom_thresh   4 bloom_strength   8 exposure   12 contrast   16 saturation   20 vignette
+pkg shimu.scene3d.stage
+
+import std.core
+
+const STAGE_MAGIC: u32 = 0x3154534bu32
+
+const STAGE_VERSION: u16 = 1u16
+
+const STAGE_HEADER_SIZE: usize = 16
+
+const COMMAND_HEADER_SIZE: usize = 4
+
+const KIND_CAMERA: u8 = 1u8
+
+const KIND_MODEL: u8 = 2u8
+
+const KIND_LIGHT: u8 = 3u8
+
+const KIND_UNIFORMS: u8 = 4u8
+
+const KIND_RIBBON: u8 = 5u8
+
+const KIND_BURST: u8 = 6u8
+
+const KIND_DECAL: u8 = 7u8
+
+const KIND_POSTFX: u8 = 8u8
+
+const CAMERA_SIZE: usize = 36
+
+const MODEL_SIZE: usize = 84
+
+const LIGHT_SIZE: usize = 56
+
+const UNIFORMS_BASE: usize = 8
+
+const RIBBON_BASE: usize = 28
+
+const BURST_SIZE: usize = 88
+
+const DECAL_SIZE: usize = 28
+
+const POSTFX_SIZE: usize = 24
+
+// HashName uses the same FNV-1a-32 byte hash as shimu.web.kdb.HashID.
+func HashName(name: []u8) -> u32 {
+    var h: u32 = 2166136261u32
+    for b in name {
+        h = (h ^ (b as u32)) * 16777619u32
+    }
+    return h
+}
+
+func putU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    guard off <= buf.len && buf.len - off >= 2 else {
+        return
+    }
+    buf[off] = (v & 0xffu16) as u8
+    buf[off + 1] = (v >> 8u16) as u8
+}
+
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    guard off <= buf.len && buf.len - off >= 4 else {
+        return
+    }
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = (v >> 24u32) as u8
+}
+
+func getU16LE(buf: []u8, off: usize) -> u16 {
+    guard off <= buf.len && buf.len - off >= 2 else {
+        return 0u16
+    }
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    guard off <= buf.len && buf.len - off >= 4 else {
+        return 0u32
+    }
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+// The freestanding entry points use absolute byte offsets and return
+// zero for short reads. StageReader also records the error in Failed().
+func ReadU32(frame: []u8, off: usize) -> u32 {
+    guard off <= frame.len && frame.len - off >= 4 else {
+        return 0u32
+    }
+    return getU32LE(frame, off)
+}
+
+func ReadF32(frame: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(ReadU32(frame, off))
+}
+
+func putF32LE(mut buf: []mut u8, off: usize, v: f32) {
+    putU32LE(buf, off, math.f32_bits(v))
+}
+
+func putFloats(mut buf: []mut u8, off: usize, values: []f32) {
+    for i in 0..values.len {
+        putF32LE(buf, off + 4 * i, values[i])
+    }
+}
+
+struct Camera {
+    pos: [3]f32,
+    target: [3]f32,
+    fov: f32,
+    near: f32,
+    far: f32,
+}
+
+struct Model {
+    id_hash: u32,
+    visible: u32,
+    pos: [3]f32,
+    rot: [3]f32,
+    scale: [3]f32,
+    opacity: f32,
+    clip_a: u32,
+    time_a: f32,
+    loop_a: u32,
+    clip_b: u32,
+    time_b: f32,
+    loop_b: u32,
+    blend: f32,
+    hitstop_x: f32,
+}
+
+struct Light {
+    id_hash: u32,
+    kind: u32,
+    pos: [3]f32,
+    dir: [3]f32,
+    rgb: [3]f32,
+    intensity: f32,
+    range: f32,
+    cone: f32,
+}
+
+struct Burst {
+    kind: u32,
+    count: u32,
+    additive: u32,
+    pos: [3]f32,
+    radius: f32,
+    life: f32,
+    scatter: f32,
+    wind: [3]f32,
+    gravity: f32,
+    orbit: f32,
+    size0: f32,
+    size1: f32,
+    col0: [3]f32,
+    col1: [3]f32,
+}
+
+struct Decal {
+    frame: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    size: f32,
+    rot: f32,
+    opacity: f32,
+}
+
+struct PostFX {
+    bloom_thresh: f32,
+    bloom_strength: f32,
+    exposure: f32,
+    contrast: f32,
+    saturation: f32,
+    vignette: f32,
+}
+
+// The wasm32 entry points take the buffer and state separately. Pass each
+// returned state to the next Encode call, then to FinishFrame.
+struct WriterState {
+    pos: usize,
+    tick: u32,
+    op_count: u16,
+    failed: bool,
+}
+
+func BeginFrame(mut buf: []mut u8, tick: u32) -> WriterState {
+    var state: WriterState
+    state.tick = tick
+    state.failed = buf.len < STAGE_HEADER_SIZE
+    guard !state.failed else {
+        return state
+    }
+    putU32LE(buf, 0, STAGE_MAGIC)
+    putU16LE(buf, 4, STAGE_VERSION)
+    putU16LE(buf, 6, 0u16)
+    putU32LE(buf, 8, tick)
+    putU16LE(buf, 12, 0u16)
+    putU16LE(buf, 14, 0u16)
+    state.pos = STAGE_HEADER_SIZE
+    return state
+}
+
+func failedWrite(state: WriterState) -> WriterState {
+    var result = state
+    result.failed = true
+    return result
+}
+
+// Reserve the whole command before touching any bytes. Limit the number
+// of extra floats before multiplication so a wasm32 usize cannot wrap.
+func begin(mut buf: []mut u8, state: WriterState, kind: u8, base: usize, extra: usize) -> WriterState {
+    guard !state.failed && state.op_count != 0xffffu16 && base <= 65535 && extra <= (65535 - base) / 4 else {
+        return failedWrite(state)
+    }
+    let size = base + 4 * extra
+    let p = state.pos
+    guard p >= STAGE_HEADER_SIZE && p <= buf.len && buf.len - p >= COMMAND_HEADER_SIZE + size else {
+        return failedWrite(state)
+    }
+    buf[p] = kind
+    buf[p + 1] = 0u8
+    putU16LE(buf, p + 2, size as u16)
+    var next = state
+    next.pos = p + COMMAND_HEADER_SIZE + size
+    next.op_count = state.op_count + 1u16
+    return next
+}
+
+func EncodeCamera(mut buf: []mut u8, state: WriterState, c: Camera) -> WriterState {
+    let next = begin(buf, state, KIND_CAMERA, CAMERA_SIZE, 0)
+    guard !next.failed else {
+        return next
+    }
+    let p = state.pos + COMMAND_HEADER_SIZE
+    putFloats(buf, p, c.pos)
+    putFloats(buf, p + 12, c.target)
+    putF32LE(buf, p + 24, c.fov)
+    putF32LE(buf, p + 28, c.near)
+    putF32LE(buf, p + 32, c.far)
+    return next
+}
+
+func EncodeModel(mut buf: []mut u8, state: WriterState, m: Model) -> WriterState {
+    guard m.visible <= 1u32 && m.loop_a <= 1u32 && m.loop_b <= 1u32 else {
+        return failedWrite(state)
+    }
+    let next = begin(buf, state, KIND_MODEL, MODEL_SIZE, 0)
+    guard !next.failed else {
+        return next
+    }
+    let p = state.pos + COMMAND_HEADER_SIZE
+    putU32LE(buf, p, m.id_hash)
+    putU32LE(buf, p + 4, m.visible)
+    putFloats(buf, p + 8, m.pos)
+    putFloats(buf, p + 20, m.rot)
+    putFloats(buf, p + 32, m.scale)
+    putF32LE(buf, p + 44, m.opacity)
+    putU32LE(buf, p + 48, m.clip_a)
+    putF32LE(buf, p + 52, m.time_a)
+    putU32LE(buf, p + 56, m.loop_a)
+    putU32LE(buf, p + 60, m.clip_b)
+    putF32LE(buf, p + 64, m.time_b)
+    putU32LE(buf, p + 68, m.loop_b)
+    putF32LE(buf, p + 72, m.blend)
+    putF32LE(buf, p + 76, m.hitstop_x)
+    putU32LE(buf, p + 80, 0u32)
+    return next
+}
+
+func EncodeLight(mut buf: []mut u8, state: WriterState, light: Light) -> WriterState {
+    guard light.kind <= 2u32 else {
+        return failedWrite(state)
+    }
+    let next = begin(buf, state, KIND_LIGHT, LIGHT_SIZE, 0)
+    guard !next.failed else {
+        return next
+    }
+    let p = state.pos + COMMAND_HEADER_SIZE
+    putU32LE(buf, p, light.id_hash)
+    putU32LE(buf, p + 4, light.kind)
+    putFloats(buf, p + 8, light.pos)
+    putFloats(buf, p + 20, light.dir)
+    putFloats(buf, p + 32, light.rgb)
+    putF32LE(buf, p + 44, light.intensity)
+    putF32LE(buf, p + 48, light.range)
+    putF32LE(buf, p + 52, light.cone)
+    return next
+}
+
+func EncodeUniforms(mut buf: []mut u8, state: WriterState, target_kind: u32, id_hash: u32, values: []f32) -> WriterState {
+    guard target_kind <= 1u32 else {
+        return failedWrite(state)
+    }
+    let next = begin(buf, state, KIND_UNIFORMS, UNIFORMS_BASE, values.len)
+    guard !next.failed else {
+        return next
+    }
+    let p = state.pos + COMMAND_HEADER_SIZE
+    putU32LE(buf, p, target_kind)
+    putU32LE(buf, p + 4, id_hash)
+    putFloats(buf, p + 8, values)
+    return next
+}
+
+func EncodeRibbon(mut buf: []mut u8, state: WriterState, id_hash: u32, width: f32, rgba: [4]f32, pts: []f32) -> WriterState {
+    guard pts.len % 3 == 0 else {
+        return failedWrite(state)
+    }
+    let next = begin(buf, state, KIND_RIBBON, RIBBON_BASE, pts.len)
+    guard !next.failed else {
+        return next
+    }
+    let p = state.pos + COMMAND_HEADER_SIZE
+    putU32LE(buf, p, id_hash)
+    putF32LE(buf, p + 4, width)
+    putFloats(buf, p + 8, rgba)
+    putU32LE(buf, p + 24, (pts.len / 3) as u32)
+    putFloats(buf, p + 28, pts)
+    return next
+}
+
+func EncodeBurst(mut buf: []mut u8, state: WriterState, b: Burst) -> WriterState {
+    guard b.kind <= 3u32 else {
+        return failedWrite(state)
+    }
+    let next = begin(buf, state, KIND_BURST, BURST_SIZE, 0)
+    guard !next.failed else {
+        return next
+    }
+    let p = state.pos + COMMAND_HEADER_SIZE
+    putU32LE(buf, p, b.kind)
+    putU32LE(buf, p + 4, b.count)
+    putU32LE(buf, p + 8, b.additive)
+    putFloats(buf, p + 12, b.pos)
+    putF32LE(buf, p + 24, b.radius)
+    putF32LE(buf, p + 28, b.life)
+    putF32LE(buf, p + 32, b.scatter)
+    putFloats(buf, p + 36, b.wind)
+    putF32LE(buf, p + 48, b.gravity)
+    putF32LE(buf, p + 52, b.orbit)
+    putF32LE(buf, p + 56, b.size0)
+    putF32LE(buf, p + 60, b.size1)
+    putFloats(buf, p + 64, b.col0)
+    putFloats(buf, p + 76, b.col1)
+    return next
+}
+
+func EncodeDecal(mut buf: []mut u8, state: WriterState, decal: Decal) -> WriterState {
+    let next = begin(buf, state, KIND_DECAL, DECAL_SIZE, 0)
+    guard !next.failed else {
+        return next
+    }
+    let p = state.pos + COMMAND_HEADER_SIZE
+    putU32LE(buf, p, decal.frame)
+    putF32LE(buf, p + 4, decal.x)
+    putF32LE(buf, p + 8, decal.y)
+    putF32LE(buf, p + 12, decal.z)
+    putF32LE(buf, p + 16, decal.size)
+    putF32LE(buf, p + 20, decal.rot)
+    putF32LE(buf, p + 24, decal.opacity)
+    return next
+}
+
+func EncodePostFX(mut buf: []mut u8, state: WriterState, fx: PostFX) -> WriterState {
+    let next = begin(buf, state, KIND_POSTFX, POSTFX_SIZE, 0)
+    guard !next.failed else {
+        return next
+    }
+    let p = state.pos + COMMAND_HEADER_SIZE
+    putF32LE(buf, p, fx.bloom_thresh)
+    putF32LE(buf, p + 4, fx.bloom_strength)
+    putF32LE(buf, p + 8, fx.exposure)
+    putF32LE(buf, p + 12, fx.contrast)
+    putF32LE(buf, p + 16, fx.saturation)
+    putF32LE(buf, p + 20, fx.vignette)
+    return next
+}
+
+func FinishFrame(mut buf: []mut u8, state: WriterState) -> usize {
+    guard !state.failed && state.pos >= STAGE_HEADER_SIZE && state.pos <= buf.len else {
+        return 0
+    }
+    putU32LE(buf, 8, state.tick)
+    putU16LE(buf, 12, state.op_count)
+    return state.pos
+}
+
+// Kuda 0.16 cannot lower a slice field in a wasm32 struct. Pair binds
+// the borrowed buffer to the state for Kuda callers. These methods call
+// the same functions that the freestanding module exports directly.
+// Init clears tick. Call SetTick before Finish to set the game tick.
+// A failed write leaves every byte and the cursor unchanged, and
+// Finish returns zero until the next Init.
+type StageWriter = core.Pair<[]mut u8, WriterState>
+
+trait StageWriting {
+    func Init(self: &mut Self, mut buf: []mut u8) -> bool
+    func SetTick(self: &mut Self, tick: u32)
+    func WriteCamera(self: &mut Self, c: Camera) -> bool
+    func WriteModel(self: &mut Self, m: Model) -> bool
+    func WriteLight(self: &mut Self, light: Light) -> bool
+    func WriteUniforms(self: &mut Self, target_kind: u32, id_hash: u32, values: []f32) -> bool
+    func WriteRibbon(self: &mut Self, id_hash: u32, width: f32, rgba: [4]f32, pts: []f32) -> bool
+    func WriteBurst(self: &mut Self, b: Burst) -> bool
+    func WriteDecal(self: &mut Self, decal: Decal) -> bool
+    func WritePostFX(self: &mut Self, fx: PostFX) -> bool
+    func Finish(self: &mut Self) -> usize
+}
+
+impl StageWriting for StageWriter {
+    func Init(self: &mut StageWriter, mut buf: []mut u8) -> bool {
+        self.first = buf
+        self.second = BeginFrame(buf, 0u32)
+        return !self.second.failed
+    }
+    func SetTick(self: &mut StageWriter, tick: u32) {
+        self.second.tick = tick
+    }
+    func WriteCamera(self: &mut StageWriter, c: Camera) -> bool {
+        self.second = EncodeCamera(self.first, self.second, c)
+        return !self.second.failed
+    }
+    func WriteModel(self: &mut StageWriter, m: Model) -> bool {
+        self.second = EncodeModel(self.first, self.second, m)
+        return !self.second.failed
+    }
+    func WriteLight(self: &mut StageWriter, light: Light) -> bool {
+        self.second = EncodeLight(self.first, self.second, light)
+        return !self.second.failed
+    }
+    func WriteUniforms(self: &mut StageWriter, target_kind: u32, id_hash: u32, values: []f32) -> bool {
+        self.second = EncodeUniforms(self.first, self.second, target_kind, id_hash, values)
+        return !self.second.failed
+    }
+    func WriteRibbon(self: &mut StageWriter, id_hash: u32, width: f32, rgba: [4]f32, pts: []f32) -> bool {
+        self.second = EncodeRibbon(self.first, self.second, id_hash, width, rgba, pts)
+        return !self.second.failed
+    }
+    func WriteBurst(self: &mut StageWriter, b: Burst) -> bool {
+        self.second = EncodeBurst(self.first, self.second, b)
+        return !self.second.failed
+    }
+    func WriteDecal(self: &mut StageWriter, decal: Decal) -> bool {
+        self.second = EncodeDecal(self.first, self.second, decal)
+        return !self.second.failed
+    }
+    func WritePostFX(self: &mut StageWriter, fx: PostFX) -> bool {
+        self.second = EncodePostFX(self.first, self.second, fx)
+        return !self.second.failed
+    }
+    func Finish(self: &mut StageWriter) -> usize {
+        return FinishFrame(self.first, self.second)
+    }
+}
+
+struct CommandHeader {
+    kind: u8,
+    flags: u8,
+    payload_len: u16,
+    payload_offset: usize,
+}
+
+struct ReaderState {
+    pos: usize,
+    tick: u32,
+    op_count: u16,
+    remaining: u16,
+    failed: bool,
+}
+
+// Supply exactly the bytes returned by Finish. Init checks the frame
+// header. Next checks one complete command on each call.
+func ParseHeader(frame: []u8) -> ReaderState {
+    var state: ReaderState
+    state.failed = true
+    guard frame.len >= STAGE_HEADER_SIZE else {
+        return state
+    }
+    guard getU32LE(frame, 0) == STAGE_MAGIC && getU16LE(frame, 4) == STAGE_VERSION else {
+        return state
+    }
+    guard getU16LE(frame, 6) == 0u16 && getU16LE(frame, 14) == 0u16 else {
+        return state
+    }
+    let count = getU16LE(frame, 12)
+    guard count != 0u16 || frame.len == STAGE_HEADER_SIZE else {
+        return state
+    }
+    state.pos = STAGE_HEADER_SIZE
+    state.tick = getU32LE(frame, 8)
+    state.op_count = count
+    state.remaining = count
+    state.failed = false
+    return state
+}
+
+func validPayload(frame: []u8, kind: u8, p: usize, size: usize) -> bool {
+    if kind == KIND_CAMERA {
+        return size == CAMERA_SIZE
+    }
+    if kind == KIND_MODEL {
+        guard size == MODEL_SIZE && getU32LE(frame, p + 80) == 0u32 else {
+            return false
+        }
+        return getU32LE(frame, p + 4) <= 1u32 && getU32LE(frame, p + 56) <= 1u32 && getU32LE(frame, p + 68) <= 1u32
+    }
+    if kind == KIND_LIGHT {
+        return size == LIGHT_SIZE && getU32LE(frame, p + 4) <= 2u32
+    }
+    if kind == KIND_UNIFORMS {
+        return size >= UNIFORMS_BASE && size % 4 == 0 && getU32LE(frame, p) <= 1u32
+    }
+    if kind == KIND_RIBBON {
+        guard size >= RIBBON_BASE else {
+            return false
+        }
+        // Divide the bounded payload size instead of multiplying an untrusted count.
+        let bytes = size - RIBBON_BASE
+        return bytes % 12 == 0 && getU32LE(frame, p + 24) == (bytes / 12) as u32
+    }
+    if kind == KIND_BURST {
+        return size == BURST_SIZE && getU32LE(frame, p) <= 3u32
+    }
+    if kind == KIND_DECAL {
+        return size == DECAL_SIZE
+    }
+    return kind == KIND_POSTFX && size == POSTFX_SIZE
+}
+
+// DecodeCommand returns kind zero for an invalid or truncated command.
+func DecodeCommand(frame: []u8, off: usize) -> CommandHeader {
+    var cmd: CommandHeader
+    guard off <= frame.len && frame.len - off >= COMMAND_HEADER_SIZE else {
+        return cmd
+    }
+    let p = off + COMMAND_HEADER_SIZE
+    let len = getU16LE(frame, off + 2)
+    let size = len as usize
+    guard size <= frame.len - p && validPayload(frame, frame[off], p, size) else {
+        return cmd
+    }
+    cmd.kind = frame[off]
+    cmd.flags = frame[off + 1]
+    cmd.payload_len = len
+    cmd.payload_offset = p
+    return cmd
+}
+
+// ReadU32 and ReadF32 take absolute frame offsets. The reader records
+// a failed read and returns zero if the four bytes do not fit.
+type StageReader = core.Pair<[]u8, ReaderState>
+
+trait StageReading {
+    func Init(self: &mut Self, frame: []u8) -> bool
+    func Tick(self: &Self) -> u32
+    func OpCount(self: &Self) -> u16
+    func Failed(self: &Self) -> bool
+    func Next(self: &mut Self) -> ?CommandHeader
+    func ReadU32(self: &mut Self, off: usize) -> u32
+    func ReadF32(self: &mut Self, off: usize) -> f32
+}
+
+impl StageReading for StageReader {
+    func Init(self: &mut StageReader, frame: []u8) -> bool {
+        self.first = frame
+        self.second = ParseHeader(frame)
+        return !self.second.failed
+    }
+    func Tick(self: &StageReader) -> u32 {
+        return self.second.tick
+    }
+    func OpCount(self: &StageReader) -> u16 {
+        return self.second.op_count
+    }
+    func Failed(self: &StageReader) -> bool {
+        return self.second.failed
+    }
+    // None with Failed() false is the end of a valid frame.
+    func Next(self: &mut StageReader) -> ?CommandHeader {
+        guard !self.second.failed && self.second.remaining != 0u16 else {
+            return none
+        }
+        let cmd = DecodeCommand(self.first, self.second.pos)
+        guard cmd.kind != 0u8 else {
+            self.second.failed = true
+            return none
+        }
+        let end = cmd.payload_offset + (cmd.payload_len as usize)
+        guard self.second.remaining != 1u16 || end == self.first.len else {
+            self.second.failed = true
+            return none
+        }
+        self.second.pos = end
+        self.second.remaining -= 1u16
+        return some(cmd)
+    }
+    func ReadU32(self: &mut StageReader, off: usize) -> u32 {
+        guard !self.second.failed && off <= self.first.len && self.first.len - off >= 4 else {
+            self.second.failed = true
+            return 0u32
+        }
+        return getU32LE(self.first, off)
+    }
+    func ReadF32(self: &mut StageReader, off: usize) -> f32 {
+        return math.f32_from_bits(self.ReadU32(off))
+    }
+}
