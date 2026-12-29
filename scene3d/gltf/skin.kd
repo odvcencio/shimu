@@ -1,0 +1,457 @@
+pkg shimu.scene3d.gltf
+
+// Fixed stack scratch. A pose stores dense XYZ, XYZW, XYZ arrays in node order.
+const POSE_XYZ: usize = MAX_NODES * 3
+
+const POSE_XYZW: usize = MAX_NODES * 4
+
+const WORLD_FLOATS: usize = MAX_NODES * 16
+
+func skinFinite(x: f32) -> bool {
+    return (math.f32_bits(x) & 0x7f800000u32) != 0x7f800000u32
+}
+
+func unitQuat(mut q: []mut f32, off: usize) -> bool {
+    guard off <= q.len && q.len - off >= 4 else { return false }
+    let x = q[off]
+    let y = q[off + 1]
+    let z = q[off + 2]
+    let w = q[off + 3]
+    let norm = x * x + y * y + z * z + w * w
+    if norm <= 0.0f32 || !skinFinite(norm) {
+        return false
+    }
+    let inv = (1.0 / math.sqrt(norm as f64)) as f32
+    q[off] = x * inv
+    q[off + 1] = y * inv
+    q[off + 2] = z * inv
+    q[off + 3] = w * inv
+    return true
+}
+
+// sin(t*angle)/sin(angle), with no trig imports. Expand sin(2*t*h)/sin(h)
+// in powers of (1-cos(h)) and divide by 2*cos(h), where h = angle/2.
+// Shortest-arc interpolation bounds h by pi/4, so the series converges
+// rapidly even for a 180-degree rotation. It also works at angle zero.
+func slerpWeight(t: f32, cos_half: f32) -> f32 {
+    let f = 4.0f32 * t * t
+    let d = 1.0f32 - cos_half
+    var sum: f32 = 1.0f32
+    var k: f32 = 7.0f32
+    while k > 0.0f32 {
+        sum = 1.0f32 + sum * d * (k * k - f) / (k * (2.0f32 * k + 1.0f32))
+        k -= 1.0f32
+    }
+    return sum * t / cos_half
+}
+
+// Both inputs are unit quaternions. Write the result over the first one.
+func slerpQuat(mut a: []mut f32, ai: usize, b: []f32, bi: usize, t: f32) -> bool {
+    guard ai <= a.len && a.len - ai >= 4 && bi <= b.len && b.len - bi >= 4 else { return false }
+    var dot: f32 = 0.0f32
+    var i: usize = 0
+    while i < 4 {
+        dot += a[ai + i] * b[bi + i]
+        i += 1
+    }
+    var sign: f32 = 1.0f32
+    if dot < 0.0f32 {
+        sign = -1.0f32
+        dot = -dot
+    }
+    let cos_half = math.sqrt(0.5 + 0.5 * (dot as f64)) as f32
+    let wa = slerpWeight(1.0f32 - t, cos_half)
+    let wb = sign * slerpWeight(t, cos_half)
+    i = 0
+    while i < 4 {
+        a[ai + i] = wa * a[ai + i] + wb * b[bi + i]
+        i += 1
+    }
+    return unitQuat(a, ai)
+}
+
+func keyTime(glb: []u8, base: usize, stride: usize, idx: usize) -> f32 {
+    return readFloat(glb, base + idx * stride)
+}
+
+// Integer rotation tracks use the same normalized conversion as GPU
+// vertex attributes. Both negative extrema of signed formats map to -1.
+func trackValue(glb: []u8, base: usize, component: usize, kind: usize) -> f32 {
+    if kind == 5126 {
+        return readFloat(glb, base + 4 * component)
+    }
+    if kind == 5121 {
+        return (glb[base + component] as f32) / 255.0f32
+    }
+    if kind == 5120 {
+        let v = glb[base + component] as i32
+        if v == 128 {
+            return -1.0f32
+        }
+        if v > 128 {
+            return ((v - 256) as f32) / 127.0f32
+        }
+        return (v as f32) / 127.0f32
+    }
+    let off = base + 2 * component
+    guard off <= glb.len && glb.len - off >= 2 else { return math.f32_from_bits(0x7fc00000u32) }
+    let word = (glb[off] as i32) + 256 * (glb[off + 1] as i32)
+    if kind == 5123 {
+        return (word as f32) / 65535.0f32
+    }
+    if word == 32768 {
+        return -1.0f32
+    }
+    if word > 32768 {
+        return ((word - 65536) as f32) / 32767.0f32
+    }
+    return (word as f32) / 32767.0f32
+}
+
+// ParseGLB has checked the sampler shape, time order and byte ranges.
+// Use the last time <= t, clamped to either end for shorter tracks.
+func sampleTrack(glb: []u8, bin: usize, input: GltfAccessor, output: GltfAccessor, mode: usize, t: f32, mut dst: []mut f32, off: usize) -> bool {
+    let times = bin + input.bin_offset
+    var lo: usize = 0
+    var hi = input.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if keyTime(glb, times, input.stride, mid) <= t {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    var key: usize = 0
+    if lo > 0 {
+        key = lo - 1
+    }
+    var u: f32 = 0.0f32
+    var dt: f32 = 0.0f32
+    if mode != 1 && lo > 0 && lo < input.count {
+        let left = keyTime(glb, times, input.stride, key)
+        dt = keyTime(glb, times, input.stride, lo) - left
+        u = (t - left) / dt
+    }
+    // Cubic keys store (incoming tangent, value, outgoing tangent).
+    var stride = output.stride
+    var base = bin + output.bin_offset
+    if mode == 2 {
+        base += stride
+        stride *= 3
+    }
+    let first = base + stride * key
+    let next = first + stride
+    let width = output.components
+    var q: [4]f32
+    var i: usize = 0
+    while i < width {
+        let a = trackValue(glb, first, i, output.component_type)
+        var value = a
+        if u > 0.0f32 {
+            let b = trackValue(glb, next, i, output.component_type)
+            if mode == 2 {
+                let m0 = dt * trackValue(glb, first + output.stride, i, output.component_type)
+                let m1 = dt * trackValue(glb, next - output.stride, i, output.component_type)
+                let v = 1.0f32 - u
+                value = v * v * ((1.0f32 + 2.0f32 * u) * a + u * m0) + u * u * ((1.0f32 + 2.0f32 * v) * b - v * m1)
+            } else if width == 4 {
+                q[i] = b
+            } else {
+                value = (1.0f32 - u) * a + u * b
+            }
+        }
+        if !skinFinite(value) {
+            return false
+        }
+        dst[off + i] = value
+        i += 1
+    }
+    if width != 4 {
+        return true
+    }
+    if !unitQuat(dst, off) {
+        return false
+    }
+    if mode == 0 && u > 0.0f32 {
+        return unitQuat(q, 0) && slerpQuat(dst, off, q, 0, u)
+    }
+    return true
+}
+
+func findClip(asset: &GltfAsset, hash: u32) -> usize {
+    var found = asset.animation_count
+    var i: usize = 0
+    while i < asset.animation_count {
+        if asset.animations[i].full_hash == hash {
+            return i
+        }
+        if found == asset.animation_count && asset.animations[i].name_hash == hash {
+            found = i
+        }
+        i += 1
+    }
+    return found
+}
+
+// Sample local TRS into 3, 4 and 3 floats per node. Hash 0 selects the
+// rest pose. Unanimated fields retain the node defaults. Matrix nodes
+// use their original local matrix during world evaluation.
+@assert_fact(allocates == none)
+func SamplePose(glb: []u8, asset: &GltfAsset, clip_hash: u32, time_s: f32, looping: bool, mut out_t: []mut f32, mut out_r: []mut f32, mut out_s: []mut f32) -> bool {
+    let count = asset.node_count
+    if count > MAX_NODES || out_t.len < 3 * count || out_r.len < 4 * count || out_s.len < 3 * count {
+        return false
+    }
+    if asset.bin_offset > glb.len || asset.bin_length > glb.len - asset.bin_offset || !skinFinite(time_s) {
+        return false
+    }
+    var i: usize = 0
+    while i < count {
+        var j: usize = 0
+        while j < 3 {
+            out_t[i * 3 + j] = asset.nodes[i].translation[j]
+            out_r[i * 4 + j] = asset.nodes[i].rotation[j]
+            out_s[i * 3 + j] = asset.nodes[i].scale[j]
+            j += 1
+        }
+        out_r[i * 4 + 3] = asset.nodes[i].rotation[3]
+        if !unitQuat(out_r, i * 4) {
+            return false
+        }
+        i += 1
+    }
+    if clip_hash == 0u32 {
+        return true
+    }
+    let idx = findClip(asset, clip_hash)
+    if idx == asset.animation_count {
+        return false
+    }
+    let clip = asset.animations[idx]
+    var t = time_s
+    if looping && clip.duration > 0.0f32 {
+        let d = clip.duration as f64
+        let time = time_s as f64
+        t = (time - math.floor(time / d) * d) as f32
+    }
+    i = clip.first_channel
+    while i < clip.first_channel + clip.channel_count {
+        let ch = asset.channels[i]
+        let input = asset.accessors[ch.input]
+        let output = asset.accessors[ch.output]
+        var ok = false
+        if ch.path == 0 {
+            ok = sampleTrack(glb, asset.bin_offset, input, output, ch.interpolation, t, out_t, 3 * ch.node)
+        } else if ch.path == 1 {
+            ok = sampleTrack(glb, asset.bin_offset, input, output, ch.interpolation, t, out_r, 4 * ch.node)
+        } else {
+            ok = sampleTrack(glb, asset.bin_offset, input, output, ch.interpolation, t, out_s, 3 * ch.node)
+        }
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Column-major T * R * S. Scale acts on the columns of the rotation.
+func localTRS(t: []f32, r: []f32, s: []f32, node: usize, mut m: []mut f32) -> bool {
+    guard node < t.len / 3 && node < s.len / 3 && node < r.len / 4 && m.len >= 16 else { return false }
+    let i = node * 3
+    let q = node * 4
+    let x = r[q]
+    let y = r[q + 1]
+    let z = r[q + 2]
+    let w = r[q + 3]
+    m[0] = (1.0f32 - 2.0f32 * (y * y + z * z)) * s[i]
+    m[1] = 2.0f32 * (x * y + w * z) * s[i]
+    m[2] = 2.0f32 * (x * z - w * y) * s[i]
+    m[3] = 0.0f32
+    m[4] = 2.0f32 * (x * y - w * z) * s[i + 1]
+    m[5] = (1.0f32 - 2.0f32 * (x * x + z * z)) * s[i + 1]
+    m[6] = 2.0f32 * (y * z + w * x) * s[i + 1]
+    m[7] = 0.0f32
+    m[8] = 2.0f32 * (x * z + w * y) * s[i + 2]
+    m[9] = 2.0f32 * (y * z - w * x) * s[i + 2]
+    m[10] = (1.0f32 - 2.0f32 * (x * x + y * y)) * s[i + 2]
+    m[11] = 0.0f32
+    m[12] = t[i]
+    m[13] = t[i + 1]
+    m[14] = t[i + 2]
+    m[15] = 1.0f32
+    return true
+}
+
+// Replace each column in b with the product of a and that column.
+func mulLeft(a: []f32, off: usize, mut b: []mut f32) -> bool {
+    guard off <= a.len && a.len - off >= 16 && b.len >= 16 else { return false }
+    var col: usize = 0
+    while col < 16 {
+        let x = b[col]
+        let y = b[col + 1]
+        let z = b[col + 2]
+        let w = b[col + 3]
+        var row: usize = 0
+        while row < 4 {
+            let i = off + row
+            b[col + row] = a[i] * x + a[i + 4] * y + a[i + 8] * z + a[i + 12] * w
+            row += 1
+        }
+        col += 4
+    }
+    return true
+}
+
+func storeMatrix(mut dst: []mut f32, off: usize, src: []f32) -> bool {
+    guard src.len >= 16 && off <= dst.len && dst.len - off >= 16 else { return false }
+    var i: usize = 0
+    while i < 16 {
+        if !skinFinite(src[i]) {
+            return false
+        }
+        dst[off + i] = src[i]
+        i += 1
+    }
+    return true
+}
+
+func buildWorld(asset: &GltfAsset, t: []f32, r: []f32, s: []f32, mut world: []mut f32) -> bool {
+    var local: [16]f32
+    var i: usize = 0
+    while i < asset.node_count {
+        let n = asset.node_order[i]
+        if asset.nodes[n].has_matrix {
+            var j: usize = 0
+            while j < 16 {
+                local[j] = asset.nodes[n].matrix[j]
+                j += 1
+            }
+        } else {
+            if !localTRS(t, r, s, n, local) { return false }
+        }
+        let parent = asset.nodes[n].parent
+        if parent >= 0 {
+            if !mulLeft(world, 16 * (parent as usize), local) { return false }
+        }
+        if !storeMatrix(world, 16 * n, local) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Return the node count and write one rest-pose world matrix per node
+// in original glTF order. Errors use the same codes as EvalSkinBlended.
+@assert_fact(allocates == none)
+func EvalNodeMatrices(glb: []u8, asset: &GltfAsset, mut out_world: []mut f32) -> i32 {
+    if asset.node_count > out_world.len / 16 {
+        return -2
+    }
+    var t: [POSE_XYZ]f32
+    var r: [POSE_XYZW]f32
+    var s: [POSE_XYZ]f32
+    if !SamplePose(glb, asset, 0u32, 0.0f32, false, t, r, s) {
+        return -3
+    }
+    if !buildWorld(asset, t, r, s, out_world) {
+        return -4
+    }
+    return asset.node_count as i32
+}
+
+func blendPose(count: usize, mut t: []mut f32, mut r: []mut f32, mut s: []mut f32, bt: []f32, br: []f32, bs: []f32, blend: f32) -> bool {
+    var i: usize = 0
+    let a = 1.0f32 - blend
+    while i < count * 3 {
+        t[i] = a * t[i] + blend * bt[i]
+        s[i] = a * s[i] + blend * bs[i]
+        i += 1
+    }
+    i = 0
+    while i < count * 4 {
+        if !slerpQuat(r, i, br, i, blend) {
+            return false
+        }
+        i += 4
+    }
+    return true
+}
+
+func skinMatrices(glb: []u8, asset: &GltfAsset, skin_idx: usize, world: []f32, mut dst: []mut f32) -> i32 {
+    let bind = asset.skins[skin_idx].inverse_bind_matrices
+    let count = asset.skins[skin_idx].joint_count
+    var m: [16]f32
+    var i: usize = 0
+    while i < count {
+        let node = asset.skins[skin_idx].joints[i]
+        var j: usize = 0
+        if bind >= 0 {
+            let accessor = asset.accessors[bind as usize]
+            let base = asset.bin_offset + accessor.bin_offset + i * accessor.stride
+            while j < 16 {
+                m[j] = readFloat(glb, base + 4 * j)
+                j += 1
+            }
+            if !mulLeft(world, node * 16, m) { return -4 }
+        } else {
+            while j < 16 {
+                m[j] = world[node * 16 + j]
+                j += 1
+            }
+        }
+        if !storeMatrix(dst, i * 16, m) {
+            return -4
+        }
+        i += 1
+    }
+    return count as i32
+}
+
+// Blend local TRS before traversing the hierarchy. Blend saturates to
+// [0,1] and an unused endpoint need not exist. Output is world * inverse
+// bind in skin joint order, 16 column-major floats per joint. Return the
+// joint count, -1 for invalid skin, -2 for insufficient space, -3 for
+// invalid sample inputs or -4 for a non-finite resulting matrix.
+@assert_fact(allocates == none)
+func EvalSkinBlended(glb: []u8, asset: &GltfAsset, skin_idx: usize, clip_a: u32, time_a: f32, loop_a: bool, clip_b: u32, time_b: f32, loop_b: bool, blend: f32, mut out_matrices: []mut f32) -> i32 {
+    if skin_idx >= asset.skin_count {
+        return -1
+    }
+    if asset.skins[skin_idx].joint_count > out_matrices.len / 16 {
+        return -2
+    }
+    if !skinFinite(blend) {
+        return -3
+    }
+    var t: [POSE_XYZ]f32
+    var r: [POSE_XYZW]f32
+    var s: [POSE_XYZ]f32
+    if blend >= 1.0f32 {
+        if !SamplePose(glb, asset, clip_b, time_b, loop_b, t, r, s) {
+            return -3
+        }
+    } else {
+        if !SamplePose(glb, asset, clip_a, time_a, loop_a, t, r, s) {
+            return -3
+        }
+        if blend > 0.0f32 {
+            var bt: [POSE_XYZ]f32
+            var br: [POSE_XYZW]f32
+            var bs: [POSE_XYZ]f32
+            if !SamplePose(glb, asset, clip_b, time_b, loop_b, bt, br, bs) {
+                return -3
+            }
+            if !blendPose(asset.node_count, t, r, s, bt, br, bs, blend) {
+                return -3
+            }
+        }
+    }
+    var world: [WORLD_FLOATS]f32
+    if !buildWorld(asset, t, r, s, world) {
+        return -4
+    }
+    return skinMatrices(glb, asset, skin_idx, world, out_matrices)
+}
