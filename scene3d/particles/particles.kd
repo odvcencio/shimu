@@ -1,0 +1,477 @@
+// Fixed storage for Y-up effects. A zeroed pool is empty. Kuda 0.16
+// wasm32 accepts slices but cannot lower reference parameters. Pass a
+// pool array directly, e.g. Step(pool, dt) and PackInstances(pool, out).
+// All packers stop before a partial instance or ribbon segment.
+//
+// In the standalone WASM module each slice takes an i32 byte address
+// and an i32 element count. Fixed vector arguments take a byte address.
+// Slots occupy 92 bytes per particle, 216 per ribbon and 36 per decal.
+// The seed, ribbon slot and point count are i64 arguments.
+pkg shimu.scene3d.particles
+
+const MAX_PARTICLES: usize = 1024
+
+const MAX_RIBBONS: usize = 4
+
+const MAX_RIBBON_PTS: usize = 16
+
+const MAX_DECALS: usize = 32
+
+// Emitter numbers are the KST1 Burst.kind values.
+const EMIT_POINT: u32 = 0u32
+
+const EMIT_SPHERE: u32 = 1u32
+
+const EMIT_DISC: u32 = 2u32
+
+const EMIT_SPIRAL: u32 = 3u32
+
+const INSTANCE_FLOATS: usize = 12
+
+const RIBBON_VERTEX_FLOATS: usize = 9
+
+const DECAL_FLOATS: usize = 8
+
+const EPSILON: f32 = 0.000001f32
+
+struct Point {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+struct Particle {
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    center_x: f32,
+    center_z: f32,
+    ax: f32,
+    ay: f32,
+    az: f32,
+    orbit: f32,
+    life: f32,
+    remaining: f32,
+    size0: f32,
+    size1: f32,
+    col0: [3]f32,
+    col1: [3]f32,
+    additive: f32,
+}
+
+type ParticlePool = [MAX_PARTICLES]Particle
+
+// SplitMix64. Take the high 24 bits so the result fits exactly in f32
+// and never rounds up to 1. State belongs to this burst alone.
+const INCREMENT: u64 = 0x9e3779b97f4a7c15u64
+
+func randomUnit(state: u64) -> f32 {
+    var z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    return ((z ^ (z >> 31u64)) >> 40u64) as f32 / 16777216.0f32
+}
+
+// Two turns with a seeded phase. Interpolate successive quarter-turn
+// axes and normalize to keep the radius linear without host trig calls.
+func spiralDirection(phase: f32) -> Point {
+    let quadrant = phase as u32
+    let f = phase - (quadrant as f32)
+    var x = 1.0f32 - f
+    var z = f
+    if (quadrant & 1u32) != 0u32 {
+        x = -f
+        z = 1.0f32 - f
+    }
+    if (quadrant & 2u32) != 0u32 {
+        x = -x
+        z = -z
+    }
+    let length = math.sqrt(x * x + z * z)
+    if length > EPSILON {
+        x /= length
+        z /= length
+    }
+    return Point.{ x: x, y: 0.0f32, z: z }
+}
+
+// Emit into free slots in ascending order. A full pool drops excess
+// particles. Scatter sets the outward speed, gravity acts along -Y,
+// and positive orbit accelerates from +X toward +Z about the burst.
+func SpawnBurst(mut pool: []mut Particle, kind: u32, count: u32, additive: u32, pos: [3]f32, radius: f32, life: f32, scatter: f32, wind: [3]f32, gravity: f32, orbit: f32, size0: f32, size1: f32, col0: [3]f32, col1: [3]f32, seed: u64) -> u32 {
+    guard kind <= EMIT_SPIRAL && life > 0.0f32 && count > 0u32 else {
+        return 0u32
+    }
+    var blend = 0.0f32
+    if additive != 0u32 {
+        blend = 1.0f32
+    }
+    var limit = count
+    if limit > MAX_PARTICLES as u32 {
+        limit = MAX_PARTICLES as u32
+    }
+    var phase = 0.0f32
+    if kind == EMIT_SPIRAL {
+        phase = 4.0f32 * randomUnit(seed + INCREMENT)
+    }
+    var state = seed
+    var emitted = 0u32
+    var i: usize = 0
+    while i < pool.len && i < MAX_PARTICLES && emitted < limit {
+        if pool[i].remaining > 0.0f32 {
+            i += 1
+            continue
+        }
+        var dx = 0.0f32
+        var dy = 0.0f32
+        var dz = 0.0f32
+        var distance = radius
+        if kind == EMIT_SPIRAL {
+            let t = (emitted + 1u32) as f32 / (limit as f32)
+            let direction = spiralDirection(phase + 8.0f32 * t)
+            dx = direction.x
+            dz = direction.z
+            distance = radius * t
+        } else {
+            // A uniform unit disc also gives a uniform direction on a
+            // sphere via the Marsaglia transform.
+            var r2 = 0.0f32
+            while r2 <= EPSILON * EPSILON || r2 >= 1.0f32 {
+                state += INCREMENT
+                dx = randomUnit(state) * 2.0f32 - 1.0f32
+                state += INCREMENT
+                dz = randomUnit(state) * 2.0f32 - 1.0f32
+                r2 = dx * dx + dz * dz
+            }
+            if kind == EMIT_DISC {
+                let length = math.sqrt(r2)
+                if length > EPSILON {
+                    distance = radius * length
+                    dx /= length
+                    dz /= length
+                }
+            } else {
+                let scale = 2.0f32 * math.sqrt(1.0f32 - r2)
+                dx *= scale
+                dz *= scale
+                dy = 1.0f32 - 2.0f32 * r2
+                if kind == EMIT_POINT {
+                    distance = 0.0f32
+                }
+            }
+        }
+        pool[i].x = pos[0] + dx * distance
+        pool[i].y = pos[1] + dy * distance
+        pool[i].z = pos[2] + dz * distance
+        pool[i].vx = dx * scatter
+        pool[i].vy = dy * scatter
+        pool[i].vz = dz * scatter
+        pool[i].center_x = pos[0]
+        pool[i].center_z = pos[2]
+        pool[i].ax = wind[0]
+        pool[i].ay = wind[1] - gravity
+        pool[i].az = wind[2]
+        pool[i].orbit = orbit
+        pool[i].life = life
+        pool[i].remaining = life
+        pool[i].size0 = size0
+        pool[i].size1 = size1
+        pool[i].col0 = col0
+        pool[i].col1 = col1
+        pool[i].additive = blend
+        emitted += 1u32
+        i += 1
+    }
+    return emitted
+}
+
+// Semi-implicit Euler with linear drag. The reciprocal keeps the
+// damping positive even when the time step is long.
+func Step(mut pool: []mut Particle, dt: f32) {
+    guard dt > 0.0f32 else {
+        return
+    }
+    let drag = 1.0f32 / (1.0f32 + 0.2f32 * dt)
+    var i: usize = 0
+    while i < pool.len && i < MAX_PARTICLES {
+        if pool[i].remaining > 0.0f32 {
+            pool[i].remaining -= dt
+            if pool[i].remaining > 0.0f32 {
+                var ax = pool[i].ax
+                var az = pool[i].az
+                if pool[i].orbit != 0.0f32 {
+                    let x = pool[i].x - pool[i].center_x
+                    let z = pool[i].z - pool[i].center_z
+                    let length = math.sqrt(x * x + z * z)
+                    if length > EPSILON {
+                        ax -= (z / length) * pool[i].orbit
+                        az += (x / length) * pool[i].orbit
+                    }
+                }
+                pool[i].vx = (pool[i].vx + ax * dt) * drag
+                pool[i].vy = (pool[i].vy + pool[i].ay * dt) * drag
+                pool[i].vz = (pool[i].vz + az * dt) * drag
+                pool[i].x += pool[i].vx * dt
+                pool[i].y += pool[i].vy * dt
+                pool[i].z += pool[i].vz * dt
+            }
+        }
+        i += 1
+    }
+}
+
+// xyz, size, rgb, alpha, additive, elapsed fraction, 0, 0.
+func PackInstances(pool: []Particle, mut out: []mut f32) -> u32 {
+    var i: usize = 0
+    var off: usize = 0
+    while i < pool.len && i < MAX_PARTICLES && off + INSTANCE_FLOATS <= out.len {
+        if pool[i].remaining > 0.0f32 {
+            let p = pool[i]
+            let alpha = p.remaining / p.life
+            let t = 1.0f32 - alpha
+            out[off] = p.x
+            out[off + 1] = p.y
+            out[off + 2] = p.z
+            out[off + 3] = p.size0 * alpha + p.size1 * t
+            out[off + 4] = p.col0[0] * alpha + p.col1[0] * t
+            out[off + 5] = p.col0[1] * alpha + p.col1[1] * t
+            out[off + 6] = p.col0[2] * alpha + p.col1[2] * t
+            out[off + 7] = alpha
+            out[off + 8] = p.additive
+            out[off + 9] = t
+            out[off + 10] = 0.0f32
+            out[off + 11] = 0.0f32
+            off += INSTANCE_FLOATS
+        }
+        i += 1
+    }
+    return (off / INSTANCE_FLOATS) as u32
+}
+
+func Clear(mut pool: []mut Particle) {
+    var i: usize = 0
+    while i < pool.len && i < MAX_PARTICLES {
+        pool[i].remaining = 0.0f32
+        i += 1
+    }
+}
+
+struct Ribbon {
+    count: u32,
+    half_width: f32,
+    rgba: [4]f32,
+    points: [MAX_RIBBON_PTS]Point,
+}
+
+type RibbonPool = [MAX_RIBBONS]Ribbon
+
+func difference(a: Point, b: Point) -> Point {
+    return Point.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+func lengthOf(p: Point) -> f32 {
+    return math.sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+}
+
+// Copy complete xyz triples, head first. Collapse coincident neighbors
+// here so repeated samples do not consume any of the alpha taper.
+func SetRibbon(mut pool: []mut Ribbon, slot: usize, width: f32, rgba: [4]f32, pts: []f32, pt_count: usize) {
+    guard slot < pool.len && slot < MAX_RIBBONS else {
+        return
+    }
+    pool[slot].count = 0u32
+    guard width > 0.0f32 else {
+        return
+    }
+    pool[slot].half_width = width * 0.5f32
+    pool[slot].rgba = rgba
+    var i: usize = 0
+    var n: usize = 0
+    var prev: Point
+    while i < pt_count && i < MAX_RIBBON_PTS && 3 * i + 2 < pts.len {
+        let p = Point.{ x: pts[3 * i], y: pts[3 * i + 1], z: pts[3 * i + 2] }
+        if n == 0 || lengthOf(difference(p, prev)) > EPSILON {
+            pool[slot].points[n] = p
+            prev = p
+            n += 1
+        }
+        i += 1
+    }
+    pool[slot].count = n as u32
+}
+
+func ClearRibbon(mut pool: []mut Ribbon, slot: usize) {
+    if slot < pool.len && slot < MAX_RIBBONS {
+        pool[slot].count = 0u32
+    }
+}
+
+func ClearAll(mut pool: []mut Ribbon) {
+    var i: usize = 0
+    while i < pool.len && i < MAX_RIBBONS {
+        pool[i].count = 0u32
+        i += 1
+    }
+}
+
+// Use the tangent through the neighboring samples for both segments
+// sharing a point. When looking straight along it, pick a perpendicular.
+func ribbonOffset(prev: Point, p: Point, next: Point, camera: Point, half_width: f32) -> Point {
+    var d = difference(next, prev)
+    if lengthOf(d) <= EPSILON {
+        d = difference(next, p)
+    }
+    let eye = difference(camera, p)
+    var side = Point.{ x: eye.y * d.z - eye.z * d.y, y: eye.z * d.x - eye.x * d.z, z: eye.x * d.y - eye.y * d.x }
+    var length = lengthOf(side)
+    if length <= EPSILON {
+        side = Point.{ x: -d.z, y: 0.0f32, z: d.x }
+        length = lengthOf(side)
+        if length <= EPSILON {
+            side = Point.{ x: -d.y, y: d.x, z: 0.0f32 }
+            length = lengthOf(side)
+        }
+    }
+    guard length > EPSILON && length - length == 0.0f32 else {
+        return Point.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    }
+    return Point.{ x: side.x / length * half_width, y: side.y / length * half_width, z: side.z / length * half_width }
+}
+
+func vertex(mut out: []mut f32, off: usize, p: Point, side: Point, u: f32, v: f32, rgba: [4]f32) {
+    let sign = u * 2.0f32 - 1.0f32
+    out[off] = p.x + sign * side.x
+    out[off + 1] = p.y + sign * side.y
+    out[off + 2] = p.z + sign * side.z
+    out[off + 3] = u
+    out[off + 4] = v
+    out[off + 5] = rgba[0]
+    out[off + 6] = rgba[1]
+    out[off + 7] = rgba[2]
+    out[off + 8] = rgba[3] * (1.0f32 - v)
+}
+
+// Two triangles per segment. U crosses the width, V runs from head
+// to tail. Adjacent quads reuse the same edge, including at bends.
+func PackRibbonQuads(pool: []Ribbon, cam_x: f32, cam_y: f32, cam_z: f32, mut out: []mut f32) -> u32 {
+    let camera = Point.{ x: cam_x, y: cam_y, z: cam_z }
+    var slot: usize = 0
+    var off: usize = 0
+    while slot < pool.len && slot < MAX_RIBBONS {
+        let n = pool[slot].count as usize
+        if n >= 2 && n <= MAX_RIBBON_PTS {
+            let half = pool[slot].half_width
+            let rgba = pool[slot].rgba
+            var a = pool[slot].points[0]
+            var side_a = ribbonOffset(a, a, pool[slot].points[1], camera, half)
+            var v0 = 0.0f32
+            var i: usize = 1
+            while i < n && off + 6 * RIBBON_VERTEX_FLOATS <= out.len {
+                let b = pool[slot].points[i]
+                var next = b
+                if i + 1 < n {
+                    next = pool[slot].points[i + 1]
+                }
+                let side_b = ribbonOffset(a, b, next, camera, half)
+                let v1 = (i as f32) / ((n - 1) as f32)
+                vertex(out, off, a, side_a, 0.0f32, v0, rgba)
+                vertex(out, off + 9, b, side_b, 0.0f32, v1, rgba)
+                vertex(out, off + 18, b, side_b, 1.0f32, v1, rgba)
+                vertex(out, off + 27, a, side_a, 0.0f32, v0, rgba)
+                vertex(out, off + 36, b, side_b, 1.0f32, v1, rgba)
+                vertex(out, off + 45, a, side_a, 1.0f32, v0, rgba)
+                off += 6 * RIBBON_VERTEX_FLOATS
+                a = b
+                side_a = side_b
+                v0 = v1
+                i += 1
+            }
+        }
+        slot += 1
+    }
+    return (off / RIBBON_VERTEX_FLOATS) as u32
+}
+
+struct Decal {
+    frame: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    size: f32,
+    rot: f32,
+    opacity: f32,
+    remaining: f32,
+    fade_out: f32,
+}
+
+type DecalPool = [MAX_DECALS]Decal
+
+// Fade linearly over the final fade_out seconds, capped at life.
+// Zero or negative fade_out holds the initial opacity until expiry.
+func SpawnDecal(mut pool: []mut Decal, frame: u32, x: f32, y: f32, z: f32, size: f32, rot: f32, opacity: f32, life: f32, fade_out: f32) {
+    guard life > 0.0f32 else {
+        return
+    }
+    var fade = fade_out
+    if fade > life {
+        fade = life
+    }
+    var i: usize = 0
+    while i < pool.len && i < MAX_DECALS {
+        if pool[i].remaining <= 0.0f32 {
+            pool[i] = Decal.{ frame: frame, x: x, y: y, z: z, size: size, rot: rot, opacity: opacity, remaining: life, fade_out: fade }
+            return
+        }
+        i += 1
+    }
+}
+
+func StepDecals(mut pool: []mut Decal, dt: f32) {
+    guard dt > 0.0f32 else {
+        return
+    }
+    var i: usize = 0
+    while i < pool.len && i < MAX_DECALS {
+        if pool[i].remaining > 0.0f32 {
+            pool[i].remaining -= dt
+        }
+        i += 1
+    }
+}
+
+// xyz, size, rotation, frame as f32, alpha, 0.
+func PackDecals(pool: []Decal, mut out: []mut f32) -> u32 {
+    var off: usize = 0
+    var i: usize = 0
+    while i < pool.len && i < MAX_DECALS && off + DECAL_FLOATS <= out.len {
+        if pool[i].remaining > 0.0f32 {
+            let d = pool[i]
+            var alpha = d.opacity
+            if d.remaining < d.fade_out {
+                alpha *= d.remaining / d.fade_out
+            }
+            out[off] = d.x
+            out[off + 1] = d.y
+            out[off + 2] = d.z
+            out[off + 3] = d.size
+            out[off + 4] = d.rot
+            out[off + 5] = d.frame as f32
+            out[off + 6] = alpha
+            out[off + 7] = 0.0f32
+            off += DECAL_FLOATS
+        }
+        i += 1
+    }
+    return (off / DECAL_FLOATS) as u32
+}
+
+func ClearDecals(mut pool: []mut Decal) {
+    var i: usize = 0
+    while i < pool.len && i < MAX_DECALS {
+        pool[i].remaining = 0.0f32
+        i += 1
+    }
+}

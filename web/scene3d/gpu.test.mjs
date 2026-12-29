@@ -1,0 +1,933 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { deflateSync } from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+import {
+  SHADERS,
+  SHADER_STRIDES,
+  STAGE_MAGIC,
+  STAGE_VERSION,
+  STAGE_HEADER_SIZE,
+  KIND_CAMERA,
+  KIND_MODEL,
+  KIND_LIGHT,
+  KIND_UNIFORMS,
+  KIND_RIBBON,
+  KIND_BURST,
+  KIND_DECAL,
+  KIND_POSTFX,
+  hashName,
+  decodeStageFrame,
+  parseKtx2Header,
+  decodeKtx2,
+  packLookAt,
+  packModelTRS,
+  createStageRenderer,
+} from './gpu.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const HDRI_DIR = process.env.SHIMU_TEST_HDRI_DIR || '';
+
+function resolveNagaBin() {
+  const which = spawnSync('naga', ['--version'], { stdio: 'ignore' });
+  if (which.status === 0) return 'naga';
+  const cargoNaga = path.join(os.homedir(), '.cargo', 'bin', 'naga');
+  return fs.existsSync(cargoNaga) ? cargoNaga : null;
+}
+
+const NAGA_BIN = resolveNagaBin();
+const KTX2_MAGIC = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function buildSyntheticKtx2({ vkFormat, typeSize, width, height, faces = 1, levels = 1, supercompression = 0, bpp }) {
+  const levelPayloads = [];
+  const levelUncompSizes = [];
+  for (let lv = 0; lv < levels; lv++) {
+    const mw = Math.max(1, width >> lv);
+    const mh = Math.max(1, height >> lv);
+    const raw = new Uint8Array(mw * mh * bpp * faces);
+    for (let i = 0; i < raw.length; i++) raw[i] = (i * 31 + lv * 17) & 0xff;
+    levelUncompSizes.push(raw.byteLength);
+    levelPayloads.push(supercompression === 3 ? deflateSync(raw) : raw);
+  }
+  const indexStart = 80;
+  const headerLen = indexStart + levels * 24;
+  let totalPayload = 0;
+  for (const p of levelPayloads) totalPayload += p.byteLength;
+  const buf = new Uint8Array(headerLen + totalPayload);
+  const dv = new DataView(buf.buffer);
+  buf.set(KTX2_MAGIC, 0);
+  dv.setUint32(12, vkFormat, true);
+  dv.setUint32(16, typeSize, true);
+  dv.setUint32(20, width, true);
+  dv.setUint32(24, height, true);
+  dv.setUint32(28, 0, true);
+  dv.setUint32(32, 0, true);
+  dv.setUint32(36, faces, true);
+  dv.setUint32(40, levels, true);
+  dv.setUint32(44, supercompression, true);
+  let cursor = headerLen;
+  for (let lv = 0; lv < levels; lv++) {
+    const p = levelPayloads[lv];
+    const idxOff = indexStart + lv * 24;
+    dv.setBigUint64(idxOff, BigInt(cursor), true);
+    dv.setBigUint64(idxOff + 8, BigInt(p.byteLength), true);
+    dv.setBigUint64(idxOff + 16, BigInt(levelUncompSizes[lv]), true);
+    buf.set(p, cursor);
+    cursor += p.byteLength;
+  }
+  return buf;
+}
+
+function loadOrBuildKtx2Fixtures() {
+  if (HDRI_DIR && fs.existsSync(HDRI_DIR)) {
+    return {
+      brdf: fs.readFileSync(path.join(HDRI_DIR, 'arena-brdf.ktx2')),
+      irradiance: fs.readFileSync(path.join(HDRI_DIR, 'arena-irradiance.ktx2')),
+      radiance: fs.readFileSync(path.join(HDRI_DIR, 'arena-radiance.ktx2')),
+    };
+  }
+  return {
+    brdf: buildSyntheticKtx2({ vkFormat: 83, typeSize: 2, width: 64, height: 64, faces: 1, levels: 1, supercompression: 0, bpp: 4 }),
+    irradiance: buildSyntheticKtx2({ vkFormat: 97, typeSize: 2, width: 16, height: 16, faces: 6, levels: 1, supercompression: 3, bpp: 8 }),
+    radiance: buildSyntheticKtx2({ vkFormat: 97, typeSize: 2, width: 64, height: 64, faces: 6, levels: 7, supercompression: 3, bpp: 8 }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal KST1 encoder helper (test-only)
+// ---------------------------------------------------------------------------
+function buildKst1Frame(tick, commands) {
+  let payloadTotal = 0;
+  for (const c of commands) payloadTotal += 4 + c.payload.byteLength;
+  const buf = new ArrayBuffer(STAGE_HEADER_SIZE + payloadTotal);
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  dv.setUint32(0, STAGE_MAGIC, true);
+  dv.setUint16(4, STAGE_VERSION, true);
+  dv.setUint16(6, 0, true);
+  dv.setUint32(8, tick >>> 0, true);
+  dv.setUint16(12, commands.length, true);
+  dv.setUint16(14, 0, true);
+  let off = STAGE_HEADER_SIZE;
+  for (const c of commands) {
+    dv.setUint8(off, c.kind);
+    dv.setUint8(off + 1, 0);
+    dv.setUint16(off + 2, c.payload.byteLength, true);
+    u8.set(c.payload, off + 4);
+    off += 4 + c.payload.byteLength;
+  }
+  return u8;
+}
+
+function makePayload(size, writer) {
+  const ab = new ArrayBuffer(size);
+  writer(new DataView(ab));
+  return new Uint8Array(ab);
+}
+
+// ---------------------------------------------------------------------------
+// Mock WebGPU device for pass wiring & diagnostics verification
+// ---------------------------------------------------------------------------
+function createMockGPU() {
+  const log = {
+    buffers: [],
+    textures: [],
+    writes: [],
+    texWrites: [],
+    shaders: [],
+    pipelines: [],
+    bindGroups: [],
+    passes: [],
+    draws: [],
+    submits: 0,
+    destroyed: 0,
+  };
+
+  const makeMockBuffer = (desc) => {
+    const obj = {
+      ...desc,
+      destroyed: false,
+      destroy() { this.destroyed = true; log.destroyed++; },
+    };
+    log.buffers.push(obj);
+    return obj;
+  };
+  const makeMockTexture = (desc) => {
+    const obj = {
+      ...desc,
+      destroyed: false,
+      createView(viewDesc) { return { label: `${desc.label}-view`, viewDesc }; },
+      destroy() { this.destroyed = true; log.destroyed++; },
+    };
+    log.textures.push(obj);
+    return obj;
+  };
+
+  const device = {
+    createBuffer: makeMockBuffer,
+    createTexture: makeMockTexture,
+    createSampler: (desc) => ({ ...desc }),
+    createShaderModule: (desc) => {
+      log.shaders.push(desc);
+      return { ...desc };
+    },
+    createBindGroupLayout: (desc) => ({ ...desc, __kind: 'bgl' }),
+    createPipelineLayout: (desc) => ({ ...desc, __kind: 'pl' }),
+    createRenderPipeline: (desc) => {
+      const pipe = {
+        ...desc,
+        getBindGroupLayout: (idx) => {
+          if (desc.layout && desc.layout !== 'auto') {
+            return desc.layout.bindGroupLayouts[idx];
+          }
+          // Under layout:'auto', every pipeline produces a UNIQUE layout object.
+          return { pipe: desc.label, group: idx, __autoUnique: true };
+        },
+      };
+      log.pipelines.push(pipe);
+      return pipe;
+    },
+    createBindGroup: (desc) => {
+      log.bindGroups.push(desc);
+      return desc;
+    },
+    addEventListener: () => {},
+    queue: {
+      writeBuffer: (buf, offset, data, dataOffset, size) => {
+        log.writes.push({ label: buf.label, offset, size });
+      },
+      writeTexture: (dst, data, layout, size) => {
+        log.texWrites.push({ label: dst.texture.label, mip: dst.mipLevel ?? 0, size, bytesPerRow: layout.bytesPerRow });
+      },
+      copyExternalImageToTexture: (src, dst, size) => {
+        log.texWrites.push({ label: dst.texture.label, external: true, size });
+      },
+      submit: (cmds) => {
+        log.submits += cmds.length;
+      },
+    },
+    createCommandEncoder: (desc) => ({
+      beginRenderPass: (pDesc) => {
+        const passRec = { label: pDesc.label, draws: [], pipelines: [] };
+        let activePipe = null;
+        log.passes.push(passRec);
+        return {
+          setPipeline: (p) => {
+            activePipe = p;
+            passRec.pipelines.push(p.label);
+          },
+          setBindGroup: (slot, bg) => {
+            if (!activePipe) throw new Error(`setBindGroup(${slot}) with no active pipeline in ${pDesc.label}`);
+            const expectedLayout = activePipe.getBindGroupLayout(slot);
+            if (bg.layout !== expectedLayout) {
+              throw new Error(
+                `BindGroupLayout mismatch in pass '${pDesc.label}' pipe '${activePipe.label}' slot ${slot}: ` +
+                `got '${bg.layout?.label || bg.layout?.pipe}', expected '${expectedLayout?.label || expectedLayout?.pipe}'`
+              );
+            }
+          },
+          setVertexBuffer: () => {},
+          setIndexBuffer: () => {},
+          draw: (vertCount, instCount = 1) => {
+            passRec.draws.push({ type: 'draw', vertCount, instCount });
+            log.draws.push({ pass: pDesc.label, vertCount, instCount });
+          },
+          drawIndexed: (idxCount, instCount = 1) => {
+            passRec.draws.push({ type: 'drawIndexed', idxCount, instCount });
+            log.draws.push({ pass: pDesc.label, idxCount, instCount });
+          },
+          end: () => {},
+        };
+      },
+      finish: () => ({ label: desc?.label || 'cmd' }),
+    }),
+  };
+
+  const context = {
+    configured: false,
+    configure() { this.configured = true; },
+    getCurrentTexture() {
+      return { createView: () => ({ label: 'swapchain-view' }) };
+    },
+  };
+
+  return { device, context, log };
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+test('WGSL shader modules are complete, balanced, and obey strict uniform control flow', () => {
+  const expectedKeys = ['shadow', 'pbr', 'foundrySteel', 'surgeVfx', 'ribbon', 'particle', 'decal', 'bloom', 'post'];
+  assert.deepEqual(Object.keys(SHADERS), expectedKeys);
+
+  const nonUniformForbidden = /\b(textureSample|textureSampleLevel|textureSampleCompare|textureSampleCompareLevel|fwidth|dpdx|dpdy)\s*\(/;
+
+  for (const [name, code] of Object.entries(SHADERS)) {
+    assert.ok(typeof code === 'string' && code.length > 100, `${name} shader too short`);
+
+    // Strip line comments for structural & control-flow scan.
+    const clean = code.replace(/\/\/[^\n]*/g, '');
+    let braces = 0;
+    let parens = 0;
+    for (let i = 0; i < clean.length; i++) {
+      const ch = clean[i];
+      if (ch === '{') braces++;
+      else if (ch === '}') braces--;
+      else if (ch === '(') parens++;
+      else if (ch === ')') parens--;
+      assert.ok(braces >= 0, `${name} unmatched closing brace`);
+      assert.ok(parens >= 0, `${name} unmatched closing paren`);
+    }
+    assert.equal(braces, 0, `${name} unbalanced braces`);
+    assert.equal(parens, 0, `${name} unbalanced parens`);
+
+    // Verify no derivative or textureSample calls appear inside any if/else/switch block.
+    const lines = clean.split('\n');
+    const blockStack = [];
+    let pendingBranch = false;
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      if (/\b(if|else|switch)\b/.test(line)) pendingBranch = true;
+      const inBranch = blockStack.some((b) => b === 'branch');
+      if (inBranch && nonUniformForbidden.test(line)) {
+        assert.fail(`${name}:${li + 1} non-uniform control flow op inside branch: ${line.trim()}`);
+      }
+      for (let ci = 0; ci < line.length; ci++) {
+        if (line[ci] === '{') {
+          blockStack.push(pendingBranch ? 'branch' : 'normal');
+          pendingBranch = false;
+        } else if (line[ci] === '}') {
+          blockStack.pop();
+        }
+      }
+    }
+  }
+
+  // Verify FoundryFilm keeps all 9 authored uniform semantics in POST_WGSL.
+  for (const sym of ['strength', 'shockCenter', 'shockRadius', 'shockStrength', 'beastPulse', 'beastTint', 'speedLines', 'impactFlash', 'heatTime']) {
+    assert.ok(SHADERS.post.includes(sym), `POST_WGSL missing FoundryFilm uniform ${sym}`);
+  }
+  assert.ok(SHADERS.post.includes('agxTonemap'));
+  assert.ok(SHADERS.surgeVfx.includes('fn fs_surge_vortex'));
+  assert.ok(SHADERS.surgeVfx.includes('fn fs_surge_ring'));
+  assert.ok(SHADERS.surgeVfx.includes('fn fs_furnace_shaft'));
+
+  // Verify SHADOW_WGSL ModelUniforms matches PBR_WGSL byte-for-byte with skinMeta.x at byte 192 (float[48]).
+  assert.ok(SHADERS.shadow.includes('struct ModelUniforms'));
+  assert.ok(SHADERS.shadow.includes('uModel.skinMeta.x'));
+  const shadowStructMatch = SHADERS.shadow.match(/struct ModelUniforms\s*\{([\s\S]*?)\}/);
+  assert.ok(shadowStructMatch);
+  const shadowFields = [...shadowStructMatch[1].matchAll(/^\s*(\w+)\s*:\s*(mat4x4<f32>|vec4<f32>|vec4<u32>)/gm)].map((m) => [m[1], m[2]]);
+  let byteOff = 0;
+  let skinMetaOff = -1;
+  for (const [field, type] of shadowFields) {
+    if (field === 'skinMeta') skinMetaOff = byteOff;
+    byteOff += type === 'mat4x4<f32>' ? 64 : 16;
+  }
+  assert.equal(skinMetaOff, 192, 'SHADOW_WGSL skinMeta must sit at byte 192 (float[48])');
+  assert.ok(byteOff <= SHADER_STRIDES.MODEL_UNIFORM_BYTES);
+});
+
+test('Buffer stride math matches shimu/scene3d/particles & Kuda wasm32 ABI', () => {
+  assert.equal(SHADER_STRIDES.PARTICLE_FLOATS, 12);
+  assert.equal(SHADER_STRIDES.PARTICLE_BYTES, 48);
+  assert.equal(SHADER_STRIDES.MAX_PARTICLES * SHADER_STRIDES.PARTICLE_BYTES, 49152);
+
+  assert.equal(SHADER_STRIDES.RIBBON_VERT_FLOATS, 9);
+  assert.equal(SHADER_STRIDES.RIBBON_VERT_BYTES, 36);
+  assert.equal(SHADER_STRIDES.MAX_RIBBON_VERTS, 4 * (16 - 1) * 6);
+  assert.equal(SHADER_STRIDES.MAX_RIBBON_VERTS * SHADER_STRIDES.RIBBON_VERT_BYTES, 12960);
+
+  assert.equal(SHADER_STRIDES.DECAL_FLOATS, 8);
+  assert.equal(SHADER_STRIDES.DECAL_BYTES, 32);
+  assert.equal(SHADER_STRIDES.MAX_DECALS * SHADER_STRIDES.DECAL_BYTES, 1024);
+
+  assert.equal(SHADER_STRIDES.JOINT_FLOATS, 16);
+  assert.equal(SHADER_STRIDES.JOINT_BYTES, 64);
+  assert.equal(SHADER_STRIDES.MAX_JOINTS * SHADER_STRIDES.JOINT_BYTES, 8192);
+
+  // Uniform block byte sizes must be 16-byte aligned and hold full struct layouts.
+  assert.equal(SHADER_STRIDES.FRAME_UNIFORM_BYTES, 768); // 64 header floats + 8 * 16 light floats
+  assert.equal(SHADER_STRIDES.FRAME_UNIFORM_BYTES % 16, 0);
+  assert.equal(SHADER_STRIDES.SURGE_UNIFORM_BYTES, 256); // 3 * mat4 + 4 * vec4
+  assert.equal(SHADER_STRIDES.MODEL_UNIFORM_BYTES % 16, 0);
+  assert.equal(SHADER_STRIDES.POST_UNIFORM_BYTES % 16, 0);
+  assert.equal(SHADER_STRIDES.BLOOM_UNIFORM_BYTES % 16, 0);
+});
+
+test('Zero GLB JSON parsing, zero SLERP math, and zero particle physics live in gpu.mjs', () => {
+  const raw = fs.readFileSync(path.join(__dirname, 'gpu.mjs'), 'utf8');
+  const code = raw.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(/JSON\.parse/.test(code), false, 'gpu.mjs must not parse JSON');
+  assert.equal(/\bslerp\b/i.test(code), false, 'gpu.mjs must not implement SLERP');
+  assert.equal(/\bgravity\b.*\bdt\b/i.test(code), false, 'gpu.mjs must not step particle physics');
+});
+
+test('FNV-1a-32 hashName matches standard test vectors', () => {
+  assert.equal(hashName(''), 0x811c9dc5);
+  assert.equal(hashName('a'), 0xe40c292c);
+  assert.equal(hashName('foobar'), 0xbf9cf968);
+  assert.equal(hashName(0x12345678), 0x12345678);
+});
+
+test('KST1 frame decoder parses all 8 command kinds and rejects malformed frames', () => {
+  const p1Hash = hashName('fighter-p1');
+  const postHash = hashName('foundry-film');
+  const ribbonHash = hashName('ribbon-p1-strike');
+
+  const bytes = buildKst1Frame(42, [
+    {
+      kind: KIND_CAMERA,
+      payload: makePayload(36, (dv) => {
+        dv.setFloat32(0, 0, true); dv.setFloat32(4, 1.8, true); dv.setFloat32(8, 7.2, true);
+        dv.setFloat32(12, 0, true); dv.setFloat32(16, 1.0, true); dv.setFloat32(20, 0, true);
+        dv.setFloat32(24, 38, true); dv.setFloat32(28, 0.1, true); dv.setFloat32(32, 120, true);
+      }),
+    },
+    {
+      kind: KIND_MODEL,
+      payload: makePayload(84, (dv) => {
+        dv.setUint32(0, p1Hash, true);
+        dv.setUint32(4, 1, true);
+        dv.setFloat32(8, -1.5, true); dv.setFloat32(12, 0, true); dv.setFloat32(16, 0, true);
+        dv.setFloat32(20, 0, true); dv.setFloat32(24, 1.57, true); dv.setFloat32(28, 0, true);
+        dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true);
+        dv.setFloat32(44, 0.95, true);
+        dv.setUint32(48, 3, true); dv.setFloat32(52, 0.25, true); dv.setUint32(56, 1, true);
+        dv.setUint32(60, 4, true); dv.setFloat32(64, 0.1, true); dv.setUint32(68, 0, true);
+        dv.setFloat32(72, 0.5, true); dv.setFloat32(76, 0.02, true); dv.setUint32(80, 0, true);
+      }),
+    },
+    {
+      kind: KIND_LIGHT,
+      payload: makePayload(56, (dv) => {
+        dv.setUint32(0, hashName('key-light'), true);
+        dv.setUint32(4, 0, true);
+        dv.setFloat32(20, -0.46, true); dv.setFloat32(24, -0.87, true); dv.setFloat32(28, -0.54, true);
+        dv.setFloat32(32, 1, true); dv.setFloat32(36, 0.9, true); dv.setFloat32(40, 0.78, true);
+        dv.setFloat32(44, 2.75, true); dv.setFloat32(48, 30, true); dv.setFloat32(52, 0, true);
+      }),
+    },
+    {
+      kind: KIND_UNIFORMS,
+      payload: makePayload(8 + 12 * 4, (dv) => {
+        dv.setUint32(0, 1, true);
+        dv.setUint32(4, postHash, true);
+        const vals = [0.62, 0.5, 0.5, 0.3, 0.04, 0.8, 1.0, 0.5, 0.2, 0.7, 0.5, 1.25];
+        vals.forEach((v, i) => dv.setFloat32(8 + i * 4, v, true));
+      }),
+    },
+    {
+      kind: KIND_RIBBON,
+      payload: makePayload(28 + 2 * 12, (dv) => {
+        dv.setUint32(0, ribbonHash, true);
+        dv.setFloat32(4, 0.22, true);
+        dv.setFloat32(8, 1, true); dv.setFloat32(12, 0.6, true); dv.setFloat32(16, 0.2, true); dv.setFloat32(20, 0.9, true);
+        dv.setUint32(24, 2, true);
+        dv.setFloat32(28, 0, true); dv.setFloat32(32, 1, true); dv.setFloat32(36, 0, true);
+        dv.setFloat32(40, 1, true); dv.setFloat32(44, 1.2, true); dv.setFloat32(48, 0, true);
+      }),
+    },
+    {
+      kind: KIND_BURST,
+      payload: makePayload(88, (dv) => {
+        dv.setUint32(0, 3, true); dv.setUint32(4, 24, true); dv.setUint32(8, 1, true);
+        dv.setFloat32(24, 0.5, true); dv.setFloat32(28, 0.8, true);
+      }),
+    },
+    {
+      kind: KIND_DECAL,
+      payload: makePayload(28, (dv) => {
+        dv.setUint32(0, 2, true);
+        dv.setFloat32(4, 0.5, true); dv.setFloat32(8, 0, true); dv.setFloat32(12, -0.2, true);
+        dv.setFloat32(16, 1.4, true); dv.setFloat32(20, 0.3, true); dv.setFloat32(24, 0.8, true);
+      }),
+    },
+    {
+      kind: KIND_POSTFX,
+      payload: makePayload(24, (dv) => {
+        dv.setFloat32(0, 0.9, true); dv.setFloat32(4, 0.45, true); dv.setFloat32(8, 1.1, true);
+        dv.setFloat32(12, 1.05, true); dv.setFloat32(16, 1.02, true); dv.setFloat32(20, 0.28, true);
+      }),
+    },
+  ]);
+
+  const f = decodeStageFrame(bytes);
+  assert.equal(f.error, null);
+  assert.equal(f.tick, 42);
+  assert.equal(f.opCount, 8);
+  assert.equal(f.camera.fov, 38);
+  assert.equal(f.models.length, 1);
+  assert.equal(f.models[0].idHash, p1Hash);
+  assert.equal(f.models[0].visible, true);
+  assert.equal(f.models[0].clipA, 3);
+  assert.equal(f.models[0].loopA, true);
+  assert.equal(f.lights.length, 1);
+  assert.equal(f.lights[0].kind, 0);
+  assert.equal(f.uniforms.length, 1);
+  assert.equal(f.uniforms[0].targetKind, 1);
+  assert.equal(f.uniforms[0].values.length, 12);
+  assert.equal(f.ribbons.length, 1);
+  assert.equal(f.ribbons[0].ptCount, 2);
+  assert.equal(f.bursts.length, 1);
+  assert.equal(f.bursts[0].additive, true);
+  assert.equal(f.decals.length, 1);
+  assert.equal(f.decals[0].frame, 2);
+  assert.ok(Math.abs(f.postfx.bloomThresh - 0.9) < 1e-5);
+
+  // Malformed cases
+  assert.ok(decodeStageFrame(new Uint8Array(8)).error);
+  const badMagic = bytes.slice();
+  badMagic[0] ^= 0xff;
+  assert.ok(decodeStageFrame(badMagic).error);
+  const truncated = bytes.slice(0, bytes.length - 4);
+  assert.ok(decodeStageFrame(truncated).error);
+  const trailing = new Uint8Array(bytes.length + 4);
+  trailing.set(bytes);
+  assert.ok(decodeStageFrame(trailing).error);
+});
+
+test('decodeKtx2 decodes raw and ZLIB-supercompressed KTX2 IBL textures', async () => {
+  const { brdf: brdfBytes, irradiance: irrBytes, radiance: radBytes } = loadOrBuildKtx2Fixtures();
+  const brdfHdr = parseKtx2Header(brdfBytes);
+  assert.equal(brdfHdr.vkFormat, 83);
+  assert.equal(brdfHdr.supercompression, 0);
+  const brdf = await decodeKtx2(brdfBytes);
+  assert.equal(brdf.format, 'rg16float');
+  assert.equal(brdf.width, 64);
+  assert.equal(brdf.height, 64);
+  assert.equal(brdf.mips[0].byteLength, 64 * 64 * 4);
+
+  const irr = await decodeKtx2(irrBytes);
+  assert.equal(irr.format, 'rgba16float');
+  assert.equal(irr.faces, 6);
+  assert.equal(irr.mips.length, 1);
+  assert.equal(irr.mips[0].byteLength, 16 * 16 * 8 * 6);
+
+  const rad = await decodeKtx2(radBytes);
+  assert.equal(rad.format, 'rgba16float');
+  assert.equal(rad.faces, 6);
+  assert.equal(rad.mips.length, 7);
+  assert.equal(rad.mips[0].byteLength, 64 * 64 * 8 * 6);
+  assert.equal(rad.mips[6].byteLength, 1 * 1 * 8 * 6);
+});
+
+test('Mock-device renderer wires shadow/main/bloom/post passes, KTX2 upload, and diagnostics', async () => {
+  const { device, context, log } = createMockGPU();
+  const win = {};
+  const mockCanvas = { width: 1280, height: 720, dataset: {} };
+  const renderer = await createStageRenderer({
+    canvas: mockCanvas,
+    device,
+    context,
+    format: 'bgra8unorm',
+    width: 1280,
+    height: 720,
+    targetWindow: win,
+  });
+
+  assert.equal(context.configured, true);
+  assert.equal(win.__shimuStage.ready, true);
+  assert.equal(mockCanvas.dataset.shimuReady, 'true');
+  assert.equal(win.__shimuStage.width, 1280);
+  assert.equal(win.__shimuStage.height, 720);
+
+  // Check FRAME_UNIFORM_BYTES buffer allocation
+  const frameBufRec = log.buffers.find((b) => b.label === 'frame-uniforms');
+  assert.equal(frameBufRec.size, 768);
+
+  // Upload KTX2 IBL fixtures (synthetic in CI, real files when SHIMU_TEST_HDRI_DIR is set)
+  const ktx2 = loadOrBuildKtx2Fixtures();
+  await renderer.uploadKtx2('brdf', ktx2.brdf);
+  await renderer.uploadKtx2('irradiance', ktx2.irradiance);
+  await renderer.uploadKtx2('radiance', ktx2.radiance);
+
+  // Verify static PBR & shadow bind groups omit uJoints (layout: 'auto' safety)
+  const p1Id = renderer.registerMesh('fighter-p1', {
+    vertexCount: 3,
+    indexCount: 3,
+    skinned: true,
+    castShadow: true,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+    joints: new Uint16Array(12),
+    weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'pbr', baseColor: [1, 0.8, 0.6, 1] },
+  });
+  const staticId = renderer.registerMesh('foundry', {
+    vertexCount: 3,
+    indexCount: 3,
+    skinned: false,
+    castShadow: true,
+    positions: new Float32Array([-5, 0, -5, 5, 0, -5, 0, 0, 5]),
+    normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]),
+    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'pbr' },
+  });
+  const steelId = renderer.registerMesh('floor', {
+    vertexCount: 3,
+    indexCount: 3,
+    skinned: false,
+    castShadow: false,
+    positions: new Float32Array([-10, 0, -10, 10, 0, -10, 0, 0, 10]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'steel' },
+  });
+  const vortexId = renderer.registerMesh('surge-pillar-p1', {
+    vertexCount: 3,
+    indexCount: 3,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 2, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'surgeVortex' },
+  });
+
+  // Verify static bind group has NO binding 1 (uJoints), skinned DOES (explicit shared layouts).
+  const staticShadowBG = log.bindGroups.find((bg) => bg.layout.label === 'bgl-shadow-model-static');
+  const skinnedShadowBG = log.bindGroups.find((bg) => bg.layout.label === 'bgl-shadow-model-skinned');
+  assert.equal(staticShadowBG.entries.some((e) => e.binding === 1), false);
+  assert.equal(skinnedShadowBG.entries.some((e) => e.binding === 1), true);
+
+  const staticPbrBG = log.bindGroups.find((bg) => bg.layout.label === 'bgl-pbr-model-static');
+  const skinnedPbrBG = log.bindGroups.find((bg) => bg.layout.label === 'bgl-pbr-model-skinned');
+  assert.equal(staticPbrBG.entries.some((e) => e.binding === 1), false);
+  assert.equal(skinnedPbrBG.entries.some((e) => e.binding === 1), true);
+
+  // Confirm ZERO pipelines use layout: 'auto'.
+  assert.equal(log.pipelines.some((p) => p.layout === 'auto'), false);
+
+  const mkModel = (hash) => makePayload(84, (dv) => {
+    dv.setUint32(0, hash, true); dv.setUint32(4, 1, true);
+    dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true);
+    dv.setFloat32(44, 1, true);
+  });
+  const stageBytes = buildKst1Frame(7, [
+    {
+      kind: KIND_CAMERA,
+      payload: makePayload(36, (dv) => {
+        dv.setFloat32(4, 1.8, true); dv.setFloat32(8, 7.2, true);
+        dv.setFloat32(16, 1.0, true);
+        dv.setFloat32(24, 38, true); dv.setFloat32(28, 0.1, true); dv.setFloat32(32, 120, true);
+      }),
+    },
+    { kind: KIND_MODEL, payload: mkModel(p1Id) },
+    { kind: KIND_MODEL, payload: mkModel(staticId) },
+    { kind: KIND_MODEL, payload: mkModel(steelId) },
+    { kind: KIND_MODEL, payload: mkModel(vortexId) },
+    {
+      kind: KIND_LIGHT,
+      payload: makePayload(56, (dv) => {
+        dv.setUint32(0, hashName('key-light'), true); dv.setUint32(4, 0, true);
+        dv.setFloat32(24, -1, true); dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true);
+        dv.setFloat32(44, 2.5, true); dv.setFloat32(48, 30, true);
+      }),
+    },
+    {
+      kind: KIND_UNIFORMS,
+      payload: makePayload(8 + 12 * 4, (dv) => {
+        dv.setUint32(0, 1, true); dv.setUint32(4, hashName('foundry-film'), true);
+        dv.setFloat32(8, 0.72, true); dv.setFloat32(44, 0.5, true);
+      }),
+    },
+    {
+      kind: KIND_POSTFX,
+      payload: makePayload(24, (dv) => {
+        dv.setFloat32(0, 0.92, true); dv.setFloat32(4, 0.42, true); dv.setFloat32(8, 1.08, true);
+        dv.setFloat32(12, 1.04, true); dv.setFloat32(16, 1.03, true); dv.setFloat32(20, 0.24, true);
+      }),
+    },
+  ]);
+
+  const joints = new Float32Array(16 * 2);
+  joints[0] = joints[5] = joints[10] = joints[15] = 1;
+  joints[16] = joints[21] = joints[26] = joints[31] = 1;
+
+  const particles = new Float32Array(12 * 4);
+  const ribbons = new Float32Array(9 * 6);
+  const decals = new Float32Array(8 * 2);
+
+  const diag = renderer.render({
+    stageBytes,
+    jointPalettes: { [p1Id]: joints },
+    particles,
+    ribbons,
+    decals,
+  });
+
+  // Verify pass order
+  assert.deepEqual(
+    log.passes.map((p) => p.label),
+    ['shadow-0', 'shadow-1', 'main-hdr', 'bloom-thresh', 'bloom-h', 'bloom-v', 'post-composite'],
+  );
+  assert.equal(log.submits, 1);
+
+  // Expected draws: 2 shadow * 2 casters (4) + main (3 opaque + 1 decal + 1 vortex + 1 ribbon + 2 particle = 8) + 3 bloom + 1 post = 16
+  assert.equal(diag.drawCalls, 16);
+  assert.equal(diag.frameCount, 1);
+  assert.equal(diag.tick, 7);
+  assert.equal(diag.activeModels, 4);
+  assert.equal(diag.activeLights, 1);
+  assert.equal(diag.activeParticles, 4);
+  assert.equal(diag.activeRibbonVerts, 6);
+  assert.equal(diag.activeDecals, 2);
+  assert.equal(diag.lastError, null);
+  assert.deepEqual(win.__shimuStage, diag);
+  assert.equal(mockCanvas.dataset.shimuFrameCount, '1');
+  assert.equal(mockCanvas.dataset.shimuDrawCalls, '16');
+  assert.equal(mockCanvas.dataset.shimuActiveModels, '4');
+  assert.equal(mockCanvas.dataset.shimuActiveLights, '1');
+  assert.equal(mockCanvas.dataset.shimuActiveParticles, '4');
+  assert.equal(mockCanvas.dataset.shimuLastError, '');
+
+  // Verify joint buffer was written at offset 0 for numeric hash key
+  assert.ok(log.writes.some((w) => w.label === 'joint-palettes' && w.offset === 0 && w.size === joints.byteLength));
+
+  // Verify packModelTRS identity sanity (normalize IEEE -0)
+  const m = new Float32Array(16);
+  packModelTRS([1, 2, 3], [0, 0, 0], [2, 3, 4], m);
+  assert.deepEqual(Array.from(m, (v) => (v === 0 ? 0 : v)), [2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0, 1, 2, 3, 1]);
+
+  // Resize + dispose
+  renderer.resize(640, 360);
+  assert.equal(win.__shimuStage.width, 640);
+  assert.equal(win.__shimuStage.height, 360);
+  renderer.dispose();
+  assert.equal(win.__shimuStage.ready, false);
+  assert.ok(log.destroyed > 0);
+});
+
+test('uint8x4 JOINTS_0 (glTF 5121) and multi-primitive submeshes wire to u8 pipelines', async () => {
+  const { device, context, log } = createMockGPU();
+  const win = {};
+  const renderer = await createStageRenderer({
+    device,
+    context,
+    format: 'bgra8unorm',
+    width: 640,
+    height: 360,
+    targetWindow: win,
+  });
+
+  // Matches real fighter GLBs: JOINTS_0 = UNSIGNED_BYTE (5121), multi-primitive submeshes.
+  const fighterId = renderer.registerMesh('fighter-p2', {
+    submeshes: [
+      {
+        vertexCount: 3,
+        indexCount: 3,
+        skinned: true,
+        castShadow: true,
+        positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+        uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+        joints: new Uint8Array(12),
+        jointsComponentType: 5121,
+        weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+        indices: new Uint16Array([0, 1, 2]),
+        material: { kind: 'pbr' },
+      },
+      {
+        vertexCount: 3,
+        indexCount: 3,
+        skinned: true,
+        castShadow: true,
+        positions: new Float32Array([0, 1, 0, 1, 1, 0, 0, 2, 0]),
+        joints: new Uint8Array(12),
+        weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+        indices: new Uint16Array([0, 1, 2]),
+        material: { kind: 'pbr' },
+      },
+    ],
+  });
+
+  const stageBytes = buildKst1Frame(1, [
+    {
+      kind: KIND_MODEL,
+      payload: makePayload(84, (dv) => {
+        dv.setUint32(0, fighterId, true);
+        dv.setUint32(4, 1, true);
+        dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true);
+        dv.setFloat32(44, 1, true);
+      }),
+    },
+  ]);
+
+  const diag = renderer.render({ stageBytes });
+  assert.equal(diag.activeModels, 1);
+  // 2 submeshes * (shadow-0 + shadow-1 + main-hdr) = 6 + 3 bloom + 1 post = 10
+  assert.equal(diag.drawCalls, 10);
+
+  const shadow0 = log.passes.find((p) => p.label === 'shadow-0');
+  const mainHdr = log.passes.find((p) => p.label === 'main-hdr');
+  assert.deepEqual(shadow0.pipelines, ['pipe-shadow-skinned-u8', 'pipe-shadow-skinned-u8']);
+  assert.deepEqual(mainHdr.pipelines, ['pipe-pbr-skinned-u8', 'pipe-pbr-skinned-u8']);
+
+  // Verify u8 pipeline stride is 4 bytes (uint8x4).
+  const u8Pipe = log.pipelines.find((p) => p.label === 'pipe-pbr-skinned-u8');
+  assert.equal(u8Pipe.vertex.buffers[3].arrayStride, 4);
+  assert.equal(u8Pipe.vertex.buffers[3].attributes[0].format, 'uint8x4');
+});
+
+test('6-float furnace-shaft KST1 uniform (0x249c8dea) maps cleanly to furnaceShaft meshes', async () => {
+  const { device, context, log } = createMockGPU();
+  const captured = new Map();
+  device.queue.writeBuffer = (buf, offset, data, dataOffset, size) => {
+    if (buf.label.endsWith('-u')) {
+      captured.set(buf.label, new Float32Array(data.slice(dataOffset, dataOffset + size)));
+    }
+    log.writes.push({ label: buf.label, offset, size });
+  };
+  const renderer = await createStageRenderer({ device, context, format: 'bgra8unorm', width: 320, height: 180, targetWindow: {} });
+  const shaftId = renderer.registerMesh('furnace-light-shaft-left', {
+    vertexCount: 3,
+    indexCount: 3,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'furnaceShaft', extra: 0.37 },
+  });
+  const stageBytes = buildKst1Frame(9, [
+    {
+      kind: KIND_MODEL,
+      payload: makePayload(84, (dv) => {
+        dv.setUint32(0, shaftId, true); dv.setUint32(4, 1, true);
+        dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true);
+        dv.setFloat32(44, 1, true);
+      }),
+    },
+    {
+      kind: KIND_UNIFORMS,
+      payload: makePayload(8 + 6 * 4, (dv) => {
+        dv.setUint32(0, 0, true); dv.setUint32(4, 0x249c8dea, true);
+        [0.34, 0.24, 1.5, 1.0, 0.45, 0.12].forEach((v, i) => dv.setFloat32(8 + i * 4, v, true));
+      }),
+    },
+  ]);
+  renderer.render({ stageBytes });
+  const u = captured.get(`mesh-${shaftId}-0-u`);
+  assert.ok(u);
+  assert.ok(Math.abs(u[52] - 1.0) < 1e-5);
+  assert.ok(Math.abs(u[53] - 0.45) < 1e-5);
+  assert.ok(Math.abs(u[54] - 0.12) < 1e-5);
+  assert.ok(Math.abs(u[55] - 1.5) < 1e-5); // phase
+  assert.ok(Math.abs(u[59] - 0.24) < 1e-5); // shaft intensity (seed > 0.2)
+  assert.ok(Math.abs(u[60] - 0.37) < 1e-5); // shaftSeed
+});
+
+test('packLookAt handles collinear up vectors and shadowVP0 picks first directional light', async () => {
+  const mat = new Float32Array(16);
+  const basis = packLookAt([0, 10, 0], [0, 0, 0], mat);
+  for (let i = 0; i < 16; i++) assert.ok(Number.isFinite(mat[i]), `mat[${i}] not finite`);
+  const rLen = Math.hypot(...basis.right);
+  const uLen = Math.hypot(...basis.up);
+  assert.ok(Math.abs(rLen - 1) < 1e-5, 'right vector must be unit length');
+  assert.ok(Math.abs(uLen - 1) < 1e-5, 'up vector must be unit length');
+  assert.ok(Math.abs(basis.right[0] * basis.up[0] + basis.right[1] * basis.up[1] + basis.right[2] * basis.up[2]) < 1e-5);
+
+  const { device, context, log } = createMockGPU();
+  const captured = new Map();
+  device.queue.writeBuffer = (buf, offset, data, dataOffset, size) => {
+    if ((size & 3) === 0) {
+      captured.set(buf.label, new Float32Array(data.slice(dataOffset, dataOffset + size)));
+    }
+    log.writes.push({ label: buf.label, offset, size });
+  };
+  const renderer = await createStageRenderer({ device, context, format: 'bgra8unorm', width: 320, height: 180, targetWindow: {} });
+
+  // Point light (kind=1, straight-down dir) comes FIRST, directional key (kind=0) comes SECOND.
+  const stageBytes = buildKst1Frame(1, [
+    {
+      kind: KIND_LIGHT,
+      payload: makePayload(56, (dv) => {
+        dv.setUint32(0, hashName('forge-bounce'), true); dv.setUint32(4, 1, true);
+        dv.setFloat32(8, 0.45, true); dv.setFloat32(12, 1.32, true); dv.setFloat32(16, -2.75, true);
+        dv.setFloat32(20, 0, true); dv.setFloat32(24, -1, true); dv.setFloat32(28, 0, true);
+        dv.setFloat32(32, 1, true); dv.setFloat32(36, 0.4, true); dv.setFloat32(40, 0.1, true);
+        dv.setFloat32(44, 3.4, true); dv.setFloat32(48, 6.4, true);
+      }),
+    },
+    {
+      kind: KIND_LIGHT,
+      payload: makePayload(56, (dv) => {
+        dv.setUint32(0, hashName('key-light'), true); dv.setUint32(4, 0, true);
+        dv.setFloat32(20, -0.36, true); dv.setFloat32(24, -0.86, true); dv.setFloat32(28, -0.35, true);
+        dv.setFloat32(32, 1, true); dv.setFloat32(36, 0.92, true); dv.setFloat32(40, 0.80, true);
+        dv.setFloat32(44, 2.3, true); dv.setFloat32(48, 30, true);
+      }),
+    },
+  ]);
+
+  // Reference shadowVP0 from directional light only
+  const stageDirOnly = buildKst1Frame(2, [
+    {
+      kind: KIND_LIGHT,
+      payload: makePayload(56, (dv) => {
+        dv.setUint32(0, hashName('key-light'), true); dv.setUint32(4, 0, true);
+        dv.setFloat32(20, -0.36, true); dv.setFloat32(24, -0.86, true); dv.setFloat32(28, -0.35, true);
+        dv.setFloat32(32, 1, true); dv.setFloat32(36, 0.92, true); dv.setFloat32(40, 0.80, true);
+        dv.setFloat32(44, 2.3, true); dv.setFloat32(48, 30, true);
+      }),
+    },
+  ]);
+
+  renderer.render({ stageBytes });
+  const vpMixed = captured.get('shadow-vp-0');
+  const frameU = captured.get('frame-uniforms');
+  // Verify AAA ambient/envIntensity tuning
+  assert.ok(Math.abs(frameU[52] - 0.14) < 1e-5);
+  assert.ok(Math.abs(frameU[53] - 0.17) < 1e-5);
+  assert.ok(Math.abs(frameU[54] - 0.24) < 1e-5);
+  assert.ok(Math.abs(frameU[55] - 0.78) < 1e-5);
+
+  renderer.render({ stageBytes: stageDirOnly });
+  const vpDirOnly = captured.get('shadow-vp-0');
+  for (let i = 0; i < 16; i++) {
+    assert.ok(Math.abs(vpMixed[i] - vpDirOnly[i]) < 1e-6, `shadowVP0[${i}] must match directional key light`);
+  }
+  // Confirm PBR_WGSL uses cotangent normal-map derivatives
+  assert.ok(SHADERS.pbr.includes('dpdx(in.worldPos)'));
+  assert.ok(SHADERS.pbr.includes('dpdy(in.uv)'));
+  assert.equal(renderer.getDiagnostics().frameCount, 2);
+
+  // Zero-alloc visibleModels slot reuse: shrinking from 1 visible model to 0 must drop main-hdr draws.
+  renderer.registerMesh('tmp-box', {
+    vertexCount: 3,
+    indexCount: 3,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    indices: new Uint16Array([0, 1, 2]),
+    material: { kind: 'pbr' },
+  });
+  const stageOne = buildKst1Frame(3, [{
+    kind: KIND_MODEL,
+    payload: makePayload(84, (dv) => {
+      dv.setUint32(0, hashName('tmp-box'), true); dv.setUint32(4, 1, true);
+      dv.setFloat32(32, 1, true); dv.setFloat32(36, 1, true); dv.setFloat32(40, 1, true); dv.setFloat32(44, 1, true);
+    }),
+  }]);
+  const stageZero = buildKst1Frame(4, []);
+  const d1 = { ...renderer.render({ stageBytes: stageOne }) };
+  const d2 = { ...renderer.render({ stageBytes: stageZero }) };
+  assert.equal(d1.activeModels, 1);
+  assert.equal(d2.activeModels, 0);
+  // 0 models: 3 bloom + 1 post = 4 draw calls (no stale reused visibleModels slot drawn!)
+  assert.equal(d2.drawCalls, 4);
+});
+
+test('All 9 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }, () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shimu-naga-'));
+  try {
+    for (const [name, code] of Object.entries(SHADERS)) {
+      const fp = path.join(tmpDir, `${name}.wgsl`);
+      fs.writeFileSync(fp, code, 'utf8');
+      execFileSync(NAGA_BIN, [fp], { stdio: 'pipe' });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

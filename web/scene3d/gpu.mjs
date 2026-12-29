@@ -1,0 +1,1997 @@
+// Minimal WebGPU FFI executor for Shimu's pure-Kuda 3D engine.
+//
+// Strict boundary:
+// - ZERO GLB JSON parsing (accepts flat vertex/index BIN slices from Kuda WASM)
+// - ZERO SLERP / skeletal hierarchy math (consumes flat joint mat4 palettes)
+// - ZERO particle / ribbon / decal physics (consumes flat packed f32 buffers)
+
+import { SHADERS, SHADER_STRIDES } from './shaders.mjs';
+
+export { SHADERS, SHADER_STRIDES };
+
+// ---------------------------------------------------------------------------
+// KST1 wire format constants (must match shimu/scene3d/stage/stage.kd)
+// ---------------------------------------------------------------------------
+export const STAGE_MAGIC = 0x3154534b; // "KST1" little-endian
+export const STAGE_VERSION = 1;
+export const STAGE_HEADER_SIZE = 16;
+export const COMMAND_HEADER_SIZE = 4;
+
+export const KIND_CAMERA = 1;
+export const KIND_MODEL = 2;
+export const KIND_LIGHT = 3;
+export const KIND_UNIFORMS = 4;
+export const KIND_RIBBON = 5;
+export const KIND_BURST = 6;
+export const KIND_DECAL = 7;
+export const KIND_POSTFX = 8;
+
+export const COMMAND_PAYLOAD_SIZES = Object.freeze({
+  [KIND_CAMERA]: 36,
+  [KIND_MODEL]: 84,
+  [KIND_LIGHT]: 56,
+  [KIND_UNIFORMS]: 8, // base; + 4 * n
+  [KIND_RIBBON]: 28, // base; + 12 * pt_count
+  [KIND_BURST]: 88,
+  [KIND_DECAL]: 28,
+  [KIND_POSTFX]: 24,
+});
+
+// FNV-1a-32 byte hash matching shimu.scene3d.stage.HashName & shimu.web.kdb.HashID.
+const _utf8 = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+export function hashName(input) {
+  if (typeof input === 'number') return input >>> 0;
+  const bytes = input instanceof Uint8Array
+    ? input
+    : (_utf8 ? _utf8.encode(String(input)) : Uint8Array.from(String(input), (c) => c.charCodeAt(0) & 0xff));
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function toIdHash(key) {
+  if (typeof key === 'number') return key >>> 0;
+  if (typeof key === 'string' && /^\d+$/.test(key)) return Number(key) >>> 0;
+  return hashName(key);
+}
+
+function toBytesView(src) {
+  if (src instanceof Uint8Array) return src;
+  if (ArrayBuffer.isView(src)) return new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
+  if (src instanceof ArrayBuffer) return new Uint8Array(src);
+  throw new TypeError('Expected Uint8Array, TypedArray, or ArrayBuffer');
+}
+
+// Decodes one KST1 binary frame produced by shimu.scene3d.stage.
+// Pure little-endian DataView decode — zero allocations for caller-provided `out`.
+export function decodeStageFrame(input, out = null) {
+  const bytes = toBytesView(input);
+  const frame = out || {
+    tick: 0,
+    opCount: 0,
+    camera: null,
+    models: [],
+    lights: [],
+    uniforms: [],
+    ribbons: [],
+    bursts: [],
+    decals: [],
+    postfx: null,
+    error: null,
+  };
+  frame.tick = 0;
+  frame.opCount = 0;
+  frame.camera = null;
+  frame.models.length = 0;
+  frame.lights.length = 0;
+  frame.uniforms.length = 0;
+  frame.ribbons.length = 0;
+  frame.bursts.length = 0;
+  frame.decals.length = 0;
+  frame.postfx = null;
+  frame.error = null;
+
+  if (bytes.byteLength < STAGE_HEADER_SIZE) {
+    frame.error = 'KST1 frame shorter than 16-byte header';
+    return frame;
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = dv.getUint32(0, true);
+  const version = dv.getUint16(4, true);
+  const flags = dv.getUint16(6, true);
+  const tick = dv.getUint32(8, true);
+  const opCount = dv.getUint16(12, true);
+  const reserved = dv.getUint16(14, true);
+
+  if (magic !== STAGE_MAGIC) {
+    frame.error = `Invalid KST1 magic: 0x${magic.toString(16)}`;
+    return frame;
+  }
+  if (version !== STAGE_VERSION || flags !== 0 || reserved !== 0) {
+    frame.error = `Unsupported KST1 header version=${version} flags=${flags} reserved=${reserved}`;
+    return frame;
+  }
+  if (opCount === 0 && bytes.byteLength !== STAGE_HEADER_SIZE) {
+    frame.error = 'KST1 trailing bytes after zero-op frame';
+    return frame;
+  }
+
+  frame.tick = tick;
+  frame.opCount = opCount;
+  let off = STAGE_HEADER_SIZE;
+
+  for (let i = 0; i < opCount; i++) {
+    if (bytes.byteLength - off < COMMAND_HEADER_SIZE) {
+      frame.error = `KST1 truncated command header at op ${i}`;
+      return frame;
+    }
+    const kind = dv.getUint8(off);
+    const len = dv.getUint16(off + 2, true);
+    const p = off + COMMAND_HEADER_SIZE;
+    if (bytes.byteLength - p < len) {
+      frame.error = `KST1 truncated payload for kind=${kind} at op ${i}`;
+      return frame;
+    }
+    if ((len & 3) !== 0) {
+      frame.error = `KST1 unaligned payload length=${len} at op ${i}`;
+      return frame;
+    }
+
+    switch (kind) {
+      case KIND_CAMERA: {
+        if (len !== 36) { frame.error = `Invalid CAMERA payload len=${len}`; return frame; }
+        frame.camera = {
+          pos: [dv.getFloat32(p, true), dv.getFloat32(p + 4, true), dv.getFloat32(p + 8, true)],
+          target: [dv.getFloat32(p + 12, true), dv.getFloat32(p + 16, true), dv.getFloat32(p + 20, true)],
+          fov: dv.getFloat32(p + 24, true),
+          near: dv.getFloat32(p + 28, true),
+          far: dv.getFloat32(p + 32, true),
+        };
+        break;
+      }
+      case KIND_MODEL: {
+        if (len !== 84 || dv.getUint32(p + 80, true) !== 0) {
+          frame.error = `Invalid MODEL payload len=${len}`;
+          return frame;
+        }
+        const visible = dv.getUint32(p + 4, true);
+        const loopA = dv.getUint32(p + 56, true);
+        const loopB = dv.getUint32(p + 68, true);
+        if (visible > 1 || loopA > 1 || loopB > 1) {
+          frame.error = 'Invalid MODEL bool field';
+          return frame;
+        }
+        frame.models.push({
+          idHash: dv.getUint32(p, true),
+          visible: visible === 1,
+          pos: [dv.getFloat32(p + 8, true), dv.getFloat32(p + 12, true), dv.getFloat32(p + 16, true)],
+          rot: [dv.getFloat32(p + 20, true), dv.getFloat32(p + 24, true), dv.getFloat32(p + 28, true)],
+          scale: [dv.getFloat32(p + 32, true), dv.getFloat32(p + 36, true), dv.getFloat32(p + 40, true)],
+          opacity: dv.getFloat32(p + 44, true),
+          clipA: dv.getUint32(p + 48, true),
+          timeA: dv.getFloat32(p + 52, true),
+          loopA: loopA === 1,
+          clipB: dv.getUint32(p + 60, true),
+          timeB: dv.getFloat32(p + 64, true),
+          loopB: loopB === 1,
+          blend: dv.getFloat32(p + 72, true),
+          hitstopX: dv.getFloat32(p + 76, true),
+        });
+        break;
+      }
+      case KIND_LIGHT: {
+        if (len !== 56) { frame.error = `Invalid LIGHT payload len=${len}`; return frame; }
+        const lightKind = dv.getUint32(p + 4, true);
+        if (lightKind > 2) { frame.error = `Invalid LIGHT kind=${lightKind}`; return frame; }
+        frame.lights.push({
+          idHash: dv.getUint32(p, true),
+          kind: lightKind,
+          pos: [dv.getFloat32(p + 8, true), dv.getFloat32(p + 12, true), dv.getFloat32(p + 16, true)],
+          dir: [dv.getFloat32(p + 20, true), dv.getFloat32(p + 24, true), dv.getFloat32(p + 28, true)],
+          rgb: [dv.getFloat32(p + 32, true), dv.getFloat32(p + 36, true), dv.getFloat32(p + 40, true)],
+          intensity: dv.getFloat32(p + 44, true),
+          range: dv.getFloat32(p + 48, true),
+          cone: dv.getFloat32(p + 52, true),
+        });
+        break;
+      }
+      case KIND_UNIFORMS: {
+        if (len < 8) { frame.error = `Invalid UNIFORMS payload len=${len}`; return frame; }
+        const targetKind = dv.getUint32(p, true);
+        if (targetKind > 1) { frame.error = `Invalid UNIFORMS targetKind=${targetKind}`; return frame; }
+        const n = (len - 8) >>> 2;
+        const values = new Float32Array(n);
+        for (let j = 0; j < n; j++) values[j] = dv.getFloat32(p + 8 + j * 4, true);
+        frame.uniforms.push({
+          targetKind,
+          idHash: dv.getUint32(p + 4, true),
+          values,
+        });
+        break;
+      }
+      case KIND_RIBBON: {
+        if (len < 28) { frame.error = `Invalid RIBBON payload len=${len}`; return frame; }
+        const ptCount = dv.getUint32(p + 24, true);
+        if (len - 28 !== ptCount * 12) {
+          frame.error = `Invalid RIBBON ptCount=${ptCount} len=${len}`;
+          return frame;
+        }
+        const pts = new Float32Array(ptCount * 3);
+        for (let j = 0; j < pts.length; j++) pts[j] = dv.getFloat32(p + 28 + j * 4, true);
+        frame.ribbons.push({
+          idHash: dv.getUint32(p, true),
+          width: dv.getFloat32(p + 4, true),
+          rgba: [
+            dv.getFloat32(p + 8, true),
+            dv.getFloat32(p + 12, true),
+            dv.getFloat32(p + 16, true),
+            dv.getFloat32(p + 20, true),
+          ],
+          ptCount,
+          pts,
+        });
+        break;
+      }
+      case KIND_BURST: {
+        if (len !== 88) { frame.error = `Invalid BURST payload len=${len}`; return frame; }
+        const burstKind = dv.getUint32(p, true);
+        if (burstKind > 3) { frame.error = `Invalid BURST kind=${burstKind}`; return frame; }
+        frame.bursts.push({
+          kind: burstKind,
+          count: dv.getUint32(p + 4, true),
+          additive: dv.getUint32(p + 8, true) !== 0,
+          pos: [dv.getFloat32(p + 12, true), dv.getFloat32(p + 16, true), dv.getFloat32(p + 20, true)],
+          radius: dv.getFloat32(p + 24, true),
+          life: dv.getFloat32(p + 28, true),
+          scatter: dv.getFloat32(p + 32, true),
+          wind: [dv.getFloat32(p + 36, true), dv.getFloat32(p + 40, true), dv.getFloat32(p + 44, true)],
+          gravity: dv.getFloat32(p + 48, true),
+          orbit: dv.getFloat32(p + 52, true),
+          size0: dv.getFloat32(p + 56, true),
+          size1: dv.getFloat32(p + 60, true),
+          col0: [dv.getFloat32(p + 64, true), dv.getFloat32(p + 68, true), dv.getFloat32(p + 72, true)],
+          col1: [dv.getFloat32(p + 76, true), dv.getFloat32(p + 80, true), dv.getFloat32(p + 84, true)],
+        });
+        break;
+      }
+      case KIND_DECAL: {
+        if (len !== 28) { frame.error = `Invalid DECAL payload len=${len}`; return frame; }
+        frame.decals.push({
+          frame: dv.getUint32(p, true),
+          x: dv.getFloat32(p + 4, true),
+          y: dv.getFloat32(p + 8, true),
+          z: dv.getFloat32(p + 12, true),
+          size: dv.getFloat32(p + 16, true),
+          rot: dv.getFloat32(p + 20, true),
+          opacity: dv.getFloat32(p + 24, true),
+        });
+        break;
+      }
+      case KIND_POSTFX: {
+        if (len !== 24) { frame.error = `Invalid POSTFX payload len=${len}`; return frame; }
+        frame.postfx = {
+          bloomThresh: dv.getFloat32(p, true),
+          bloomStrength: dv.getFloat32(p + 4, true),
+          exposure: dv.getFloat32(p + 8, true),
+          contrast: dv.getFloat32(p + 12, true),
+          saturation: dv.getFloat32(p + 16, true),
+          vignette: dv.getFloat32(p + 20, true),
+        };
+        break;
+      }
+      default: {
+        frame.error = `Unknown KST1 command kind=${kind} at op ${i}`;
+        return frame;
+      }
+    }
+    off = p + len;
+  }
+
+  if (off !== bytes.byteLength) {
+    frame.error = `KST1 length mismatch parsed=${off} total=${bytes.byteLength}`;
+  }
+  return frame;
+}
+
+// ---------------------------------------------------------------------------
+// KTX2 header parser + ZLIB supercompression (scheme 3) decoder
+// ---------------------------------------------------------------------------
+const KTX2_MAGIC = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
+
+export function vkFormatToWebGPU(vkFormat) {
+  switch (vkFormat) {
+    case 37: return { format: 'rgba8unorm', bytesPerPixel: 4 };
+    case 43: return { format: 'rgba8unorm-srgb', bytesPerPixel: 4 };
+    case 83: return { format: 'rg16float', bytesPerPixel: 4 };
+    case 97: return { format: 'rgba16float', bytesPerPixel: 8 };
+    case 122: return { format: 'rgba32float', bytesPerPixel: 16 };
+    default: throw new Error(`Unsupported KTX2 vkFormat=${vkFormat}`);
+  }
+}
+
+export function parseKtx2Header(input) {
+  const bytes = toBytesView(input);
+  if (bytes.byteLength < 80) throw new Error('KTX2 file too small');
+  for (let i = 0; i < 12; i++) {
+    if (bytes[i] !== KTX2_MAGIC[i]) throw new Error('Invalid KTX2 magic');
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const vkFormat = dv.getUint32(12, true);
+  const typeSize = dv.getUint32(16, true);
+  const width = dv.getUint32(20, true);
+  const height = Math.max(dv.getUint32(24, true), 1);
+  const depth = Math.max(dv.getUint32(28, true), 1);
+  const layers = Math.max(dv.getUint32(32, true), 1);
+  const faces = Math.max(dv.getUint32(36, true), 1);
+  const levelCount = Math.max(dv.getUint32(40, true), 1);
+  const supercompression = dv.getUint32(44, true);
+
+  const levels = [];
+  let off = 80;
+  for (let i = 0; i < levelCount; i++) {
+    if (off + 24 > bytes.byteLength) throw new Error('Truncated KTX2 level index');
+    const byteOffset = Number(dv.getBigUint64(off, true));
+    const byteLength = Number(dv.getBigUint64(off + 8, true));
+    const uncompressedByteLength = Number(dv.getBigUint64(off + 16, true));
+    levels.push({ byteOffset, byteLength, uncompressedByteLength });
+    off += 24;
+  }
+
+  return { vkFormat, typeSize, width, height, depth, layers, faces, levelCount, supercompression, levels };
+}
+
+async function inflateZlib(src) {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('DecompressionStream unavailable for KTX2 ZLIB decompression');
+  }
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  writer.write(src);
+  writer.close();
+  const ab = await new Response(ds.readable).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+export async function decodeKtx2(input) {
+  const bytes = toBytesView(input);
+  const header = parseKtx2Header(bytes);
+  const { format, bytesPerPixel } = vkFormatToWebGPU(header.vkFormat);
+  const mips = [];
+
+  for (let i = 0; i < header.levels.length; i++) {
+    const lv = header.levels[i];
+    const slice = bytes.subarray(lv.byteOffset, lv.byteOffset + lv.byteLength);
+    let data;
+    if (header.supercompression === 0) {
+      data = slice;
+    } else if (header.supercompression === 3) {
+      data = await inflateZlib(slice);
+    } else {
+      throw new Error(`Unsupported KTX2 supercompression scheme=${header.supercompression}`);
+    }
+    mips.push(data);
+  }
+  return {
+    ...header,
+    format,
+    bytesPerPixel,
+    mips,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal flat mat4 packing for camera & model uniforms (NO SLERP / NO rig math)
+// ---------------------------------------------------------------------------
+function mat4Identity(out) {
+  out.fill(0);
+  out[0] = 1; out[5] = 1; out[10] = 1; out[15] = 1;
+  return out;
+}
+
+function mat4Mul(a, b, out) {
+  for (let c = 0; c < 4; c++) {
+    const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+    out[c * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+  }
+  return out;
+}
+
+export function packModelTRS(pos, rot, scale, out, offset = 0) {
+  const rx = rot[0], ry = rot[1], rz = rot[2];
+  const sx = scale[0], sy = scale[1], sz = scale[2];
+  const cx = Math.cos(rx), sxr = Math.sin(rx);
+  const cy = Math.cos(ry), syr = Math.sin(ry);
+  const cz = Math.cos(rz), szr = Math.sin(rz);
+
+  // Y * X * Z Euler matching stage camera/model convention.
+  out[offset + 0] = (cy * cz + syr * sxr * szr) * sx;
+  out[offset + 1] = (cx * szr) * sx;
+  out[offset + 2] = (-syr * cz + cy * sxr * szr) * sx;
+  out[offset + 3] = 0;
+
+  out[offset + 4] = (syr * sxr * cz - cy * szr) * sy;
+  out[offset + 5] = (cx * cz) * sy;
+  out[offset + 6] = (cy * sxr * cz + syr * szr) * sy;
+  out[offset + 7] = 0;
+
+  out[offset + 8] = (syr * cx) * sz;
+  out[offset + 9] = (-sxr) * sz;
+  out[offset + 10] = (cy * cx) * sz;
+  out[offset + 11] = 0;
+
+  out[offset + 12] = pos[0];
+  out[offset + 13] = pos[1];
+  out[offset + 14] = pos[2];
+  out[offset + 15] = 1;
+  return out;
+}
+
+export function packLookAt(eye, target, out) {
+  let fx = target[0] - eye[0];
+  let fy = target[1] - eye[1];
+  let fz = target[2] - eye[2];
+  const fl = Math.hypot(fx, fy, fz) || 1;
+  fx /= fl; fy /= fl; fz /= fl;
+
+  // Guard against collinear world-up (e.g. straight-down shadow light).
+  const upX = 0;
+  const upY = Math.abs(fy) > 0.98 ? 0 : 1;
+  const upZ = Math.abs(fy) > 0.98 ? 1 : 0;
+
+  // right = normalize(cross(f, up))
+  let rx = fy * upZ - fz * upY;
+  let ry = fz * upX - fx * upZ;
+  let rz = fx * upY - fy * upX;
+  const rl = Math.hypot(rx, ry, rz) || 1;
+  rx /= rl; ry /= rl; rz /= rl;
+
+  // trueUp = cross(r, f)
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+
+  out[0] = rx; out[1] = ux; out[2] = -fx; out[3] = 0;
+  out[4] = ry; out[5] = uy; out[6] = -fy; out[7] = 0;
+  out[8] = rz; out[9] = uz; out[10] = -fz; out[11] = 0;
+  out[12] = -(rx * eye[0] + ry * eye[1] + rz * eye[2]);
+  out[13] = -(ux * eye[0] + uy * eye[1] + uz * eye[2]);
+  out[14] = fx * eye[0] + fy * eye[1] + fz * eye[2];
+  out[15] = 1;
+  return { right: [rx, ry, rz], up: [ux, uy, uz] };
+}
+
+function packPerspectiveZO(fovDeg, aspect, near, far, out) {
+  const f = 1 / Math.tan(((fovDeg || 45) * Math.PI) / 360);
+  const nf = 1 / (near - far);
+  out.fill(0);
+  out[0] = f / Math.max(aspect, 0.01);
+  out[5] = f;
+  out[10] = far * nf;
+  out[11] = -1;
+  out[14] = far * near * nf;
+  return out;
+}
+
+function packOrthoZO(left, right, bottom, top, near, far, out) {
+  out.fill(0);
+  out[0] = 2 / (right - left);
+  out[5] = 2 / (top - bottom);
+  out[10] = 1 / (near - far);
+  out[12] = (left + right) / (left - right);
+  out[13] = (bottom + top) / (bottom - top);
+  out[14] = near / (near - far);
+  out[15] = 1;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Bitflag constants matching WebGPU globals (fallback for Node mock tests)
+// ---------------------------------------------------------------------------
+const BUF_USAGE = {
+  VERTEX: globalThis.GPUBufferUsage?.VERTEX ?? 0x20,
+  INDEX: globalThis.GPUBufferUsage?.INDEX ?? 0x10,
+  UNIFORM: globalThis.GPUBufferUsage?.UNIFORM ?? 0x40,
+  STORAGE: globalThis.GPUBufferUsage?.STORAGE ?? 0x80,
+  COPY_DST: globalThis.GPUBufferUsage?.COPY_DST ?? 0x08,
+};
+const TEX_USAGE = {
+  COPY_DST: globalThis.GPUTextureUsage?.COPY_DST ?? 0x02,
+  TEXTURE_BINDING: globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04,
+  RENDER_ATTACHMENT: globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10,
+};
+const SHADER_STAGE = {
+  VERTEX: globalThis.GPUShaderStage?.VERTEX ?? 0x1,
+  FRAGMENT: globalThis.GPUShaderStage?.FRAGMENT ?? 0x2,
+};
+
+function makeEmptyDiagnostics(width, height) {
+  return {
+    ready: false,
+    frameCount: 0,
+    tick: 0,
+    drawCalls: 0,
+    activeModels: 0,
+    activeLights: 0,
+    activeParticles: 0,
+    activeRibbonVerts: 0,
+    activeDecals: 0,
+    width,
+    height,
+    lastError: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// WebGPU Stage Renderer Factory
+// ---------------------------------------------------------------------------
+export async function createStageRenderer(options = {}) {
+  const {
+    canvas = null,
+    targetWindow = globalThis.window ?? null,
+    shadowSize = 1024,
+    maxJoints = SHADER_STRIDES.MAX_JOINTS,
+    maxParticles = SHADER_STRIDES.MAX_PARTICLES,
+    maxRibbonVerts = SHADER_STRIDES.MAX_RIBBON_VERTS,
+    maxDecals = SHADER_STRIDES.MAX_DECALS,
+  } = options;
+
+  let width = Math.max(1, options.width ?? canvas?.width ?? 1280);
+  let height = Math.max(1, options.height ?? canvas?.height ?? 720);
+  const diag = makeEmptyDiagnostics(width, height);
+  const publishDiag = () => {
+    if (targetWindow) targetWindow.__shimuStage = { ...diag };
+    if (canvas?.dataset) {
+      canvas.dataset.shimuReady = String(Boolean(diag.ready));
+      canvas.dataset.shimuFrameCount = String(diag.frameCount);
+      canvas.dataset.shimuDrawCalls = String(diag.drawCalls);
+      canvas.dataset.shimuActiveModels = String(diag.activeModels);
+      canvas.dataset.shimuActiveLights = String(diag.activeLights);
+      canvas.dataset.shimuActiveParticles = String(diag.activeParticles);
+      canvas.dataset.shimuLastError = diag.lastError ? String(diag.lastError) : '';
+    }
+  };
+  publishDiag();
+
+  let adapter = options.adapter ?? null;
+  let device = options.device ?? null;
+  let context = options.context ?? null;
+  let format = options.format ?? null;
+
+  if (!device) {
+    if (!globalThis.navigator?.gpu) {
+      diag.lastError = 'WebGPU is not supported in this browser';
+      publishDiag();
+      throw new Error(diag.lastError);
+    }
+    adapter = adapter || await globalThis.navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) {
+      diag.lastError = 'Failed to acquire WebGPU adapter';
+      publishDiag();
+      throw new Error(diag.lastError);
+    }
+    device = await adapter.requestDevice();
+  }
+  if (!context && canvas) {
+    context = canvas.getContext('webgpu');
+  }
+  if (!format) {
+    format = globalThis.navigator?.gpu?.getPreferredCanvasFormat?.() || 'bgra8unorm';
+  }
+  if (context?.configure) {
+    context.configure({ device, format, alphaMode: 'opaque' });
+  }
+
+  // Handle uncaptured GPU validation errors without crashing the loop.
+  if (typeof device.addEventListener === 'function') {
+    device.addEventListener('uncapturederror', (ev) => {
+      diag.lastError = ev?.error?.message || String(ev?.error || 'WebGPU uncaptured error');
+      console.error('[shimu-gpu]', diag.lastError);
+      publishDiag();
+    });
+  }
+
+  // Track resources for clean destroy/dispose.
+  const meshes = new Map();
+  const textures = new Map();
+  const dynamicBuffers = [];
+
+  const createBuf = (size, usage, label) => {
+    const aligned = Math.max(16, Math.ceil(size / 4) * 4);
+    const buf = device.createBuffer({ label, size: aligned, usage });
+    dynamicBuffers.push(buf);
+    return buf;
+  };
+
+  const uploadBuf = (buf, data, offset = 0) => {
+    const byteLength = data.byteLength;
+    if ((byteLength & 3) === 0) {
+      device.queue.writeBuffer(buf, offset, data.buffer || data, data.byteOffset || 0, byteLength);
+      return;
+    }
+    const aligned = Math.ceil(byteLength / 4) * 4;
+    const padded = new Uint8Array(aligned);
+    padded.set(new Uint8Array(data.buffer || data, data.byteOffset || 0, byteLength));
+    device.queue.writeBuffer(buf, offset, padded.buffer, 0, aligned);
+  };
+
+  // Fallback 1x1 textures so every bind group is always complete.
+  const createSolidTex = (rgba, texFormat = 'rgba8unorm', label = 'fallback') => {
+    const tex = device.createTexture({
+      label,
+      size: [1, 1, 1],
+      format: texFormat,
+      usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: tex },
+      rgba,
+      { bytesPerRow: rgba.byteLength, rowsPerImage: 1 },
+      [1, 1, 1],
+    );
+    return { tex, view: tex.createView() };
+  };
+
+  const createSolidCube = (rgba, texFormat = 'rgba8unorm', label = 'fallback-cube') => {
+    const tex = device.createTexture({
+      label,
+      size: [1, 1, 6],
+      format: texFormat,
+      usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
+    });
+    const faceBytes = new Uint8Array(rgba.byteLength * 6);
+    for (let f = 0; f < 6; f++) faceBytes.set(rgba, f * rgba.byteLength);
+    device.queue.writeTexture(
+      { texture: tex },
+      faceBytes,
+      { bytesPerRow: rgba.byteLength, rowsPerImage: 1 },
+      [1, 1, 6],
+    );
+    return { tex, view: tex.createView({ dimension: 'cube' }) };
+  };
+
+  const fallbackWhite = createSolidTex(new Uint8Array([255, 255, 255, 255]), 'rgba8unorm', 'white');
+  const fallbackBlack = createSolidTex(new Uint8Array([0, 0, 0, 255]), 'rgba8unorm', 'black');
+  const fallbackNormal = createSolidTex(new Uint8Array([128, 128, 255, 255]), 'rgba8unorm', 'flat-normal');
+  const fallbackClear = createSolidTex(new Uint8Array([0, 0, 0, 0]), 'rgba8unorm', 'clear');
+  const fallbackBrdf = createSolidTex(new Uint8Array([0, 0, 0, 0]), 'rg16float', 'brdf-fallback');
+  const fallbackIrr = createSolidCube(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]), 'rgba16float', 'irr-fallback');
+  const fallbackRad = createSolidCube(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]), 'rgba16float', 'rad-fallback');
+
+  let iblBrdf = fallbackBrdf;
+  let iblIrr = fallbackIrr;
+  let iblRad = fallbackRad;
+  let decalAlbedo = fallbackClear;
+  let decalEmissive = fallbackBlack;
+
+  // Samplers
+  const linearSampler = device.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    addressModeU: 'repeat',
+    addressModeV: 'repeat',
+  });
+  const clampSampler = device.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+  });
+  const shadowSampler = device.createSampler({
+    compare: 'less-equal',
+    magFilter: 'linear',
+    minFilter: 'linear',
+  });
+
+  // Shadow depth targets (slot 0 directional key, slot 1 spot fill)
+  const makeShadowTarget = (label) => {
+    const tex = device.createTexture({
+      label,
+      size: [shadowSize, shadowSize, 1],
+      format: 'depth32float',
+      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
+    });
+    return { tex, view: tex.createView() };
+  };
+  const shadow0 = makeShadowTarget('shadow-map-0');
+  const shadow1 = makeShadowTarget('shadow-map-1');
+
+  // Resizable HDR + depth + bloom targets
+  let hdrTarget = null;
+  let depthTarget = null;
+  let bloomA = null;
+  let bloomB = null;
+  let bloomW = 1;
+  let bloomH = 1;
+
+  const createRenderTargets = (w, h) => {
+    hdrTarget?.tex?.destroy?.();
+    depthTarget?.tex?.destroy?.();
+    bloomA?.tex?.destroy?.();
+    bloomB?.tex?.destroy?.();
+
+    const hdrTex = device.createTexture({
+      label: 'hdr-color',
+      size: [w, h, 1],
+      format: 'rgba16float',
+      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
+    });
+    hdrTarget = { tex: hdrTex, view: hdrTex.createView() };
+
+    const dTex = device.createTexture({
+      label: 'main-depth',
+      size: [w, h, 1],
+      format: 'depth24plus',
+      usage: TEX_USAGE.RENDER_ATTACHMENT,
+    });
+    depthTarget = { tex: dTex, view: dTex.createView() };
+
+    bloomW = Math.max(1, Math.floor(w / 2));
+    bloomH = Math.max(1, Math.floor(h / 2));
+    const bATex = device.createTexture({
+      label: 'bloom-a',
+      size: [bloomW, bloomH, 1],
+      format: 'rgba16float',
+      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
+    });
+    const bBTex = device.createTexture({
+      label: 'bloom-b',
+      size: [bloomW, bloomH, 1],
+      format: 'rgba16float',
+      usage: TEX_USAGE.RENDER_ATTACHMENT | TEX_USAGE.TEXTURE_BINDING,
+    });
+    bloomA = { tex: bATex, view: bATex.createView() };
+    bloomB = { tex: bBTex, view: bBTex.createView() };
+  };
+  createRenderTargets(width, height);
+
+  // Compile shader modules and log any WGSL compilation messages loudly.
+  const compileMod = (label, code) => {
+    const mod = device.createShaderModule({ label, code });
+    if (typeof mod.getCompilationInfo === 'function') {
+      mod.getCompilationInfo().then((info) => {
+        for (const msg of info?.messages || []) {
+          if (msg.type === 'error') {
+            diag.lastError = `WGSL ${label}:${msg.lineNum}:${msg.linePos}: ${msg.message}`;
+            console.error('[shimu-gpu]', diag.lastError);
+            publishDiag();
+          } else if (msg.type === 'warning') {
+            console.warn('[shimu-gpu]', `WGSL ${label}:${msg.lineNum}: ${msg.message}`);
+          }
+        }
+      }).catch(() => {});
+    }
+    return mod;
+  };
+  const modShadow = compileMod('shimu-shadow', SHADERS.shadow);
+  const modPbr = compileMod('shimu-pbr', SHADERS.pbr);
+  const modSteel = compileMod('shimu-steel', SHADERS.foundrySteel);
+  const modSurge = compileMod('shimu-surge', SHADERS.surgeVfx);
+  const modRibbon = compileMod('shimu-ribbon', SHADERS.ribbon);
+  const modParticle = compileMod('shimu-particle', SHADERS.particle);
+  const modDecal = compileMod('shimu-decal', SHADERS.decal);
+  const modBloom = compileMod('shimu-bloom', SHADERS.bloom);
+  const modPost = compileMod('shimu-post', SHADERS.post);
+
+  // Pipelines
+  const addBlend = {
+    color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+  };
+  const alphaBlend = {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  };
+
+  const staticAttrs = [
+    { shaderLocation: 0, offset: 0, format: 'float32x3' }, // pos
+  ];
+  const pbrStaticBuffers = [
+    { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+    { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }] },
+    { arrayStride: 8, attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x2' }] },
+  ];
+  const pbrSkinnedU16Buffers = [
+    ...pbrStaticBuffers,
+    { arrayStride: 8, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint16x4' }] },
+    { arrayStride: 16, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }] },
+  ];
+  const pbrSkinnedU8Buffers = [
+    ...pbrStaticBuffers,
+    { arrayStride: 4, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint8x4' }] },
+    { arrayStride: 16, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }] },
+  ];
+
+  // Explicit shared bind-group & pipeline layouts (eliminates all `layout: 'auto'` mismatches).
+  const bglShadowFrame = device.createBindGroupLayout({
+    label: 'bgl-shadow-frame',
+    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
+  });
+  const bglShadowModelStatic = device.createBindGroupLayout({
+    label: 'bgl-shadow-model-static',
+    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
+  });
+  const bglShadowModelSkinned = device.createBindGroupLayout({
+    label: 'bgl-shadow-model-skinned',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'read-only-storage' } },
+    ],
+  });
+  const bglPbrFrame = device.createBindGroupLayout({
+    label: 'bgl-pbr-frame',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'comparison' } },
+      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d' } },
+      { binding: 4, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d' } },
+      { binding: 5, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 6, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: 'cube' } },
+      { binding: 7, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: 'cube' } },
+    ],
+  });
+  const bglPbrModelStatic = device.createBindGroupLayout({
+    label: 'bgl-pbr-model-static',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 4, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 5, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+    ],
+  });
+  const bglPbrModelSkinned = device.createBindGroupLayout({
+    label: 'bgl-pbr-model-skinned',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 4, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 5, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+    ],
+  });
+  const bglSteelFrame = device.createBindGroupLayout({
+    label: 'bgl-steel-frame',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'comparison' } },
+      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d' } },
+      { binding: 4, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d' } },
+    ],
+  });
+  const bglSteelModel = device.createBindGroupLayout({
+    label: 'bgl-steel-model',
+    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
+  });
+  const bglSurge = device.createBindGroupLayout({
+    label: 'bgl-surge',
+    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } }],
+  });
+  const bglRibbon = device.createBindGroupLayout({
+    label: 'bgl-ribbon',
+    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
+  });
+  const bglParticle = device.createBindGroupLayout({
+    label: 'bgl-particle',
+    entries: [{ binding: 0, visibility: SHADER_STAGE.VERTEX, buffer: { type: 'uniform' } }],
+  });
+  const bglDecal = device.createBindGroupLayout({
+    label: 'bgl-decal',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.VERTEX | SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+    ],
+  });
+  const bglBloom = device.createBindGroupLayout({
+    label: 'bgl-bloom',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
+    ],
+  });
+  const bglPost = device.createBindGroupLayout({
+    label: 'bgl-post',
+    entries: [
+      { binding: 0, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 1, visibility: SHADER_STAGE.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 2, visibility: SHADER_STAGE.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 3, visibility: SHADER_STAGE.FRAGMENT, buffer: { type: 'uniform' } },
+    ],
+  });
+
+  const plShadowStatic = device.createPipelineLayout({ label: 'pl-shadow-static', bindGroupLayouts: [bglShadowFrame, bglShadowModelStatic] });
+  const plShadowSkinned = device.createPipelineLayout({ label: 'pl-shadow-skinned', bindGroupLayouts: [bglShadowFrame, bglShadowModelSkinned] });
+  const plPbrStatic = device.createPipelineLayout({ label: 'pl-pbr-static', bindGroupLayouts: [bglPbrFrame, bglPbrModelStatic] });
+  const plPbrSkinned = device.createPipelineLayout({ label: 'pl-pbr-skinned', bindGroupLayouts: [bglPbrFrame, bglPbrModelSkinned] });
+  const plSteel = device.createPipelineLayout({ label: 'pl-steel', bindGroupLayouts: [bglSteelFrame, bglSteelModel] });
+  const plSurge = device.createPipelineLayout({ label: 'pl-surge', bindGroupLayouts: [bglSurge] });
+  const plRibbon = device.createPipelineLayout({ label: 'pl-ribbon', bindGroupLayouts: [bglRibbon] });
+  const plParticle = device.createPipelineLayout({ label: 'pl-particle', bindGroupLayouts: [bglParticle] });
+  const plDecal = device.createPipelineLayout({ label: 'pl-decal', bindGroupLayouts: [bglDecal] });
+  const plBloom = device.createPipelineLayout({ label: 'pl-bloom', bindGroupLayouts: [bglBloom] });
+  const plPost = device.createPipelineLayout({ label: 'pl-post', bindGroupLayouts: [bglPost] });
+
+  const pipeShadowStatic = device.createRenderPipeline({
+    label: 'pipe-shadow-static',
+    layout: plShadowStatic,
+    vertex: {
+      module: modShadow,
+      entryPoint: 'vs_static',
+      buffers: [{ arrayStride: 12, attributes: staticAttrs }],
+    },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipeShadowSkinned = device.createRenderPipeline({
+    label: 'pipe-shadow-skinned',
+    layout: plShadowSkinned,
+    vertex: {
+      module: modShadow,
+      entryPoint: 'vs_skinned',
+      buffers: [
+        { arrayStride: 12, attributes: staticAttrs },
+        { arrayStride: 8, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint16x4' }] },
+        { arrayStride: 16, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }] },
+      ],
+    },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipeShadowSkinnedU8 = device.createRenderPipeline({
+    label: 'pipe-shadow-skinned-u8',
+    layout: plShadowSkinned,
+    vertex: {
+      module: modShadow,
+      entryPoint: 'vs_skinned',
+      buffers: [
+        { arrayStride: 12, attributes: staticAttrs },
+        { arrayStride: 4, attributes: [{ shaderLocation: 3, offset: 0, format: 'uint8x4' }] },
+        { arrayStride: 16, attributes: [{ shaderLocation: 4, offset: 0, format: 'float32x4' }] },
+      ],
+    },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipePbrStatic = device.createRenderPipeline({
+    label: 'pipe-pbr-static',
+    layout: plPbrStatic,
+    vertex: { module: modPbr, entryPoint: 'vs_static', buffers: pbrStaticBuffers },
+    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipePbrSkinned = device.createRenderPipeline({
+    label: 'pipe-pbr-skinned',
+    layout: plPbrSkinned,
+    vertex: { module: modPbr, entryPoint: 'vs_skinned', buffers: pbrSkinnedU16Buffers },
+    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipePbrSkinnedU8 = device.createRenderPipeline({
+    label: 'pipe-pbr-skinned-u8',
+    layout: plPbrSkinned,
+    vertex: { module: modPbr, entryPoint: 'vs_skinned', buffers: pbrSkinnedU8Buffers },
+    fragment: { module: modPbr, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const pipeSteel = device.createRenderPipeline({
+    label: 'pipe-steel',
+    layout: plSteel,
+    vertex: { module: modSteel, entryPoint: 'vs_steel', buffers: pbrStaticBuffers },
+    fragment: { module: modSteel, entryPoint: 'fs_steel', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const makeSurgePipe = (label, entry) => device.createRenderPipeline({
+    label,
+    layout: plSurge,
+    vertex: { module: modSurge, entryPoint: 'vs_vfx', buffers: pbrStaticBuffers },
+    fragment: { module: modSurge, entryPoint: entry, targets: [{ format: 'rgba16float', blend: addBlend }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+  });
+  const pipeSurgeVortex = makeSurgePipe('pipe-surge-vortex', 'fs_surge_vortex');
+  const pipeSurgeRing = makeSurgePipe('pipe-surge-ring', 'fs_surge_ring');
+  const pipeFurnaceShaft = makeSurgePipe('pipe-furnace-shaft', 'fs_furnace_shaft');
+
+  const pipeRibbon = device.createRenderPipeline({
+    label: 'pipe-ribbon',
+    layout: plRibbon,
+    vertex: {
+      module: modRibbon,
+      entryPoint: 'vs_ribbon',
+      buffers: [{
+        arrayStride: SHADER_STRIDES.RIBBON_VERT_BYTES,
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x3' },
+          { shaderLocation: 1, offset: 12, format: 'float32x2' },
+          { shaderLocation: 2, offset: 20, format: 'float32x4' },
+        ],
+      }],
+    },
+    fragment: { module: modRibbon, entryPoint: 'fs_ribbon', targets: [{ format: 'rgba16float', blend: addBlend }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+  });
+
+  const makeParticlePipe = (label, blend) => device.createRenderPipeline({
+    label,
+    layout: plParticle,
+    vertex: {
+      module: modParticle,
+      entryPoint: 'vs_particle',
+      buffers: [{
+        arrayStride: SHADER_STRIDES.PARTICLE_BYTES,
+        stepMode: 'instance',
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x4' },
+          { shaderLocation: 1, offset: 16, format: 'float32x4' },
+          { shaderLocation: 2, offset: 32, format: 'float32x4' },
+        ],
+      }],
+    },
+    fragment: { module: modParticle, entryPoint: 'fs_particle', targets: [{ format: 'rgba16float', blend }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+  });
+  const pipeParticleAlpha = makeParticlePipe('pipe-particle-alpha', alphaBlend);
+  const pipeParticleAdd = makeParticlePipe('pipe-particle-add', addBlend);
+
+  const pipeDecal = device.createRenderPipeline({
+    label: 'pipe-decal',
+    layout: plDecal,
+    vertex: {
+      module: modDecal,
+      entryPoint: 'vs_decal',
+      buffers: [{
+        arrayStride: SHADER_STRIDES.DECAL_BYTES,
+        stepMode: 'instance',
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x4' },
+          { shaderLocation: 1, offset: 16, format: 'float32x4' },
+        ],
+      }],
+    },
+    fragment: { module: modDecal, entryPoint: 'fs_decal', targets: [{ format: 'rgba16float', blend: alphaBlend }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+  });
+
+  const pipeBloomThresh = device.createRenderPipeline({
+    label: 'pipe-bloom-thresh',
+    layout: plBloom,
+    vertex: { module: modBloom, entryPoint: 'vs_full' },
+    fragment: { module: modBloom, entryPoint: 'fs_threshold', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list' },
+  });
+  const pipeBloomBlur = device.createRenderPipeline({
+    label: 'pipe-bloom-blur',
+    layout: plBloom,
+    vertex: { module: modBloom, entryPoint: 'vs_full' },
+    fragment: { module: modBloom, entryPoint: 'fs_blur', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list' },
+  });
+  const pipePost = device.createRenderPipeline({
+    label: 'pipe-post',
+    layout: plPost,
+    vertex: { module: modPost, entryPoint: 'vs_full' },
+    fragment: { module: modPost, entryPoint: 'fs_post', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  // Shared GPU buffers
+  const shadowFrameBuf0 = createBuf(64, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'shadow-vp-0');
+  const shadowFrameBuf1 = createBuf(64, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'shadow-vp-1');
+  const frameBuf = createBuf(SHADER_STRIDES.FRAME_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'frame-uniforms');
+  const jointBuf = createBuf(maxJoints * 4 * SHADER_STRIDES.JOINT_BYTES, BUF_USAGE.STORAGE | BUF_USAGE.COPY_DST, 'joint-palettes');
+  const ribbonBuf = createBuf(maxRibbonVerts * SHADER_STRIDES.RIBBON_VERT_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'ribbons');
+  const ribbonFrameBuf = createBuf(64, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'ribbon-frame');
+  const particleBuf = createBuf(maxParticles * SHADER_STRIDES.PARTICLE_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'particles');
+  const particleFrameAlphaBuf = createBuf(96, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'particle-frame-alpha');
+  const particleFrameAddBuf = createBuf(96, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'particle-frame-add');
+  const decalBuf = createBuf(maxDecals * SHADER_STRIDES.DECAL_BYTES, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, 'decals');
+  const decalFrameBuf = createBuf(80, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'decal-frame');
+  const bloomThreshBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-thresh-u');
+  const bloomBlurHBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-h-u');
+  const bloomBlurVBuf = createBuf(SHADER_STRIDES.BLOOM_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'bloom-v-u');
+  const postBuf = createBuf(SHADER_STRIDES.POST_UNIFORM_BYTES, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST, 'post-u');
+
+  // Seed identity joint palette so skinned meshes never read uninitialized memory.
+  const identityJoints = new Float32Array(maxJoints * 4 * 16);
+  for (let i = 0; i < maxJoints * 4; i++) mat4Identity(identityJoints.subarray(i * 16, i * 16 + 16));
+  uploadBuf(jointBuf, identityJoints);
+
+  // Reusable CPU staging arrays (zero per-frame allocations)
+  const viewMat = new Float32Array(16);
+  const projMat = new Float32Array(16);
+  const viewProj = new Float32Array(16);
+  const shadowVP0 = new Float32Array(16);
+  const shadowVP1 = new Float32Array(16);
+  const lightView = new Float32Array(16);
+  const lightProj = new Float32Array(16);
+  const frameData = new Float32Array(SHADER_STRIDES.FRAME_UNIFORM_BYTES / 4);
+  const frameDataU32 = new Uint32Array(frameData.buffer);
+  const modelUniformScratch = new Float32Array(SHADER_STRIDES.MODEL_UNIFORM_BYTES / 4);
+  const modelUniformU32 = new Uint32Array(modelUniformScratch.buffer);
+  const surgeScratch = new Float32Array(SHADER_STRIDES.SURGE_UNIFORM_BYTES / 4); // 3*mat4 + 4*vec4 = 64 floats = 256B
+  const particleFrameData = new Float32Array(24);
+  const decalFrameData = new Float32Array(20);
+  const bloomData = new Float32Array(4);
+  const postData = new Float32Array(SHADER_STRIDES.POST_UNIFORM_BYTES / 4);
+  const filmState = new Float32Array([
+    0.62,       // 0 strength
+    0.5, 0.5,   // 1,2 shockCenter
+    0.0,        // 3 shockRadius
+    0.0,        // 4 shockStrength
+    0.0,        // 5 beastPulse
+    1.0, 0.65, 0.20, // 6,7,8 beastTint
+    0.0,        // 9 speedLines
+    0.0,        // 10 impactFlash
+    0.0,        // 11 heatTime
+  ]);
+  const objectUniforms = new Map();
+  // Hoisted per-frame containers & scratch vectors (zero-allocation render() hot loop).
+  const jointOffsets = new Map();
+  const visibleModels = [];
+  const tmpPos = [0, 0, 0];
+  const tmpZeroPos = [0, 0, 0];
+  const tmpUnitScale = [1, 1, 1];
+  const tmpLightEye = [0, 0, 0];
+  const tmpLightTarget = [0, 0.8, 0];
+  const defaultCam = { pos: [0, 1.8, 7.2], target: [0, 1.0, 0], fov: 38, near: 0.1, far: 120 };
+  const defaultKeyDir = [-0.36, -0.86, -0.35];
+  const defaultSpotPos = [-3.5, 5, 2];
+  const defaultFx = {
+    bloomThresh: 0.92,
+    bloomStrength: 0.42,
+    exposure: 1.08,
+    contrast: 1.04,
+    saturation: 1.03,
+    vignette: 0.24,
+  };
+  const decodedFrame = decodeStageFrame(new Uint8Array([
+    0x4b, 0x53, 0x54, 0x31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]));
+
+  // Static bind groups built against explicit shared layouts (100% pipeline-compatible).
+  const makeFrameBG = () => device.createBindGroup({
+    layout: bglPbrFrame,
+    entries: [
+      { binding: 0, resource: { buffer: frameBuf } },
+      { binding: 1, resource: linearSampler },
+      { binding: 2, resource: shadowSampler },
+      { binding: 3, resource: shadow0.view },
+      { binding: 4, resource: shadow1.view },
+      { binding: 5, resource: iblBrdf.view },
+      { binding: 6, resource: iblIrr.view },
+      { binding: 7, resource: iblRad.view },
+    ],
+  });
+  const makeSteelFrameBG = () => device.createBindGroup({
+    layout: bglSteelFrame,
+    entries: [
+      { binding: 0, resource: { buffer: frameBuf } },
+      { binding: 2, resource: shadowSampler },
+      { binding: 3, resource: shadow0.view },
+      { binding: 4, resource: shadow1.view },
+    ],
+  });
+
+  let bgPbrFrame = makeFrameBG();
+  let bgSteelFrame = makeSteelFrameBG();
+  const rebuildIblBindGroups = () => {
+    bgPbrFrame = makeFrameBG();
+    bgSteelFrame = makeSteelFrameBG();
+  };
+
+  const bgShadow0 = device.createBindGroup({
+    layout: bglShadowFrame,
+    entries: [{ binding: 0, resource: { buffer: shadowFrameBuf0 } }],
+  });
+  const bgShadow1 = device.createBindGroup({
+    layout: bglShadowFrame,
+    entries: [{ binding: 0, resource: { buffer: shadowFrameBuf1 } }],
+  });
+  const bgRibbon = device.createBindGroup({
+    layout: bglRibbon,
+    entries: [{ binding: 0, resource: { buffer: ribbonFrameBuf } }],
+  });
+  const bgParticleAlpha = device.createBindGroup({
+    layout: bglParticle,
+    entries: [{ binding: 0, resource: { buffer: particleFrameAlphaBuf } }],
+  });
+  const bgParticleAdd = device.createBindGroup({
+    layout: bglParticle,
+    entries: [{ binding: 0, resource: { buffer: particleFrameAddBuf } }],
+  });
+  const makeDecalBG = () => device.createBindGroup({
+    layout: bglDecal,
+    entries: [
+      { binding: 0, resource: { buffer: decalFrameBuf } },
+      { binding: 1, resource: clampSampler },
+      { binding: 2, resource: decalAlbedo.view },
+      { binding: 3, resource: decalEmissive.view },
+    ],
+  });
+  let bgDecal = makeDecalBG();
+
+  let bgBloomThresh = null;
+  let bgBloomH = null;
+  let bgBloomV = null;
+  let bgPost = null;
+  const rebuildPostBindGroups = () => {
+    bgBloomThresh = device.createBindGroup({
+      layout: bglBloom,
+      entries: [
+        { binding: 0, resource: hdrTarget.view },
+        { binding: 1, resource: clampSampler },
+        { binding: 2, resource: { buffer: bloomThreshBuf } },
+      ],
+    });
+    bgBloomH = device.createBindGroup({
+      layout: bglBloom,
+      entries: [
+        { binding: 0, resource: bloomA.view },
+        { binding: 1, resource: clampSampler },
+        { binding: 2, resource: { buffer: bloomBlurHBuf } },
+      ],
+    });
+    bgBloomV = device.createBindGroup({
+      layout: bglBloom,
+      entries: [
+        { binding: 0, resource: bloomB.view },
+        { binding: 1, resource: clampSampler },
+        { binding: 2, resource: { buffer: bloomBlurVBuf } },
+      ],
+    });
+    bgPost = device.createBindGroup({
+      layout: bglPost,
+      entries: [
+        { binding: 0, resource: hdrTarget.view },
+        { binding: 1, resource: bloomA.view },
+        { binding: 2, resource: clampSampler },
+        { binding: 3, resource: { buffer: postBuf } },
+      ],
+    });
+  };
+  rebuildPostBindGroups();
+
+  const resolveTex = (ref, fallback) => {
+    if (!ref) return fallback;
+    if (typeof ref === 'string') return textures.get(ref) || fallback;
+    if (ref.view) return ref;
+    return fallback;
+  };
+
+  // Public API: register flat GPU-ready mesh (or multi-primitive submeshes) from WASM BIN slices.
+  // Supports both uint8x4 (glTF componentType 5121) and uint16x4 (5123) JOINTS_0.
+  function createMeshEntry(idHash, desc, idxSuffix = 0) {
+    const skinned = Boolean(desc.skinned);
+    const jointsU8 = skinned && (
+      desc.jointsFormat === 'uint8x4' ||
+      desc.jointsComponentType === 5121 ||
+      (!desc.jointsFormat && !desc.jointsComponentType && desc.joints instanceof Uint8Array)
+    );
+    const mat = desc.material || {};
+    const kind = mat.kind || 'pbr';
+
+    const makeAttrBuf = (src, label) => {
+      const view = toBytesView(src);
+      const buf = createBuf(view.byteLength, BUF_USAGE.VERTEX | BUF_USAGE.COPY_DST, label);
+      uploadBuf(buf, view);
+      return buf;
+    };
+
+    const posBuf = makeAttrBuf(desc.positions, `mesh-${idHash}-${idxSuffix}-pos`);
+    const nrmBuf = desc.normals ? makeAttrBuf(desc.normals, `mesh-${idHash}-${idxSuffix}-nrm`) : makeAttrBuf(new Float32Array(desc.vertexCount * 3), `mesh-${idHash}-${idxSuffix}-nrm-zero`);
+    const uvBuf = desc.uvs ? makeAttrBuf(desc.uvs, `mesh-${idHash}-${idxSuffix}-uv`) : makeAttrBuf(new Float32Array(desc.vertexCount * 2), `mesh-${idHash}-${idxSuffix}-uv-zero`);
+    const jointAttrBuf = skinned && desc.joints ? makeAttrBuf(desc.joints, `mesh-${idHash}-${idxSuffix}-joints`) : null;
+    const weightAttrBuf = skinned && desc.weights ? makeAttrBuf(desc.weights, `mesh-${idHash}-${idxSuffix}-weights`) : null;
+
+    let idxBuf = null;
+    let idxFormat = desc.indexFormat || 'uint16';
+    let idxCount = desc.indexCount || 0;
+    if (desc.indices) {
+      const idxView = toBytesView(desc.indices);
+      if (!desc.indexFormat && desc.indices instanceof Uint32Array) idxFormat = 'uint32';
+      if (!idxCount) idxCount = idxView.byteLength / (idxFormat === 'uint32' ? 4 : 2);
+      idxBuf = createBuf(idxView.byteLength, BUF_USAGE.INDEX | BUF_USAGE.COPY_DST, `mesh-${idHash}-${idxSuffix}-idx`);
+      uploadBuf(idxBuf, idxView);
+    }
+
+    const uBuf = createBuf(
+      kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft'
+        ? SHADER_STRIDES.SURGE_UNIFORM_BYTES
+        : SHADER_STRIDES.MODEL_UNIFORM_BYTES,
+      BUF_USAGE.UNIFORM | BUF_USAGE.COPY_DST,
+      `mesh-${idHash}-${idxSuffix}-u`,
+    );
+
+    const baseTex = resolveTex(mat.baseTex, fallbackWhite);
+    const mrTex = resolveTex(mat.mrTex, fallbackWhite);
+    const nrmTex = resolveTex(mat.normalTex, fallbackNormal);
+    const emisTex = resolveTex(mat.emissiveTex, fallbackBlack);
+    let texFlags = 0;
+    if (mat.baseTex) texFlags |= 1;
+    if (mat.mrTex) texFlags |= 2;
+    if (mat.normalTex) texFlags |= 4;
+    if (mat.emissiveTex) texFlags |= 8;
+
+    const entry = {
+      idHash,
+      kind,
+      skinned,
+      jointsU8,
+      castShadow: desc.castShadow ?? (kind === 'pbr'),
+      posBuf,
+      nrmBuf,
+      uvBuf,
+      jointAttrBuf,
+      weightAttrBuf,
+      idxBuf,
+      idxFormat,
+      idxCount,
+      vertexCount: desc.vertexCount || 0,
+      uBuf,
+      mat: {
+        baseColor: mat.baseColor || [1, 1, 1, 1],
+        coreColor: mat.coreColor || [1, 0.95, 0.8],
+        emissive: mat.emissive || [0, 0, 0],
+        metallic: mat.metallic ?? 0.2,
+        roughness: mat.roughness ?? 0.65,
+        rimColor: mat.rimColor || [0.4, 0.85, 1.0],
+        rimGain: mat.rimGain ?? 0.28,
+        texFlags,
+        extra: mat.extra ?? 0,
+      },
+      shadowBG: device.createBindGroup({
+        layout: skinned ? bglShadowModelSkinned : bglShadowModelStatic,
+        entries: skinned
+          ? [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: { buffer: jointBuf } },
+            ]
+          : [{ binding: 0, resource: { buffer: uBuf } }],
+      }),
+      mainBG: null,
+    };
+
+    if (kind === 'surgeVortex' || kind === 'surgeRing' || kind === 'furnaceShaft') {
+      entry.mainBG = device.createBindGroup({
+        layout: bglSurge,
+        entries: [{ binding: 0, resource: { buffer: uBuf } }],
+      });
+    } else if (kind === 'steel') {
+      entry.mainBG = device.createBindGroup({
+        layout: bglSteelModel,
+        entries: [{ binding: 0, resource: { buffer: uBuf } }],
+      });
+    } else {
+      const pbrEntries = [
+        { binding: 0, resource: { buffer: uBuf } },
+        { binding: 2, resource: baseTex.view },
+        { binding: 3, resource: mrTex.view },
+        { binding: 4, resource: nrmTex.view },
+        { binding: 5, resource: emisTex.view },
+      ];
+      if (skinned) pbrEntries.splice(1, 0, { binding: 1, resource: { buffer: jointBuf } });
+      entry.mainBG = device.createBindGroup({
+        layout: skinned ? bglPbrModelSkinned : bglPbrModelStatic,
+        entries: pbrEntries,
+      });
+    }
+    return entry;
+  }
+
+  function registerMesh(idOrHash, desc) {
+    const idHash = hashName(idOrHash);
+    if (Array.isArray(desc.submeshes)) {
+      meshes.set(idHash, desc.submeshes.map((sub, i) => createMeshEntry(idHash, sub, i)));
+    } else if (desc.append && meshes.has(idHash)) {
+      const list = meshes.get(idHash);
+      list.push(createMeshEntry(idHash, desc, list.length));
+    } else {
+      meshes.set(idHash, [createMeshEntry(idHash, desc, 0)]);
+    }
+    return idHash;
+  }
+
+  function unregisterMesh(idOrHash) {
+    meshes.delete(hashName(idOrHash));
+  }
+
+  async function uploadTexture(key, source) {
+    let record;
+    if (source && source.data && source.width && source.height) {
+      const fmt = source.format || 'rgba8unorm';
+      const bytes = toBytesView(source.data);
+      const bpp = fmt === 'rgba16float' ? 8 : (fmt === 'rgba32float' ? 16 : 4);
+      const tex = device.createTexture({
+        label: `tex-${key}`,
+        size: [source.width, source.height, 1],
+        format: fmt,
+        usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
+      });
+      device.queue.writeTexture(
+        { texture: tex },
+        bytes,
+        { bytesPerRow: source.width * bpp, rowsPerImage: source.height },
+        [source.width, source.height, 1],
+      );
+      record = { tex, view: tex.createView() };
+    } else {
+      let bitmap = source;
+      if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
+        const blob = new Blob([source], { type: 'image/png' });
+        bitmap = await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+      }
+      const w = bitmap.width || 1;
+      const h = bitmap.height || 1;
+      const tex = device.createTexture({
+        label: `tex-${key}`,
+        size: [w, h, 1],
+        format: 'rgba8unorm',
+        usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST | TEX_USAGE.RENDER_ATTACHMENT,
+      });
+      device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex }, [w, h]);
+      record = { tex, view: tex.createView() };
+    }
+    textures.set(key, record);
+    return record;
+  }
+
+  async function uploadKtx2(slot, bytes) {
+    const decoded = await decodeKtx2(bytes);
+    const isCube = decoded.faces === 6;
+    const depthOrLayers = isCube ? 6 : 1;
+    const tex = device.createTexture({
+      label: `ibl-${slot}`,
+      size: [decoded.width, decoded.height, depthOrLayers],
+      mipLevelCount: decoded.mips.length,
+      format: decoded.format,
+      usage: TEX_USAGE.TEXTURE_BINDING | TEX_USAGE.COPY_DST,
+    });
+    for (let lv = 0; lv < decoded.mips.length; lv++) {
+      const mw = Math.max(1, decoded.width >> lv);
+      const mh = Math.max(1, decoded.height >> lv);
+      const bpr = mw * decoded.bytesPerPixel;
+      device.queue.writeTexture(
+        { texture: tex, mipLevel: lv },
+        decoded.mips[lv],
+        { bytesPerRow: bpr, rowsPerImage: mh },
+        [mw, mh, depthOrLayers],
+      );
+    }
+    const record = {
+      tex,
+      view: tex.createView(isCube ? { dimension: 'cube' } : undefined),
+    };
+    if (slot === 'brdf') iblBrdf = record;
+    else if (slot === 'irradiance') iblIrr = record;
+    else if (slot === 'radiance') iblRad = record;
+    else throw new Error(`Unknown KTX2 IBL slot=${slot}`);
+    rebuildIblBindGroups();
+    return record;
+  }
+
+  async function uploadDecalAtlas(albedoSource, emissiveSource) {
+    if (albedoSource) decalAlbedo = await uploadTexture('decal-albedo', albedoSource);
+    if (emissiveSource) decalEmissive = await uploadTexture('decal-emissive', emissiveSource);
+    bgDecal = makeDecalBG();
+  }
+
+  function resize(w, h) {
+    const nw = Math.max(1, w | 0);
+    const nh = Math.max(1, h | 0);
+    if (nw === width && nh === height) return;
+    width = nw;
+    height = nh;
+    if (canvas) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    createRenderTargets(width, height);
+    rebuildPostBindGroups();
+    diag.width = width;
+    diag.height = height;
+    publishDiag();
+  }
+
+  function drawMeshGeom(pass, mesh) {
+    pass.setVertexBuffer(0, mesh.posBuf);
+    pass.setVertexBuffer(1, mesh.nrmBuf);
+    pass.setVertexBuffer(2, mesh.uvBuf);
+    if (mesh.skinned && mesh.jointAttrBuf && mesh.weightAttrBuf) {
+      pass.setVertexBuffer(3, mesh.jointAttrBuf);
+      pass.setVertexBuffer(4, mesh.weightAttrBuf);
+    }
+    if (mesh.idxBuf) {
+      pass.setIndexBuffer(mesh.idxBuf, mesh.idxFormat);
+      pass.drawIndexed(mesh.idxCount);
+    } else {
+      pass.draw(mesh.vertexCount);
+    }
+  }
+
+  // Main per-frame executor: consumes KST1 frame bytes + flat WASM buffer views.
+  function render(input = {}) {
+    let drawCalls = 0;
+    try {
+      const stageBytes = input.stageBytes;
+      if (!stageBytes) throw new Error('render() requires stageBytes (KST1 frame)');
+      decodeStageFrame(stageBytes, decodedFrame);
+      if (decodedFrame.error) throw new Error(decodedFrame.error);
+
+      // Apply KST1 UNIFORMS commands (targetKind 1 = FoundryFilm post, 0 = procedural object).
+      for (let i = 0; i < decodedFrame.uniforms.length; i++) {
+        const u = decodedFrame.uniforms[i];
+        if (u.targetKind === 1) {
+          const n = Math.min(u.values.length, filmState.length);
+          for (let j = 0; j < n; j++) filmState[j] = u.values[j];
+        } else {
+          objectUniforms.set(u.idHash, u.values);
+        }
+      }
+      if (input.uniformOverrides) {
+        for (const [k, v] of Object.entries(input.uniformOverrides)) {
+          objectUniforms.set(toIdHash(k), v);
+        }
+      }
+
+      // Upload flat WASM joint palettes (zero SLERP / zero hierarchy math!).
+      jointOffsets.clear();
+      if (input.jointPalettes) {
+        if (input.jointPalettes.data && input.jointPalettes.offsets) {
+          uploadBuf(jointBuf, input.jointPalettes.data);
+          for (const [k, off] of Object.entries(input.jointPalettes.offsets)) {
+            jointOffsets.set(toIdHash(k), off | 0);
+          }
+        } else {
+          let cursor = 0;
+          const entries = input.jointPalettes instanceof Map
+            ? input.jointPalettes.entries()
+            : Object.entries(input.jointPalettes);
+          for (const [k, matPalette] of entries) {
+            if (!matPalette || !matPalette.byteLength) continue;
+            const matCount = Math.floor(matPalette.byteLength / SHADER_STRIDES.JOINT_BYTES);
+            if (cursor + matCount > maxJoints * 4) break;
+            uploadBuf(jointBuf, matPalette, cursor * SHADER_STRIDES.JOINT_BYTES);
+            jointOffsets.set(toIdHash(k), cursor);
+            cursor += matCount;
+          }
+        }
+      }
+
+      // Camera packing
+      const cam = decodedFrame.camera || defaultCam;
+      const basis = packLookAt(cam.pos, cam.target, viewMat);
+      packPerspectiveZO(cam.fov, width / height, cam.near, cam.far, projMat);
+      mat4Mul(projMat, viewMat, viewProj);
+
+      // Select first directional light (kind === 0) for primary grounded shadow slot 0
+      // (never a point light's [0,-1,0]), and first spot light (kind === 2) for slot 1.
+      let keyLight = null;
+      let spotLight = null;
+      for (let i = 0; i < decodedFrame.lights.length; i++) {
+        const L = decodedFrame.lights[i];
+        if (!keyLight && L.kind === 0) keyLight = L;
+        else if (!spotLight && L.kind === 2) spotLight = L;
+      }
+      const l0Dir = keyLight ? keyLight.dir : defaultKeyDir;
+      tmpLightEye[0] = -l0Dir[0] * 12;
+      tmpLightEye[1] = -l0Dir[1] * 12;
+      tmpLightEye[2] = -l0Dir[2] * 12;
+      packLookAt(tmpLightEye, tmpLightTarget, lightView);
+      packOrthoZO(-5.5, 5.5, -3.5, 5.5, 1, 24, lightProj);
+      mat4Mul(lightProj, lightView, shadowVP0);
+
+      const l1Pos = spotLight ? spotLight.pos : defaultSpotPos;
+      packLookAt(l1Pos, tmpLightTarget, lightView);
+      packPerspectiveZO(55, 1, 0.5, 24, lightProj);
+      mat4Mul(lightProj, lightView, shadowVP1);
+
+      uploadBuf(shadowFrameBuf0, shadowVP0);
+      uploadBuf(shadowFrameBuf1, shadowVP1);
+
+      // Pack frame uniforms
+      frameData.fill(0);
+      frameData.set(viewProj, 0);
+      frameData.set(shadowVP0, 16);
+      frameData.set(shadowVP1, 32);
+      frameData[48] = cam.pos[0]; frameData[49] = cam.pos[1]; frameData[50] = cam.pos[2];
+      frameData[51] = filmState[11]; // heatTime
+      frameData[52] = 0.14; frameData[53] = 0.17; frameData[54] = 0.24; frameData[55] = 0.78; // ambient + envIntensity
+      frameData[56] = 0.027; frameData[57] = 0.047; frameData[58] = 0.086; frameData[59] = 0.038; // fog rgb + density
+
+      const lightCount = Math.min(decodedFrame.lights.length, SHADER_STRIDES.MAX_DYNAMIC_LIGHTS);
+      frameDataU32[60] = lightCount;
+      frameDataU32[61] = Math.min(lightCount, 2);
+
+      // Offset 64..191: 8 dynamic lights * 16 floats (FRAME_UNIFORM_BYTES = 768).
+      for (let i = 0; i < lightCount; i++) {
+        const L = decodedFrame.lights[i];
+        const base = 64 + i * 16;
+        if (base + 16 > frameData.length) break;
+        frameData[base + 0] = L.pos[0]; frameData[base + 1] = L.pos[1]; frameData[base + 2] = L.pos[2]; frameData[base + 3] = L.kind;
+        frameData[base + 4] = L.dir[0]; frameData[base + 5] = L.dir[1]; frameData[base + 6] = L.dir[2]; frameData[base + 7] = L.range;
+        frameData[base + 8] = L.rgb[0]; frameData[base + 9] = L.rgb[1]; frameData[base + 10] = L.rgb[2]; frameData[base + 11] = L.intensity;
+        frameData[base + 12] = Math.cos((L.cone || 0.75) * 0.5);
+      }
+      uploadBuf(frameBuf, frameData);
+
+      // Upload VFX flat buffers from shimu/scene3d/particles
+      const particleFloats = input.particles || null;
+      const particleCount = particleFloats
+        ? Math.min(input.particleCount ?? Math.floor(particleFloats.length / SHADER_STRIDES.PARTICLE_FLOATS), maxParticles)
+        : 0;
+      if (particleCount > 0) {
+        uploadBuf(particleBuf, particleFloats.subarray(0, particleCount * SHADER_STRIDES.PARTICLE_FLOATS));
+      }
+
+      const ribbonFloats = input.ribbons || null;
+      const ribbonVertCount = ribbonFloats
+        ? Math.min(input.ribbonVertexCount ?? Math.floor(ribbonFloats.length / SHADER_STRIDES.RIBBON_VERT_FLOATS), maxRibbonVerts)
+        : 0;
+      if (ribbonVertCount > 0) {
+        uploadBuf(ribbonBuf, ribbonFloats.subarray(0, ribbonVertCount * SHADER_STRIDES.RIBBON_VERT_FLOATS));
+      }
+
+      const decalFloats = input.decals || null;
+      const decalCount = decalFloats
+        ? Math.min(input.decalCount ?? Math.floor(decalFloats.length / SHADER_STRIDES.DECAL_FLOATS), maxDecals)
+        : 0;
+      if (decalCount > 0) {
+        uploadBuf(decalBuf, decalFloats.subarray(0, decalCount * SHADER_STRIDES.DECAL_FLOATS));
+      }
+
+      // Prepare active models list (reuses hoisted visibleModels slots, zero per-frame allocations)
+      let visibleCount = 0;
+      let activeModelCount = 0;
+      for (let i = 0; i < decodedFrame.models.length; i++) {
+        const m = decodedFrame.models[i];
+        if (!m.visible) continue;
+        const meshList = meshes.get(m.idHash);
+        if (!meshList || meshList.length === 0) continue;
+        activeModelCount++;
+        tmpPos[0] = m.pos[0] + m.hitstopX;
+        tmpPos[1] = m.pos[1];
+        tmpPos[2] = m.pos[2];
+        for (let sm = 0; sm < meshList.length; sm++) {
+          const mesh = meshList[sm];
+          let slot = visibleModels[visibleCount];
+          if (!slot) {
+            slot = { m: null, mesh: null };
+            visibleModels[visibleCount] = slot;
+          }
+          slot.m = m;
+          slot.mesh = mesh;
+          visibleCount++;
+
+          if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft') {
+            const ov = objectUniforms.get(m.idHash) || (mesh.kind === 'furnaceShaft' ? objectUniforms.get(0x249c8dea) : null);
+            surgeScratch.fill(0);
+            surgeScratch.set(viewProj, 0);
+            packModelTRS(tmpPos, m.rot, m.scale, surgeScratch, 16);
+            packModelTRS(tmpZeroPos, m.rot, tmpUnitScale, surgeScratch, 32);
+            surgeScratch[48] = cam.pos[0]; surgeScratch[49] = cam.pos[1]; surgeScratch[50] = cam.pos[2]; surgeScratch[51] = 0;
+            if (mesh.kind === 'furnaceShaft' && ov && ov.length === 6) {
+              // Matches kd/fight/vfx.kd (0x249c8dea): [archIntensity, shaftIntensity, phase, glowR, glowG, glowB]
+              surgeScratch[52] = ov[3];
+              surgeScratch[53] = ov[4];
+              surgeScratch[54] = ov[5];
+              surgeScratch[55] = ov[2]; // phase
+              surgeScratch[56] = mesh.mat.coreColor[0];
+              surgeScratch[57] = mesh.mat.coreColor[1];
+              surgeScratch[58] = mesh.mat.coreColor[2];
+              surgeScratch[59] = mesh.mat.extra > 0.2 ? ov[1] : ov[0]; // shaft vs arch intensity
+              surgeScratch[60] = mesh.mat.extra; // shaftSeed
+            } else {
+              surgeScratch[52] = ov ? ov[0] : mesh.mat.baseColor[0];
+              surgeScratch[53] = ov ? ov[1] : mesh.mat.baseColor[1];
+              surgeScratch[54] = ov ? ov[2] : mesh.mat.baseColor[2];
+              surgeScratch[55] = ov && ov.length > 6 ? ov[6] : (ov && ov.length > 3 ? ov[3] : 0); // phase
+              surgeScratch[56] = ov && ov.length > 5 ? ov[3] : mesh.mat.coreColor[0];
+              surgeScratch[57] = ov && ov.length > 5 ? ov[4] : mesh.mat.coreColor[1];
+              surgeScratch[58] = ov && ov.length > 5 ? ov[5] : mesh.mat.coreColor[2];
+              surgeScratch[59] = ov && ov.length > 7 ? ov[7] : (ov && ov.length > 4 ? ov[4] : m.opacity); // intensity
+              surgeScratch[60] = ov && ov.length > 8 ? ov[8] : mesh.mat.extra; // ringMode / shaftSeed
+            }
+            uploadBuf(mesh.uBuf, surgeScratch);
+          } else {
+            modelUniformScratch.fill(0);
+            packModelTRS(tmpPos, m.rot, m.scale, modelUniformScratch, 0);
+            packModelTRS(tmpZeroPos, m.rot, tmpUnitScale, modelUniformScratch, 16);
+            modelUniformScratch[32] = mesh.mat.baseColor[0];
+            modelUniformScratch[33] = mesh.mat.baseColor[1];
+            modelUniformScratch[34] = mesh.mat.baseColor[2];
+            modelUniformScratch[35] = mesh.mat.baseColor[3] ?? 1;
+            modelUniformScratch[36] = mesh.mat.emissive[0];
+            modelUniformScratch[37] = mesh.mat.emissive[1];
+            modelUniformScratch[38] = mesh.mat.emissive[2];
+            modelUniformScratch[39] = m.hitstopX;
+            modelUniformScratch[40] = mesh.mat.metallic;
+            modelUniformScratch[41] = mesh.mat.roughness;
+            modelUniformScratch[42] = m.opacity;
+            modelUniformScratch[43] = mesh.mat.rimGain;
+            modelUniformScratch[44] = mesh.mat.rimColor[0];
+            modelUniformScratch[45] = mesh.mat.rimColor[1];
+            modelUniformScratch[46] = mesh.mat.rimColor[2];
+            modelUniformScratch[47] = mesh.mat.texFlags;
+            modelUniformU32[48] = jointOffsets.get(m.idHash) ?? 0;
+            modelUniformU32[49] = mesh.skinned ? 1 : 0;
+            uploadBuf(mesh.uBuf, modelUniformScratch);
+          }
+        }
+      }
+
+      // VFX & Post uniforms
+      uploadBuf(ribbonFrameBuf, viewProj);
+
+      particleFrameData.set(viewProj, 0);
+      particleFrameData[16] = basis.right[0]; particleFrameData[17] = basis.right[1]; particleFrameData[18] = basis.right[2];
+      particleFrameData[19] = 0; // alpha pass
+      particleFrameData[20] = basis.up[0]; particleFrameData[21] = basis.up[1]; particleFrameData[22] = basis.up[2];
+      uploadBuf(particleFrameAlphaBuf, particleFrameData);
+      particleFrameData[19] = 1; // additive pass
+      uploadBuf(particleFrameAddBuf, particleFrameData);
+
+      decalFrameData.set(viewProj, 0);
+      decalFrameData[16] = 2; decalFrameData[17] = 2; decalFrameData[18] = 2.8; decalFrameData[19] = 0;
+      uploadBuf(decalFrameBuf, decalFrameData);
+
+      const fx = decodedFrame.postfx || defaultFx;
+      bloomData[0] = 1 / bloomW; bloomData[1] = 1 / bloomH; bloomData[2] = fx.bloomThresh; bloomData[3] = 0.22;
+      uploadBuf(bloomThreshBuf, bloomData);
+      bloomData[0] = 1 / bloomW; bloomData[1] = 0; bloomData[2] = 0; bloomData[3] = 0;
+      uploadBuf(bloomBlurHBuf, bloomData);
+      bloomData[0] = 0; bloomData[1] = 1 / bloomH;
+      uploadBuf(bloomBlurVBuf, bloomData);
+
+      postData[0] = fx.bloomStrength;
+      postData[1] = fx.exposure;
+      postData[2] = fx.contrast;
+      postData[3] = fx.saturation;
+      postData[4] = fx.vignette;
+      postData[5] = filmState[0];
+      postData[6] = filmState[3];
+      postData[7] = filmState[4];
+      postData[8] = filmState[1];
+      postData[9] = filmState[2];
+      postData[10] = filmState[5];
+      postData[11] = filmState[9];
+      postData[12] = filmState[6];
+      postData[13] = filmState[7];
+      postData[14] = filmState[8];
+      postData[15] = filmState[10];
+      postData[16] = filmState[11];
+      postData[17] = width;
+      postData[18] = height;
+      postData[19] = fx.bloomThresh;
+      uploadBuf(postBuf, postData);
+
+      const encoder = device.createCommandEncoder({ label: `shimu-frame-${decodedFrame.tick}` });
+
+      // Pass 1: Shadow passes (slot 0 + slot 1)
+      const runShadowPass = (label, view, bgFrame) => {
+        const pass = encoder.beginRenderPass({
+          label,
+          colorAttachments: [],
+          depthStencilAttachment: { view, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+        });
+        for (let i = 0; i < visibleCount; i++) {
+          const { mesh } = visibleModels[i];
+          if (!mesh.castShadow) continue;
+          const sp = mesh.skinned ? (mesh.jointsU8 ? pipeShadowSkinnedU8 : pipeShadowSkinned) : pipeShadowStatic;
+          pass.setPipeline(sp);
+          pass.setBindGroup(0, bgFrame);
+          pass.setBindGroup(1, mesh.shadowBG);
+          pass.setVertexBuffer(0, mesh.posBuf);
+          if (mesh.skinned && mesh.jointAttrBuf && mesh.weightAttrBuf) {
+            pass.setVertexBuffer(1, mesh.jointAttrBuf);
+            pass.setVertexBuffer(2, mesh.weightAttrBuf);
+          }
+          if (mesh.idxBuf) {
+            pass.setIndexBuffer(mesh.idxBuf, mesh.idxFormat);
+            pass.drawIndexed(mesh.idxCount);
+          } else {
+            pass.draw(mesh.vertexCount);
+          }
+          drawCalls++;
+        }
+        pass.end();
+      };
+      runShadowPass('shadow-0', shadow0.view, bgShadow0);
+      runShadowPass('shadow-1', shadow1.view, bgShadow1);
+
+      // Pass 2: Main HDR pass (opaque PBR + steel + decals + additive VFX + ribbons + particles)
+      const mainPass = encoder.beginRenderPass({
+        label: 'main-hdr',
+        colorAttachments: [{
+          view: hdrTarget.view,
+          clearValue: { r: 0.02, g: 0.03, b: 0.055, a: 1.0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        }],
+        depthStencilAttachment: {
+          view: depthTarget.view,
+          depthClearValue: 1.0,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+      });
+
+      // Opaque meshes
+      for (let i = 0; i < visibleCount; i++) {
+        const { mesh } = visibleModels[i];
+        if (mesh.kind === 'surgeVortex' || mesh.kind === 'surgeRing' || mesh.kind === 'furnaceShaft') continue;
+        if (mesh.kind === 'steel') {
+          mainPass.setPipeline(pipeSteel);
+          mainPass.setBindGroup(0, bgSteelFrame);
+        } else if (mesh.skinned) {
+          mainPass.setPipeline(mesh.jointsU8 ? pipePbrSkinnedU8 : pipePbrSkinned);
+          mainPass.setBindGroup(0, bgPbrFrame);
+        } else {
+          mainPass.setPipeline(pipePbrStatic);
+          mainPass.setBindGroup(0, bgPbrFrame);
+        }
+        mainPass.setBindGroup(1, mesh.mainBG);
+        drawMeshGeom(mainPass, mesh);
+        drawCalls++;
+      }
+
+      // Floor decals
+      if (decalCount > 0) {
+        mainPass.setPipeline(pipeDecal);
+        mainPass.setBindGroup(0, bgDecal);
+        mainPass.setVertexBuffer(0, decalBuf);
+        mainPass.draw(6, decalCount);
+        drawCalls++;
+      }
+
+      // Procedural additive Surge/Furnace meshes
+      for (let i = 0; i < visibleCount; i++) {
+        const { mesh } = visibleModels[i];
+        if (mesh.kind !== 'surgeVortex' && mesh.kind !== 'surgeRing' && mesh.kind !== 'furnaceShaft') continue;
+        const pipe = mesh.kind === 'surgeVortex' ? pipeSurgeVortex : (mesh.kind === 'surgeRing' ? pipeSurgeRing : pipeFurnaceShaft);
+        mainPass.setPipeline(pipe);
+        mainPass.setBindGroup(0, mesh.mainBG);
+        drawMeshGeom(mainPass, mesh);
+        drawCalls++;
+      }
+
+      // Ribbons
+      if (ribbonVertCount >= 3) {
+        mainPass.setPipeline(pipeRibbon);
+        mainPass.setBindGroup(0, bgRibbon);
+        mainPass.setVertexBuffer(0, ribbonBuf);
+        mainPass.draw(ribbonVertCount);
+        drawCalls++;
+      }
+
+      // Instanced particle billboards (alpha then additive)
+      if (particleCount > 0) {
+        mainPass.setVertexBuffer(0, particleBuf);
+        mainPass.setPipeline(pipeParticleAlpha);
+        mainPass.setBindGroup(0, bgParticleAlpha);
+        mainPass.draw(6, particleCount);
+        drawCalls++;
+        mainPass.setPipeline(pipeParticleAdd);
+        mainPass.setBindGroup(0, bgParticleAdd);
+        mainPass.draw(6, particleCount);
+        drawCalls++;
+      }
+      mainPass.end();
+
+      // Pass 3: Bloom (threshold -> H blur -> V blur)
+      const bloomPassT = encoder.beginRenderPass({
+        label: 'bloom-thresh',
+        colorAttachments: [{ view: bloomA.view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      });
+      bloomPassT.setPipeline(pipeBloomThresh);
+      bloomPassT.setBindGroup(0, bgBloomThresh);
+      bloomPassT.draw(3);
+      bloomPassT.end();
+      drawCalls++;
+
+      const bloomPassH = encoder.beginRenderPass({
+        label: 'bloom-h',
+        colorAttachments: [{ view: bloomB.view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      });
+      bloomPassH.setPipeline(pipeBloomBlur);
+      bloomPassH.setBindGroup(0, bgBloomH);
+      bloomPassH.draw(3);
+      bloomPassH.end();
+      drawCalls++;
+
+      const bloomPassV = encoder.beginRenderPass({
+        label: 'bloom-v',
+        colorAttachments: [{ view: bloomA.view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      });
+      bloomPassV.setPipeline(pipeBloomBlur);
+      bloomPassV.setBindGroup(0, bgBloomV);
+      bloomPassV.draw(3);
+      bloomPassV.end();
+      drawCalls++;
+
+      // Pass 4: Post-FX composite to swapchain
+      const swapTex = context ? context.getCurrentTexture() : null;
+      if (swapTex) {
+        const postPass = encoder.beginRenderPass({
+          label: 'post-composite',
+          colorAttachments: [{ view: swapTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+        });
+        postPass.setPipeline(pipePost);
+        postPass.setBindGroup(0, bgPost);
+        postPass.draw(3);
+        postPass.end();
+        drawCalls++;
+      }
+
+      device.queue.submit([encoder.finish()]);
+
+      diag.ready = true;
+      diag.frameCount += 1;
+      diag.tick = decodedFrame.tick;
+      diag.drawCalls = drawCalls;
+      diag.activeModels = activeModelCount;
+      diag.activeLights = lightCount;
+      diag.activeParticles = particleCount;
+      diag.activeRibbonVerts = ribbonVertCount;
+      diag.activeDecals = decalCount;
+      diag.lastError = null;
+      publishDiag();
+      return diag;
+    } catch (err) {
+      diag.lastError = err?.message || String(err);
+      console.error('[shimu-gpu]', diag.lastError);
+      publishDiag();
+      throw err;
+    }
+  }
+
+  function destroy() {
+    for (const buf of dynamicBuffers) buf?.destroy?.();
+    hdrTarget?.tex?.destroy?.();
+    depthTarget?.tex?.destroy?.();
+    bloomA?.tex?.destroy?.();
+    bloomB?.tex?.destroy?.();
+    shadow0?.tex?.destroy?.();
+    shadow1?.tex?.destroy?.();
+    meshes.clear();
+    textures.clear();
+    diag.ready = false;
+    publishDiag();
+  }
+
+  diag.ready = true;
+  publishDiag();
+
+  return {
+    device,
+    format,
+    resize,
+    registerMesh,
+    unregisterMesh,
+    uploadTexture,
+    uploadKtx2,
+    uploadDecalAtlas,
+    render,
+    getDiagnostics: () => ({ ...diag }),
+    destroy,
+    dispose: destroy,
+  };
+}
