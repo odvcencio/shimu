@@ -6,11 +6,11 @@
 // - ZERO particle / ribbon / decal physics (consumes flat packed f32 buffers)
 
 import { SHADERS, SHADER_STRIDES } from './shaders.mjs';
-
+import { parseHeader, decode, vkFormatToWebGPU } from './texture.mjs';
 import { mat4Identity, mat4Mul, packModelTRS, packLookAt, packPerspectiveZO, packOrthoZO } from './transforms.mjs';
 import { generateProceduralBrdfLut, generateProceduralFoundryCubeMip } from './environment.mjs';
 
-export { SHADERS, SHADER_STRIDES, packModelTRS, packLookAt, generateProceduralBrdfLut, generateProceduralFoundryCubeMip };
+export { SHADERS, SHADER_STRIDES, vkFormatToWebGPU, packModelTRS, packLookAt, generateProceduralBrdfLut, generateProceduralFoundryCubeMip };
 
 // ---------------------------------------------------------------------------
 // KST1 wire format constants (must match shimu/scene3d/stage/stage.kd)
@@ -74,8 +74,6 @@ function toBytesView(src) {
   throw new TypeError('Expected Uint8Array, TypedArray, or ArrayBuffer');
 }
 
-const MAX_KTX2_LEVELS = 16;
-const MAX_KTX2_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 const MAX_OBJECT_UNIFORMS = 128;
 const MAX_FILM_UNIFORMS = 12;
 const NO_SHADOW_INDEX = 0xffffffff;
@@ -512,147 +510,12 @@ export function decodeStageFrame(input, out = null) {
 // ---------------------------------------------------------------------------
 // KTX2 header parser + ZLIB supercompression (scheme 3) decoder
 // ---------------------------------------------------------------------------
-const KTX2_MAGIC = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
-
-function readSafeU64(dv, off, label) {
-  const raw = dv.getBigUint64(off, true);
-  if (raw > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error(`KTX2 ${label} exceeds safe integer range`);
-  }
-  return Number(raw);
-}
-
-export function vkFormatToWebGPU(vkFormat) {
-  switch (vkFormat) {
-    case 37: return { format: 'rgba8unorm', bytesPerPixel: 4 };
-    case 43: return { format: 'rgba8unorm-srgb', bytesPerPixel: 4 };
-    case 83: return { format: 'rg16float', bytesPerPixel: 4 };
-    case 97: return { format: 'rgba16float', bytesPerPixel: 8 };
-    case 109: return { format: 'rgba32float', bytesPerPixel: 16 };
-    default: throw new Error(`Unsupported KTX2 vkFormat=${vkFormat}`);
-  }
-}
-
 export function parseKtx2Header(input) {
-  const bytes = toBytesView(input);
-  if (bytes.byteLength < 80) throw new Error('KTX2 file too small');
-  for (let i = 0; i < 12; i++) {
-    if (bytes[i] !== KTX2_MAGIC[i]) throw new Error('Invalid KTX2 magic');
-  }
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const vkFormat = dv.getUint32(12, true);
-  const typeSize = dv.getUint32(16, true);
-  const width = dv.getUint32(20, true);
-  const height = Math.max(dv.getUint32(24, true), 1);
-  const depth = Math.max(dv.getUint32(28, true), 1);
-  const layers = Math.max(dv.getUint32(32, true), 1);
-  const faceCount = dv.getUint32(36, true);
-  const levelCount = Math.max(dv.getUint32(40, true), 1);
-  const supercompression = dv.getUint32(44, true);
-
-  if (width === 0) throw new Error('KTX2 width must be > 0');
-  if (depth !== 1 || layers !== 1 || (faceCount !== 1 && faceCount !== 6)) {
-    throw new Error(`Unsupported KTX2 dimensions depth=${depth} layers=${layers} faces=${faceCount}`);
-  }
-  const faces = faceCount;
-  if (levelCount > MAX_KTX2_LEVELS) {
-    throw new Error(`KTX2 levelCount=${levelCount} exceeds limit ${MAX_KTX2_LEVELS}`);
-  }
-
-  const levels = [];
-  let off = 80;
-  for (let i = 0; i < levelCount; i++) {
-    if (off + 24 > bytes.byteLength) throw new Error('Truncated KTX2 level index');
-    const byteOffset = readSafeU64(dv, off, 'byteOffset');
-    const byteLength = readSafeU64(dv, off + 8, 'byteLength');
-    const uncompressedByteLength = readSafeU64(dv, off + 16, 'uncompressedByteLength');
-    if (byteLength === 0 || byteOffset > bytes.byteLength || byteLength > bytes.byteLength - byteOffset) {
-      throw new Error(`KTX2 level ${i} byte range out of bounds`);
-    }
-    if (uncompressedByteLength === 0 || uncompressedByteLength > MAX_KTX2_UNCOMPRESSED_BYTES) {
-      throw new Error(`KTX2 level ${i} uncompressedByteLength=${uncompressedByteLength} invalid`);
-    }
-    levels.push({ byteOffset, byteLength, uncompressedByteLength });
-    off += 24;
-  }
-
-  return { vkFormat, typeSize, width, height, depth, layers, faces, levelCount, supercompression, levels };
-}
-
-async function inflateZlib(src, maxBytes) {
-  if (typeof DecompressionStream !== 'function') {
-    throw new Error('DecompressionStream unavailable for KTX2 ZLIB decompression');
-  }
-  const ds = new DecompressionStream('deflate');
-  const writer = ds.writable.getWriter();
-  const writePromise = writer.write(src).then(() => writer.close());
-  const reader = ds.readable.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel('KTX2 decompressed size exceeded limit');
-        throw new Error(`KTX2 decompressed level exceeds ${maxBytes} bytes`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    await writePromise.catch(() => {});
-  }
-  const out = new Uint8Array(total);
-  let cursor = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    out.set(chunks[i], cursor);
-    cursor += chunks[i].byteLength;
-  }
-  return out;
+  return parseHeader(toBytesView(input));
 }
 
 export async function decodeKtx2(input) {
-  const bytes = toBytesView(input);
-  const header = parseKtx2Header(bytes);
-  const { format, bytesPerPixel } = vkFormatToWebGPU(header.vkFormat);
-  const mips = [];
-
-  for (let i = 0; i < header.levels.length; i++) {
-    const lv = header.levels[i];
-    const scale = 2 ** i;
-    const mw = Math.max(1, Math.floor(header.width / scale));
-    const mh = Math.max(1, Math.floor(header.height / scale));
-    const expected = mw * mh * header.depth * header.layers * header.faces * bytesPerPixel;
-    if (!Number.isSafeInteger(expected) || expected <= 0 || expected > MAX_KTX2_UNCOMPRESSED_BYTES) {
-      throw new Error(`KTX2 level ${i} expected size=${expected} invalid`);
-    }
-    if (lv.uncompressedByteLength !== expected) {
-      throw new Error(`KTX2 level ${i} uncompressedByteLength=${lv.uncompressedByteLength} != expected=${expected}`);
-    }
-    const slice = bytes.subarray(lv.byteOffset, lv.byteOffset + lv.byteLength);
-    let data;
-    if (header.supercompression === 0) {
-      if (slice.byteLength !== expected) {
-        throw new Error(`KTX2 level ${i} raw length=${slice.byteLength} != expected=${expected}`);
-      }
-      data = slice;
-    } else if (header.supercompression === 3) {
-      data = await inflateZlib(slice, expected);
-      if (data.byteLength !== expected) {
-        throw new Error(`KTX2 level ${i} inflated length=${data.byteLength} != expected=${expected}`);
-      }
-    } else {
-      throw new Error(`Unsupported KTX2 supercompression scheme=${header.supercompression}`);
-    }
-    mips.push(data);
-  }
-  return {
-    ...header,
-    format,
-    bytesPerPixel,
-    mips,
-  };
+  return decode(toBytesView(input));
 }
 
 // ---------------------------------------------------------------------------

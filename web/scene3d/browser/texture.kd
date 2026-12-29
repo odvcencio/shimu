@@ -1,0 +1,180 @@
+pkg texture
+
+import x.browser
+
+const (
+    HeaderSize: f64 = 80
+    LevelSize: f64 = 24
+    MaxLevels: f64 = 16
+    MaxLevelBytes: f64 = 67108864
+    Uncompressed: f64 = 0
+    Zlib: f64 = 3
+)
+
+func invalid(message: str) {
+    browser.Throw(browser.New(browser.Global().Error, message))
+}
+
+func readSize(view: browser.Value, at: f64, name: str) -> f64 {
+    let number = browser.Global().Number
+    let result = number(view.getBigUint64(at, true))
+    guard number.isSafeInteger(result) else {
+        invalid("KTX2 " + name + " exceeds safe integer range")
+    }
+    return result
+}
+
+@export("vkFormatToWebGPU")
+func Format(code: f64) -> browser.Value {
+    if code == 37 {
+        return browser.Object.{ format: "rgba8unorm", bytesPerPixel: 4 }
+    }
+    if code == 43 {
+        return browser.Object.{ format: "rgba8unorm-srgb", bytesPerPixel: 4 }
+    }
+    if code == 83 {
+        return browser.Object.{ format: "rg16float", bytesPerPixel: 4 }
+    }
+    if code == 97 {
+        return browser.Object.{ format: "rgba16float", bytesPerPixel: 8 }
+    }
+    if code == 109 {
+        return browser.Object.{ format: "rgba32float", bytesPerPixel: 16 }
+    }
+    invalid("Unsupported KTX2 vkFormat=" + code)
+}
+
+@export("parseHeader")
+func Header(bytes: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let math = env.Math
+    guard bytes.byteLength >= HeaderSize else {
+        invalid("KTX2 file too small")
+    }
+    let magic = browser.Array(171, 75, 84, 88, 32, 50, 48, 187, 13, 10, 26, 10)
+    for i in 0..magic.length {
+        guard bytes[i] == magic[i] else {
+            invalid("Invalid KTX2 magic")
+        }
+    }
+    let view = browser.New(env.DataView, bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    let width = view.getUint32(20, true)
+    let height = math.max(view.getUint32(24, true), 1)
+    let depth = math.max(view.getUint32(28, true), 1)
+    let layers = math.max(view.getUint32(32, true), 1)
+    let faces = view.getUint32(36, true)
+    let count = math.max(view.getUint32(40, true), 1)
+    guard width > 0 else {
+        invalid("KTX2 width must be > 0")
+    }
+    guard depth == 1 && layers == 1 && (faces == 1 || faces == 6) else {
+        invalid("Unsupported KTX2 dimensions depth=" + depth + " layers=" + layers + " faces=" + faces)
+    }
+    guard count <= MaxLevels else {
+        invalid("KTX2 levelCount=" + count + " exceeds limit " + MaxLevels)
+    }
+    let levels = browser.Array()
+    for i in 0..count {
+        let at = HeaderSize + i * LevelSize
+        guard at + LevelSize <= bytes.byteLength else {
+            invalid("Truncated KTX2 level index")
+        }
+        let offset = readSize(view, at, "byteOffset")
+        let length = readSize(view, at + 8, "byteLength")
+        let raw = readSize(view, at + 16, "uncompressedByteLength")
+        guard length > 0 && offset <= bytes.byteLength && length <= bytes.byteLength - offset else {
+            invalid("KTX2 level " + i + " byte range out of bounds")
+        }
+        guard raw > 0 && raw <= MaxLevelBytes else {
+            invalid("KTX2 level " + i + " uncompressedByteLength=" + raw + " invalid")
+        }
+        levels.push(browser.Object.{ byteOffset: offset, byteLength: length, uncompressedByteLength: raw })
+    }
+    return browser.Object.{ vkFormat: view.getUint32(12, true), typeSize: view.getUint32(16, true), width: width, height: height, depth: depth, layers: layers, faces: faces, levelCount: count, supercompression: view.getUint32(44, true), levels: levels }
+}
+
+func levelBytes(header: browser.Value, index: f64, pixelBytes: f64) -> f64 {
+    let env = browser.Global()
+    let math = env.Math
+    let scale = math.pow(2, index)
+    let w = math.max(1, math.floor(header.width / scale))
+    let h = math.max(1, math.floor(header.height / scale))
+    let size = w * h * header.faces * pixelBytes
+    guard env.Number.isSafeInteger(size) && size > 0 && size <= MaxLevelBytes else {
+        invalid("KTX2 level " + index + " expected size=" + size + " invalid")
+    }
+    let declared = header.levels[index].uncompressedByteLength
+    guard declared == size else {
+        invalid("KTX2 level " + index + " uncompressedByteLength=" + declared + " != expected=" + size)
+    }
+    return size
+}
+
+// The checked dimensions bound the only output allocation. Pull one
+// decompressed chunk at a time and stop before a write can exceed it.
+func readLevel(reader: browser.Value, out: browser.Value, at: f64, index: f64) -> browser.Value {
+    return reader.read().then(|chunk: browser.Value| {
+        if chunk.done {
+            guard at == out.length else {
+                invalid("KTX2 level " + index + " inflated length=" + at + " != expected=" + out.length)
+            }
+            return out
+        }
+        let next = at + chunk.value.length
+        guard next <= out.length else {
+            reader.cancel().catch(|ignored: browser.Value| {
+                return null
+            })
+            invalid("KTX2 decompressed level exceeds " + out.length + " bytes")
+        }
+        out.set(chunk.value, at)
+        return readLevel(reader, out, next, index)
+    })
+}
+
+func inflate(src: browser.Value, size: f64, index: f64) -> browser.Value {
+    let env = browser.Global()
+    guard browser.Type(env.DecompressionStream) == "function" else {
+        invalid("DecompressionStream unavailable for KTX2 ZLIB decompression")
+    }
+    let decoder = browser.New(env.DecompressionStream, "deflate")
+    let input = browser.New(env.Blob, browser.Array(src))
+    let reader = input.stream().pipeThrough(decoder).getReader()
+    return readLevel(reader, browser.New(env.Uint8Array, size), 0, index)
+}
+
+// Preserve the zero-copy raw path. Decode compressed levels sequentially
+// so a texture cannot keep several active inflaters at once.
+func decodeLevels(bytes: browser.Value, image: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    while image.mips.length < image.levelCount {
+        let i = image.mips.length
+        let item = image.levels[i]
+        let size = levelBytes(image, i, image.bytesPerPixel)
+        let data = bytes.subarray(item.byteOffset, item.byteOffset + item.byteLength)
+        if image.supercompression == Zlib {
+            return inflate(data, size, i).then(|level: browser.Value| {
+                image.mips.push(level)
+                return decodeLevels(bytes, image)
+            })
+        }
+        guard image.supercompression == Uncompressed else {
+            invalid("Unsupported KTX2 supercompression scheme=" + image.supercompression)
+        }
+        guard data.byteLength == size else {
+            invalid("KTX2 level " + i + " raw length=" + data.byteLength + " != expected=" + size)
+        }
+        image.mips.push(data)
+    }
+    return env.Promise.resolve(image)
+}
+
+@export("decode")
+func Decode(bytes: browser.Value) -> browser.Value {
+    let header = Header(bytes)
+    let info = Format(header.vkFormat)
+    header.format = info.format
+    header.bytesPerPixel = info.bytesPerPixel
+    header.mips = browser.Array()
+    return decodeLevels(bytes, header)
+}

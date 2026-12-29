@@ -12,7 +12,9 @@
 
 import { computeGraphDispatch } from './dispatch.mjs';
 
-export { computeGraphDispatch };
+import { validateSelenaGraphPlan, validBufferSize, isFinitePosInt, drawStride } from './graph.mjs';
+
+export { computeGraphDispatch, validateSelenaGraphPlan };
 
 const BUF_USAGE = {
   COPY_DST: globalThis.GPUBufferUsage?.COPY_DST ?? 0x08,
@@ -32,176 +34,9 @@ const STAGE = {
   COMPUTE: globalThis.GPUShaderStage?.COMPUTE ?? 0x4,
 };
 
-const VALID_PASS_KINDS = new Set(['compute', 'render', 'post']);
-const VALID_BUFFER_MODES = new Set(['upload', 'storage']);
-const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
-
-function isFinitePosInt(v) {
-  return typeof v === 'number' && Number.isInteger(v) && v > 0;
-}
-
-function isFiniteNonNegInt(v) {
-  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
-}
-
 function resolveSurfaceFormat(fmt, swapFormat) {
   if (fmt === 'surface' || fmt === 'swapchain') return swapFormat;
   return fmt;
-}
-
-/**
- * Validates a Kuda 0.19.0 Selena v1 root graph plan JSON object.
- * Throws descriptive TypeError/RangeError on malformed schemas; returns plan.
- */
-export function validateSelenaGraphPlan(plan) {
-  if (!plan || typeof plan !== 'object') {
-    throw new TypeError('Selena graph plan must be an object');
-  }
-  if (plan.kind !== 'graph') {
-    throw new TypeError(`Expected plan.kind === 'graph', got '${plan.kind}'`);
-  }
-  if (plan.version !== 1) {
-    throw new RangeError(`Unsupported Selena graph plan version=${plan.version} (expected 1)`);
-  }
-  if (!isFinitePosInt(plan.maxSide)) {
-    throw new RangeError(`Invalid plan.maxSide=${plan.maxSide}`);
-  }
-  if (typeof plan.budgetBytes !== 'number' || !Number.isFinite(plan.budgetBytes) || plan.budgetBytes < 0) {
-    throw new RangeError(`Invalid plan.budgetBytes=${plan.budgetBytes}`);
-  }
-  if (!Array.isArray(plan.shaders) || !Array.isArray(plan.textures) || !Array.isArray(plan.buffers) || !Array.isArray(plan.passes)) {
-    throw new TypeError('Selena graph plan must define shaders, textures, buffers, and passes arrays');
-  }
-
-  const shaderAliases = new Set();
-  for (let i = 0; i < plan.shaders.length; i++) {
-    const sh = plan.shaders[i];
-    if (!sh || typeof sh.alias !== 'string' || !sh.alias) {
-      throw new TypeError(`Invalid shader entry at index ${i}`);
-    }
-    if (shaderAliases.has(sh.alias)) {
-      throw new RangeError(`Duplicate shader alias '${sh.alias}'`);
-    }
-    shaderAliases.add(sh.alias);
-  }
-
-  const textureNames = new Set();
-  for (let i = 0; i < plan.textures.length; i++) {
-    const tex = plan.textures[i];
-    if (!tex || typeof tex.name !== 'string' || !tex.name || typeof tex.format !== 'string') {
-      throw new TypeError(`Invalid texture entry at index ${i}`);
-    }
-    if (textureNames.has(tex.name)) {
-      throw new RangeError(`Duplicate texture name '${tex.name}'`);
-    }
-    textureNames.add(tex.name);
-    if (tex.physical !== undefined && tex.physical !== null && !isFiniteNonNegInt(tex.physical)) {
-      throw new RangeError(`Invalid physical slot=${tex.physical} for texture '${tex.name}'`);
-    }
-    if (tex.width !== undefined && !isFinitePosInt(tex.width)) {
-      throw new RangeError(`Invalid fixed width=${tex.width} for texture '${tex.name}'`);
-    }
-    if (tex.height !== undefined && !isFinitePosInt(tex.height)) {
-      throw new RangeError(`Invalid fixed height=${tex.height} for texture '${tex.name}'`);
-    }
-  }
-
-  const bufferNames = new Set();
-  let totalBufferBytes = 0;
-  for (let i = 0; i < plan.buffers.length; i++) {
-    const buf = plan.buffers[i];
-    if (!buf || typeof buf.name !== 'string' || !buf.name) {
-      throw new TypeError(`Invalid buffer entry at index ${i}`);
-    }
-    if (!VALID_BUFFER_MODES.has(buf.mode)) {
-      throw new RangeError(`Invalid buffer mode='${buf.mode}' for '${buf.name}'`);
-    }
-    if (!isFinitePosInt(buf.bytes) || buf.bytes > MAX_BUFFER_BYTES) {
-      throw new RangeError(`Invalid buffer bytes=${buf.bytes} for '${buf.name}' (limit ${MAX_BUFFER_BYTES})`);
-    }
-    if (bufferNames.has(buf.name)) {
-      throw new RangeError(`Duplicate buffer name '${buf.name}'`);
-    }
-    bufferNames.add(buf.name);
-    totalBufferBytes += buf.bytes;
-    if (totalBufferBytes > plan.budgetBytes) {
-      throw new RangeError(`Aggregate buffer bytes (${totalBufferBytes}) exceed plan.budgetBytes (${plan.budgetBytes})`);
-    }
-  }
-  if (plan.targetBytes !== undefined) {
-    if (typeof plan.targetBytes !== 'number' || !Number.isFinite(plan.targetBytes) || plan.targetBytes < 0) {
-      throw new RangeError(`Invalid plan.targetBytes=${plan.targetBytes}`);
-    }
-    if (plan.targetBytes + totalBufferBytes > plan.budgetBytes) {
-      throw new RangeError(`Aggregate targetBytes + bufferBytes (${plan.targetBytes + totalBufferBytes}) exceed plan.budgetBytes (${plan.budgetBytes})`);
-    }
-  }
-
-  const uniformNames = new Set((plan.uniforms || []).map((u) => u?.name).filter(Boolean));
-  const seenPassIdx = new Set();
-  for (let i = 0; i < plan.passes.length; i++) {
-    const p = plan.passes[i];
-    if (!p || typeof p.name !== 'string' || !p.name) {
-      throw new TypeError(`Invalid pass entry at index ${i}`);
-    }
-    if (!VALID_PASS_KINDS.has(p.kind)) {
-      throw new RangeError(`Invalid pass kind='${p.kind}' for '${p.name}'`);
-    }
-    if (!shaderAliases.has(p.shader)) {
-      throw new RangeError(`Pass '${p.name}' references unknown shader '${p.shader}'`);
-    }
-    if (!isFiniteNonNegInt(p.index) || seenPassIdx.has(p.index)) {
-      throw new RangeError(`Invalid or duplicate pass index=${p.index} for '${p.name}'`);
-    }
-    seenPassIdx.add(p.index);
-    if (!isFiniteNonNegInt(p.pipeline)) {
-      throw new RangeError(`Invalid pipeline owner=${p.pipeline} for pass '${p.name}'`);
-    }
-    for (const c of p.colors || []) {
-      if (!textureNames.has(c)) {
-        throw new RangeError(`Pass '${p.name}' color target '${c}' not declared`);
-      }
-    }
-    if (p.depth && !textureNames.has(p.depth)) {
-      throw new RangeError(`Pass '${p.name}' depth target '${p.depth}' not declared`);
-    }
-    for (const inp of p.inputs || []) {
-      if (inp.texture && !textureNames.has(inp.texture)) {
-        throw new RangeError(`Pass '${p.name}' input texture '${inp.texture}' not declared`);
-      }
-      if (inp.buffer && !bufferNames.has(inp.buffer)) {
-        throw new RangeError(`Pass '${p.name}' input buffer '${inp.buffer}' not declared`);
-      }
-      const alt = inp.alternate || inp.fallback;
-      if (alt && !bufferNames.has(alt)) {
-        throw new RangeError(`Pass '${p.name}' alternate buffer '${alt}' not declared`);
-      }
-    }
-    if (p.arguments && !bufferNames.has(p.arguments)) {
-      throw new RangeError(`Pass '${p.name}' indirect arguments buffer '${p.arguments}' not declared`);
-    }
-    if (p.indirectCount !== undefined && !isFinitePosInt(p.indirectCount)) {
-      throw new RangeError(`Pass '${p.name}' invalid indirectCount=${p.indirectCount}`);
-    }
-    if (p.arguments) {
-      const argBufMeta = plan.buffers.find((b) => b.name === p.arguments);
-      const stride = p.indexed ? 20 : 16;
-      const count = p.indirectCount ?? 1;
-      if (argBufMeta && argBufMeta.bytes < count * stride) {
-        throw new RangeError(`Pass '${p.name}' indirect buffer '${p.arguments}' (${argBufMeta.bytes} B) smaller than ${count} * ${stride} B`);
-      }
-    }
-    if (p.instances && !bufferNames.has(p.instances)) {
-      throw new RangeError(`Pass '${p.name}' instance buffer '${p.instances}' not declared`);
-    }
-    for (const matName of p.materials || []) {
-      if (uniformNames.size > 0 && !uniformNames.has(matName)) {
-        throw new RangeError(`Pass '${p.name}' references unknown uniform '${matName}'`);
-      }
-    }
-  }
-
-  return plan;
 }
 
 /**
@@ -302,7 +137,7 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
   for (const uMeta of plan.uniforms || []) {
     const reflectedBytes = shaderBundles[uMeta.shader]?.plan?.layout?.uniformBlock?.size;
     const rawBytes = uMeta.bytes ?? reflectedBytes ?? 256;
-    if (!isFinitePosInt(rawBytes) || rawBytes > MAX_BUFFER_BYTES) {
+    if (!validBufferSize(rawBytes)) {
       throw new RangeError(`Invalid uniform bytes=${rawBytes} for '${uMeta.name}'`);
     }
     const size = Math.max(16, Math.ceil(rawBytes / 16) * 16);
@@ -581,7 +416,7 @@ export function createSelenaGraphExecutor(device, rawPlan, shaderBundles = {}, o
           const argBuf = argBufMeta.buffer;
           const mesh = frameCtx?.meshes?.[pass.name] || frameCtx?.mesh;
           bindMeshBuffers(rPass, pass, mesh);
-          const stride = pass.indexed ? 20 : 16;
+          const stride = drawStride(pass.indexed);
           const count = pass.indirectCount ?? 1;
           if (!isFinitePosInt(count) || argBufMeta.meta.bytes < count * stride) {
             throw new RangeError(`Pass '${pass.name}' indirect draw count=${count} exceeds buffer '${pass.arguments}' (${argBufMeta.meta.bytes} B, stride=${stride})`);
