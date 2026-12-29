@@ -1,0 +1,184 @@
+pkg environment
+
+import x.browser
+
+const (
+    Samples: f64 = 32
+    MaxHalf: f64 = 31743
+    Mantissa: f64 = 8388608
+)
+
+// Each texture reuses one four-byte scratch view. Split the IEEE 754
+// representation using powers of two so no precision is lost to rounding.
+func half(view: browser.Value, value: f64) -> f64 {
+    let math = browser.Global().Math
+    view.setFloat32(0, value, true)
+    let bits = view.getUint32(0, true)
+    let sign = math.floor(bits / 2147483648) * 32768
+    let exponent = math.floor(bits / Mantissa) % 256 - 112
+    let fraction = bits % Mantissa
+    if exponent <= 0 {
+        if exponent < -10 {
+            return sign
+        }
+        let shifted = math.floor((fraction + Mantissa) / math.pow(2, 1 - exponent))
+        return sign + math.floor((shifted + 4096) / 8192)
+    }
+    if exponent >= 31 {
+        return sign + MaxHalf
+    }
+    // Round ties to even. A carry can increase the exponent.
+    let lowBit = math.floor(fraction / 8192) % 2
+    let rounded = math.floor((fraction + 4095 + lowBit) / 8192)
+    return sign + math.min(MaxHalf, exponent * 1024 + rounded)
+}
+
+// Reverse the base-two digits after the radix point for a Van der Corput sample.
+func radicalInverse(index: f64) -> f64 {
+    let math = browser.Global().Math
+    var remaining = index
+    var weight = 0.5
+    var result = 0
+    while remaining > 0 {
+        result += remaining % 2 * weight
+        weight *= 0.5
+        remaining = math.floor(remaining / 2)
+    }
+    return result
+}
+
+// GGX split-sum integration. One scale and bias pair per texel, in rg16float.
+@export("generateProceduralBrdfLut")
+func BrdfLut(side: f64) -> browser.Value {
+    let env = browser.Global()
+    let math = env.Math
+    var size = side
+    if browser.Type(size) == "undefined" {
+        size = 32
+    }
+    let view = browser.New(env.DataView, browser.New(env.ArrayBuffer, 4))
+    let data = browser.New(env.Uint16Array, size * size * 2)
+    let samples = browser.New(env.Float64Array, Samples)
+    for index in 0..Samples {
+        samples[index] = radicalInverse(index)
+    }
+    for y in 0..size {
+        let rough = math.max((y + 0.5) / size, 0.04)
+        let a = rough * rough
+        let k = a * 0.5
+        for x in 0..size {
+            let ndv = math.max((x + 0.5) / size, 0.001)
+            let vx = math.sqrt(math.max(1 - ndv * ndv, 0))
+            var scale = 0
+            var bias = 0
+            for i in 0..Samples {
+                let xi1 = (i + 0.5) / Samples
+                let xi2 = samples[i]
+                let phi = 2 * math.PI * xi1
+                let hz = math.sqrt((1 - xi2) / (1 + (a * a - 1) * xi2))
+                let hx = math.cos(phi) * math.sqrt(math.max(1 - hz * hz, 0))
+                let vdh = math.max(vx * hx + ndv * hz, 0)
+                let lz = 2 * vdh * hz - ndv
+                if lz > 0 {
+                    let g1 = ndv / (ndv * (1 - k) + k)
+                    let g2 = lz / (lz * (1 - k) + k)
+                    let visibility = g1 * g2 * vdh / math.max(hz * ndv, 0.00001)
+                    let fresnel = math.pow(1 - vdh, 5)
+                    scale += (1 - fresnel) * visibility
+                    bias += fresnel * visibility
+                }
+            }
+            let at = (y * size + x) * 2
+            data[at] = half(view, math.min(math.max(scale / Samples, 0), 1))
+            data[at + 1] = half(view, math.min(math.max(bias / Samples, 0), 1))
+        }
+    }
+    return browser.New(env.Uint8Array, data.buffer)
+}
+
+// The direction is a point on a cube face, so its length is always positive.
+func radiance(dx: f64, dy: f64, dz: f64, blur: f64) -> browser.Value {
+    let math = browser.Global().Math
+    let length = math.hypot(dx, dy, dz)
+    let x = dx / length
+    let y = dy / length
+    let z = dz / length
+    // Cool steel-blue sky zenith vs deep molten furnace floor bounce.
+    let skyT = math.max(0, math.min(1, y * 0.5 + 0.5))
+    let floorGlow = math.pow(math.max(0, -y), 1.4)
+    var r = 0.08 * (1 - skyT) + 0.14 * skyT + 0.85 * floorGlow
+    var g = 0.06 * (1 - skyT) + 0.22 * skyT + 0.26 * floorGlow
+    var b = 0.10 * (1 - skyT) + 0.42 * skyT + 0.06 * floorGlow
+    // Warm golden-amber furnace key lobe (+Z/+Y/-X)
+    let keyDot = math.max(0, x * 0.36 + y * 0.58 + z * 0.73)
+    let keyExp = 18 * (1 - blur * 0.82) + 2
+    let keyLobe = math.pow(keyDot, keyExp) * (1.85 - blur * 0.85)
+    r += keyLobe
+    g += keyLobe * 0.74
+    b += keyLobe * 0.46
+    // Cool cyan opposing studio rim lobe (-X/+Y/-Z)
+    let rimDot = math.max(0, -x * 0.74 + y * 0.38 - z * 0.55)
+    let rimExp = 12 * (1 - blur * 0.78) + 2
+    let rimLobe = math.pow(rimDot, rimExp) * (0.95 - blur * 0.4)
+    r += rimLobe * 0.26
+    g += rimLobe * 0.58
+    b += rimLobe * 0.96
+    // Back furnace arch ember band near horizon (-Z)
+    let arch = math.pow(math.max(0, -z), 3) * math.exp(-y * y * 6)
+    r += arch * 1.15
+    g += arch * 0.34
+    b += arch * 0.08
+    return browser.Array(r, g, b)
+}
+
+// WebGPU cube faces are ordered +X, -X, +Y, -Y, +Z, -Z.
+func sample(face: f64, u: f64, v: f64, blur: f64) -> browser.Value {
+    if face == 0 {
+        return radiance(1, -v, -u, blur)
+    }
+    if face == 1 {
+        return radiance(-1, -v, u, blur)
+    }
+    if face == 2 {
+        return radiance(u, 1, v, blur)
+    }
+    if face == 3 {
+        return radiance(u, -1, -v, blur)
+    }
+    if face == 4 {
+        return radiance(u, -v, 1, blur)
+    }
+    return radiance(-u, -v, -1, blur)
+}
+
+@export("generateProceduralFoundryCubeMip")
+func FoundryMip(side: f64, amount: f64) -> browser.Value {
+    let env = browser.Global()
+    var size = side
+    var blur = amount
+    if browser.Type(size) == "undefined" {
+        size = 16
+    }
+    if browser.Type(blur) == "undefined" {
+        blur = 0
+    }
+    let view = browser.New(env.DataView, browser.New(env.ArrayBuffer, 4))
+    let data = browser.New(env.Uint16Array, size * size * 6 * 4)
+    let opaque = half(view, 1)
+    var at = 0
+    for face in 0..6 {
+        for y in 0..size {
+            let v = 2 * (y + 0.5) / size - 1
+            for x in 0..size {
+                let u = 2 * (x + 0.5) / size - 1
+                let color = sample(face, u, v, blur)
+                data[at] = half(view, color[0])
+                data[at + 1] = half(view, color[1])
+                data[at + 2] = half(view, color[2])
+                data[at + 3] = opaque
+                at += 4
+            }
+        }
+    }
+    return browser.New(env.Uint8Array, data.buffer)
+}
