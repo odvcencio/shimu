@@ -1,0 +1,148 @@
+pkg shimu.net.roomstore
+
+import (
+    "github.com/odvcencio/deltadb/client" as db
+    shimu.net.room as roster
+    shimu.net.ws
+    std.text
+)
+
+// Each room has one authoritative publisher and any number of subscribers.
+// Publish complete snapshots. Slow subscribers may skip intermediate updates.
+struct Cursor {
+    room: u32,
+    revision: u64,
+}
+
+struct Delivery {
+    updated: bool,
+    revision: u64,
+    failed: u64,
+}
+
+func roomKey(prefix: []u8, room: u32, mut key: []mut u8) -> usize {
+    let n = text.Put(key, 0, prefix)
+    guard n <= key.len else {
+        return 0
+    }
+    let digits = text.FormatU64(room as u64, key[n..])
+    guard digits.is_some() else {
+        return 0
+    }
+    return n + digits.val.len
+}
+
+func pack(rev: u64, body: []u8, mut out: []mut u8) -> usize {
+    guard rev > 0u64 && body.len <= 248 && out.len >= 8 + body.len else {
+        return 0
+    }
+    for i in 0..8 {
+        out[i] = (rev >> ((i * 8) as u64)) as u8
+    }
+    return text.Put(out, 8, body)
+}
+
+func revision(packet: []u8) -> u64 {
+    guard packet.len >= 8 && packet.len <= 256 else {
+        return 0u64
+    }
+    var rev = 0u64
+    for i in 0..8 {
+        rev |= (packet[i] as u64) << ((i * 8) as u64)
+    }
+    return rev
+}
+
+// A failed SET may leave a gap in the counter. Readers only observe the
+// revision and payload stored together in the snapshot.
+func Publish(store: &db.Config, room: u32, body: []u8) -> u64 ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    guard body.len <= 248 else {
+        fail db.ClientErr.BadArgument
+    }
+    var key: [64]u8
+    let n = roomKey(b"shimu:seq:", room, key[..])
+    let next = store.Incr(key[..n])?
+    guard next > 0 else {
+        fail db.ClientErr.Malformed
+    }
+    var packet: [256]u8
+    let size = pack(next as u64, body, packet[..])
+    let end = roomKey(b"shimu:room:", room, key[..])
+    store.Set(key[..end], packet[..size])?
+    return next as u64
+}
+
+// Load a snapshot for a newly joined client even if a hub already saw it.
+func Load(store: &db.Config, room: u32, mut packet: []mut u8) -> usize ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var key: [64]u8
+    let n = roomKey(b"shimu:room:", room, key[..])
+    let size = store.Get(key[..n], packet)?
+    guard revision(packet[..size]) != 0u64 else {
+        fail db.ClientErr.Malformed
+    }
+    return size
+}
+
+func (cursor: &mut Cursor) Deliver(hub: &ws.Hub, packet: []u8) -> Delivery uses /net:rw {
+    let rev = revision(packet)
+    if rev <= cursor.revision {
+        return Delivery.{ updated: false, revision: cursor.revision, failed: 0u64 }
+    }
+    let sent = hub.BroadcastRoom(cursor.room, 2u8, packet[8..])
+    if sent.encode_ok {
+        cursor.revision = rev
+    }
+    return Delivery.{ updated: sent.encode_ok, revision: cursor.revision, failed: sent.failed }
+}
+
+// Poll from a bounded worker loop. Close and remove every failed hub slot
+// before the next poll. A fresh cursor starts at revision zero.
+func (cursor: &mut Cursor) Poll(store: &db.Config, hub: &ws.Hub) -> Delivery ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var packet: [256]u8
+    let n = Load(store, cursor.room, packet[..])?
+    return cursor.Deliver(hub, packet[..n])
+}
+
+// A connection ID is unique per join. Giving each join its own lease
+// prevents a delayed leave from removing a newer connection's presence.
+func presenceKey(room: u32, connection: u64, mut key: []mut u8) -> usize {
+    let at = roomKey(b"shimu:presence:", room, key)
+    let next = text.Byte(key, at, 58u8)
+    guard at > 0 && next <= key.len else {
+        return 0
+    }
+    let digits = text.FormatU64(connection, key[next..])
+    guard digits.is_some() else {
+        return 0
+    }
+    return next + digits.val.len
+}
+
+func Heartbeat(store: &db.Config, room: u32, connection: u64, ttl: u64) -> void ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var key: [64]u8
+    let n = presenceKey(room, connection, key[..])
+    store.SetEx(key[..n], b"1", ttl)?
+}
+
+func Leave(store: &db.Config, room: u32, connection: u64) -> void ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var key: [64]u8
+    let n = presenceKey(room, connection, key[..])
+    let removed = store.Del(key[..n])?
+}
+
+func Present(store: &db.Config, room: u32, connection: u64) -> bool ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var key: [64]u8
+    let n = presenceKey(room, connection, key[..])
+    let ttl = store.TTL(key[..n])?
+    return ttl >= 0
+}
+
+// PublishPresence rejects an oversized roster instead of sending a prefix.
+func PublishPresence(store: &db.Config, id: u32, members: &roster.Room) -> u64 ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var data: [248]u8
+    let n = members.EncodePresence(data[..])
+    guard n > 0 && n <= data.len else {
+        fail db.ClientErr.BadArgument
+    }
+    return Publish(store, id, data[..n])?
+}

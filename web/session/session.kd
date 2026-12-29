@@ -1,0 +1,146 @@
+pkg shimu.web.session
+
+import (
+    "github.com/odvcencio/deltadb/client" as db
+    shimu.web.auth
+    std.text
+)
+
+// Providers supply a verified subject. Grants come from the application.
+// The cookie contains only a newly issued, signed random session identifier.
+struct Principal {
+    provider: []u8,
+    subject: []u8,
+    grants: u32,
+}
+
+struct Policy {
+    provider: []u8,
+    required: u32,
+}
+
+func (p: &Policy) Allows(user: &Principal) -> bool {
+    return valid(user) && (p.provider.len == 0 || text.Equal(user.provider, p.provider)) && (user.grants & p.required) == p.required
+}
+
+func valid(user: &Principal) -> bool {
+    guard user.provider.len > 0 && user.provider.len <= 32 && user.subject.len > 0 && user.subject.len <= 218 else {
+        return false
+    }
+    for c in user.provider {
+        if !(c >= 97u8 && c <= 122u8 || c >= 48u8 && c <= 57u8 || c == 45u8 || c == 95u8) {
+            return false
+        }
+    }
+    for c in user.subject {
+        if c < 32u8 || c == 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func encode(user: &Principal, mut out: []mut u8) -> usize {
+    guard valid(user) && out.len >= 6 + user.provider.len + user.subject.len else {
+        return 0
+    }
+    out[0] = 1u8
+    out[1] = user.provider.len as u8
+    for i in 0..4 {
+        out[2 + i] = (user.grants >> ((i * 8) as u32)) as u8
+    }
+    let end = text.Put(out, 6, user.provider)
+    return text.Put(out, end, user.subject)
+}
+
+func decode(data: []u8) -> ?Principal {
+    guard data.len >= 8 && data[0] == 1u8 else {
+        return none
+    }
+    let end = 6 + (data[1] as usize)
+    guard end < data.len else {
+        return none
+    }
+    var grants = 0u32
+    for i in 0..4 {
+        grants |= (data[2 + i] as u32) << ((i * 8) as u32)
+    }
+    let user = Principal.{ provider: data[6..end], subject: data[end..], grants: grants }
+    guard valid(&user) else {
+        return none
+    }
+    return some(user)
+}
+
+func sessionKey(id: []u8, mut out: []mut u8) -> usize {
+    let n = text.Put(out, 0, b"shimu:session:")
+    let token = text.EncodeBase64Url(id, out[n..])
+    guard token.is_some() else {
+        return 0
+    }
+    return n + token.val.len
+}
+
+// Only publish the cookie after the shared store accepts the session.
+func Issue(store: &db.Config, keys: &auth.Keys, user: &Principal, now: i64, mut header: []mut u8) -> usize ! (db.ClientErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    var record: [256]u8
+    let n = encode(user, record[..])
+    guard n > 0 && now >= 0 && now <= 9223372036854772207i64 else {
+        fail db.ClientErr.BadArgument
+    }
+    var id: [16]u8
+    os.random(id[..])?
+    var key: [64]u8
+    let size = sessionKey(id[..], key[..])
+    var cookie: [256]u8
+    let end = keys.SetSession(cookie[..], 0, id[..], now)
+    guard size != 0 && end > 0 && end <= cookie.len && end <= header.len else {
+        fail db.ClientErr.BadArgument
+    }
+    store.SetEx(key[..size], record[..n], 3600u64)?
+    return text.Put(header, 0, cookie[..end])
+}
+
+// The returned identity borrows scratch. A missing record, denied policy,
+// or unavailable store never grants access. Use Action for state changes.
+func Read(store: &db.Config, keys: &auth.Keys, policy: &Policy, cookies: []u8, now: i64, mut scratch: []mut u8) -> ?Principal uses /net:rw, /clock:ro {
+    var id: [16]u8
+    guard now >= 0 && keys.Session(cookies, now, id[..]) else {
+        return none
+    }
+    var key: [64]u8
+    let n = sessionKey(id[..], key[..])
+    guard n > 0 else {
+        return none
+    }
+    let result = store.Get(key[..n], scratch)
+    guard result.err == 0 else {
+        return none
+    }
+    let user = decode(scratch[..result.val])
+    guard user.is_some() && policy.Allows(&user.val) else {
+        return none
+    }
+    return user
+}
+
+func Action(store: &db.Config, keys: &auth.Keys, policy: &Policy, cookies: []u8, csrf: []u8, now: i64, mut scratch: []mut u8) -> ?Principal uses /net:rw, /clock:ro {
+    guard keys.Guard(cookies, csrf, now) else {
+        return none
+    }
+    return Read(store, keys, policy, cookies, now, scratch)
+}
+
+func Revoke(store: &db.Config, keys: &auth.Keys, cookies: []u8, csrf: []u8, now: i64) -> bool ! (db.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var id: [16]u8
+    guard now >= 0 && keys.Guard(cookies, csrf, now) && keys.Session(cookies, now, id[..]) else {
+        return false
+    }
+    var key: [64]u8
+    let n = sessionKey(id[..], key[..])
+    guard n > 0 else {
+        return false
+    }
+    let deleted = store.Del(key[..n])?
+    return deleted >= 0
+}
