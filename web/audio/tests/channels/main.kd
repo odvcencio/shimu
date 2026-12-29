@@ -12,11 +12,36 @@ func sample(channel: f64, frame: f64) -> f64 {
     return value
 }
 
-func correct(report: browser.Value, available: f64, first: f64, count: f64) -> bool {
-    if available < first + count {
-        return report.missing == available + 1 && !report.buffer
+func needed_input(first: f64, count: f64, routes: browser.Value) -> f64 {
+    if !routes {
+        return first + count
     }
-    if !report.buffer || report.frames != 301 || report.dropped != 0 || report.inputs != first + count {
+    var highest = 0
+    var i = 0
+    while i < count {
+        if routes[i] > highest {
+            highest = routes[i]
+        }
+        i += 1
+    }
+    return highest
+}
+
+func correct(report: browser.Value, available: f64, first: f64, count: f64, routes: browser.Value) -> bool {
+    let needed = needed_input(first, count, routes)
+    if available < needed {
+        return report.missing == needed && !report.buffer
+    }
+    // Sparse inputs run as three identical 301-frame passes after
+    // a one-quantum lead-in. Verify both the order and each wrap.
+    var frames = 301
+    if count == 3 {
+        frames = 128 + 3 * 301
+    }
+    if !report.buffer || report.frames != frames || report.dropped != 0 || report.inputs != needed {
+        return false
+    }
+    if routes && report.routeMap != routes.join(",") {
         return false
     }
     let env = browser.Global()
@@ -25,9 +50,20 @@ func correct(report: browser.Value, available: f64, first: f64, count: f64) -> b
     var channel = 0
     while channel < count {
         let start = channel * stride + 44
+        var input = channel + first
+        if routes {
+            input = routes[channel] - 1
+        }
         var i = 0
-        while i < 301 {
-            if pcm.getInt16(start + i * 2, true) != sample(channel + first, i + report.first) {
+        while i < frames {
+            var expected = sample(input, i + report.first)
+            if count == 3 {
+                expected = 0
+                if i >= 128 {
+                    expected = sample(input, (i - 128) % 301)
+                }
+            }
+            if pcm.getInt16(start + i * 2, true) != expected {
                 return false
             }
             i += 1
@@ -37,18 +73,19 @@ func correct(report: browser.Value, available: f64, first: f64, count: f64) -> b
     return true
 }
 
-func probe(available: f64, first: f64, count: f64) -> browser.Value {
+func probe(available: f64, first: f64, count: f64, routes: browser.Value) -> browser.Value {
     let env = browser.Global()
     let ctx = browser.New(env.OfflineAudioContext, 1, 48000, 48000)
     return ctx.audioWorklet.addModule("capture.js").then(| loaded: browser.Value | {
         return browser.New(env.Promise, | resolve: browser.Value, reject: browser.Value | {
-            let options = browser.Object.{ channelCount: first + count, channelCountMode: "clamped-max", channelInterpretation: "discrete", numberOfOutputs: 0 }
+            let needed = needed_input(first, count, routes)
+            let options = browser.Object.{ channelCount: needed, channelCountMode: "clamped-max", channelInterpretation: "discrete", numberOfOutputs: 0 }
             let node = browser.New(env.AudioWorkletNode, ctx, "shimu-capture", options)
             let inputs = ctx.createChannelMerger(available)
             var channel = 0
             while channel < available {
                 let source = ctx.createBufferSource()
-                let data = ctx.createBuffer(1, 48000, 48000)
+                let data = ctx.createBuffer(1, 301, 48000)
                 let plane = data.getChannelData(0)
                 var i = 0
                 while i < plane.length {
@@ -57,7 +94,12 @@ func probe(available: f64, first: f64, count: f64) -> browser.Value {
                 }
                 source.buffer = data
                 source.connect(inputs, 0, channel)
-                source.start()
+                source.loop = true
+                if count == 3 {
+                    source.start(128 / 48000)
+                } else {
+                    source.start()
+                }
                 channel += 1
             }
             inputs.connect(node)
@@ -69,7 +111,7 @@ func probe(available: f64, first: f64, count: f64) -> browser.Value {
                 }
                 env.clearTimeout(timer)
                 node.port.close()
-                if correct(event.data, available, first, count) {
+                if correct(event.data, available, first, count, routes) {
                     resolve()
                 } else {
                     reject()
@@ -78,7 +120,9 @@ func probe(available: f64, first: f64, count: f64) -> browser.Value {
             // One case ends by a punch message after capture starts.
             // The others fill the allocation with a short final quantum.
             var capacity = 301
-            if count == 4 {
+            if count == 3 {
+                capacity = 128 + 3 * 301
+            } else if count == 4 {
                 capacity = 48000
                 ctx.suspend(0.1).then(| paused: browser.Value | {
                     node.port.postMessage(browser.Object.{ limit: 301 })
@@ -86,7 +130,7 @@ func probe(available: f64, first: f64, count: f64) -> browser.Value {
                 }).catch(reject)
             }
             let buffer = browser.New(env.ArrayBuffer, count * (44 + 2 * capacity))
-            node.port.postMessage(browser.Object.{ buffer: buffer, channels: count, first: first, frame: 0 }, browser.Array(buffer))
+            node.port.postMessage(browser.Object.{ buffer: buffer, channels: count, first: first, routes: routes, frame: 0 }, browser.Array(buffer))
             // Offline rendering can outrun control messages. Yield at
             // frame zero to deliver the shared input buffer first.
             ctx.suspend(0).then(| ready: browser.Value | {
@@ -100,12 +144,18 @@ func probe(available: f64, first: f64, count: f64) -> browser.Value {
 func main() {
     let env = browser.Global()
     let result = env.document.querySelector("[data-channel-test]")
-    probe(8, 0, 8).then(| tracks: browser.Value | {
-        return probe(8, 0, 4)
+    probe(8, 0, 8, null).then(| tracks: browser.Value | {
+        return probe(8, 0, 4, null)
     }).then(| subset: browser.Value | {
-        return probe(8, 5, 1)
+        return probe(8, 5, 1, null)
     }).then(| selected: browser.Value | {
-        return probe(1, 0, 2)
+        return probe(8, 0, 3, browser.Array(8, 2, 5))
+    }).then(| sparse: browser.Value | {
+        return probe(8, 0, 1, browser.Array(8))
+    }).then(| eighth: browser.Value | {
+        return probe(7, 0, 2, browser.Array(3, 8))
+    }).then(| unavailable: browser.Value | {
+        return probe(1, 0, 2, null)
     }).then(| done: browser.Value | {
         result.textContent = "pass"
     }).catch(| error: browser.Value | {

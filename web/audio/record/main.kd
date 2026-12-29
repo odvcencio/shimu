@@ -287,7 +287,15 @@ func release(stream: browser.Value) {
 // The selection is in 48 kHz project frames; trim offsets use input frames.
 func select_punch(ui: browser.Value, job: browser.Value) -> bool {
     let env = browser.Global()
-    let button = ui.punch
+    var button = ui.punch
+    if job.looping {
+        button = ui.loopRecord
+        job.passes = env.Number(ui.passes.value)
+        if !env.Number.isSafeInteger(job.passes) || job.passes < 2 || job.passes > 8 {
+            ui.status.textContent = "Choose 2 to 8 loop passes."
+            return false
+        }
+    }
     let start = env.Number(button.dataset.punchStart)
     let end = env.Number(button.dataset.punchEnd)
     let player = env.document.getElementById("player")
@@ -300,7 +308,14 @@ func select_punch(ui: browser.Value, job: browser.Value) -> bool {
         ui.status.textContent = "Load the selection at normal speed before recording."
         return false
     }
-    if frames >= ui.seconds * 48000 {
+    if job.looping {
+        job.url = player.currentSrc
+        if !job.url || !job.url.startsWith(env.location.origin + "/") {
+            ui.status.textContent = "Load a selection from this site to record a loop."
+            return false
+        }
+    }
+    if frames * job.passes >= ui.seconds * 48000 {
         ui.status.textContent = "Shorten the selection to leave room for input lead-in."
         return false
     }
@@ -327,10 +342,144 @@ func select_punch(ui: browser.Value, job: browser.Value) -> bool {
     return true
 }
 
+// Fetch the current selection once. Each lap is an integral number of
+// input frames. A decoder can round a resampled WAV one frame shorter.
+func load_selection(job: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let ctx = job.context
+    job.request = browser.New(env.AbortController)
+    let options = browser.Object.{ mode: "same-origin", redirect: "error", signal: job.request.signal }
+    return env.fetch(job.url, options).then(| reply: browser.Value | {
+        let size = env.Number(reply.headers.get("Content-Length"))
+        if reply.status != 200 || !env.Number.isSafeInteger(size) || size < 44 || size > job.frames * 8 + 65536 {
+            return env.Promise.reject()
+        }
+        return reply.arrayBuffer()
+    }).then(| bytes: browser.Value | {
+        let header = browser.New(env.DataView, bytes)
+        // Check the RIFF and WAVE signatures before decoding.
+        if bytes.byteLength < 44 || bytes.byteLength > job.frames * 8 + 65536 || header.getUint32(0) != 1380533830 || header.getUint32(8) != 1463899717 {
+            return env.Promise.reject()
+        }
+        return ctx.decodeAudioData(bytes)
+    }).then(| buffer: browser.Value | {
+        if buffer.sampleRate != ctx.sampleRate || buffer.numberOfChannels > 2 || env.Math.abs(buffer.length - job.period) > 1 {
+            return env.Promise.reject()
+        }
+        if buffer.length == job.period {
+            job.selection = buffer
+            return
+        }
+        let padded = ctx.createBuffer(buffer.numberOfChannels, job.period, ctx.sampleRate)
+        var c = 0
+        while c < buffer.numberOfChannels {
+            let src = buffer.getChannelData(c)
+            let dst = padded.getChannelData(c)
+            dst.set(src.subarray(0, job.period))
+            if job.period > src.length {
+                dst[src.length] = src[src.length - 1]
+            }
+            c += 1
+        }
+        job.selection = padded
+    }).catch(| failure: browser.Value | {
+        return env.Promise.reject(browser.Object.{ name: "SelectionError" })
+    })
+}
+
+func progress(ui: browser.Value, job: browser.Value, frames: f64) {
+    let math = browser.Global().Math
+    let lap = math.max(1, math.min(job.passes, 1 + math.floor((frames - job.trim) / job.period)))
+    let text = "Pass " + lap + "/" + job.passes
+    if ui.progress {
+        ui.progress.textContent = text
+    }
+    ui.status.textContent = "Recording · " + text
+}
+
+// Schedule both ends of one source on the worklet's clock. Only the
+// selection reaches the speakers. The capture node has no output.
+func cue_loop(ui: browser.Value, job: browser.Value, report: browser.Value) {
+    let env = browser.Global()
+    let ctx = job.context
+    let player = job.player
+    if player.currentSrc != job.url || player.playbackRate != 1 || report.rewound {
+        clear(ui, "Selection or input clock changed. Retry recording.")
+        return
+    }
+    let source = ctx.createBufferSource()
+    source.buffer = job.selection
+    source.loop = true
+    let level = ctx.createGain()
+    let controls = env.document.querySelector("[data-shimu-audio='player'] fieldset")
+    let volume = | change: browser.Value | {
+        var amount = player.volume
+        if player.muted {
+            amount = 0
+        }
+        if controls && !controls.disabled {
+            let mute = controls.querySelector("[type=checkbox]")
+            let gain = controls.querySelector("[type=range]")
+            if mute && mute.checked {
+                amount = 0
+            } else if gain {
+                amount *= gain.valueAsNumber / 100
+            }
+        }
+        level.gain.value = env.Math.min(amount, 1)
+    }
+    volume(player)
+    source.connect(level)
+    level.connect(ctx.destination)
+    let frame = env.Math.ceil((ctx.currentTime + 0.05) * job.rate)
+    job.lead = frame - report.first
+    job.trim = job.lead + env.Math.round(job.delay * job.rate)
+    let limit = job.trim + job.length
+    if !env.Number.isSafeInteger(job.lead) || job.lead < report.frames || limit > job.capacity {
+        clear(ui, "Not enough room for the loop and its lead-in. Shorten the selection.")
+        return
+    }
+    job.interrupted = | event: browser.Value | {
+        stop(ui, job, "Selection interrupted.")
+    }
+    player.addEventListener("play", job.interrupted)
+    player.addEventListener("emptied", job.interrupted)
+    player.addEventListener("volumechange", volume)
+    job.volume = volume
+    job.controls = controls
+    if controls {
+        controls.addEventListener("input", volume)
+    }
+    source.start(frame / job.rate)
+    job.cycle = source
+    source.stop((frame + job.length) / job.rate)
+    job.node.port.postMessage(browser.Object.{ limit: limit })
+    job.started = true
+    ui.stop.disabled = false
+    progress(ui, job, report.frames)
+    watch(job, 5000)
+}
+
 func end_cue(job: browser.Value) {
     let player = job.player
+    if job.request {
+        job.request.abort()
+        job.request = null
+    }
+    if job.cycle {
+        job.cycle.stop()
+        job.cycle.disconnect()
+        job.cycle = null
+    }
     if player {
-        if job.interrupted {
+        if job.looping && job.interrupted {
+            player.removeEventListener("play", job.interrupted)
+            player.removeEventListener("emptied", job.interrupted)
+            player.removeEventListener("volumechange", job.volume)
+            if job.controls {
+                job.controls.removeEventListener("input", job.volume)
+            }
+        } else if job.interrupted {
             player.removeEventListener("pause", job.interrupted)
             player.removeEventListener("waiting", job.interrupted)
             player.removeEventListener("seeking", job.interrupted)
@@ -353,6 +502,10 @@ func cue(ui: browser.Value, job: browser.Value, report: browser.Value) {
     ui.status.textContent = "Cueing selection…"
     if player.currentTime != 0 || !player.paused {
         clear(ui, "Playback changed while arming. Retry from the start of the selection.")
+        return
+    }
+    if job.looping {
+        cue_loop(ui, job, report)
         return
     }
     player.play().then(| ready: browser.Value | {
@@ -398,24 +551,41 @@ func reset_punch(panel: browser.Value) {
     panel.removeAttribute("data-punch-trim")
     panel.removeAttribute("data-punch-length")
     panel.removeAttribute("data-punch-partial")
+    panel.removeAttribute("data-loop-count")
 }
 
 // Set the panel metadata before announcing the uncut Blob. Bound a
 // manual stop to whole project frames backed by captured input samples.
 func finish_punch(ui: browser.Value, job: browser.Value, report: browser.Value) -> bool {
     let env = browser.Global()
-    let samples = env.Math.min(job.length, report.frames - job.trim)
-    let frames = env.Math.min(job.frames, env.Math.floor(samples * 48000 / job.rate))
-    if !env.Number.isSafeInteger(frames) || frames <= 0 {
+    var samples = env.Math.min(job.length, report.frames - job.trim)
+    var frames = env.Math.min(job.frames, env.Math.floor(samples * 48000 / job.rate))
+    let data = ui.panel.dataset
+    if job.looping {
+        let complete = env.Math.floor(samples / job.period)
+        if !env.Number.isSafeInteger(complete) || complete < 1 {
+            clear(ui, "Stopped before one complete pass. No take created.")
+            return false
+        }
+        frames = job.frames
+        samples = job.period * complete
+        data.loopCount = complete
+        data.punchPartial = complete < job.passes
+        job.reason = "Kept " + complete + " of " + job.passes + " passes."
+        if ui.progress {
+            ui.progress.textContent = complete + "/" + job.passes + " complete"
+        }
+    } else if !env.Number.isSafeInteger(frames) || frames <= 0 {
         clear(ui, "No input captured inside the selection.")
         return false
     }
-    let data = ui.panel.dataset
     data.punchAt = job.at
     data.punchTrim = job.trim
     data.punchFrames = frames
     data.punchLength = samples
-    data.punchPartial = frames < job.frames
+    if !job.looping {
+        data.punchPartial = frames < job.frames
+    }
     if frames < job.frames {
         job.reason = "Partial selection recorded. Take ready."
     }
@@ -450,7 +620,73 @@ func notify_take(ui: browser.Value, take: browser.Value) {
     ui.panel.dispatchEvent(browser.New(env.CustomEvent, "shimu-take", browser.Object.{ detail: take }))
 }
 
+func lock_routes(ui: browser.Value, busy: bool) {
+    if ui.routes {
+        let count = browser.Global().Number(ui.channels.value)
+        var i = 0
+        while i < ui.routes.length {
+            ui.routes[i].disabled = busy || i >= count
+            if ui.targets[i] {
+                ui.targets[i].disabled = busy || i >= count
+            }
+            i += 1
+        }
+    }
+}
+
+// The first menu's zero keeps automatic downmix for mono panels.
+// Other takes require real discrete inputs up to the highest pick.
+func pick_routes(ui: browser.Value, job: browser.Value) -> bool {
+    let env = browser.Global()
+    let n = env.Number(ui.channels.value)
+    if !env.Number.isSafeInteger(n) || n < 1 || n > 8 {
+        ui.status.textContent = "Choose 1 to 8 tracks."
+        return false
+    }
+    if n > 1 && !ui.channel {
+        ui.status.textContent = "This panel supports one input only."
+        return false
+    }
+    job.channels = n
+    if !ui.routes || ui.routes.length == 0 {
+        return true
+    }
+    let picks = browser.Array()
+    var i = 0
+    while i < n {
+        let menu = ui.routes[i]
+        if !menu || !menu.value {
+            ui.status.textContent = "Choose an input for each track."
+            return false
+        }
+        var input = env.Number(menu.value)
+        if i == 0 && input == 0 {
+            if n == 1 {
+                return true
+            }
+            input = 1
+        }
+        if !env.Number.isSafeInteger(input) || input < 1 || input > 8 || picks.includes(input) {
+            ui.status.textContent = "Choose distinct inputs from 1 to 8."
+            return false
+        }
+        picks.push(input)
+        job.needed = env.Math.max(job.needed, input)
+        i += 1
+    }
+    job.routes = picks
+    job.routeMap = picks.join(",")
+    return true
+}
+
 func inputs_locked(ui: browser.Value, busy: bool) {
+    lock_routes(ui, busy)
+    if ui.loopRecord {
+        ui.loopRecord.disabled = busy || !ui.passes
+    }
+    if ui.passes {
+        ui.passes.disabled = busy
+    }
     ui.device.disabled = busy
     if ui.channels {
         ui.channels.disabled = busy
@@ -474,8 +710,9 @@ func preview(ui: browser.Value, index: f64) {
     ui.review.src = ui.url
     ui.save.href = ui.url
     ui.save.download = ui.download
-    if ui.waves.length > 1 {
-        ui.save.download = "input-" + (index + 1) + ".wav"
+    if ui.waves.length > 1 || ui.panel.dataset.routeMap {
+        let number = ui.labels[index]
+        ui.save.download = "input-" + number + ".wav"
     }
 }
 
@@ -486,8 +723,12 @@ func clear(ui: browser.Value, message: str) {
         }
         close_job(ui, ui.active)
     }
+    ui.panel.removeAttribute("data-route-map")
+    if ui.progress {
+        ui.progress.textContent = ""
+    }
+    reset_punch(ui.panel)
     if ui.punch {
-        reset_punch(ui.panel)
         ui.punch.disabled = false
     }
     if ui.compensate {
@@ -553,7 +794,11 @@ func stop(ui: browser.Value, job: browser.Value, message: str) {
 }
 
 func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
-    if report.missing || (job.discrete && report.inputs != job.needed) {
+    if job.looping && report.rewound {
+        clear(ui, "The input clock restarted. Retry recording.")
+        return
+    }
+    if report.missing || (job.discrete && report.inputs != job.needed) || (job.routeMap && report.routeMap != job.routeMap) {
         no_channel(ui, job)
         return
     }
@@ -589,7 +834,9 @@ func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
                 }
                 return
             }
-            if !job.punch {
+            if job.looping {
+                progress(ui, job, frames)
+            } else if !job.punch {
                 ui.stop.disabled = false
                 ui.status.textContent = "Recording"
             }
@@ -605,13 +852,22 @@ func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
         return
     }
     let waves = browser.Array()
+    ui.labels = browser.Array()
+    if job.routeMap {
+        ui.panel.dataset.routeMap = job.routeMap
+    }
     var i = 0
     while i < job.channels {
         waves.push(wave(report.buffer, job.stride * i, frames, job.rate))
+        var number = i + 1
+        if job.routes {
+            number = job.routes[i]
+        }
+        ui.labels.push(number)
         if job.channels > 1 {
             let option = env.document.createElement("option")
             option.value = i + 1
-            option.textContent = "Input " + (i + 1)
+            option.textContent = "Input " + number
             ui.channel.add(option)
         }
         i += 1
@@ -634,7 +890,7 @@ func update(ui: browser.Value, job: browser.Value, report: browser.Value) {
 }
 
 func no_channel(ui: browser.Value, job: browser.Value) {
-    clear(ui, "Input " + job.needed + " unavailable. Choose an interface with enough channels or a lower input count.")
+    clear(ui, "Input " + job.needed + " unavailable. Check the interface and input numbers.")
     if job.wired {
         ui.roundtrip.dataset.roundtripError = "channels"
     }
@@ -707,12 +963,12 @@ func connect(ui: browser.Value, job: browser.Value) {
         }
     }).catch(job.failed)
     // Share the 16 million sample limit across all simultaneous inputs.
-    var capacity = env.Math.min(ui.seconds * rate, 16000000 / job.channels)
+    var capacity = env.Math.min(ui.seconds * rate, env.Math.floor(16000000 / job.channels))
     if job.calibrating {
         prepare(job)
         capacity = env.Math.ceil(rate * 1.32)
     } else if job.punch {
-        job.length = env.Math.ceil(job.frames * rate / 48000)
+        job.length = job.period * job.passes
         let required = job.length + env.Math.round(job.delay * rate)
         // Leave room for a short cue while keeping the recorder's hard cap.
         if required + env.Math.ceil(rate / 10) > capacity {
@@ -728,7 +984,7 @@ func connect(ui: browser.Value, job: browser.Value) {
     job.source = ctx.createMediaStreamSource(job.stream)
     job.source.connect(node)
     let frame = env.Math.round(ctx.currentTime * rate)
-    node.port.postMessage(browser.Object.{ buffer: buffer, frame: frame, channels: job.channels, first: job.first }, browser.Array(buffer))
+    node.port.postMessage(browser.Object.{ buffer: buffer, frame: frame, channels: job.channels, first: job.first, routes: job.routes }, browser.Array(buffer))
     if job.wired {
         ui.status.textContent = "Checking loopback on input " + job.needed + "…"
     } else if job.calibrating {
@@ -740,14 +996,17 @@ func connect(ui: browser.Value, job: browser.Value) {
     }
 }
 
-func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool) {
+func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool, looping: bool) {
     let env = browser.Global()
     let job = browser.Object.{ stopping: false, reason: "Recording limit reached. Take ready." }
     job.calibrating = calibrating
     job.punch = punch
     job.device = ui.device.value
     job.wired = wired
+    job.looping = looping
+    job.passes = 1
     job.channels = 1
+    job.needed = 1
     job.first = 0
     if wired {
         let input = env.Number(ui.loopInput.value)
@@ -756,20 +1015,11 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool) {
             return
         }
         job.first = input - 1
-    } else if !calibrating && ui.channels {
-        let n = env.Number(ui.channels.value)
-        if n != 1 && n != 2 && n != 4 && n != 8 {
-            ui.status.textContent = "Choose 1, 2, 4 or 8 inputs."
-            return
-        }
-        if n > 1 && !ui.channel {
-            ui.status.textContent = "This panel supports one input only."
-            return
-        }
-        job.channels = n
+    } else if !calibrating && ui.channels && !pick_routes(ui, job) {
+        return
     }
-    job.needed = job.first + job.channels
-    job.discrete = wired || job.channels > 1
+    job.needed = env.Math.max(job.needed, job.first + job.channels)
+    job.discrete = wired || job.channels > 1 || !!job.routes
     if punch && !select_punch(ui, job) {
         return
     }
@@ -802,7 +1052,9 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool) {
     job.failed = | problem: browser.Value | {
         if ui.active == job {
             var message = "Recorder unavailable. Try again."
-            if problem && problem.name == "NotAllowedError" {
+            if problem && problem.name == "SelectionError" {
+                message = "Could not load the loop WAV. Reload the selection and retry."
+            } else if problem && problem.name == "NotAllowedError" {
                 message = "Microphone access denied. Check site permissions."
             } else if problem && problem.name == "OverconstrainedError" && job.discrete && problem.constraint != "deviceId" {
                 no_channel(ui, job)
@@ -827,6 +1079,22 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool) {
         }
         let ctx = browser.New(env.AudioContext)
         job.context = ctx
+        let ready = browser.Array()
+        if punch {
+            job.period = env.Math.ceil(job.frames * ctx.sampleRate / 48000)
+            if looping {
+                if job.period * job.passes + env.Math.ceil((job.delay + 0.1) * ctx.sampleRate) > env.Math.min(ui.seconds * ctx.sampleRate, 16000000 / job.channels) {
+                    clear(ui, "Shorten the loop or choose fewer passes.")
+                    return
+                }
+                ready.push(load_selection(job))
+                ctx.addEventListener("sinkchange", | event: browser.Value | {
+                    if ui.active == job {
+                        path_changed(ui)
+                    }
+                })
+            }
+        }
         let audio = browser.Object.{ channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
         if job.discrete {
             audio.channelCount = browser.Object.{ min: job.needed, ideal: 8 }
@@ -852,8 +1120,10 @@ func begin(ui: browser.Value, calibrating: bool, punch: bool, wired: bool) {
             }
             refresh(ui)
         }, reject)
-        let worklet = ctx.audioWorklet.addModule(url.href)
-        env.Promise.all(browser.Array(input, worklet, ctx.resume())).then(resolve, reject)
+        ready.push(input)
+        ready.push(ctx.audioWorklet.addModule(url.href))
+        ready.push(ctx.resume())
+        env.Promise.all(ready).then(resolve, reject)
     })
     setup.then(| ready: browser.Value | {
         if ui.active == job {
@@ -874,6 +1144,9 @@ func attach(panel: browser.Value) {
     ui.channels = panel.querySelector("[data-channels]")
     ui.channel = panel.querySelector("[data-review-channel]")
     ui.punch = panel.querySelector("[data-punch]")
+    ui.loopRecord = panel.querySelector("[data-loop-record]")
+    ui.passes = panel.querySelector("[data-loop-passes]")
+    ui.progress = panel.querySelector("[data-loop-progress]")
     ui.compensate = panel.querySelector("[data-punch-compensate]")
     ui.roundtrip = panel.querySelector("[data-roundtrip]")
     ui.stop = panel.querySelector("[data-stop]")
@@ -889,6 +1162,20 @@ func attach(panel: browser.Value) {
     ui.save = panel.querySelector("[data-save]")
     if !ui.path || !ui.device || !ui.start || !ui.stop || !ui.cancel || !ui.status || !ui.peak || !ui.elapsed || !ui.frames || !ui.rate || !ui.dropped || !ui.latency || !ui.review || !ui.save {
         return
+    }
+    if ui.channels && panel.querySelectorAll {
+        ui.routes = panel.querySelectorAll("select[data-route]")
+        ui.targets = panel.querySelectorAll("select[data-route-target]")
+        let changed = | event: browser.Value | {
+            lock_routes(ui, !!ui.active || !!ui.url)
+            path_changed(ui)
+        }
+        ui.channels.addEventListener("change", changed)
+        var i = 0
+        while i < ui.routes.length {
+            ui.routes[i].addEventListener("change", changed)
+            i += 1
+        }
     }
     ui.download = ui.save.download
     if ui.channel {
@@ -913,21 +1200,18 @@ func attach(panel: browser.Value) {
         if player {
             player.addEventListener("shimu-sinkchange", ui.device.onchange)
         }
-        if ui.channels {
-            ui.channels.onchange = ui.device.onchange
-        }
         if ui.wired && ui.loopInput {
             ui.loopInput.onchange = ui.device.onchange
             ui.wired.onclick = | click: browser.Value | {
                 if click.isTrusted && !ui.active && !ui.url {
-                    begin(ui, true, false, true)
+                    begin(ui, true, false, true, false)
                 }
             }
         }
         if ui.calibrate {
             ui.calibrate.onclick = | click: browser.Value | {
                 if click.isTrusted && !ui.active && !ui.url {
-                    begin(ui, true, false, false)
+                    begin(ui, true, false, false, false)
                 }
             }
         }
@@ -935,13 +1219,20 @@ func attach(panel: browser.Value) {
     if ui.punch {
         ui.punch.onclick = | click: browser.Value | {
             if click.isTrusted && !ui.active && !ui.url {
-                begin(ui, false, true, false)
+                begin(ui, false, true, false, false)
+            }
+        }
+    }
+    if ui.loopRecord && ui.passes {
+        ui.loopRecord.onclick = | click: browser.Value | {
+            if click.isTrusted && !ui.active && !ui.url {
+                begin(ui, false, true, false, true)
             }
         }
     }
     ui.start.onclick = | click: browser.Value | {
         if click.isTrusted && !ui.active && !ui.url {
-            begin(ui, false, false, false)
+            begin(ui, false, false, false, false)
         }
     }
     ui.stop.onclick = | click: browser.Value | {

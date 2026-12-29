@@ -433,7 +433,7 @@ or choosing **Discard take** to record again.
 
 Listen for `shimu-take` on the panel to use the finished take in your app.
 The event's `detail` is a WAV `Blob` for one input, an array of WAV `Blob`s in
-input order for multiple inputs, and `null` on discard. The recorder never
+track order for multiple inputs, and `null` on discard. The recorder never
 uploads a take. Cancellation and calibration emit no take.
 
 Set `data-max-seconds` to a positive whole number for a shorter limit.
@@ -465,9 +465,36 @@ preview and download. Switching channels keeps every WAV in the tab.
 **Discard take** releases the whole group. Without these controls, the
 panel records one mono WAV as before.
 
+### Choose an input for each track
+
+Add one `select[data-route]` per track in destination order. For example,
+these menus record input 4 on the first track and input 2 on the second.
+
+```html
+<label>Track 1 <select data-route>
+  <option value="0">Auto</option><option>1</option><option>2</option>
+  <option>3</option><option selected>4</option>
+</select></label>
+<label>Track 2 <select data-route>
+  <option>1</option><option selected>2</option><option>3</option><option>4</option>
+</select></label>
+```
+
+Set `data-channels` to the number of tracks to record, from 1 to 8.
+Only that many menus are active. Each active track needs a different
+input from 1 to 8. The first menu can also offer 0 for automatic mono
+capture on one track. With multiple tracks, 0 selects input 1.
+Shimu locks the active menus and any matching `select[data-route-target]`
+menus while recording and until the take is discarded.
+
+Read `data-route-map` on the panel when `shimu-take` arrives. The example
+above produces `4,2`. Each number identifies the input for the corresponding
+WAV. A single explicit input still produces a single WAV. Automatic mono
+and panels without routing menus omit the attribute.
+
 The [offline channel test](web/audio/tests/channels/main.kd) checks channel
-order, a short final block, a selected input and rejection of a missing
-channel. Build it beside `capture.js` and serve both from the same directory.
+order, a short final block, three loop passes over reordered inputs, a
+selected input and rejection of a missing channel. Build it beside `capture.js` and serve both from the same directory.
 
 ```sh
 kuda build --target=browser web/audio/tests/channels/main.kd "$out/channels.js"
@@ -548,6 +575,38 @@ They stay until discard and are absent for ordinary recordings.
 
 **Stop** keeps the portion captured inside the selection. **Cancel**
 discards the take. Both pause playback and restore the player's loop setting.
+
+### Record several passes
+
+Add a loop button to the same panel. Its start and end must match the
+selection loaded in `#player`. The recorder fetches one WAV from the same
+origin, so allow `connect-src 'self'` and return the file with a
+`Content-Length` header. The progress output is optional.
+
+```html
+<label>Passes <input type="number" data-loop-passes min="2" max="8" value="3"></label>
+<button type="button" data-loop-record data-punch-start="96000" data-punch-end="144000">
+  Record loop
+</button>
+<output data-loop-progress></output>
+```
+
+Choose 2 to 8 passes. Shimu decodes the selection once and schedules the
+repeats on the capture clock. The player stays paused. Its mute and volume
+settings apply to the cue. The same input routes, recording limit and
+optional measured delay apply as for a punch-in. The delay shifts the
+start of the entire take once.
+
+**Stop** keeps only complete passes for placement. Stopping before the
+first pass ends or choosing **Cancel** creates no take. Each recorded
+track still has one full WAV, including any lead-in or unfinished tail.
+Read `data-loop-count` for the number of complete passes. In loop mode
+`data-punch-frames` is one pass in 48 kHz project frames, and
+`data-punch-length` spans all complete passes in input frames.
+For zero-based pass `k`, read `data-punch-length / data-loop-count`
+frames starting at `data-punch-trim + k × (data-punch-length / data-loop-count)`.
+The recorder rounds each pass up to a whole input frame before scheduling
+the repeats. The offsets stay aligned at sample rates such as 44.1 kHz.
 
 ### Process a block in Kuda
 
