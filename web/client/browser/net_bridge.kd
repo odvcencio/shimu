@@ -1,0 +1,337 @@
+pkg netBridge
+
+import x.browser
+
+// Standardized binary WebSocket relay client with exponential backoff
+// reconnect and clean lifecycle teardown.
+@export("NET_STATE")
+const NET_STATE: browser.Value = browser.Global().Object.freeze(browser.Object.{ IDLE: "idle", CONNECTING: "connecting", OPEN: "open", RECONNECTING: "reconnecting", CLOSED: "closed" })
+
+func toBinaryPayload(data: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    if browser.IsInstance(data, env.Uint8Array) {
+        if data.byteOffset == 0 && data.byteLength == data.buffer.byteLength {
+            return data
+        }
+        return data.subarray(0, data.byteLength)
+    }
+    if browser.IsInstance(data, env.ArrayBuffer) {
+        return browser.New(env.Uint8Array, data)
+    }
+    if env.ArrayBuffer.isView(data) {
+        return browser.New(env.Uint8Array, data.buffer, data.byteOffset, data.byteLength)
+    }
+    browser.Throw(browser.New(env.TypeError, "net_bridge.send requires a Uint8Array, TypedArray, or ArrayBuffer"))
+}
+
+func normalizeIncomingBytes(data: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    if browser.IsInstance(data, env.Uint8Array) {
+        return data
+    }
+    if browser.IsInstance(data, env.ArrayBuffer) {
+        return browser.New(env.Uint8Array, data)
+    }
+    if env.ArrayBuffer.isView(data) {
+        return browser.New(env.Uint8Array, data.buffer, data.byteOffset, data.byteLength)
+    }
+    return null
+}
+
+@export("createNetBridge")
+func CreateNetBridge(givenOptions: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let options = if givenOptions == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOptions
+    }
+    let url = if options.url == browser.Undefined() {
+        ""
+    } else {
+        options.url
+    }
+    let protocols = options.protocols
+    let WebSocketImpl = if options.WebSocketImpl == browser.Undefined() {
+        env.WebSocket
+    } else {
+        options.WebSocketImpl
+    }
+    let reconnectMs = if options.reconnectMs == browser.Undefined() {
+        500
+    } else {
+        options.reconnectMs
+    }
+    let maxReconnectMs = if options.maxReconnectMs == browser.Undefined() {
+        30000
+    } else {
+        options.maxReconnectMs
+    }
+    let backoffFactor = if options.backoffFactor == browser.Undefined() {
+        2
+    } else {
+        options.backoffFactor
+    }
+    let jitter = if options.jitter == browser.Undefined() {
+        0
+    } else {
+        options.jitter
+    }
+    let maxRetries = if options.maxRetries == browser.Undefined() {
+        5
+    } else {
+        options.maxRetries
+    }
+    let autoConnect = if options.autoConnect == browser.Undefined() {
+        true
+    } else {
+        options.autoConnect
+    }
+    let setTimeoutFn = if options.setTimeoutFn == browser.Undefined() {
+        (|callback: browser.Value, ms: f64| {
+            return env.setTimeout(callback, ms)
+        })
+    } else {
+        options.setTimeoutFn
+    }
+    let clearTimeoutFn = if options.clearTimeoutFn == browser.Undefined() {
+        (|id: browser.Value| {
+            return env.clearTimeout(id)
+        })
+    } else {
+        options.clearTimeoutFn
+    }
+    let randomFn = if options.randomFn == browser.Undefined() {
+        env.Math.random
+    } else {
+        options.randomFn
+    }
+    let onPacket = options.onPacket ?? null
+    let onStateChange = options.onStateChange ?? null
+    let onError = options.onError ?? null
+    var ws = null
+    var state = NET_STATE.IDLE
+    var disposed = false
+    var intentionalClose = false
+    var attempt = 0
+    var retryTimer = null
+    var packetsReceived = 0
+    var packetsSent = 0
+    var bytesReceived = 0
+    var bytesSent = 0
+    let setState = |next: browser.Value, givenInfo: browser.Value| {
+        let info = if givenInfo == browser.Undefined() {
+            browser.Object.{  }
+        } else {
+            givenInfo
+        }
+        if state == next && info.delayMs == browser.Undefined() {
+            return
+        }
+        state = next
+        if !disposed {
+            browser.Invoke(onStateChange, "call", browser.Undefined(), state, env.Object.assign(browser.Object.{ state: state, attempt: attempt }, info))
+        }
+    }
+    let cancelRetry = |ignored: browser.Value| {
+        if retryTimer != null {
+            clearTimeoutFn(retryTimer)
+            retryTimer = null
+        }
+    }
+    let detachSocket = |sock: browser.Value| {
+        guard sock else {
+            return
+        }
+        sock.onopen = null
+        sock.onmessage = null
+        sock.onerror = null
+        sock.onclose = null
+    }
+    let computeDelay = |retryIndex: browser.Value| {
+        let base = env.Math.min(maxReconnectMs, reconnectMs * env.Math.pow(backoffFactor, env.Math.max(0, retryIndex - 1)))
+        if jitter > 0 {
+            let span = base * env.Math.min(1, jitter)
+            return env.Math.max(0, env.Math.round(base + (randomFn() * 2 - 1) * span))
+        }
+        return env.Math.max(0, env.Math.round(base))
+    }
+    let connection = browser.Object.{  }
+    let scheduleReconnect = |code: f64, reason: str| {
+        if disposed || intentionalClose || attempt >= maxRetries || !url {
+            setState(NET_STATE.CLOSED, browser.Object.{ code: code, reason: reason })
+            return
+        }
+        attempt += 1
+        let delayMs = computeDelay(attempt)
+        setState(NET_STATE.RECONNECTING, browser.Object.{ code: code, reason: reason, delayMs: delayMs })
+        if disposed || intentionalClose || state != NET_STATE.RECONNECTING {
+            return
+        }
+        retryTimer = setTimeoutFn(|ignored: browser.Value| {
+            retryTimer = null
+            if !disposed && !intentionalClose {
+                connection.open()
+            }
+        }, delayMs)
+    }
+    connection.open = |ignored: browser.Value| {
+        if disposed || !url {
+            return false
+        }
+        if browser.Type(WebSocketImpl) != "function" {
+            let err = browser.New(env.Error, "WebSocket implementation unavailable")
+            browser.Invoke(onError, "call", browser.Undefined(), err)
+            setState(NET_STATE.CLOSED, browser.Object.{ reason: err.message })
+            return false
+        }
+        cancelRetry()
+        intentionalClose = false
+        if ws {
+            detachSocket(ws)
+            browser.Try(|attemptLocal: browser.Value| {
+                ws.close()
+            }, |err: browser.Value| {})
+            ws = null
+        }
+        setState(NET_STATE.CONNECTING)
+        if disposed || intentionalClose || state != NET_STATE.CONNECTING {
+            return false
+        }
+        let sock = browser.Try(|connectAttempt: browser.Value| {
+            return if protocols != browser.Undefined() {
+                browser.New(WebSocketImpl, url, protocols)
+            } else {
+                browser.New(WebSocketImpl, url)
+            }
+        }, |err: browser.Value| {
+            browser.Invoke(onError, "call", browser.Undefined(), err)
+            scheduleReconnect(1006, browser.Get(err, "message") || "construct failed")
+            return null
+        })
+        guard sock else {
+            return false
+        }
+        ws = sock
+        sock.binaryType = "arraybuffer"
+        sock.onopen = |ignoredLocal: browser.Value| {
+            if disposed || ws != sock {
+                return
+            }
+            attempt = 0
+            setState(NET_STATE.OPEN)
+        }
+        sock.onmessage = |ev: browser.Value| {
+            if disposed || ws != sock {
+                return
+            }
+            let bytes = normalizeIncomingBytes(browser.Get(ev, "data"))
+            guard bytes else {
+                return
+            }
+            packetsReceived += 1
+            bytesReceived += bytes.byteLength
+            browser.Invoke(onPacket, "call", browser.Undefined(), bytes, ev)
+        }
+        sock.onerror = |ev: browser.Value| {
+            if disposed || ws != sock {
+                return
+            }
+            browser.Invoke(onError, "call", browser.Undefined(), browser.Get(ev, "error") || ev)
+        }
+        sock.onclose = |ev: browser.Value| {
+            if ws != sock {
+                return
+            }
+            detachSocket(sock)
+            ws = null
+            if disposed {
+                state = NET_STATE.CLOSED
+                return
+            }
+            let code = browser.Get(ev, "code") ?? 1006
+            let reason = browser.Get(ev, "reason") ?? ""
+            if intentionalClose {
+                setState(NET_STATE.CLOSED, browser.Object.{ code: code, reason: reason })
+                return
+            }
+            scheduleReconnect(code, reason)
+        }
+        return true
+    }
+    let connect = |ignored: browser.Value| {
+        if disposed {
+            return false
+        }
+        if state == NET_STATE.OPEN || state == NET_STATE.CONNECTING {
+            return true
+        }
+        attempt = 0
+        return connection.open()
+    }
+    let send = |data: browser.Value| {
+        let payload = toBinaryPayload(data)
+        if disposed || !ws || ws.readyState != 1 {
+            return false
+        }
+        ws.send(payload)
+        packetsSent += 1
+        bytesSent += payload.byteLength
+        return true
+    }
+    let close = |givenCode: browser.Value, givenReason: browser.Value| {
+        let code = if givenCode == browser.Undefined() {
+            1000
+        } else {
+            givenCode
+        }
+        let reason = if givenReason == browser.Undefined() {
+            ""
+        } else {
+            givenReason
+        }
+        if disposed {
+            return
+        }
+        intentionalClose = true
+        cancelRetry()
+        if ws {
+            let sock = ws
+            ws = null
+            detachSocket(sock)
+            browser.Try(|attemptLocal: browser.Value| {
+                sock.close(code, reason)
+            }, |err: browser.Value| {})
+        }
+        setState(NET_STATE.CLOSED, browser.Object.{ code: code, reason: reason })
+    }
+    let dispose = |ignored: browser.Value| {
+        if disposed {
+            return
+        }
+        disposed = true
+        intentionalClose = true
+        cancelRetry()
+        if ws {
+            let sock = ws
+            ws = null
+            detachSocket(sock)
+            browser.Try(|attemptLocal: browser.Value| {
+                sock.close(1000, "disposed")
+            }, |err: browser.Value| {})
+        }
+        state = NET_STATE.CLOSED
+    }
+    if autoConnect && url {
+        connection.open()
+    }
+    return browser.Object.{ connect: connect, send: send, close: close, dispose: dispose, getState: |ignored: browser.Value| {
+        return state
+    }, getAttempt: |ignored: browser.Value| {
+        return attempt
+    }, isOpen: |ignored: browser.Value| {
+        return !disposed && state == NET_STATE.OPEN && browser.Get(ws, "readyState") == 1
+    }, stats: |ignored: browser.Value| {
+        return browser.Object.{ state: state, attempt: attempt, packetsReceived: packetsReceived, packetsSent: packetsSent, bytesReceived: bytesReceived, bytesSent: bytesSent, disposed: disposed }
+    } }
+}

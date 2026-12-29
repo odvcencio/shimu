@@ -1,332 +1,340 @@
-// Standardized keyboard + Gamepad hardware input sampler with deadzone
-// mapping, SOCD resolution, bitmask bindings, press edge latching, and
-// post-pause suppression.
-
-export const DIR_LEFT = 1 << 0;
-export const DIR_RIGHT = 1 << 1;
-export const DIR_UP = 1 << 2;
-export const DIR_DOWN = 1 << 3;
-
-const DEFAULT_BINDINGS = Object.freeze({
-  KeyA: DIR_LEFT,
-  ArrowLeft: DIR_LEFT,
-  KeyD: DIR_RIGHT,
-  ArrowRight: DIR_RIGHT,
-  KeyW: DIR_UP,
-  ArrowUp: DIR_UP,
-  KeyS: DIR_DOWN,
-  ArrowDown: DIR_DOWN,
-});
-
-const DEFAULT_SOCD = Object.freeze({
-  left: DIR_LEFT,
-  right: DIR_RIGHT,
-  up: DIR_UP,
-  down: DIR_DOWN,
-  horizontal: 'neutral',
-  vertical: 'neutral',
-});
-
-// Resolves Simultaneous Opposing Cardinal Directions (SOCD) inside a bitmask.
-// horizontal: 'neutral' (default) | 'left' | 'right'
-// vertical:   'neutral' (default) | 'up' | 'down'
-export function resolveSOCD(bits, options = {}) {
-  const left = options.left ?? DIR_LEFT;
-  const right = options.right ?? DIR_RIGHT;
-  const up = options.up ?? DIR_UP;
-  const down = options.down ?? DIR_DOWN;
-  const horizontal = options.horizontal ?? 'neutral';
-  const vertical = options.vertical ?? 'neutral';
-
-  let out = bits | 0;
-
-  if ((out & left) && (out & right)) {
-    if (horizontal === 'left') {
-      out &= ~right;
-    } else if (horizontal === 'right') {
-      out &= ~left;
-    } else {
-      out &= ~(left | right);
-    }
-  }
-
-  if ((out & up) && (out & down)) {
-    if (vertical === 'up') {
-      out &= ~down;
-    } else if (vertical === 'down') {
-      out &= ~up;
-    } else {
-      out &= ~(up | down);
-    }
-  }
-
-  return out >>> 0;
+// Compiled from web/client/browser/input_bridge.kd. Rebuild with kuda run cmd/browser.
+export {kd_DIR_LEFT as DIR_LEFT};
+export {kd_DIR_RIGHT as DIR_RIGHT};
+export {kd_DIR_UP as DIR_UP};
+export {kd_DIR_DOWN as DIR_DOWN};
+export {kd_ResolveSOCD as resolveSOCD};
+export {kd_SampleGamepadAxes as sampleGamepadAxes};
+export {kd_CreateInputBridge as createInputBridge};
+const kd_DIR_LEFT=1;
+const kd_DIR_RIGHT=2;
+const kd_DIR_UP=4;
+const kd_DIR_DOWN=8;
+const kd_DEFAULT_BINDINGS=globalThis.Object.freeze(({KeyA:kd_DIR_LEFT,ArrowLeft:kd_DIR_LEFT,KeyD:kd_DIR_RIGHT,ArrowRight:kd_DIR_RIGHT,KeyW:kd_DIR_UP,ArrowUp:kd_DIR_UP,KeyS:kd_DIR_DOWN,ArrowDown:kd_DIR_DOWN,}));
+const kd_DEFAULT_SOCD=globalThis.Object.freeze(({left:kd_DIR_LEFT,right:kd_DIR_RIGHT,up:kd_DIR_UP,down:kd_DIR_DOWN,horizontal:"neutral",vertical:"neutral",}));
+function kd_ResolveSOCD(kd_bits,kd_givenOptions){
+const kd_options=((kd_givenOptions===(void 0))?({}):kd_givenOptions);
+const kd_left=(kd_options.left??kd_DIR_LEFT);
+const kd_right=(kd_options.right??kd_DIR_RIGHT);
+const kd_up=(kd_options.up??kd_DIR_UP);
+const kd_down=(kd_options.down??kd_DIR_DOWN);
+const kd_horizontal=(kd_options.horizontal??"neutral");
+const kd_vertical=(kd_options.vertical??"neutral");
+let kd_out=(kd_bits|0);
+if(((kd_out&kd_left)&&(kd_out&kd_right))){
+if((kd_horizontal==="left")){
+kd_out&=(~kd_right);
 }
-
-function buttonPressed(btn, threshold) {
-  if (typeof btn === 'number') return btn >= threshold;
-  if (!btn) return false;
-  if (typeof btn.value === 'number') return btn.value >= threshold;
-  return Boolean(btn.pressed);
+else if((kd_horizontal==="right")){
+kd_out&=(~kd_left);
 }
-
-function rescaleDeadzone(value, deadzone) {
-  const v = Number.isFinite(value) ? value : 0;
-  const abs = Math.abs(v);
-  if (abs <= deadzone) return 0;
-  const clamped = Math.min(1, (abs - deadzone) / (1 - deadzone));
-  return v < 0 ? -clamped : clamped;
+else {
+kd_out&=(~((kd_left|kd_right)));
 }
-
-// Samples analog stick axes (with radial deadzone rescaling) and D-pad buttons
-// from a Gamepad-like object.
-export function sampleGamepadAxes(pad, options = {}) {
-  if (!pad) {
-    return { left: false, right: false, up: false, down: false, x: 0, y: 0 };
-  }
-  const deadzone = Math.max(0, Math.min(0.95, options.deadzone ?? 0.25));
-  const threshold = options.buttonThreshold ?? 0.5;
-  const xAxis = options.xAxis ?? 0;
-  const yAxis = options.yAxis ?? 1;
-  const dpadUp = options.dpadUp ?? 12;
-  const dpadDown = options.dpadDown ?? 13;
-  const dpadLeft = options.dpadLeft ?? 14;
-  const dpadRight = options.dpadRight ?? 15;
-
-  const axes = pad.axes || [];
-  const rawX = Number.isFinite(axes[xAxis]) ? axes[xAxis] : 0;
-  const rawY = Number.isFinite(axes[yAxis]) ? axes[yAxis] : 0;
-  const mag = Math.hypot(rawX, rawY);
-  let x = 0;
-  let y = 0;
-  if (mag > deadzone) {
-    const scale = Math.min(1, (mag - deadzone) / (1 - deadzone)) / mag;
-    x = Math.max(-1, Math.min(1, rawX * scale));
-    y = Math.max(-1, Math.min(1, rawY * scale));
-  } else if (mag === 0) {
-    x = 0;
-    y = 0;
-  }
-
-  // Also ensure individual axis deadzone for axis-only tests.
-  const ax = rescaleDeadzone(rawX, deadzone);
-  const ay = rescaleDeadzone(rawY, deadzone);
-  if (Math.abs(x) < Math.abs(ax) * 0.5) x = ax;
-  if (Math.abs(y) < Math.abs(ay) * 0.5) y = ay;
-
-  const buttons = pad.buttons || [];
-  const axisThreshold = options.axisDirectionThreshold ?? 0.35;
-  const left = x <= -axisThreshold || buttonPressed(buttons[dpadLeft], threshold);
-  const right = x >= axisThreshold || buttonPressed(buttons[dpadRight], threshold);
-  const up = y <= -axisThreshold || buttonPressed(buttons[dpadUp], threshold);
-  const down = y >= axisThreshold || buttonPressed(buttons[dpadDown], threshold);
-
-  return { left, right, up, down, x, y };
 }
-
-export function createInputBridge(options = {}) {
-  const {
-    target = globalThis.window || null,
-    doc = globalThis.document || null,
-    gamepadProvider = () => globalThis.navigator?.getGamepads?.() || [],
-    bindings = DEFAULT_BINDINGS,
-    gamepadButtons = {},
-    gamepadDirs = DEFAULT_SOCD,
-    gamepadIndex = null,
-    deadzone = 0.25,
-    buttonThreshold = 0.5,
-    axisDirectionThreshold = 0.35,
-    socd = DEFAULT_SOCD,
-    preventDefaultCodes = null,
-    now = () => (globalThis.performance?.now?.() ?? Date.now()),
-  } = options;
-
-  const preventSet = preventDefaultCodes
-    ? new Set(preventDefaultCodes)
-    : null;
-  const abort = new AbortController();
-  const { signal } = abort;
-  const heldKeys = new Set();
-  const padButtonEntries = Object.entries(gamepadButtons).map(([idx, mask]) => [Number(idx), mask | 0]);
-
-  let disposed = false;
-  let currentMask = 0;
-  let prevMask = 0;
-  let latchedMask = 0;
-  let suppressedUntilMs = 0;
-  let ignoredPadMask = 0;
-
-  const computeKeyMask = () => {
-    let m = 0;
-    for (const code of heldKeys) {
-      const bit = bindings[code];
-      if (bit !== undefined) m |= bit;
-    }
-    return m >>> 0;
-  };
-
-  const pickGamepad = () => {
-    let pads;
-    try {
-      pads = gamepadProvider();
-    } catch {
-      return null;
-    }
-    if (!pads) return null;
-    if (typeof gamepadIndex === 'number' && gamepadIndex >= 0) {
-      const p = pads[gamepadIndex];
-      return p && p.connected !== false ? p : null;
-    }
-    for (let i = 0; i < pads.length; i++) {
-      const p = pads[i];
-      if (p && p.connected !== false) return p;
-    }
-    return null;
-  };
-
-  const samplePadRaw = () => {
-    const pad = pickGamepad();
-    if (!pad) {
-      return { mask: 0, x: 0, y: 0, connected: false };
-    }
-    const dir = sampleGamepadAxes(pad, { deadzone, buttonThreshold, axisDirectionThreshold });
-    let mask = 0;
-    if (dir.left) mask |= gamepadDirs.left ?? DIR_LEFT;
-    if (dir.right) mask |= gamepadDirs.right ?? DIR_RIGHT;
-    if (dir.up) mask |= gamepadDirs.up ?? DIR_UP;
-    if (dir.down) mask |= gamepadDirs.down ?? DIR_DOWN;
-
-    const buttons = pad.buttons || [];
-    for (let i = 0; i < padButtonEntries.length; i++) {
-      const [btnIdx, bit] = padButtonEntries[i];
-      if (buttonPressed(buttons[btnIdx], buttonThreshold)) {
-        mask |= bit;
-      }
-    }
-    return { mask: mask >>> 0, x: dir.x, y: dir.y, connected: true };
-  };
-
-  const clear = () => {
-    heldKeys.clear();
-    currentMask = 0;
-    prevMask = 0;
-    latchedMask = 0;
-  };
-
-  const suppressAfterPause = (durationMs = 0) => {
-    if (disposed) return;
-    heldKeys.clear();
-    latchedMask = 0;
-    prevMask = 0;
-    currentMask = 0;
-    // Ignore any gamepad bits currently held until they are released.
-    ignoredPadMask = samplePadRaw().mask;
-    const dur = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
-    suppressedUntilMs = dur > 0 ? now() + dur : 0;
-  };
-
-  const onKeyDown = (e) => {
-    if (disposed || !e?.code) return;
-    if (preventSet?.has(e.code)) e.preventDefault?.();
-    if (doc?.hidden || bindings[e.code] === undefined || (e.repeat && !heldKeys.has(e.code))) return;
-    if (suppressedUntilMs > 0 && now() < suppressedUntilMs) return;
-    heldKeys.add(e.code);
-  };
-
-  const onKeyUp = (e) => {
-    if (disposed || !e?.code) return;
-    // Keep a complete press/release between simulation samples, without
-    // latching a direction that was cancelled by its opposite.
-    if (heldKeys.has(e.code) && !doc?.hidden) {
-      const bits = computeKeyMask();
-      const active = socd ? resolveSOCD(bits, socd) : bits;
-      latchedMask = (latchedMask | (active & bindings[e.code] & ~prevMask)) >>> 0;
-    }
-    heldKeys.delete(e.code);
-  };
-
-  const onBlur = () => suppressAfterPause();
-
-  const onVisibilityChange = () => {
-    if (disposed) return;
-    if (doc?.hidden) suppressAfterPause();
-  };
-
-  if (target?.addEventListener) {
-    target.addEventListener('keydown', onKeyDown, { signal });
-    target.addEventListener('keyup', onKeyUp, { signal });
-    target.addEventListener('blur', onBlur, { signal });
-  }
-  if (doc?.addEventListener) {
-    doc.addEventListener('visibilitychange', onVisibilityChange, { signal });
-  }
-
-  const sample = () => {
-    if (disposed || doc?.hidden) {
-      return { mask: 0, latched: 0, analogX: 0, analogY: 0, rawMask: 0, gamepadConnected: false };
-    }
-    const keyMask = computeKeyMask();
-    const pad = samplePadRaw();
-
-    // Release bits from ignoredPadMask as soon as the user lets go.
-    if (ignoredPadMask !== 0) {
-      ignoredPadMask &= pad.mask;
-    }
-
-    const filteredPadMask = (pad.mask & ~ignoredPadMask) >>> 0;
-    const rawMask = (keyMask | filteredPadMask) >>> 0;
-
-    if (suppressedUntilMs > 0 && now() < suppressedUntilMs) {
-      currentMask = 0;
-      prevMask = 0;
-      return {
-        mask: 0,
-        latched: latchedMask >>> 0,
-        analogX: 0,
-        analogY: 0,
-        rawMask,
-        gamepadConnected: pad.connected,
-      };
-    }
-    suppressedUntilMs = 0;
-
-    const resolved = socd ? resolveSOCD(rawMask, socd) : rawMask;
-    const edges = (resolved & ~prevMask) >>> 0;
-    latchedMask = (latchedMask | edges) >>> 0;
-    prevMask = resolved;
-    currentMask = resolved;
-
-    return {
-      mask: resolved,
-      latched: latchedMask,
-      analogX: pad.x,
-      analogY: pad.y,
-      rawMask,
-      gamepadConnected: pad.connected,
-    };
-  };
-
-  const consumeLatches = () => {
-    const out = latchedMask >>> 0;
-    latchedMask = 0;
-    return out;
-  };
-
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    abort.abort();
-    clear();
-    ignoredPadMask = 0;
-    suppressedUntilMs = 0;
-  };
-
-  return {
-    sample,
-    consumeLatches,
-    getMask: () => currentMask >>> 0,
-    clear,
-    suppressAfterPause,
-    dispose,
-  };
+if(((kd_out&kd_up)&&(kd_out&kd_down))){
+if((kd_vertical==="up")){
+kd_out&=(~kd_down);
+}
+else if((kd_vertical==="down")){
+kd_out&=(~kd_up);
+}
+else {
+kd_out&=(~((kd_up|kd_down)));
+}
+}
+return (kd_out>>>0);
+}
+function kd_buttonPressed(kd_btn,kd_threshold){
+const kd_env=globalThis;
+if(((typeof kd_btn)==="number")){
+return (kd_btn>=kd_threshold);
+}
+if(!(kd_btn)){
+return false;
+}
+if(((typeof kd_btn.value)==="number")){
+return (kd_btn.value>=kd_threshold);
+}
+return kd_env.Boolean(kd_btn.pressed);
+}
+function kd_rescaleDeadzone(kd_value,kd_deadzone){
+const kd_env=globalThis;
+const kd_v=(kd_env.Number.isFinite(kd_value)?kd_value:0);
+const kd_abs=kd_env.Math.abs(kd_v);
+if((kd_abs<=kd_deadzone)){
+return 0;
+}
+const kd_clamped=kd_env.Math.min(1,(((kd_abs-kd_deadzone))/((1-kd_deadzone))));
+return ((kd_v<0)?(-kd_clamped):kd_clamped);
+}
+function kd_SampleGamepadAxes(kd_pad,kd_givenOptions){
+const kd_env=globalThis;
+const kd_options=((kd_givenOptions===(void 0))?({}):kd_givenOptions);
+if(!(kd_pad)){
+return ({left:false,right:false,up:false,down:false,x:0,y:0,});
+}
+const kd_deadzone=kd_env.Math.max(0,kd_env.Math.min(0.95,(kd_options.deadzone??0.25)));
+const kd_threshold=(kd_options.buttonThreshold??0.5);
+const kd_xAxis=(kd_options.xAxis??0);
+const kd_yAxis=(kd_options.yAxis??1);
+const kd_dpadUp=(kd_options.dpadUp??12);
+const kd_dpadDown=(kd_options.dpadDown??13);
+const kd_dpadLeft=(kd_options.dpadLeft??14);
+const kd_dpadRight=(kd_options.dpadRight??15);
+const kd_axes=(kd_pad.axes||[]);
+const kd_rawX=(kd_env.Number.isFinite(kd_axes[kd_xAxis])?kd_axes[kd_xAxis]:0);
+const kd_rawY=(kd_env.Number.isFinite(kd_axes[kd_yAxis])?kd_axes[kd_yAxis]:0);
+const kd_mag=kd_env.Math.hypot(kd_rawX,kd_rawY);
+let kd_x=0;
+let kd_y=0;
+if((kd_mag>kd_deadzone)){
+const kd_scale=(kd_env.Math.min(1,(((kd_mag-kd_deadzone))/((1-kd_deadzone))))/kd_mag);
+kd_x=kd_env.Math.max((-1),kd_env.Math.min(1,(kd_rawX*kd_scale)));
+kd_y=kd_env.Math.max((-1),kd_env.Math.min(1,(kd_rawY*kd_scale)));
+}
+else if((kd_mag===0)){
+kd_x=0;
+kd_y=0;
+}
+const kd_ax=kd_rescaleDeadzone(kd_rawX,kd_deadzone);
+const kd_ay=kd_rescaleDeadzone(kd_rawY,kd_deadzone);
+if((kd_env.Math.abs(kd_x)<(kd_env.Math.abs(kd_ax)*0.5))){
+kd_x=kd_ax;
+}
+if((kd_env.Math.abs(kd_y)<(kd_env.Math.abs(kd_ay)*0.5))){
+kd_y=kd_ay;
+}
+const kd_buttons=(kd_pad.buttons||[]);
+const kd_axisThreshold=(kd_options.axisDirectionThreshold??0.35);
+const kd_left=((kd_x<=(-kd_axisThreshold))||kd_buttonPressed(kd_buttons[kd_dpadLeft],kd_threshold));
+const kd_right=((kd_x>=kd_axisThreshold)||kd_buttonPressed(kd_buttons[kd_dpadRight],kd_threshold));
+const kd_up=((kd_y<=(-kd_axisThreshold))||kd_buttonPressed(kd_buttons[kd_dpadUp],kd_threshold));
+const kd_down=((kd_y>=kd_axisThreshold)||kd_buttonPressed(kd_buttons[kd_dpadDown],kd_threshold));
+return ({left:kd_left,right:kd_right,up:kd_up,down:kd_down,x:kd_x,y:kd_y,});
+}
+function kd_CreateInputBridge(kd_givenOptions){
+const kd_env=globalThis;
+const kd_options=((kd_givenOptions===(void 0))?({}):kd_givenOptions);
+const kd_target=((kd_options.target===(void 0))?(kd_env.window||null):kd_options.target);
+const kd_doc=((kd_options.doc===(void 0))?(kd_env.document||null):kd_options.doc);
+const kd_gamepadProvider=((kd_options.gamepadProvider===(void 0))?(((kd_ignored)=>{
+return ((kd_env.navigator?.["getGamepads"]?.())||[]);
+}
+)):kd_options.gamepadProvider);
+const kd_bindings=((kd_options.bindings===(void 0))?kd_DEFAULT_BINDINGS:kd_options.bindings);
+const kd_gamepadButtons=((kd_options.gamepadButtons===(void 0))?({}):kd_options.gamepadButtons);
+const kd_gamepadDirs=((kd_options.gamepadDirs===(void 0))?kd_DEFAULT_SOCD:kd_options.gamepadDirs);
+const kd_gamepadIndex=(kd_options.gamepadIndex??null);
+const kd_deadzone=((kd_options.deadzone===(void 0))?0.25:kd_options.deadzone);
+const kd_buttonThreshold=((kd_options.buttonThreshold===(void 0))?0.5:kd_options.buttonThreshold);
+const kd_axisDirectionThreshold=((kd_options.axisDirectionThreshold===(void 0))?0.35:kd_options.axisDirectionThreshold);
+const kd_socd=((kd_options.socd===(void 0))?kd_DEFAULT_SOCD:kd_options.socd);
+const kd_preventDefaultCodes=(kd_options.preventDefaultCodes??null);
+const kd_now=((kd_options.now===(void 0))?(((kd_ignored)=>{
+return ((kd_env.performance?.["now"]?.())??kd_env.Date.now());
+}
+)):kd_options.now);
+const kd_preventSet=(kd_preventDefaultCodes?new (kd_env.Set)(kd_preventDefaultCodes):null);
+const kd_abort=new (kd_env.AbortController)();
+const kd_signal=kd_abort.signal;
+const kd_heldKeys=new (kd_env.Set)();
+const kd_padButtonEntries=kd_env.Object.entries(kd_gamepadButtons).map(((kd_entry)=>{
+const kd_idx=kd_entry[0];
+const kd_mask=kd_entry[1];
+return [kd_env.Number(kd_idx),(kd_mask|0)];
+}
+));
+let kd_disposed=false;
+let kd_currentMask=0;
+let kd_prevMask=0;
+let kd_latchedMask=0;
+let kd_suppressedUntilMs=0;
+let kd_ignoredPadMask=0;
+const kd_computeKeyMask=((kd_ignored)=>{
+let kd_m=0;
+for(const kd_code of kd_heldKeys){
+const kd_bit=kd_bindings[kd_code];
+if((kd_bit!==(void 0))){
+kd_m|=kd_bit;
+}
+}
+return (kd_m>>>0);
+}
+);
+const kd_pickGamepad=((kd_ignored)=>{
+const kd_pads=((run,fail)=>{try{return run()}catch(e){return fail(e)}})(((kd_attempt)=>{
+return kd_gamepadProvider();
+}
+),((kd_err)=>{
+return null;
+}
+));
+if(!(kd_pads)){
+return null;
+}
+if((((typeof kd_gamepadIndex)==="number")&&(kd_gamepadIndex>=0))){
+const kd_p=kd_pads[kd_gamepadIndex];
+return ((kd_p&&(kd_p.connected!==false))?kd_p:null);
+}
+{const $start=0,$end=kd_pads.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_p=kd_pads[kd_i];
+if((kd_p&&(kd_p.connected!==false))){
+return kd_p;
+}
+}
+}
+return null;
+}
+);
+const kd_samplePadRaw=((kd_ignored)=>{
+const kd_pad=kd_pickGamepad();
+if(!(kd_pad)){
+return ({mask:0,x:0,y:0,connected:false,});
+}
+const kd_dir=kd_SampleGamepadAxes(kd_pad,({deadzone:kd_deadzone,buttonThreshold:kd_buttonThreshold,axisDirectionThreshold:kd_axisDirectionThreshold,}));
+let kd_mask=0;
+if(kd_dir.left){
+kd_mask|=(kd_gamepadDirs.left??kd_DIR_LEFT);
+}
+if(kd_dir.right){
+kd_mask|=(kd_gamepadDirs.right??kd_DIR_RIGHT);
+}
+if(kd_dir.up){
+kd_mask|=(kd_gamepadDirs.up??kd_DIR_UP);
+}
+if(kd_dir.down){
+kd_mask|=(kd_gamepadDirs.down??kd_DIR_DOWN);
+}
+const kd_buttons=(kd_pad.buttons||[]);
+{const $start=0,$end=kd_padButtonEntries.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_pair=kd_padButtonEntries[kd_i];
+const kd_btnIdx=kd_pair[0];
+const kd_bit=kd_pair[1];
+if(kd_buttonPressed(kd_buttons[kd_btnIdx],kd_buttonThreshold)){
+kd_mask|=kd_bit;
+}
+}
+}
+return ({mask:(kd_mask>>>0),x:kd_dir.x,y:kd_dir.y,connected:true,});
+}
+);
+const kd_clear=((kd_ignored)=>{
+kd_heldKeys.clear();
+kd_currentMask=0;
+kd_prevMask=0;
+kd_latchedMask=0;
+}
+);
+const kd_suppressAfterPause=((kd_givenDurationMs)=>{
+const kd_durationMs=((kd_givenDurationMs===(void 0))?0:kd_givenDurationMs);
+if(kd_disposed){
+return ;
+}
+kd_heldKeys.clear();
+kd_latchedMask=0;
+kd_prevMask=0;
+kd_currentMask=0;
+kd_ignoredPadMask=kd_samplePadRaw().mask;
+const kd_dur=((kd_env.Number.isFinite(kd_durationMs)&&(kd_durationMs>0))?kd_durationMs:0);
+kd_suppressedUntilMs=((kd_dur>0)?(kd_now()+kd_dur):0);
+}
+);
+const kd_onKeyDown=((kd_e)=>{
+if((kd_disposed||(!(kd_e?.["code"])))){
+return ;
+}
+if((kd_preventSet?.["has"]?.(kd_e.code))){
+(kd_e?.["preventDefault"]?.());
+}
+if((((kd_doc?.["hidden"])||(kd_bindings[kd_e.code]===(void 0)))||(kd_e.repeat&&(!kd_heldKeys.has(kd_e.code))))){
+return ;
+}
+if(((kd_suppressedUntilMs>0)&&(kd_now()<kd_suppressedUntilMs))){
+return ;
+}
+return kd_heldKeys.add(kd_e.code);
+}
+);
+const kd_onKeyUp=((kd_e)=>{
+if((kd_disposed||(!(kd_e?.["code"])))){
+return ;
+}
+if((kd_heldKeys.has(kd_e.code)&&(!(kd_doc?.["hidden"])))){
+const kd_bits=kd_computeKeyMask();
+const kd_active=(kd_socd?kd_ResolveSOCD(kd_bits,kd_socd):kd_bits);
+kd_latchedMask=((kd_latchedMask|((kd_active&kd_bindings[kd_e.code])&(~kd_prevMask)))>>>0);
+}
+return kd_heldKeys.delete(kd_e.code);
+}
+);
+const kd_onBlur=((kd_ignored)=>{
+return kd_suppressAfterPause();
+}
+);
+const kd_onVisibilityChange=((kd_ignored)=>{
+if(kd_disposed){
+return ;
+}
+if((kd_doc?.["hidden"])){
+kd_suppressAfterPause();
+}
+}
+);
+if((kd_target?.["addEventListener"])){
+kd_target.addEventListener("keydown",kd_onKeyDown,({signal:kd_signal,}));
+kd_target.addEventListener("keyup",kd_onKeyUp,({signal:kd_signal,}));
+kd_target.addEventListener("blur",kd_onBlur,({signal:kd_signal,}));
+}
+if((kd_doc?.["addEventListener"])){
+kd_doc.addEventListener("visibilitychange",kd_onVisibilityChange,({signal:kd_signal,}));
+}
+const kd_sample=((kd_ignored)=>{
+if((kd_disposed||(kd_doc?.["hidden"]))){
+return ({mask:0,latched:0,analogX:0,analogY:0,rawMask:0,gamepadConnected:false,});
+}
+const kd_keyMask=kd_computeKeyMask();
+const kd_pad=kd_samplePadRaw();
+if((kd_ignoredPadMask!==0)){
+kd_ignoredPadMask&=kd_pad.mask;
+}
+const kd_filteredPadMask=((kd_pad.mask&(~kd_ignoredPadMask))>>>0);
+const kd_rawMask=((kd_keyMask|kd_filteredPadMask)>>>0);
+if(((kd_suppressedUntilMs>0)&&(kd_now()<kd_suppressedUntilMs))){
+kd_currentMask=0;
+kd_prevMask=0;
+return ({mask:0,latched:(kd_latchedMask>>>0),analogX:0,analogY:0,rawMask:kd_rawMask,gamepadConnected:kd_pad.connected,});
+}
+kd_suppressedUntilMs=0;
+const kd_resolved=(kd_socd?kd_ResolveSOCD(kd_rawMask,kd_socd):kd_rawMask);
+const kd_edges=((kd_resolved&(~kd_prevMask))>>>0);
+kd_latchedMask=((kd_latchedMask|kd_edges)>>>0);
+kd_prevMask=kd_resolved;
+kd_currentMask=kd_resolved;
+return ({mask:kd_resolved,latched:kd_latchedMask,analogX:kd_pad.x,analogY:kd_pad.y,rawMask:kd_rawMask,gamepadConnected:kd_pad.connected,});
+}
+);
+const kd_consumeLatches=((kd_ignored)=>{
+const kd_out=(kd_latchedMask>>>0);
+kd_latchedMask=0;
+return kd_out;
+}
+);
+const kd_dispose=((kd_ignored)=>{
+if(kd_disposed){
+return ;
+}
+kd_disposed=true;
+kd_abort.abort();
+kd_clear();
+kd_ignoredPadMask=0;
+kd_suppressedUntilMs=0;
+}
+);
+return ({sample:kd_sample,consumeLatches:kd_consumeLatches,getMask:((kd_ignored)=>{
+return (kd_currentMask>>>0);
+}
+),clear:kd_clear,suppressAfterPause:kd_suppressAfterPause,dispose:kd_dispose,});
 }
