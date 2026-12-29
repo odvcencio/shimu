@@ -532,6 +532,25 @@ test('KST1 frame decoder parses all 8 command kinds and rejects malformed frames
   assert.ok(decodeStageFrame(trailing).error);
 });
 
+test('KTX2 decompression checks actual output length and preserves raw views', async () => {
+  const options = { vkFormat: 37, typeSize: 1, width: 4, height: 2, bpp: 4 };
+  const raw = buildSyntheticKtx2(options);
+  const padded = new Uint8Array(raw.length + 24);
+  padded.set(raw, 13);
+  const decoded = await decodeKtx2(padded.subarray(13, 13 + raw.length));
+  assert.equal(decoded.mips[0].buffer, padded.buffer);
+  assert.deepEqual(decoded.mips[0], raw.subarray(104));
+
+  const compressed = buildSyntheticKtx2({ ...options, supercompression: 3 });
+  const view = new DataView(compressed.buffer);
+  view.setUint32(20, 2, true);
+  view.setBigUint64(96, 16n, true);
+  await assert.rejects(decodeKtx2(compressed), /decompressed level exceeds 16 bytes/);
+  view.setUint32(20, 8, true);
+  view.setBigUint64(96, 64n, true);
+  await assert.rejects(decodeKtx2(compressed), /inflated length=32 != expected=64/);
+});
+
 test('decodeKtx2 decodes raw and ZLIB-supercompressed KTX2 IBL textures', async () => {
   const { brdf: brdfBytes, irradiance: irrBytes, radiance: radBytes } = loadOrBuildKtx2Fixtures();
   const brdfHdr = parseKtx2Header(brdfBytes);

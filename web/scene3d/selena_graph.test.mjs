@@ -152,6 +152,14 @@ test('validateSelenaGraphPlan validates v1 schema and rejects invalid plans', ()
   assert.throws(() => validateSelenaGraphPlan({ ...valid, budgetBytes: -1 }));
   assert.throws(() => validateSelenaGraphPlan({ ...valid, passes: [{ ...valid.passes[0], shader: 'missing' }] }));
   assert.throws(() => validateSelenaGraphPlan({ ...valid, buffers: [{ ...valid.buffers[0], bytes: 17 * 1024 * 1024 }] }));
+  // Indirect draw sizes depend on indexing and honor the exact byte limit.
+  const indexed = { ...valid.passes[0], kind: 'render', indexed: true, arguments: 'b', indirectCount: 2 };
+  const sized = { ...valid, passes: [indexed], buffers: [{ ...valid.buffers[0], bytes: 40 }] };
+  assert.equal(validateSelenaGraphPlan(sized), sized);
+  assert.throws(() => validateSelenaGraphPlan({ ...sized, buffers: [{ ...sized.buffers[0], bytes: 39 }] }),
+    /smaller than 2 \* 20 B/);
+  assert.throws(() => validateSelenaGraphPlan({ ...valid, passes: [{ ...indexed, inputs: [{ alternate: 'missing' }] }] }),
+    /alternate buffer 'missing' not declared/);
   // Aggregate buffer bytes and targetBytes + bufferBytes checked against budgetBytes.
   assert.throws(() => validateSelenaGraphPlan({ ...valid, budgetBytes: 8 }));
   assert.throws(() => validateSelenaGraphPlan({ ...valid, budgetBytes: 100, targetBytes: 90 }));
