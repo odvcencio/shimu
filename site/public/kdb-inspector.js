@@ -1,4 +1,4 @@
-import { applyKdb } from "./kdb.js"
+import { applyKdb } from "./_shimu/kdb/kdb.js"
 
 const get = id => document.getElementById(id)
 const names = ["", "TEXT", "ATTR", "PROP", "CLASS", "STYLE", "HTML", "REMOVE", "APPEND_TEXT", "SIGNAL", "MORPH_LIST"]
