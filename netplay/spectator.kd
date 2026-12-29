@@ -1,0 +1,226 @@
+// shimu.netplay — Deterministic spectator broadcast buffer & replay-theatre
+// controller with keyframe snapshot rewind and checksum desync detection.
+// Pure Kuda, zero-alloc, freestanding wasm32-safe (0 host imports).
+pkg shimu.netplay
+
+const SPEC_MAX_FRAMES: usize = 256
+
+const SPEC_MAX_SNAPSHOTS: usize = 32
+
+const SPEC_MODE_PAUSED: u8 = 0u8
+
+const SPEC_MODE_PLAYING: u8 = 1u8
+
+struct SpecSnapshot {
+    valid: bool,
+    frame: u32,
+    checksum: u64,
+    payload_off: u32,
+    payload_len: u32,
+}
+
+struct SpecStatus {
+    mode: u8,
+    cur_frame: u32,
+    head_frame: u32,
+    nearest_snap_frame: u32,
+    desync: bool,
+    desync_frame: u32,
+    expected_sum: u64,
+    got_sum: u64,
+}
+
+struct SpectatorState {
+    mode: u8,
+    cur_frame: u32,
+    head_frame: u32,
+    base_frame: u32,
+    snap_stride: u32,
+    snap_count: u32,
+    snap_head: u32,
+    snaps: [32]SpecSnapshot,
+    frame_sums: [256]u64,
+    frame_valid: [256]u8,
+    frame_ids: [256]u32,
+    desync: bool,
+    desync_frame: u32,
+    expected_sum: u64,
+    got_sum: u64,
+}
+
+func SpecInit(mut sp: []mut SpectatorState, snap_stride: u32) {
+    if sp.len == 0 {
+        return
+    }
+    sp[0] = SpectatorState.{ mode: SPEC_MODE_PLAYING, snap_stride: snap_stride }
+}
+
+func SpecPushFrame(mut sp: []mut SpectatorState, frame: u32, checksum: u64) {
+    if sp.len == 0 {
+        return
+    }
+    let idx = (frame as usize) % SPEC_MAX_FRAMES
+    if sp[0].frame_valid[idx] != 0u8 && frame < sp[0].frame_ids[idx] {
+        return
+    }
+    if sp[0].frame_valid[idx] != 0u8 && sp[0].frame_ids[idx] == frame && sp[0].frame_sums[idx] != checksum {
+        if !sp[0].desync {
+            sp[0].desync = true
+            sp[0].desync_frame = frame
+            sp[0].expected_sum = sp[0].frame_sums[idx]
+            sp[0].got_sum = checksum
+        }
+    }
+    sp[0].frame_valid[idx] = 1u8
+    sp[0].frame_ids[idx] = frame
+    sp[0].frame_sums[idx] = checksum
+    if frame > sp[0].head_frame {
+        sp[0].head_frame = frame
+    }
+    if frame >= (SPEC_MAX_FRAMES as u32) && frame - ((SPEC_MAX_FRAMES as u32) - 1u32) > sp[0].base_frame {
+        sp[0].base_frame = frame - ((SPEC_MAX_FRAMES as u32) - 1u32)
+    }
+}
+
+func SpecPushSnapshot(mut sp: []mut SpectatorState, frame: u32, checksum: u64, data: []u8, data_len: usize, mut snap_buf: []mut u8) -> bool {
+    if sp.len == 0 || sp[0].snap_stride == 0u32 {
+        return false
+    }
+    let stride = sp[0].snap_stride as usize
+    if data_len > stride || data_len > data.len || stride > 0xffffffff / SPEC_MAX_SNAPSHOTS || snap_buf.len / SPEC_MAX_SNAPSHOTS < stride {
+        return false
+    }
+    let slot = (sp[0].snap_head as usize) % SPEC_MAX_SNAPSHOTS
+    let off = slot * stride
+    if off > 0xffffffff - data_len {
+        return false
+    }
+    var i: usize = 0
+    while i < data_len {
+        snap_buf[off + i] = data[i]
+        i += 1
+    }
+    sp[0].snaps[slot] = SpecSnapshot.{ valid: true, frame: frame, checksum: checksum, payload_off: off as u32, payload_len: data_len as u32 }
+    sp[0].snap_head = (sp[0].snap_head + 1u32) % (SPEC_MAX_SNAPSHOTS as u32)
+    if sp[0].snap_count < (SPEC_MAX_SNAPSHOTS as u32) {
+        sp[0].snap_count += 1u32
+    }
+    SpecPushFrame(sp, frame, checksum)
+    return true
+}
+
+func SpecPlay(mut sp: []mut SpectatorState) {
+    if sp.len > 0 {
+        sp[0].mode = SPEC_MODE_PLAYING
+    }
+}
+
+func SpecPause(mut sp: []mut SpectatorState) {
+    if sp.len > 0 {
+        sp[0].mode = SPEC_MODE_PAUSED
+    }
+}
+
+func SpecStep(mut sp: []mut SpectatorState, delta: i32) -> u32 {
+    if sp.len == 0 {
+        return 0u32
+    }
+    var cur = sp[0].cur_frame as i64 + delta as i64
+    if cur < (sp[0].base_frame as i64) {
+        cur = sp[0].base_frame as i64
+    }
+    if cur > (sp[0].head_frame as i64) {
+        cur = sp[0].head_frame as i64
+    }
+    sp[0].cur_frame = cur as u32
+    return sp[0].cur_frame
+}
+
+func SpecTick(mut sp: []mut SpectatorState) -> u32 {
+    if sp.len == 0 {
+        return 0u32
+    }
+    if sp[0].mode == SPEC_MODE_PLAYING && sp[0].cur_frame < sp[0].head_frame {
+        sp[0].cur_frame += 1u32
+    }
+    return sp[0].cur_frame
+}
+
+func findNearestSnapshot(sp: SpectatorState, target: u32) -> i32 {
+    var best_i: i32 = -1
+    var best_frame: u32 = 0u32
+    var i: usize = 0
+    while i < SPEC_MAX_SNAPSHOTS {
+        if sp.snaps[i].valid && sp.snaps[i].frame <= target {
+            if best_i < 0 || sp.snaps[i].frame >= best_frame {
+                best_frame = sp.snaps[i].frame
+                best_i = i as i32
+            }
+        }
+        i += 1
+    }
+    return best_i
+}
+
+// SpecJumpNearestSnapshot rewinds/jumps cur_frame to the highest valid snapshot
+// at or before target_frame and copies its bytes into out_data.
+func SpecJumpNearestSnapshot(mut sp: []mut SpectatorState, target_frame: u32, mut out_data: []mut u8, snap_buf: []u8) -> i32 {
+    if sp.len == 0 {
+        return -1i32
+    }
+    let idx = findNearestSnapshot(sp[0], target_frame)
+    if idx < 0 {
+        return -1i32
+    }
+    let sn = sp[0].snaps[idx as usize]
+    let off = sn.payload_off as usize
+    let sz = sn.payload_len as usize
+    if sz > out_data.len || off + sz > snap_buf.len {
+        return -1i32
+    }
+    var i: usize = 0
+    while i < sz {
+        out_data[i] = snap_buf[off + i]
+        i += 1
+    }
+    sp[0].cur_frame = sn.frame
+    return sz as i32
+}
+
+// SpecVerifyChecksum compares got_sum against the broadcast checksum for frame.
+func SpecVerifyChecksum(mut sp: []mut SpectatorState, frame: u32, got_sum: u64) -> bool {
+    if sp.len == 0 {
+        return false
+    }
+    let idx = (frame as usize) % SPEC_MAX_FRAMES
+    if sp[0].frame_valid[idx] == 0u8 || sp[0].frame_ids[idx] != frame {
+        return true
+    }
+    if sp[0].frame_sums[idx] != got_sum {
+        sp[0].desync = true
+        sp[0].desync_frame = frame
+        sp[0].expected_sum = sp[0].frame_sums[idx]
+        sp[0].got_sum = got_sum
+        return false
+    }
+    return true
+}
+
+func SpecGetStatus(sp: []SpectatorState) -> SpecStatus {
+    var st: SpecStatus
+    if sp.len == 0 {
+        return st
+    }
+    st.mode = sp[0].mode
+    st.cur_frame = sp[0].cur_frame
+    st.head_frame = sp[0].head_frame
+    let ni = findNearestSnapshot(sp[0], sp[0].cur_frame)
+    if ni >= 0 {
+        st.nearest_snap_frame = sp[0].snaps[ni as usize].frame
+    }
+    st.desync = sp[0].desync
+    st.desync_frame = sp[0].desync_frame
+    st.expected_sum = sp[0].expected_sum
+    st.got_sum = sp[0].got_sum
+    return st
+}
