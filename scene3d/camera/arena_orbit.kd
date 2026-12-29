@@ -1,0 +1,250 @@
+// Soulcalibur-style 8-Way Run / sidestep arena orbit camera with seamless
+// 360-deg wraparound, arena-wall anti-clipping elevation pull, separation +
+// jump framing, and Dutch-angle roll (0-import, freestanding wasm32-safe).
+// Zero top-level const declarations to preserve unity-build headroom.
+pkg shimu.scene3d.camera
+
+// Pure-Kuda atan2 returning radians in (-pi, pi] with zero std.math imports.
+func camAtan2(y: f64, x: f64) -> f64 {
+    if !camFinite(y) || !camFinite(x) {
+        return 0.0
+    }
+    let pi = 3.14159265358979323846
+    let half_pi = 1.57079632679489661923
+    if x == 0.0 {
+        if y > 0.0 {
+            return half_pi
+        }
+        if y < 0.0 {
+            return -half_pi
+        }
+        return 0.0
+    }
+    let ratio = y / x
+    let ar = camAbs(ratio)
+    var ang = 0.0
+    if ar <= 1.0 {
+        let z = ar * ar
+        ang = ar * (0.999866 + z * (-0.3302995 + z * (0.180141 + z * (-0.085133 + z * 0.0208351))))
+    } else {
+        let u = 1.0 / ar
+        let z = u * u
+        ang = half_pi - u * (0.999866 + z * (-0.3302995 + z * (0.180141 + z * (-0.085133 + z * 0.0208351))))
+    }
+    if ratio < 0.0 {
+        ang = -ang
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return ang + pi
+        }
+        return ang - pi
+    }
+    return ang
+}
+
+// Wrap angle difference into (-pi, pi] so SmoothDamp never flips across +-pi.
+func camWrapAnglePi(a: f64) -> f64 {
+    if !camFinite(a) {
+        return 0.0
+    }
+    let pi = 3.14159265358979323846
+    let two_pi = 6.28318530717958647692
+    var x = a
+    x -= camFloor((x + pi) / two_pi) * two_pi
+    if x <= -pi {
+        x += two_pi
+    }
+    if x > pi {
+        x -= two_pi
+    }
+    return x
+}
+
+struct ArenaOrbitConfig {
+    min_dist: f64,
+    max_dist: f64,
+    base_height: f64,
+    target_height: f64,
+    base_fov: f64,
+    dist_per_sep: f64,
+    height_per_jump: f64,
+    arena_radius: f64,
+    wall_margin: f64,
+    wall_elevate: f64,
+    orbit_smooth: f64,
+    pos_smooth: f64,
+    fov_smooth: f64,
+    roll_smooth: f64,
+    max_roll_rad: f64,
+    roll_per_vel: f64,
+}
+
+struct ArenaOrbitInput {
+    p1: [3]f64,
+    p2: [3]f64,
+    p1_vel_lat: f64,
+    p2_vel_lat: f64,
+    hit_roll_impulse: f64,
+    preferred_side: f64,
+}
+
+struct ArenaOrbitState {
+    cfg: ArenaOrbitConfig,
+    initialized: bool,
+    yaw: f64,
+    yaw_vel: f64,
+    dist: f64,
+    dist_vel: f64,
+    height: f64,
+    height_vel: f64,
+    fov: f64,
+    fov_vel: f64,
+    roll: f64,
+    roll_vel: f64,
+    target: [3]f64,
+    target_vel: [3]f64,
+    pose: Pose,
+}
+
+func DefaultArenaOrbitConfig() -> ArenaOrbitConfig {
+    return ArenaOrbitConfig.{ min_dist: 4.2, max_dist: 9.5, base_height: 1.55, target_height: 1.05, base_fov: 48.0, dist_per_sep: 0.72, height_per_jump: 0.48, arena_radius: 9.2, wall_margin: 0.85, wall_elevate: 0.62, orbit_smooth: 0.24, pos_smooth: 0.14, fov_smooth: 0.20, roll_smooth: 0.18, max_roll_rad: 0.14, roll_per_vel: 0.015 }
+}
+
+func ArenaOrbitInit(mut st: []mut ArenaOrbitState, cfg: ArenaOrbitConfig) {
+    if st.len == 0 {
+        return
+    }
+    var c = cfg
+    if c.min_dist <= 0.1 {
+        c.min_dist = 4.2
+    }
+    if c.max_dist < c.min_dist {
+        c.max_dist = c.min_dist
+    }
+    if c.base_fov <= 5.0 {
+        c.base_fov = 48.0
+    }
+    st[0] = ArenaOrbitState.{ cfg: c, initialized: false, dist: c.min_dist, height: c.base_height, fov: c.base_fov }
+}
+
+func arenaOrbitDesiredYaw(inp: ArenaOrbitInput, fallback_yaw: f64) -> f64 {
+    let dx = inp.p2[0] - inp.p1[0]
+    let dz = inp.p2[2] - inp.p1[2]
+    if dx * dx + dz * dz <= 0.000001 {
+        return fallback_yaw
+    }
+    let chord_yaw = camAtan2(dz, dx)
+    var side = 1.0
+    if inp.preferred_side < 0.0 {
+        side = -1.0
+    }
+    return camWrapAnglePi(chord_yaw + side * 1.57079632679489661923)
+}
+
+func arenaOrbitBuildPose(cfg: ArenaOrbitConfig, target: [3]f64, yaw: f64, dist: f64, height: f64, fov: f64, roll: f64) -> Pose {
+    var cx = target[0] + camCos(yaw) * dist
+    var cy = height
+    var cz = target[2] + camSin(yaw) * dist
+    // Arena-wall / ledge anti-clipping: pull inward and elevate smoothly.
+    if cfg.arena_radius > 0.0 {
+        let limit = camMax(0.5, cfg.arena_radius - cfg.wall_margin)
+        let r = camSqrt(cx * cx + cz * cz)
+        if r > limit && r > 0.000001 {
+            let over = r - limit
+            let scale = limit / r
+            cx *= scale
+            cz *= scale
+            cy += over * cfg.wall_elevate
+        }
+    }
+    if cy < target[1] - 0.35 {
+        cy = target[1] - 0.35
+    }
+    return Pose.{ position: [cx, cy, cz], target: target, fov: camClamp(fov, 24.0, 90.0), roll: camClamp(roll, -cfg.max_roll_rad, cfg.max_roll_rad) }
+}
+
+// ArenaOrbitSnap places the camera immediately at the ideal framing for inp.
+func ArenaOrbitSnap(mut st: []mut ArenaOrbitState, inp: ArenaOrbitInput) -> Pose {
+    if st.len == 0 {
+        return Pose.{ position: [0.0, 1.55, 4.5], target: [0.0, 1.05, 0.0], fov: 48.0, roll: 0.0 }
+    }
+    let cfg = st[0].cfg
+    let dx = inp.p2[0] - inp.p1[0]
+    let dz = inp.p2[2] - inp.p1[2]
+    let sep = camSqrt(dx * dx + dz * dz)
+    let jump_y = camMax(0.0, camMax(inp.p1[1], inp.p2[1]))
+    let mid_y = 0.5 * (inp.p1[1] + inp.p2[1])
+    let target = [0.5 * (inp.p1[0] + inp.p2[0]), cfg.target_height + mid_y * 0.55, 0.5 * (inp.p1[2] + inp.p2[2])]
+    let yaw = arenaOrbitDesiredYaw(inp, st[0].yaw)
+    let dist = camClamp(cfg.min_dist + sep * cfg.dist_per_sep, cfg.min_dist, cfg.max_dist)
+    let height = cfg.base_height + jump_y * cfg.height_per_jump
+    let fov = camClamp(cfg.base_fov + camMax(0.0, sep - 3.0) * 1.4, 32.0, 68.0)
+    st[0].initialized = true
+    st[0].yaw = yaw
+    st[0].yaw_vel = 0.0
+    st[0].dist = dist
+    st[0].dist_vel = 0.0
+    st[0].height = height
+    st[0].height_vel = 0.0
+    st[0].fov = fov
+    st[0].fov_vel = 0.0
+    st[0].roll = 0.0
+    st[0].roll_vel = 0.0
+    st[0].target = target
+    st[0].target_vel = [0.0, 0.0, 0.0]
+    let p = arenaOrbitBuildPose(cfg, target, yaw, dist, height, fov, 0.0)
+    st[0].pose = p
+    return p
+}
+
+// ArenaOrbitUpdate advances the orbit camera with smooth 360-deg wraparound,
+// wall anti-clipping elevation pull, jump/separation framing, and Dutch roll.
+func ArenaOrbitUpdate(mut st: []mut ArenaOrbitState, inp: ArenaOrbitInput, dt: f64) -> Pose {
+    if st.len == 0 {
+        return Pose.{ position: [0.0, 1.55, 4.5], target: [0.0, 1.05, 0.0], fov: 48.0, roll: 0.0 }
+    }
+    if !st[0].initialized {
+        return ArenaOrbitSnap(st, inp)
+    }
+    if !camFinite(dt) || dt <= 0.0 {
+        return st[0].pose
+    }
+    let cfg = st[0].cfg
+    let dx = inp.p2[0] - inp.p1[0]
+    let dz = inp.p2[2] - inp.p1[2]
+    let sep = camSqrt(dx * dx + dz * dz)
+    let jump_y = camMax(0.0, camMax(inp.p1[1], inp.p2[1]))
+    let mid_y = 0.5 * (inp.p1[1] + inp.p2[1])
+    let des_target = [0.5 * (inp.p1[0] + inp.p2[0]), cfg.target_height + mid_y * 0.55, 0.5 * (inp.p1[2] + inp.p2[2])]
+    // Shortest-arc wrap guarantees seamless 360-deg orbit across +-pi.
+    let des_yaw_raw = arenaOrbitDesiredYaw(inp, st[0].yaw)
+    let yaw_delta = camWrapAnglePi(des_yaw_raw - st[0].yaw)
+    let yaw_step = SmoothDamp1(st[0].yaw, st[0].yaw + yaw_delta, st[0].yaw_vel, cfg.orbit_smooth, dt)
+    st[0].yaw = camWrapAnglePi(yaw_step.value)
+    st[0].yaw_vel = yaw_step.velocity
+    let des_dist = camClamp(cfg.min_dist + sep * cfg.dist_per_sep, cfg.min_dist, cfg.max_dist)
+    let d_step = SmoothDamp1(st[0].dist, des_dist, st[0].dist_vel, cfg.pos_smooth, dt)
+    st[0].dist = d_step.value
+    st[0].dist_vel = d_step.velocity
+    let des_h = cfg.base_height + jump_y * cfg.height_per_jump
+    let h_step = SmoothDamp1(st[0].height, des_h, st[0].height_vel, cfg.pos_smooth, dt)
+    st[0].height = h_step.value
+    st[0].height_vel = h_step.velocity
+    let des_fov = camClamp(cfg.base_fov + camMax(0.0, sep - 3.0) * 1.4, 32.0, 68.0)
+    let f_step = SmoothDamp1(st[0].fov, des_fov, st[0].fov_vel, cfg.fov_smooth, dt)
+    st[0].fov = f_step.value
+    st[0].fov_vel = f_step.velocity
+    let t_step = SmoothDamp3(st[0].target, des_target, st[0].target_vel, cfg.pos_smooth, dt)
+    st[0].target = t_step.value
+    st[0].target_vel = t_step.velocity
+    let lat_sum = inp.p1_vel_lat + inp.p2_vel_lat
+    var des_roll = camClamp(lat_sum * cfg.roll_per_vel, -cfg.max_roll_rad, cfg.max_roll_rad)
+    let roll_seed = camClamp(st[0].roll + inp.hit_roll_impulse, -cfg.max_roll_rad, cfg.max_roll_rad)
+    let r_step = SmoothDamp1(roll_seed, des_roll, st[0].roll_vel, cfg.roll_smooth, dt)
+    st[0].roll = camClamp(r_step.value, -cfg.max_roll_rad, cfg.max_roll_rad)
+    st[0].roll_vel = r_step.velocity
+    let p = arenaOrbitBuildPose(cfg, st[0].target, st[0].yaw, st[0].dist, st[0].height, st[0].fov, st[0].roll)
+    st[0].pose = p
+    return p
+}
