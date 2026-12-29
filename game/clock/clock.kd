@@ -1,0 +1,304 @@
+// shimu.game.clock — Deterministic fixed-step clock, hitstop, slow-mo, jitter
+// snap, and multi-rate cadence accumulators without host clock dependencies.
+// Zero-alloc, pure Kuda; builds directly for freestanding wasm32 (0 imports).
+pkg shimu.game.clock
+
+const MAX_DURATION_NS: i64 = 9223372036854775807i64
+
+const MAX_HALF_STEP_FOR_2X: i64 = 4611686018427387903i64
+
+// ClockState holds complete deterministic simulation clock state.
+struct ClockState {
+    fixed_step_ns: i64,
+    accum_ns: i64,
+    tick: u64,
+    hitstop_ticks: u64,
+    slow_ticks: u64,
+    slow_scale: f64,
+    time_scale: f64,
+    half_remainder: bool,
+    jitter_snap: bool,
+    paused: bool,
+}
+
+// StepPlan is returned by Advance with the exact counts to execute this frame.
+struct StepPlan {
+    sim_steps: u32,
+    frozen_steps: u32,
+    alpha: f64,
+}
+
+// CadenceState tracks a slower multi-rate schedule (every N ticks or interval).
+struct CadenceState {
+    every: u64,
+    interval_ns: i64,
+    accum_ns: i64,
+}
+
+// CadenceOut reports whether a cadence slot fired and the gathered span.
+struct CadenceOut {
+    fired: bool,
+    gathered_ns: i64,
+}
+
+func absF64(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+func isNaNF64(x: f64) -> bool {
+    return x != x
+}
+
+func gatherNs(held: i64, d: i64) -> i64 {
+    if d > 0i64 && held > MAX_DURATION_NS - d {
+        return MAX_DURATION_NS
+    }
+    if d < 0i64 && held < -MAX_DURATION_NS - d {
+        return -MAX_DURATION_NS
+    }
+    return held + d
+}
+
+// NewClock constructs a default deterministic clock running at 1.0x time scale.
+func NewClock(fixed_step_ns: i64, jitter_snap: bool) -> ClockState {
+    var step = fixed_step_ns
+    if step < 0i64 {
+        step = 0i64
+    }
+    return ClockState.{ fixed_step_ns: step, accum_ns: 0i64, tick: 0u64, hitstop_ticks: 0u64, slow_ticks: 0u64, slow_scale: 0.0, time_scale: 1.0, half_remainder: false, jitter_snap: jitter_snap, paused: false }
+}
+
+// ClockValid reports whether a restored ClockState has valid parameters.
+func ClockValid(c: ClockState) -> bool {
+    if c.fixed_step_ns <= 0i64 || c.accum_ns < 0i64 {
+        return false
+    }
+    if isNaNF64(c.slow_scale) || c.slow_scale < 0.0 || c.slow_scale > 1.0 {
+        return false
+    }
+    if c.slow_ticks > 0u64 && !(c.slow_scale > 0.0) {
+        return false
+    }
+    if isNaNF64(c.time_scale) || c.time_scale < 0.0 {
+        return false
+    }
+    return true
+}
+
+// EffectiveScale returns the combined transient and persistent time multiplier.
+func EffectiveScale(c: ClockState) -> f64 {
+    if c.paused || isNaNF64(c.time_scale) || c.time_scale <= 0.0 {
+        return 0.0
+    }
+    if c.slow_ticks > 0u64 {
+        return c.time_scale * c.slow_scale
+    }
+    return c.time_scale
+}
+
+// Hitstop retains the larger remaining freeze count, never the sum.
+func Hitstop(mut c: []mut ClockState, ticks: i64) {
+    if c.len == 0 || ticks <= 0i64 {
+        return
+    }
+    let t = ticks as u64
+    if t > c[0].hitstop_ticks {
+        c[0].hitstop_ticks = t
+    }
+}
+
+// TicksFor converts a duration in ns to whole fixed steps, rounding up and
+// saturating at MAX_DURATION_NS.
+func TicksFor(d_ns: i64, step_ns: i64) -> i64 {
+    if d_ns <= 0i64 || step_ns <= 0i64 {
+        return 0i64
+    }
+    var n = d_ns / step_ns
+    if d_ns % step_ns != 0i64 {
+        if n == MAX_DURATION_NS {
+            return MAX_DURATION_NS
+        }
+        n += 1i64
+    }
+    return n
+}
+
+// SlowMo requests a timed multiplier in (0, 1]. A weaker request never
+// replaces a stronger active one; equal scales keep the longer tick count.
+func SlowMo(mut c: []mut ClockState, scale: f64, ticks: i64) {
+    if c.len == 0 || ticks <= 0i64 || !(scale > 0.0) || scale > 1.0 {
+        return
+    }
+    let t = ticks as u64
+    if c[0].slow_ticks > 0u64 {
+        let stronger = scale < c[0].slow_scale
+        let longer = scale == c[0].slow_scale && t > c[0].slow_ticks
+        if !stronger && !longer {
+            return
+        }
+    }
+    c[0].slow_scale = scale
+    c[0].slow_ticks = t
+}
+
+// CancelSlowMo ends the active timed slow-motion effect immediately.
+func CancelSlowMo(mut c: []mut ClockState) {
+    if c.len == 0 {
+        return
+    }
+    c[0].slow_ticks = 0u64
+    c[0].slow_scale = 0.0
+}
+
+// TakeFrozen consumes one frozen hitstop slot if active.
+func TakeFrozen(mut c: []mut ClockState) -> bool {
+    if c.len == 0 || c[0].hitstop_ticks == 0u64 {
+        return false
+    }
+    c[0].hitstop_ticks -= 1u64
+    return true
+}
+
+// Updated completes one non-frozen simulation step, decrementing slow-mo.
+func Updated(mut c: []mut ClockState) {
+    if c.len == 0 {
+        return
+    }
+    if c[0].slow_ticks > 0u64 {
+        c[0].slow_ticks -= 1u64
+        if c[0].slow_ticks == 0u64 {
+            c[0].slow_scale = 0.0
+        }
+    }
+}
+
+// Snap corrects display jitter near 1x (9%), 0.5x (6%), and 2x (12%) of step_ns.
+func Snap(delta_ns: i64, step_ns: i64) -> i64 {
+    if step_ns <= 0i64 {
+        return delta_ns
+    }
+    let d = delta_ns as f64
+    let f = step_ns as f64
+    if absF64(d - f) < 0.09 * f {
+        return step_ns
+    }
+    if absF64(d - 0.5 * f) < 0.06 * f {
+        return step_ns / 2i64
+    }
+    if absF64(d - 2.0 * f) < 0.12 * f && step_ns <= MAX_HALF_STEP_FOR_2X {
+        return 2i64 * step_ns
+    }
+    return delta_ns
+}
+
+// SnapDelta carries sub-nanosecond halves so two snapped half-steps on an odd
+// fixed step length always sum to exactly one fixed step.
+func SnapDelta(mut c: []mut ClockState, delta_ns: i64, step_ns: i64) -> i64 {
+    if c.len == 0 {
+        return Snap(delta_ns, step_ns)
+    }
+    var out = Snap(delta_ns, step_ns)
+    if step_ns > 0i64 && out == step_ns / 2i64 && (step_ns % 2i64) != 0i64 {
+        if c[0].half_remainder {
+            out += 1i64
+        }
+        c[0].half_remainder = !c[0].half_remainder
+    }
+    return out
+}
+
+// Advance accumulates delta_ns (with optional jitter snap and time/slow-mo
+// scaling) and returns the number of simulation and frozen hitstop steps to
+// execute, capped at max_steps to prevent spiral-of-death catch-up.
+func Advance(mut c: []mut ClockState, delta_ns: i64, max_steps: u32) -> StepPlan {
+    var plan: StepPlan
+    if c.len == 0 || c[0].fixed_step_ns <= 0i64 {
+        return plan
+    }
+    let step = c[0].fixed_step_ns
+    if c[0].paused {
+        plan.alpha = (c[0].accum_ns as f64) / (step as f64)
+        return plan
+    }
+    var d = delta_ns
+    if d < 0i64 {
+        d = 0i64
+    }
+    if c[0].jitter_snap {
+        d = SnapDelta(c, d, step)
+    }
+    let scale = EffectiveScale(c[0])
+    var scaled: i64 = 0i64
+    if d > 0i64 && scale > 0.0 {
+        let sf = (d as f64) * scale
+        if sf >= (MAX_DURATION_NS as f64) {
+            scaled = MAX_DURATION_NS
+        } else {
+            scaled = sf as i64
+        }
+    }
+    c[0].accum_ns = gatherNs(c[0].accum_ns, scaled)
+    var taken: u32 = 0u32
+    while c[0].accum_ns >= step && taken < max_steps {
+        c[0].accum_ns -= step
+        if TakeFrozen(c) {
+            plan.frozen_steps += 1u32
+        } else {
+            Updated(c)
+            c[0].tick += 1u64
+            plan.sim_steps += 1u32
+        }
+        taken += 1u32
+    }
+    if taken == max_steps && c[0].accum_ns >= step {
+        c[0].accum_ns = 0i64
+    }
+    plan.alpha = (c[0].accum_ns as f64) / (step as f64)
+    if plan.alpha < 0.0 {
+        plan.alpha = 0.0
+    } else if plan.alpha > 1.0 {
+        plan.alpha = 1.0
+    }
+    return plan
+}
+
+// NewEvery builds a cadence firing once every n ticks (n < 1 clamps to 1).
+func NewEvery(n: u64) -> CadenceState {
+    var every = n
+    if every < 1u64 {
+        every = 1u64
+    }
+    return CadenceState.{ every: every, interval_ns: 0i64, accum_ns: 0i64 }
+}
+
+// NewInterval builds a cadence firing whenever interval_ns has accumulated.
+func NewInterval(interval_ns: i64) -> CadenceState {
+    var iv = interval_ns
+    if iv < 0i64 {
+        iv = 0i64
+    }
+    return CadenceState.{ every: 0u64, interval_ns: iv, accum_ns: 0i64 }
+}
+
+// CadenceStep accumulates dt_ns and reports whether this tick fires.
+func CadenceStep(mut cad: []mut CadenceState, tick: u64, dt_ns: i64) -> CadenceOut {
+    var out: CadenceOut
+    if cad.len == 0 {
+        return out
+    }
+    cad[0].accum_ns = gatherNs(cad[0].accum_ns, dt_ns)
+    if cad[0].every > 0u64 {
+        if tick % cad[0].every != 0u64 {
+            return out
+        }
+    } else if cad[0].accum_ns < cad[0].interval_ns {
+        return out
+    }
+    out.fired = true
+    out.gathered_ns = cad[0].accum_ns
+    cad[0].accum_ns = 0i64
+    return out
+}
