@@ -5,13 +5,37 @@ import (
     "x/web"
 )
 
+const (
+    ROLE_UNASSIGNED: u8 = 0u8
+    ROLE_P1: u8 = 1u8
+    ROLE_P2: u8 = 2u8
+    ROLE_SPECTATOR: u8 = 3u8
+    HUB_MAX_SLOTS: usize = 64
+    HUB_QUEUE_SLOTS: usize = 32
+    HUB_FRAME_SIZE: usize = 4096
+    HUB_FRAME_OVERHEAD: usize = 8
+    FRAME_INVALID: i32 = -1
+    FRAME_NEED_MORE: i32 = 0
+    FRAME_COMPLETE: i32 = 1
+)
+
 // One poll loop owns the hub and closes its sockets. The zero value is empty.
-// Roles are 0 (unassigned), 1 (P1), 2 (P2) and 3 (spectator).
+// Each room permits at most one P1 and one P2; unassigned and spectator roles
+// may repeat. Close and Remove every slot flagged in SendResult.failed before
+// sending again so a later broadcast never appends onto a partial frame.
 struct Hub {
     active: u64,
-    fds: [64]i32,
-    room_id: [64]u32,
-    role: [64]u8,
+    fds: [HUB_MAX_SLOTS]i32,
+    room_id: [HUB_MAX_SLOTS]u32,
+    role: [HUB_MAX_SLOTS]u8,
+}
+
+// SendResult distinguishes frame-encoding errors (encode_ok == false, nothing
+// written) from per-slot write failures (encode_ok == true; close and Remove
+// every slot set in failed before reusing the connection or slot).
+struct SendResult {
+    encode_ok: bool,
+    failed: u64,
 }
 
 func slotBit(slot: usize) -> u64 {
@@ -22,10 +46,18 @@ func (hub: &Hub) occupied(slot: usize) -> bool {
     return slot < hub.fds.len && (hub.active & slotBit(slot)) != 0
 }
 
-// Add uses the first free slot. A descriptor can belong to only one slot.
+// Add uses the first free slot. A descriptor can belong to only one slot, and
+// each room permits at most one P1 and one P2.
 func (hub: &mut Hub) Add(fd: i32, room_id: u32, role: u8) -> ?usize {
-    guard fd >= 0 && role <= 3 && hub.FindByFd(fd).is_none() else {
+    guard fd >= 0 && role <= ROLE_SPECTATOR && hub.FindByFd(fd).is_none() else {
         return none
+    }
+    if role == ROLE_P1 || role == ROLE_P2 {
+        for i in 0..hub.fds.len {
+            if hub.occupied(i) && hub.room_id[i] == room_id && hub.role[i] == role {
+                return none
+            }
+        }
     }
     for i in 0..hub.fds.len {
         if !hub.occupied(i) {
@@ -81,10 +113,10 @@ func (hub: &Hub) PeerSlot(slot: usize) -> ?usize {
         return none
     }
     let role = hub.role[slot]
-    guard role == 1 || role == 2 else {
+    guard role == ROLE_P1 || role == ROLE_P2 else {
         return none
     }
-    let peer = 3u8 - role
+    let peer = (ROLE_P1 + ROLE_P2) - role
     for i in 0..hub.fds.len {
         if hub.occupied(i) && hub.room_id[i] == hub.room_id[slot] && hub.role[i] == peer {
             return some(i)
@@ -99,30 +131,33 @@ func tryWriteFrame(fd: i32, packet: []u8) -> bool uses /net:rw {
     return sent.err == 0 && sent.val == packet.len
 }
 
-// Encode once per call. Count only complete writes. The caller owns cleanup.
-func (hub: &Hub) sendTo(mask: u64, op: u8, data: []u8) -> u32 uses /net:rw {
+// Encode once per call and record every slot whose write failed or was partial.
+// When encode_ok is false, nothing was written and failed holds mask. The caller
+// must close and Remove every failed slot before sending again.
+func (hub: &Hub) sendTo(mask: u64, op: u8, data: []u8) -> SendResult uses /net:rw {
     guard mask != 0 else {
-        return 0
+        return SendResult.{ encode_ok: true, failed: 0 }
     }
-    var frame: [4096]u8
+    var frame: [HUB_FRAME_SIZE]u8
     let n = web.WsEncode(frame[..], op, data, b"")
     guard n <= frame.len else {
-        return 0
+        return SendResult.{ encode_ok: false, failed: mask }
     }
-    var sent: u32 = 0
-    for i in 0..hub.fds.len {
-        if (mask & slotBit(i)) != 0 && tryWriteFrame(hub.fds[i], frame[0..n]) {
-            sent += 1
+    var failed: u64 = 0
+    for i, fd in hub.fds {
+        let bit = slotBit(i)
+        if (mask & bit) != 0 && !tryWriteFrame(fd, frame[0..n]) {
+            failed |= bit
         }
     }
-    return sent
+    return SendResult.{ encode_ok: true, failed: failed }
 }
 
-func (hub: &Hub) BroadcastRoom(room_id: u32, op: u8, data: []u8) -> u32 uses /net:rw {
+func (hub: &Hub) BroadcastRoom(room_id: u32, op: u8, data: []u8) -> SendResult uses /net:rw {
     return hub.sendTo(hub.roomMask(room_id), op, data)
 }
 
-func (hub: &Hub) BroadcastAll(op: u8, data: []u8) -> u32 uses /net:rw {
+func (hub: &Hub) BroadcastAll(op: u8, data: []u8) -> SendResult uses /net:rw {
     return hub.sendTo(hub.active, op, data)
 }
 
@@ -131,7 +166,8 @@ func (hub: &Hub) ForwardPeer(slot: usize, op: u8, data: []u8) -> bool uses /net:
     guard peer.is_some() else {
         return false
     }
-    return hub.sendTo(slotBit(peer.val), op, data) == 1
+    let res = hub.sendTo(slotBit(peer.val), op, data)
+    return res.encode_ok && res.failed == 0
 }
 
 struct QueuePair {
@@ -143,8 +179,8 @@ struct QueuePair {
 
 // Each slot can wait once. Remove a disconnected client before reusing its slot.
 struct MatchQueue {
-    slots: [32]usize,
-    chars: [32]u8,
+    slots: [HUB_QUEUE_SLOTS]usize,
+    chars: [HUB_QUEUE_SLOTS]u8,
     count: usize,
 }
 
@@ -206,7 +242,7 @@ struct FrameResult {
 // The unread wire bytes occupy input[start..end]. Drain complete frames
 // before feeding more data. Init resets the buffer for a new connection.
 struct FrameBuf {
-    input: [4096]u8,
+    input: [HUB_FRAME_SIZE]u8,
     start: usize,
     end: usize,
 }
@@ -236,16 +272,18 @@ func (buf: &mut FrameBuf) Feed(data: []u8) -> bool {
     return true
 }
 
-// Only state 1 consumes a frame. State 0 needs more bytes, -1 rejects it.
+// Only FRAME_COMPLETE consumes a frame. FRAME_NEED_MORE needs more bytes and
+// FRAME_INVALID rejects malformed frames. Fragmented messages (FIN == 0 or
+// continuation opcode 0) are not reassembled and are rejected by web.WsDecode.
 func (buf: &mut FrameBuf) NextFrame(mut payload: []mut u8) -> FrameResult {
     // A masked frame with a 16-bit length needs eight bytes of overhead.
     // Reject impossible lengths even if the caller supplies a larger slice.
     var limit = payload.len
-    if limit > buf.input.len - 8 {
-        limit = buf.input.len - 8
+    if limit > buf.input.len - HUB_FRAME_OVERHEAD {
+        limit = buf.input.len - HUB_FRAME_OVERHEAD
     }
     let message = web.WsDecode(buf.input[buf.start..buf.end], true, payload[0..limit])
-    if message.state == 1 {
+    if message.state == FRAME_COMPLETE {
         buf.start += message.used
         if buf.start == buf.end {
             buf.Init()
