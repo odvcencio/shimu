@@ -158,10 +158,12 @@ func shimu_dispatch(action: u32, value: u32) -> u32 {
     return frame.End()
 }
 
-func shimu_byte(i: u32) -> u32 {
-    return frame.Byte(i)
+func shimu_frame() -> []u8 {
+    return frame.Packet()
 }
 ```
+
+After a nonempty dispatch, `shimu_frame()` returns one borrowed slice. The browser checks its length against the dispatch result, snapshots at most 16 KiB and validates the full packet before changing the DOM. Older modules exporting only `shimu_byte` still work.
 
 Action zero receives the initial value. Positive action numbers come from `data-shimu-click`, `data-shimu-input`, `data-shimu-change` or `data-shimu-submit`. Values are unsigned 32-bit integers from `data-shimu-value`, a control's value, or a checkbox's checked state. An empty value means zero. Return zero for no update. Each event can publish up to 16 KiB of KDB operations with `SetNumber`, `SetText`, `SetClass` and `SetAttr`. Use trusted attribute names and validate URL values in the application.
 

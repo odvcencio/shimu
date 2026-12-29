@@ -4,7 +4,7 @@ Minimal pure-Kuda web showcase combining:
 
 - `views.kdm`: `stream component` (`PageShell` with `<Slot />`, scoped `<style>`, `StatusBadge` with `@match`, `ItemList` with `@if`/`@else` and keyed `@for`), plus an `@island component Counter` with `signal` and typed `@click` bindings.
 - `model.kd`: `@font-face` and `<link rel="preload">` generation via `shimu/web/font`.
-- `island/counter.kd`: freestanding zero-import `wasm32` counter island implementing Shimu's `shimu_dispatch`/`shimu_byte` ABI (`web/runtime/islands.js`) with `shimu/web/island` KDB frames.
+- `island/counter.kd`: freestanding zero-import `wasm32` counter island implementing Shimu's `shimu_dispatch` and `shimu_frame` ABI with `shimu_byte` for older loaders (`web/runtime/islands.js`) with `shimu/web/island` KDB frames.
 
 ## Checks
 
