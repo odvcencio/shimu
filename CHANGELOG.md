@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `shimu new` writes `shimu@v0.7.0` into a new app's `kuda.toml`. It wrote `v0.6.1`, and apps from the `api`, `game` and `fullstack` templates do not pass `kuda check` against that tag.
+- `shimu version` prints `0.7.0`. It printed `0.6.1`.
+- The `web/audio` test accepts any starting memory size. The current Kuda compiler starts the playback module with 4 memory pages, and the test demanded 1.
+- `examples/loopback` expects `[0:0:0:0:0:0:0:1]` for the IPv6 loopback peer, which is the form `net.peer_addr` returns.
+- `site/kuda.toml` has the package `name` that `kuda check` requires, and depends on `shimu@v0.7.0`.
+
+### Upgrade note for v0.7.0
+- `style.Sheet` moved from `shimu.web.style` to `shimu.examples.facet.style` in v0.7.0, and `shimu.web.style` now holds `Layers`. A program that calls `style.Sheet` through `shimu.web.style` does not build against v0.7.0. Import `shimu.examples.facet.style` instead.
+
 ## v0.7.0 (2026-12-29)
 
 Pure-Kuda web, 3D, animation, audio, physics, game, and asset-pipeline milestone release. Zero `.go`, `.sh`, or `Makefile` files.
