@@ -19,75 +19,193 @@
   <img src="assets/shimu-mascot.jpg" alt="Shimu cosmic flying piggy mascot" width="240" />
 </p>
 
-Shimu is a batteries-included, zero-GC web framework written in pure [Kuda](https://github.com/odvcencio/kuda) (v0.14.0+). **Go is to Kuda what GoSX is to Shimu**: Kuda's `"std/http"` owns HTTP/1.1 protocol, `Request`, `Response`, `ChunkWriter`, `Listener`, and `ByteRange`, while Shimu layers static serving, routing/CORS, WebSockets, SSE, auth/CSRF, KDB v1, DeltaDB, and WebGPU Scene3D cleanly on top.
+Shimu builds web applications in [Kuda](https://github.com/odvcencio/kuda). Kuda’s `std/http` handles HTTP requests, responses, streams and listeners. Shimu adds file routes, HTML rendering, signed forms, static files, live updates, DeltaDB and WebGPU scenes.
 
 > **Docs, KDB v1 studio & WebGPU Scene3D:** **[shimu.m31labs.dev](https://shimu.m31labs.dev)** (built in pure Kuda + Shimu — source in [`site/`](site/)).
 
 Servers compile to compact native binaries with no Node, npm, or Go runtime, while interactive islands and WebGPU scenes compile to zero-import freestanding `wasm32`.
 
-## Quickstart
+## Build your first app
 
-### 1. Add Shimu as a Go-style module dependency
-
-Add a versioned dependency to your app's `kuda.toml` (resolved from `$KUDA_MOD_CACHE`, default `~/.cache/kuda/mod`):
-
-```toml
-[package]
-module = "github.com/example/my_app"
-version = "0.1.0"
-edition = "2026"
-
-[dependencies]
-shimu = "github.com/odvcencio/shimu@v0.4.0"
-
-[replace]
-# Optional local override for framework development
-# (also honored via $KUDA_REPLACE="shimu=../shimu"):
-# shimu = "../shimu"
-
-[capabilities]
-allow = ["/net:rw", "/fs:ro", "/env:ro", "/io/stdout:wo", "/clock:ro", "/rand:ro"]
-```
-
-Fetch dependencies with Kuda's module helper:
-
-```sh
-kuda run scripts/kuda_get.kd -- github.com/odvcencio/shimu@v0.4.0
-```
-
-### 2. Scaffold an app with the `shimu` CLI
-
-Build the CLI from this checkout, check your toolchain, and scaffold either a fullstack SSR app or a JSON API:
+Use native Kuda 0.18 with the Shimu checkout and DeltaDB client v0.6.0 available to the compiler. The server runs without a database by default. From the checkout root, build the CLI and start Nightwatch.
 
 ```sh
 export SHIMU_PATH="$PWD"
-kuda build --no-cache -o dist/shimu ./cmd/shimu
-./dist/shimu doctor
-./dist/shimu new journal --template fullstack --name journal --with-cms --with-3d
-cd journal
-kuda check .
-kuda build -o app .
-./app
+mkdir -p dist
+kuda build -o dist/shimu cmd/shimu
+export PATH="$SHIMU_PATH/dist:$PATH"
+shimu doctor
+shimu new nightwatch --template dashboard --name nightwatch
+cd nightwatch
+shimu dev
 ```
 
-CLI subcommands and flags (`cmd/shimu/main.kd`):
+Open [the chart](http://127.0.0.1:8080/), choose Orion and save an observation. Tab to **Lines** and use the arrow keys to move between layers. With a standard gamepad, use the D-pad to move and A to activate. The links and forms also work with scripting disabled. The notebook holds the latest shared observation per target in memory until the server restarts.
 
-| Command / Flag | Description |
+![Nightwatch sky chart and observing list](assets/nightwatch.png)
+
+[See the mobile layout](assets/nightwatch-mobile.png)
+
+### Change a page
+
+1. Create `app/about/page.html` with `<h1>About this observatory</h1>`.
+2. Add `app/about/page.css` with `h1 { color: var(--accent) }`. Shimu combines the parent sheets with that page’s CSS. Pages with identical CSS share a fingerprinted file.
+3. Run `shimu routes` and `shimu check`. Restart `shimu dev` to rebuild and serve the new page at `/about`.
+
+The compiler walks `app/` at build time. A nested `layout.html` wraps its descendants with one `<Slot />`. The outer layout includes one `<Styles />`. An unknown path renders `app/not-found.html` with HTTP 404. A literal segment wins over a capture such as `[slug]`. Captures accept ASCII letters, digits, hyphens and underscores. The compiler rejects conflicting patterns.
+
+For dynamic content, add a byte-slice field to `Data` in `pages/data.kd`. Use `{{name}}` in text or a quoted attribute. The compiler generates checked Kuda field reads and escapes the values as HTML. Keep URL validation, styles and scripts outside these bindings. A fragment such as `{{>observation}}` comes from `app/ui/observation.html` and uses the same fields. Fragments cannot include other fragments.
+
+An optional `page.server.kd` supplies a loader. Start the file with `pkg pages` and a uniquely named function. Shimu compiles it into the pages package with `router` and `text` in scope. Returning false selects the 404 page. Here is the dashboard’s loader for `app/objects/[slug]/page.server.kd`.
+
+```kuda
+pkg pages
+
+func LoadObject(data: &mut Data, pattern: []u8, path: []u8) -> bool {
+    data.id = data.Load(router.Param(pattern, path, b"slug"))
+    return data.id != 0
+}
+```
+
+Edit `app/`, `pages/data.kd` and `server/dashboard.kd`. Shimu owns `pages/routes_gen.kd` and `public/_shimu/`. This compiler accepts up to 64 routes, 12 directory levels, 32 KiB of composed markup per page, 8 KiB per fragment and 256 KiB of generated Kuda. The native compiler uses HTML fragments. The documentation site still uses Kuda Markup (`.kdm`) through `kuda-stage0`.
+
+### CLI reference
+
+| Command | Behavior |
 | --- | --- |
-| `shimu version` | Prints `shimu 0.4.0 (pure-Kuda web + 3D + DeltaDB framework)` |
-| `shimu doctor` | Checks `KUDA_BIN` (or `PATH`), `ftlc`, `SHIMU_PATH`, and optional `deltadbd` |
-| `shimu help` | Prints CLI usage |
-| `shimu new <dir>` | Scaffolds a new project (refuses to overwrite existing files) |
-| `--template api\|fullstack` | JSON API or fullstack SSR (default `fullstack`) |
-| `--name <pkg>` | Kuda package name (default `app`; max 26 chars; rejects `shimu`, `std`, `x`, `match`) |
-| `--shimu-path <path>` | Local Shimu checkout for templates (defaults to `$SHIMU_PATH` or `/home/draco/work/shimu`) |
-| `--replace <dir>` | Emit a `[replace]` entry pointing `github.com/odvcencio/shimu` to a local checkout |
-| `--with-cms` | Enables DeltaDB blog/CMS routes via `DELTADB_PG_ADDR` |
-| `--with-3d` | Builds the optional freestanding WebGPU galaxy for `fullstack` apps |
+| `shimu doctor` | Finds Kuda, verifies templates and type-checks the server. DeltaDB is optional. |
+| `shimu new <dir> --template dashboard` | Generates Nightwatch with file routes, layouts, forms and the items API. |
+| `shimu new airmail --template game` | Generates Air Mail with a Kuda simulation, browser controls and tests. |
+| `shimu new journal --template fullstack --with-cms --with-3d` | Generates the default journal with optional database posts and a prebuilt galaxy. |
+| `shimu new service --template api` | Generates only the JSON API, health and readiness routes. |
+| `shimu routes` | Lists file routes, rendering mode and markup and CSS sizes. |
+| `shimu check` | Generates routes, builds the optional browser entry and type-checks the server. |
+| `shimu test` | Runs `shimu check`, then native Kuda tests in the project root, `server/`, `pages/` and `client/` when present. |
+| `shimu build` | Builds `bin/app`. If `client/main.kd` exists, it compiles the entire `client/` package to `public/client.wasm` with Kuda 0.18. Run it from the project directory so it can serve `public/`. |
+| `shimu dev` | Builds once and starts the app. Set `PORT` or `SHIMU_ADDR` to change the listener. |
+| `shimu export` | Writes eligible HTML and CSS to `dist/`. It skips parameters, loaders, bindings, fragments and script tags. Use an empty output directory for a fresh export. |
+| `shimu ui add notice` | Copies a local fragment. Use `shimu ui diff notice` to compare it with the original. The other recipe is `observation`. |
+| `shimu deploy check` | Builds the binary, checks deployment inputs and type-checks the deploy script locally. It never contacts a cluster. |
 
-For a minimal JSON API, run `./dist/shimu new service --template api --name service`. Both templates expose `GET /api/v1/items` and `POST /api/v1/items`; set `SHIMU_TOKEN` to require a bearer token for writes and `DELTADB_RESP_ADDR` to persist beyond the default 256-byte in-memory buffer.
+`--name` selects the Kuda package name (default `app`). `--shimu-path` selects the template checkout, defaulting to `SHIMU_PATH` or the current directory. Generated manifests use that checkout in `[replace]` so builds see the same framework as the CLI. Override the dependency path with `--replace`. Use an absolute path or one relative to the generated project. Update local paths when you move an application.
 
-## Idiomatic Kuda 0.14.0 API style
+All templates include `GET` and `POST /api/v1/items`. Set `SHIMU_TOKEN` to require a bearer token for writes and `DELTADB_RESP_ADDR` for the optional RESP store. The demo collection fits 256 bytes. Set `SHIMU_SECRET` to a stable random secret of at least 32 bytes to keep sessions across restarts. The template uses secure cookies on listeners other than `127.0.0.1`. Serve those listeners over HTTPS.
+
+### Serving concurrent requests
+
+Generated apps use two request readers and a queue of four sockets. Health,
+readiness, session status and post listings can proceed independently. One task
+owns the item collection and page state. It processes mutations in order,
+including the read and write of each item update. This protects in-memory state
+within one process. Use database transactions for updates across replicas.
+
+Call `server.Serve(&listener, &config, limit)` with a positive connection limit
+to drain accepted work before returning. Zero accepts until a listener error.
+Each request has up to 16 KiB and a 2.5 second timeout per read. Malformed
+requests get 400, timeouts get 408 and oversized requests get 413.
+
+With a CMS configured, the journal flushes the HTML shell and a loading
+message before querying DeltaDB. `net/server.Boundary` handles one ordered
+region at a time. Call `Begin` before loading. On success call `Ready`, write the
+contents and call `End`. On a load error call `Reject` with a text message.
+The rule `[data-shimu-pending]:not(:only-child){display:none}` hides the
+fallback once the next element arrives. The page needs no script.
+
+### Mutations and caching
+
+Nightwatch accepts form or JSON submissions at `POST /__actions/log`.
+Send the CSRF token from the detail page as `_kd_csrf` or `X-CSRF-Token`
+with the session cookie. A JSON request or an `Accept: application/json`
+header gets a JSON result. The same validation runs for HTML and JSON.
+`action.Form` reads strings, bounded integers and booleans into caller-owned
+storage. `action.Policy` checks permission and body size before decoding.
+
+The dashboard keeps notes in memory unless `DELTADB_RESP_ADDR` is set.
+`store.Save` waits for a successful write before invalidating the exact cache key.
+Fresh entries last 5 seconds. If storage is unavailable, the dashboard can
+serve an older note for up to 30 seconds from the original read.
+For speculative updates, start with `query.Resource.Optimistic` and pass the
+transaction ID and storage outcome to `Cache.Resolve`.
+
+A Kuda compiler with handler protocol support can check the write order and
+the two request readers' use of the handoff channel from the Shimu root.
+
+```sh
+kuda verify --protocol web/store/handler.protocol --json web/store
+kuda verify --protocol net/server/handler.protocol --json net/server
+```
+
+### Checking a deployment
+
+Run `shimu export --check` to require a current static export without rewriting it.
+`shimu deploy check` checks the export when `dist/_shimu` exists and checks
+literal relative and root-relative imports in public JS and MJS files. It skips
+remote URLs, bare specifiers and computed paths. To enforce raw byte limits,
+run `shimu deploy check --max-js-bytes 65536 --max-wasm-bytes 16384`.
+The limits apply to the totals for each asset type. Omit a flag to report
+the size without enforcing a budget.
+
+### Build a browser game
+
+With the CLI on your path, start a new project in an empty directory.
+
+```sh
+shimu new airmail --template game
+cd airmail
+shimu test
+shimu dev
+```
+
+Open [Air Mail](http://127.0.0.1:8080/). Hold Space or press the sky to climb, then release to glide. Collect 18 letters in 30 seconds. Escape pauses the flight. The best score stays in this browser.
+
+![Air Mail over Cape Juniper](assets/airmail.png)
+
+[See the mobile playfield](assets/airmail-mobile.png)
+
+Edit [the route](cmd/shimu/templates/client/route.kd) to move a letter or change the plane’s speed. The [native tests](cmd/shimu/templates/client/flight_test.kd) fly the route at two draw rates and check that a pilot can collect every letter. The same package runs in the browser without any WebAssembly imports.
+
+[The browser host](web/runtime/game.js) takes a WebAssembly instance, a focusable target and a render callback. It passes one Kuda world as a slice to `Init`, `Sample`, `Pause` and `Frame`. Each mount reserves one 64 KiB page by default. Set `pages` for larger worlds. Restarts reuse that memory. Call `destroy()` when removing the playfield.
+
+### Static file caching
+
+`net/static.ServeDir` sets a weak ETag from the bytes it sends for files up to 64 KiB. Editing an asset without changing its size still invalidates the cache. Larger files stream without an ETag. Use fingerprinted URLs for large assets with long cache lifetimes. Precompressed responses vary by `Accept-Encoding`, including on a 304.
+
+### Package changes
+
+The Facet demo now owns its poll loop, crystal settings, layout, theme and level updates under `examples/facet/{server,action,html,style,dom}`. Code using those demo symbols must update its imports. The shared packages provide `net/server.Document`, `web/action.Form`, `web/html.Writer` and `web/style.Layers`. The original GSXM example remains available.
+
+The browser helpers in `web/runtime/` are independent ES modules. Use `mount` and `unmount` to own listeners and signal subscriptions, `keyed` to retain DOM nodes, `connect` to resume numbered server-sent events, and `engine` for a pauseable frame loop with teardown. The server never loads these modules automatically.
+
+### Keyboard, gamepad and fixed-step input
+
+Nightwatch copies [the Kuda focus rules](game/focus/focus.kd) to `client/main.kd`. Edit that file and run `shimu build`. Only the chart loads the resulting WebAssembly module. Its [browser adapter](web/runtime/focus.js) connects `focusRow(scope, row)` to the island’s lifetime. Left and Right stop at the ends of the toolbar. Home and End jump to the first and last enabled buttons. If WebAssembly is unavailable, both buttons stay in the Tab order.
+
+[The fixed-step runtime](game/runtime/runtime.kd) combines the clock and input queue. A caller-owned array limits how many ticks a single frame can run. For example, a 60 Hz simulation with an eight-tick budget can keep a backlog.
+
+```kuda
+import shimu.game.runtime
+
+func Example() -> bool {
+    var loop: [1]runtime.Loop
+    var steps: [8]runtime.Step
+    if !runtime.Init(loop, 16666667i64, true) {
+        return false
+    }
+    runtime.Sample(loop, 1u32)
+    let plan = runtime.Advance(loop, 33333334i64, steps)
+    return plan.sim_steps == 2u32 && steps[0].input.pressed == 1u32 && steps[1].input.pressed == 0u32
+}
+```
+
+Use only the first `plan.sim_steps` entries. A frozen tick spends a slot and leaves input queued. Use `plan.alpha` to interpolate the last two states. With `carry` enabled, `lag_ns` reports the whole steps left to process. Pass `false` to `Init` to discard excess time and read `dropped_ns`. Pausing clears held buttons and pending commands. Copy the loop with your world to restore a checkpoint.
+
+For lower-level input handling, run [the input example](examples/input/main.kd) with `kuda run examples/input`. The example handles a tap that starts and ends between two simulation steps.
+
+- Call `actions.TickSample` on each device change and `actions.TickPulse` for a page command. Each bit represents one action.
+- Call `actions.TickTake` once per simulation step from `clock.Advance`. Presses, releases and pulses arrive once. Held buttons persist. `TickClear` discards pending events and preserves the held mask.
+- When order matters, use `actions.QueuePush` and `actions.QueueTake`. A queue holds four commands by default, up to 32 with `limit`. Push rejects zero, duplicates and overflow. Take returns zero when empty.
+
+## Kuda API style
 
 **Go : Kuda :: GoSX : Shimu** — import HTTP/1.1 primitives from Kuda's `"std/http"` and framework features from `"github.com/odvcencio/shimu/..."`:
 
@@ -129,13 +247,14 @@ Key idioms used across the framework and CLI:
 
 | Layer | Packages | Purpose |
 | --- | --- | --- |
-| **Network** | `net/router`, `net/static`, `net/server`, `net/ws`, `net/sse`, `net/room` | Builds on Kuda's `"std/http"`: segment routing & CORS, ETag/304 static dir/prefix serving, `poll`-based server loop, WebSocket `Handshake`/`Accept`/framing, Server-Sent Events with `Last-Event-ID` resume, and multiplayer room AOI grids |
-| **Web Core** | `web/html`, `web/style`, `web/nav`, `web/action`, `web/seo`, `web/feed` | Escaped HTML/SVG layouts & `.kdm` components, scoped CSS, partial navigation (`X-Shimu-Nav: 1`), CSRF-checked form/JSON actions, sitemap/robots/meta tags, and Atom/RSS feeds |
+| **Network** | `net/route`, `net/router`, `net/static`, `net/server`, `net/ws`, `net/sse`, `net/room` | Builds on Kuda's `"std/http"`: segment routing & CORS, ETag/304 static dir/prefix serving, per-request HTML responses, WebSocket `Handshake`/`Accept`/framing, Server-Sent Events with `Last-Event-ID` resume, and multiplayer room AOI grids |
+| **Web Core** | `web/html`, `web/style`, `web/nav`, `web/action`, `web/seo`, `web/feed` | Escaped HTML, nested layouts, layered route CSS, partial navigation (`X-Shimu-Nav: 1`), CSRF-checked form/JSON actions, sitemap/robots/meta tags, and Atom/RSS feeds |
 | **Auth & Security** | `web/auth`, `web/oauth`, `web/traps` | HMAC-SHA256 signed sessions & flash cookies (with key rotation & `__Host-session` TLS mode), GitHub OAuth flow & constant-time allowlists, and scanner-probe 404 traps |
 | **KDB v1** | `web/kdb` | Zero-alloc **Kuda DOM Binary v1** encoder/decoder (`web/kdb/kdb.kd`) and `<1.5 KiB` browser ES module applier (`web/kdb/kdb.js`) |
 | **Database & CMS** | `github.com/odvcencio/deltadb/client`, `web/cms` | Bounded pure-Kuda RESP + PGWire client for [DeltaDB](https://github.com/odvcencio/deltadb) and cell-backed Markdown/text CMS (`posts` table with 64 B slugs/titles and 384 B bodies) |
 | **Scene3D & WebGPU** | `scene3d/math`, `scene3d/scene`, `scene3d/sync`, `scene3d/kgpu`, `scene3d/instance`, `scene3d/galaxy`, `scene3d/camera` | Column-major matrix math, `@wire` KSCN scene snapshots, KGPU v2 frame encoding, reusable 16/20-float instance packers, procedural galaxy generation, and normalized viewport projection (`camera.Project`) |
 | **Audio** | `audio/wav`, `audio/flac`, `audio/levels`, `audio/playback`, `web/audio` | Bounded RIFF/RF64 WAV and mono/stereo FLAC block decoding, streaming power/burst/mono-loss level meters, zero-alloc stereo gain/mute/RMS playback kernel, and browser AudioWorklet monitor assets |
+| **Input & simulation** | `game/focus`, `input/actions`, `game/runtime`, `game/clock`, `game/feel`, `game/flow`, `game/replay`, `game/settings`, `game/netsync` | Keyboard and controller focus, fixed-step input, game timing, transitions, replay, settings and snapshot interpolation |
 | **Animation, Physics & Netplay** | `animation/blend`, `animation/rotation`, `physics/impact`, `net/prediction` | Layer crossfades/envelopes/pairing (`PairLayers`), quaternion pitch limiting & up-axis easing (`LimitPitch`, `AimUpTowardZ`), impulse/capsule sweeps & step-limited separation (`SweepCapsule`, `ClipOverlap`, `LimitStep`, `SeparatePair`), and stick/button prediction guards (`ValidStick`, `HoldAxes`, `RetainLevels`) |
 | **Extras** | `web/dom`, `web/mdpp`, `web/highlight`, `bytes` | Legacy GSXM island helper, Markdown++ & syntax highlighting helpers, and shared byte utilities |
 
@@ -173,7 +292,7 @@ Target IDs are FNV-1a-32 hashes (`offset = 2166136261`, `prime = 16777619`) via 
 ### Zero-alloc codec and footprint
 
 - `web/kdb/kdb.kd`: `Writer` (`Init`, `SetRevision`, `PutOp`, `Text`, `Attr`, `Prop`, `Class`, `Style`, `Html`, `Remove`, `AppendText`, `Signal`, `MorphList`, `Finish` — available as both `kw.<Method>(...)` and `kdb.<Method>(&mut kw, ...)`) and `Reader` (`ParseHeader`, `NextOp`, `OpKey`, `OpVal` — with `kr.NextOp() -> ?Op`, `op.Key(frame)`, `op.Val(frame)`). Compiles with `allocates:null` on `--target=bin` and **`3,452 B` raw (`1,486 B` gzip, `0` imports)** on freestanding `--target=wasm32`.
-- `web/kdb/kdb.js`: **`1,521 B`** (`< 1.5 KiB`) browser ES module `DataView` applier (`hashId`, `applyKdb`). Zero `eval`; zero `innerHTML` for opcodes `1..5` and `7..10`.
+- `web/kdb/kdb.js`: **`1,533 B`** (`< 1.5 KiB`) browser ES module `DataView` applier (`hashId`, `applyKdb`). Zero `eval`; zero `innerHTML` for opcodes `1..5` and `7..10`.
 
 ### 3-tier pay-for-what-you-use JS budget
 
@@ -182,8 +301,8 @@ Target IDs are FNV-1a-32 hashes (`offset = 2166136261`, `prime = 16777619`) via 
 | Tier | Example routes | JS shipped |
 | --- | --- | --- |
 | Static HTML | `/`, `/docs/*`, `/settings` | **`0 B`** (zero `<script>` tags; native links & forms work without JS) |
-| Island / KDB | `/controls`, `/kdb` | `kdb.js` (`1,521 B`) or `boot.js` only (`gpu.js` is never fetched) |
-| 3D Studio | `/studio`, `/scene3d` | `boot.js`, which lazy-imports `gpu.js` when `<canvas data-shimu-scene>` is present |
+| Island / KDB | `/controls`, `/kdb` | `boot.js` for controls. The inspector loads `kdb-inspector.js`, `kdb.js` and `kdb_demo.wasm`. |
+| 3D Studio | `/studio`, `/scene3d` | Facet loads `gpu.js` on demand. The galaxy loads `galaxy-host.js`, `engine.js` and `galaxy.wasm`. |
 
 ## DeltaDB, CMS, Traps, and GitHub OAuth
 
@@ -202,10 +321,11 @@ The flagship Shimu documentation and interactive showcase lives under `site/` wi
 
 ```sh
 cd site
-kuda check --no-cache .
-kuda build --no-cache --target=wasm32 -o public/kdb_demo.wasm scene/kdb_demo.kd
-kuda build --no-cache --target=wasm32 -o public/galaxy.wasm scene/galaxy_client.kd
-kuda build --no-cache --target=bin -o dist/shimu-site .
+mkdir -p dist
+kuda-stage0 check --no-cache .
+kuda-stage0 build --no-cache --target=wasm32 -o public/kdb_demo.wasm scene/kdb/kdb_demo.kd
+kuda-stage0 build --no-cache --target=wasm32 -o public/galaxy.wasm scene/galaxy/galaxy_client.kd
+kuda-stage0 build --no-cache --target=bin -o dist/shimu-site .
 ./dist/shimu-site
 ```
 
@@ -396,38 +516,31 @@ Zero-alloc, pure-Kuda modules ported from GoSX (all pass `--target=bin` with `al
 
 ## Verification
 
-Run these checks from the Shimu repository root using Kuda v0.13.0+:
+Run from the project root with native Kuda 0.18, the markup-capable `kuda-stage0` 0.14 and Node 24. The CLI tests create disposable apps and bind only to loopback. The GPU tests also check shader compilation when `naga` is installed.
 
 ```sh
-# 1. Core framework selftest (routing, SSR, actions, auth, chunked writer)
-kuda check --no-cache main.kd
-kuda build --no-cache --target=bin -o dist/selftest main.kd
-./dist/selftest
-
-# 2. KDB v1 round-trip test (all opcodes 1..10, revision flag, HashID, truncation, bad magic)
-kuda check --no-cache examples/kdb/main.kd
-kuda build --no-cache --target=bin -o dist/kdb_test examples/kdb/main.kd
-./dist/kdb_test
-kuda build --no-cache --target=wasm32 -o dist/kdb.wasm web/kdb/kdb.kd
-
-# 3. 3D instance packing check
-kuda run --no-cache examples/instance/main.kd
-
-# 4. TCP / UDP / poll loopback probe
-kuda build --no-cache --target=bin -o dist/loopback examples/loopback
-./dist/loopback
-
-# 5. Audio readers, writers, level meter and HTTP byte ranges
-kuda run --no-cache audio/wav/tests
-kuda run --no-cache examples/wav
-kuda run --no-cache audio/levels/tests
-kuda run --no-cache audio/flac/tests
-kuda run --no-cache net/tests/ranges
-
-# 6. Optional DeltaDB + CMS + Traps + OAuth integration check (disposable data dir)
-deltadbd --pg 127.0.0.1:15432 --resp 127.0.0.1:16379 --data /tmp/shimu-deltadb &
-kuda run --no-cache ./examples/deltadb
+mkdir -p dist
+kuda check .
+kuda build -o dist/selftest .
+KUDA_MARKUP_BIN="$(command -v kuda-stage0)" ./dist/selftest
+kuda-stage0 build --no-cache --target=bin -o dist/markup examples/markup/main.kd
+./dist/markup
+kuda run examples/input
+for pkg in net/route net/ws web/action web/html scene3d/gltf game/* input/actions scene3d/camera; do kuda test "$pkg" || exit 1; done
+node --test cmd/shimu/cli.test.mjs web/runtime/runtime.test.mjs web/scene3d/gpu.test.mjs
+kuda run examples/kdb
+kuda run examples/instance
+kuda run examples/motion_signal
+kuda run examples/content_assets
+kuda run examples/ops_webmcp
+kuda run audio/wav/tests
+kuda run examples/wav
+kuda run audio/levels/tests
+kuda run audio/flac/tests
+kuda run net/tests/ranges
 ```
+
+The loopback and DeltaDB integration examples live in `examples/loopback` and `examples/deltadb`. Run the latter against a disposable instance. The site serves copies of `web/kdb/kdb.js` and `web/runtime/engine.js` from `site/public/`. Copy them after changing either module. Tests compare the files and enforce the route budgets.
 
 ### Facet demo app
 
@@ -435,11 +548,11 @@ To run the original Facet demo app (`/` static, `/controls` island, `/studio` We
 
 ```sh
 mkdir -p dist
-kuda check --no-cache examples/shimu-app/client.kd
-kuda build --target=js --browser-runtime -o dist/boot.js
-kuda build --target=js --gpu-runtime -o dist/gpu.js
-kuda build --target=wasm32 -o dist/client.wasm examples/shimu-app/client.kd
-kuda build --target=bin -o dist/shimu-server cmd/shimu-server
+kuda check examples/shimu-app
+kuda-stage0 build --target=js --browser-runtime -o dist/boot.js
+kuda-stage0 build --target=js --gpu-runtime -o dist/gpu.js
+kuda-stage0 build --target=wasm32 -o dist/client.wasm examples/shimu-app/client.kd
+kuda build -o dist/shimu-server cmd/shimu-server
 ./dist/shimu-server
 ```
 

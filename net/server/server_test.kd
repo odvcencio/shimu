@@ -1,0 +1,93 @@
+pkg shimu.net.server
+
+import (
+    std.http
+    std.text
+)
+
+func dialListener(l: &http.Listener) -> !i32 uses /net:rw {
+    var name: [32]u8
+    var b = text.NewStringBuilder(name[..])
+    b.Append("127.0.0.1:")
+    b.AppendU64(l.LocalPort()? as u64)
+    return net.dial(b.String())
+}
+
+func containsChunk(peer: i32, needle: []u8) -> bool uses /net:rw {
+    var raw: [1024]u8
+    var n: usize = 0
+    while n < raw.len {
+        let read = net.read_timeout(peer, raw[n..raw.len], 1000)
+        if read.err != 0 || read.val == 0 {
+            return false
+        }
+        n += read.val
+        if text.IndexOfSub(raw[0..n], needle) >= 0 {
+            return true
+        }
+    }
+    return false
+}
+
+test "a boundary flushes the fallback before loading and escapes late errors" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    let peer = dialListener(&l)?
+    defer net.close(peer)
+    let fd = l.AcceptClient(1000) ?? -1
+    assert(fd >= 0)
+    defer net.close(fd)
+    var w = http.NewWriter(fd)
+    var region: Boundary
+    assert(!region.Ready(&mut w))
+    assert(region.Begin(&mut w, b"<loading>"))
+    assert(!region.Begin(&mut w, b"again"))
+    assert(containsChunk(peer, b"&lt;loading&gt;"))
+    assert(region.Reject(&mut w, b"<retry>"))
+    assert(containsChunk(peer, b"&lt;retry&gt;</div></div>"))
+    assert(!region.End(&mut w))
+    assert(region.Begin(&mut w, b"more"))
+    assert(region.Ready(&mut w))
+    w.Write(b"<p>Found</p>")
+    assert(region.End(&mut w))
+    assert(containsChunk(peer, b"<p>Found</p></div></div>"))
+    assert(w.Finish())
+}
+
+test "a finite accept loop drains every socket before the worker sentinels" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    let peer = dialListener(&l)?
+    defer net.close(peer)
+    let clients = chan<i32>(3)
+    assert(Accept(&l, clients, 2, 1) == 0)
+    let fd = <-clients
+    assert(fd >= 0)
+    net.close(fd)
+    let first = <-clients
+    let second = <-clients
+    assert(first == -1 && second == -1)
+}
+
+test "state owner receives independent requests and exact bytes at word boundaries" uses /net:rw {
+    let gate = chan<u8>(1)
+    let queue = chan<u64>(128)
+    gate <- 1
+    var buf: [256]u8
+    let paths: [9][]u8 = [b"/", b"/a", b"/ab", b"/abc", b"/abcd", b"/abcde", b"/abcdef", b"/abcdefg", b"/abcdefgh"]
+    for i in 0..paths.len {
+        var raw: [128]u8
+        var n = text.Put(raw[..], 0, b"GET ")
+        n = text.Put(raw[..], n, paths[i])
+        n = text.Put(raw[..], n, b" HTTP/1.1\r\n\r\n")
+        let req = http.Decode(i as i32, raw[0..n])
+        assert(req.err == 0)
+        Forward(gate, queue, &req.val)
+    }
+    Finish(gate, queue)
+    for i in 0..paths.len {
+        let req = Take(queue, buf[..])
+        assert(req.is_some() && req.val.fd == i as i32 && text.Equal(req.val.path, paths[i]))
+    }
+    assert(Take(queue, buf[..]).is_none())
+}
