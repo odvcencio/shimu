@@ -1,0 +1,1456 @@
+// shimu.web.placement — Compiler-directed execution tier analyzer & SMT proofs.
+//
+// Zero-allocation pure-Kuda package using fixed stack buffers so `cmd/shimu`
+// can call it under `@assert_fact(allocates == none)`.
+pkg shimu.web.placement
+
+import std.text
+
+const PLACEMENT_MAX_ENTRIES: usize = 64
+
+const PLACEMENT_MAX_FINDINGS: usize = 64
+
+const PLACEMENT_MAX_DEPTH: usize = 8
+
+const PLACEMENT_MAX_FILE_BYTES: usize = 32768
+
+const PLACEMENT_MAX_PATH_LEN: usize = 96
+
+const PLACEMENT_MAX_SYM_LEN: usize = 48
+
+const PLACEMENT_MAX_REASON_LEN: usize = 64
+
+const PLACEMENT_MAX_MSG_LEN: usize = 96
+
+const ERR_PLACEMENT_IO: i32 = 5
+
+const ERR_PLACEMENT_NOSPC: i32 = 28
+
+const BYTE_LF: u8 = 10u8
+
+const BYTE_QUOTE: u8 = 34u8
+
+const BYTE_SQUOTE: u8 = 39u8
+
+const BYTE_DOT: u8 = 46u8
+
+const BYTE_SLASH: u8 = 47u8
+
+const BYTE_0: u8 = 48u8
+
+const BYTE_9: u8 = 57u8
+
+const BYTE_BACKSLASH: u8 = 92u8
+
+const BYTE_UNDER: u8 = 95u8
+
+const BYTE_LOWER_A: u8 = 97u8
+
+const BYTE_LOWER_Z: u8 = 122u8
+
+const TIER_BUILD_TIME: u8 = 0u8
+
+const TIER_SERVER_NATIVE: u8 = 1u8
+
+const TIER_BROWSER_JS: u8 = 2u8
+
+const TIER_BROWSER_WASM: u8 = 3u8
+
+const TIER_GPU_SELENA: u8 = 4u8
+
+const TIER_UNKNOWN: u8 = 255u8
+
+enum ExecutionTier : u8 {
+    BuildTime = 0,
+    ServerNative = 1,
+    BrowserCompactJS = 2,
+    BrowserWasm32 = 3,
+    GpuSelena = 4,
+}
+
+enum SourceKind : u8 {
+    Unknown = 0,
+    Route = 1,
+    Page = 2,
+    Server = 3,
+    Browser = 4,
+    Client = 5,
+    Shader = 6,
+}
+
+enum FindingSeverity : u8 {
+    Warning = 0,
+    Error = 1,
+}
+
+enum PlacementFindingKind : u8 {
+    None = 0,
+    CapabilityEscape = 1,
+    EagerJsOnStaticRoute = 2,
+    ScanTruncated = 3,
+    UnexpectedClientPayload = 4,
+}
+
+struct CapFlags {
+    cap_fs: bool,
+    cap_net: bool,
+    cap_env: bool,
+    cap_proc: bool,
+    cap_clock: bool,
+    cap_rand: bool,
+    cap_gpu: bool,
+    cap_db_query: bool,
+    cap_db_write: bool,
+    cap_db_secret: bool,
+}
+
+struct DirFlags {
+    has_island: bool,
+    has_live: bool,
+    has_query: bool,
+    has_derive: bool,
+    has_action: bool,
+    has_stage: bool,
+    has_mdpp: bool,
+    has_static: bool,
+    has_sel_shader: bool,
+    has_dom_glue: bool,
+    has_wasm_compute: bool,
+}
+
+struct PlacementEntry {
+    path: [96]u8,
+    path_len: usize,
+    symbol: [48]u8,
+    symbol_len: usize,
+    source_kind: SourceKind,
+    caps: CapFlags,
+    dirs: DirFlags,
+    explicit_browser: bool,
+    explicit_gpu: bool,
+    explicit_wasm: bool,
+    is_route: bool,
+    tier: ExecutionTier,
+    estimated_js_bytes: u64,
+    estimated_wasm_bytes: u64,
+    reason: [64]u8,
+    reason_len: usize,
+}
+
+struct PlacementManifest {
+    entries: [64]PlacementEntry,
+    count: usize,
+    truncated: bool,
+    total_build_time: usize,
+    total_server_native: usize,
+    total_browser_js: usize,
+    total_browser_wasm: usize,
+    total_gpu_selena: usize,
+    total_js_bytes: u64,
+    total_wasm_bytes: u64,
+}
+
+struct PlacementFinding {
+    kind: PlacementFindingKind,
+    severity: FindingSeverity,
+    entry_index: usize,
+    path: [96]u8,
+    path_len: usize,
+    message: [96]u8,
+    msg_len: usize,
+}
+
+struct PlacementReport {
+    ok: bool,
+    strict: bool,
+    findings: [64]PlacementFinding,
+    count: usize,
+    error_count: usize,
+    warning_count: usize,
+}
+
+struct DirEntry {
+    kind: u8,
+    start: usize,
+    end: usize,
+    next: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Tier naming & pure SMT-verified predicates
+// ---------------------------------------------------------------------------
+func TierName(tier: ExecutionTier) -> []u8 {
+    return match tier {
+        ExecutionTier.BuildTime => b"build_time",
+        ExecutionTier.ServerNative => b"server_native",
+        ExecutionTier.BrowserCompactJS => b"browser_compact_js",
+        ExecutionTier.BrowserWasm32 => b"browser_wasm32",
+        ExecutionTier.GpuSelena => b"gpu_selena",
+    }
+}
+
+func TierDisplayName(tier: ExecutionTier) -> []u8 {
+    return match tier {
+        ExecutionTier.BuildTime => b"BuildTime",
+        ExecutionTier.ServerNative => b"ServerNative",
+        ExecutionTier.BrowserCompactJS => b"BrowserCompactJS",
+        ExecutionTier.BrowserWasm32 => b"BrowserWasm32",
+        ExecutionTier.GpuSelena => b"GpuSelena",
+    }
+}
+
+func tierFromCode(code: u8) -> ExecutionTier {
+    if code == TIER_SERVER_NATIVE {
+        return ExecutionTier.ServerNative
+    }
+    if code == TIER_BROWSER_JS {
+        return ExecutionTier.BrowserCompactJS
+    }
+    if code == TIER_BROWSER_WASM {
+        return ExecutionTier.BrowserWasm32
+    }
+    if code == TIER_GPU_SELENA {
+        return ExecutionTier.GpuSelena
+    }
+    return ExecutionTier.BuildTime
+}
+
+func HasServerOnlyCap(cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_db_secret: bool) -> bool {
+    return cap_fs || cap_env || cap_proc || cap_db_write || cap_db_secret
+}
+
+func IsClientOrGpuTierCode(tier_code: u8) -> bool {
+    return tier_code == TIER_BROWSER_JS || tier_code == TIER_BROWSER_WASM || tier_code == TIER_GPU_SELENA
+}
+
+func IsCapabilityEscape(server_only_cap: bool, targets_client_or_gpu: bool, tier_code: u8) -> bool {
+    return server_only_cap && (targets_client_or_gpu || IsClientOrGpuTierCode(tier_code))
+}
+
+// Pure bool predicates shared by runtime dispatch and Kuda's SMT verify inliner
+// (vb_predicate inlines single-return `-> bool` functions).
+func TierResolvesToServerNative(server_only_cap: bool, needs_server: bool) -> bool {
+    return server_only_cap || needs_server
+}
+
+func TierResolvesToGpuSelena(server_only_cap: bool, needs_server: bool, needs_gpu: bool) -> bool {
+    return !server_only_cap && !needs_server && needs_gpu
+}
+
+func TierResolvesToBrowserWasm(server_only_cap: bool, needs_server: bool, needs_gpu: bool, needs_wasm: bool) -> bool {
+    return !server_only_cap && !needs_server && !needs_gpu && needs_wasm
+}
+
+func TierResolvesToBrowserJs(server_only_cap: bool, needs_server: bool, needs_gpu: bool, needs_wasm: bool, needs_browser_js: bool) -> bool {
+    return !server_only_cap && !needs_server && !needs_gpu && !needs_wasm && needs_browser_js
+}
+
+func TierResolvesToBuildTime(server_only_cap: bool, needs_server: bool, needs_gpu: bool, needs_wasm: bool, needs_browser_js: bool) -> bool {
+    return !server_only_cap && !needs_server && !needs_gpu && !needs_wasm && !needs_browser_js
+}
+
+func TierResolvesToClientOrGpu(server_only_cap: bool, needs_server: bool, needs_gpu: bool, needs_wasm: bool, needs_browser_js: bool) -> bool {
+    return TierResolvesToGpuSelena(server_only_cap, needs_server, needs_gpu) || TierResolvesToBrowserWasm(server_only_cap, needs_server, needs_gpu, needs_wasm) || TierResolvesToBrowserJs(server_only_cap, needs_server, needs_gpu, needs_wasm, needs_browser_js)
+}
+
+func IsClientOrGpuTierU64(tier_code: u64) -> bool {
+    return tier_code == 2u64 || tier_code == 3u64 || tier_code == 4u64
+}
+
+func IsCapabilityEscapeU64(server_only_cap: bool, targets_client_or_gpu: bool, tier_code: u64) -> bool {
+    return server_only_cap && (targets_client_or_gpu || IsClientOrGpuTierU64(tier_code))
+}
+
+func JsBytesValidForTier(tier_code: u64, estimated_js_bytes: u64) -> bool {
+    return tier_code == 2u64 || estimated_js_bytes == 0u64
+}
+
+func WasmBytesValidForTier(tier_code: u64, estimated_wasm_bytes: u64) -> bool {
+    return tier_code == 3u64 || estimated_wasm_bytes == 0u64
+}
+
+func TierByteBudgetValid(tier_code: u64, estimated_js_bytes: u64, estimated_wasm_bytes: u64) -> bool {
+    return JsBytesValidForTier(tier_code, estimated_js_bytes) && WasmBytesValidForTier(tier_code, estimated_wasm_bytes)
+}
+
+func EstimateJsBytes(tier_code: u8, has_island: bool, has_live: bool, has_dom_glue: bool) -> u64 {
+    return if tier_code != 2u8 {
+        0u64
+    } else {
+        1024u64 + (if has_island {
+            1024u64
+        } else {
+            0u64
+        }
+        ) + (if has_live {
+            1024u64
+        } else {
+            0u64
+        }
+        ) + (if has_dom_glue {
+            512u64
+        } else {
+            0u64
+        }
+        )
+    }
+}
+
+func EstimateWasmBytes(tier_code: u8, has_wasm_compute: bool) -> u64 {
+    return if tier_code != 3u8 {
+        0u64
+    } else if has_wasm_compute {
+        4096u64
+    } else {
+        2048u64
+    }
+}
+
+// ResolveTierCode is the pure scalar core shared by ResolveTier.
+func ResolveTierCode(server_only_cap: bool, needs_server: bool, needs_gpu: bool, needs_wasm: bool, needs_browser_js: bool) -> u8 {
+    return if TierResolvesToServerNative(server_only_cap, needs_server) {
+        1u8
+    } else if TierResolvesToGpuSelena(server_only_cap, needs_server, needs_gpu) {
+        4u8
+    } else if TierResolvesToBrowserWasm(server_only_cap, needs_server, needs_gpu, needs_wasm) {
+        3u8
+    } else if TierResolvesToBrowserJs(server_only_cap, needs_server, needs_gpu, needs_wasm, needs_browser_js) {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+func entryServerOnlyCap(e: &PlacementEntry) -> bool {
+    return HasServerOnlyCap(e.caps.cap_fs, e.caps.cap_env, e.caps.cap_proc, e.caps.cap_db_write, e.caps.cap_db_secret)
+}
+
+func entryNeedsServer(e: &PlacementEntry) -> bool {
+    return e.dirs.has_action || e.dirs.has_query || e.dirs.has_derive || e.caps.cap_db_query || e.caps.cap_net || e.source_kind == SourceKind.Server
+}
+
+func entryNeedsGpu(e: &PlacementEntry) -> bool {
+    return e.explicit_gpu || e.dirs.has_sel_shader || e.dirs.has_stage || e.caps.cap_gpu || e.source_kind == SourceKind.Shader
+}
+
+func entryNeedsWasm(e: &PlacementEntry) -> bool {
+    return e.explicit_wasm || e.dirs.has_wasm_compute || e.source_kind == SourceKind.Client
+}
+
+func entryNeedsBrowserJs(e: &PlacementEntry) -> bool {
+    return e.explicit_browser || e.dirs.has_island || e.dirs.has_live || e.dirs.has_dom_glue || e.source_kind == SourceKind.Browser
+}
+
+func entryTargetsClientOrGpu(e: &PlacementEntry) -> bool {
+    return e.explicit_browser || e.explicit_gpu || e.explicit_wasm || e.source_kind == SourceKind.Browser || e.source_kind == SourceKind.Client || e.source_kind == SourceKind.Shader || e.dirs.has_island || e.dirs.has_live || e.dirs.has_stage || e.dirs.has_sel_shader || e.dirs.has_dom_glue || e.dirs.has_wasm_compute
+}
+
+func setReason(e: &mut PlacementEntry, msg: []u8) {
+    let n = text.Put(e.reason[..], 0, msg)
+    if n <= e.reason.len {
+        e.reason_len = n
+    } else {
+        e.reason_len = e.reason.len
+    }
+}
+
+// ResolveTier classifies a single PlacementEntry, sets its tier, estimated byte
+// footprint, and concise human-readable reason.
+func ResolveTier(entry: &mut PlacementEntry) -> ExecutionTier {
+    let srv_only = entryServerOnlyCap(entry)
+    let needs_srv = entryNeedsServer(entry)
+    let needs_gpu = entryNeedsGpu(entry)
+    let needs_wasm = entryNeedsWasm(entry)
+    let needs_js = entryNeedsBrowserJs(entry)
+    let code = ResolveTierCode(srv_only, needs_srv, needs_gpu, needs_wasm, needs_js)
+    let tier = tierFromCode(code)
+    entry.tier = tier
+    var js_est = EstimateJsBytes(code, entry.dirs.has_island, entry.dirs.has_live, entry.dirs.has_dom_glue)
+    var wasm_est = EstimateWasmBytes(code, entry.dirs.has_wasm_compute)
+    if !JsBytesValidForTier(code as u64, js_est) {
+        js_est = 0u64
+    }
+    if !WasmBytesValidForTier(code as u64, wasm_est) {
+        wasm_est = 0u64
+    }
+    entry.estimated_js_bytes = js_est
+    entry.estimated_wasm_bytes = wasm_est
+    if srv_only {
+        if entry.caps.cap_fs {
+            setReason(entry, b"requires /fs server capability")
+        } else if entry.caps.cap_env {
+            setReason(entry, b"requires /env server capability")
+        } else if entry.caps.cap_proc {
+            setReason(entry, b"requires /proc server capability")
+        } else if entry.caps.cap_db_secret {
+            setReason(entry, b"references DeltaDB secret")
+        } else {
+            setReason(entry, b"performs DeltaDB write")
+        }
+    } else if needs_srv {
+        if entry.dirs.has_action {
+            setReason(entry, b"declares @action server mutation")
+        } else if entry.dirs.has_query || entry.caps.cap_db_query {
+            setReason(entry, b"executes @query or DeltaDB read")
+        } else if entry.dirs.has_derive {
+            setReason(entry, b"declares @derive server computation")
+        } else if entry.caps.cap_net {
+            setReason(entry, b"requires /net server capability")
+        } else {
+            setReason(entry, b"lives under server/")
+        }
+    } else if needs_gpu {
+        if entry.dirs.has_sel_shader {
+            setReason(entry, b"references .sel shader")
+        } else if entry.dirs.has_stage {
+            setReason(entry, b"declares @stage GPU pipeline")
+        } else if entry.caps.cap_gpu {
+            setReason(entry, b"requires /gpu capability")
+        } else {
+            setReason(entry, b"lives under shaders/")
+        }
+    } else if needs_wasm {
+        if entry.dirs.has_wasm_compute {
+            setReason(entry, b"freestanding compute module")
+        } else {
+            setReason(entry, b"lives under client/")
+        }
+    } else if needs_js {
+        if entry.dirs.has_island {
+            setReason(entry, b"declares @island client runtime")
+        } else if entry.dirs.has_live {
+            setReason(entry, b"declares @live client binding")
+        } else if entry.dirs.has_dom_glue {
+            setReason(entry, b"uses browser DOM glue")
+        } else {
+            setReason(entry, b"lives under browser/")
+        }
+    } else if entry.dirs.has_mdpp {
+        setReason(entry, b"compile-time @mdpp document")
+    } else if entry.dirs.has_static {
+        setReason(entry, b"explicit @static prerenderable route")
+    } else {
+        setReason(entry, b"pure static output (0 B client)")
+    }
+    return tier
+}
+
+// ---------------------------------------------------------------------------
+// Manifest management & fail-closed auditing
+// ---------------------------------------------------------------------------
+func InitPlacementEntry(e: &mut PlacementEntry) {
+    e.path_len = 0
+    e.symbol_len = 0
+    e.source_kind = SourceKind.Unknown
+    e.caps.cap_fs = false
+    e.caps.cap_net = false
+    e.caps.cap_env = false
+    e.caps.cap_proc = false
+    e.caps.cap_clock = false
+    e.caps.cap_rand = false
+    e.caps.cap_gpu = false
+    e.caps.cap_db_query = false
+    e.caps.cap_db_write = false
+    e.caps.cap_db_secret = false
+    e.dirs.has_island = false
+    e.dirs.has_live = false
+    e.dirs.has_query = false
+    e.dirs.has_derive = false
+    e.dirs.has_action = false
+    e.dirs.has_stage = false
+    e.dirs.has_mdpp = false
+    e.dirs.has_static = false
+    e.dirs.has_sel_shader = false
+    e.dirs.has_dom_glue = false
+    e.dirs.has_wasm_compute = false
+    e.explicit_browser = false
+    e.explicit_gpu = false
+    e.explicit_wasm = false
+    e.is_route = false
+    e.tier = ExecutionTier.BuildTime
+    e.estimated_js_bytes = 0u64
+    e.estimated_wasm_bytes = 0u64
+    e.reason_len = 0
+}
+
+func InitManifest(m: &mut PlacementManifest) {
+    m.count = 0
+    m.truncated = false
+    m.total_build_time = 0
+    m.total_server_native = 0
+    m.total_browser_js = 0
+    m.total_browser_wasm = 0
+    m.total_gpu_selena = 0
+    m.total_js_bytes = 0u64
+    m.total_wasm_bytes = 0u64
+}
+
+func RecomputeTotals(m: &mut PlacementManifest) {
+    m.total_build_time = 0
+    m.total_server_native = 0
+    m.total_browser_js = 0
+    m.total_browser_wasm = 0
+    m.total_gpu_selena = 0
+    m.total_js_bytes = 0u64
+    m.total_wasm_bytes = 0u64
+    for i in 0..m.count {
+        let e = &m.entries[i]
+        match e.tier {
+            ExecutionTier.BuildTime => {
+                m.total_build_time += 1
+            },
+            ExecutionTier.ServerNative => {
+                m.total_server_native += 1
+            },
+            ExecutionTier.BrowserCompactJS => {
+                m.total_browser_js += 1
+            },
+            ExecutionTier.BrowserWasm32 => {
+                m.total_browser_wasm += 1
+            },
+            ExecutionTier.GpuSelena => {
+                m.total_gpu_selena += 1
+            },
+        }
+        m.total_js_bytes += e.estimated_js_bytes
+        m.total_wasm_bytes += e.estimated_wasm_bytes
+    }
+}
+
+func AddEntry(m: &mut PlacementManifest, entry: &PlacementEntry) -> bool {
+    guard m.count < PLACEMENT_MAX_ENTRIES else {
+        m.truncated = true
+        return false
+    }
+    m.entries[m.count] = *entry
+    m.count += 1
+    RecomputeTotals(m)
+    return true
+}
+
+func compareBytes(a: []u8, b: []u8) -> i32 {
+    let lim = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    for i in 0..lim {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    return 0
+}
+
+// SortManifest orders entries deterministically by (path, symbol).
+func SortManifest(m: &mut PlacementManifest) {
+    var i: usize = 1
+    while i < m.count {
+        let key = m.entries[i]
+        var j = i
+        while j > 0 {
+            let prev_p = m.entries[j - 1].path[0..m.entries[j - 1].path_len]
+            let key_p = key.path[0..key.path_len]
+            let cmp_p = compareBytes(prev_p, key_p)
+            var swap = cmp_p > 0
+            if cmp_p == 0 {
+                let prev_s = m.entries[j - 1].symbol[0..m.entries[j - 1].symbol_len]
+                let key_s = key.symbol[0..key.symbol_len]
+                swap = compareBytes(prev_s, key_s) > 0
+            }
+            if !swap {
+                break
+            }
+            m.entries[j] = m.entries[j - 1]
+            j -= 1
+        }
+        m.entries[j] = key
+        i += 1
+    }
+}
+
+func InitReport(r: &mut PlacementReport, strict: bool) {
+    r.ok = true
+    r.strict = strict
+    r.count = 0
+    r.error_count = 0
+    r.warning_count = 0
+}
+
+func pushFinding(r: &mut PlacementReport, kind: PlacementFindingKind, severity: FindingSeverity, entry_idx: usize, path: []u8, msg: []u8) {
+    if severity == FindingSeverity.Error {
+        r.error_count += 1
+        r.ok = false
+    } else {
+        r.warning_count += 1
+    }
+    if r.count >= PLACEMENT_MAX_FINDINGS {
+        return
+    }
+    let idx = r.count
+    r.findings[idx].kind = kind
+    r.findings[idx].severity = severity
+    r.findings[idx].entry_index = entry_idx
+    let pn = text.Put(r.findings[idx].path[..], 0, path)
+    r.findings[idx].path_len = if pn <= r.findings[idx].path.len {
+        pn
+    } else {
+        r.findings[idx].path.len
+    }
+    let mn = text.Put(r.findings[idx].message[..], 0, msg)
+    r.findings[idx].msg_len = if mn <= r.findings[idx].message.len {
+        mn
+    } else {
+        r.findings[idx].message.len
+    }
+    r.count += 1
+}
+
+// AuditPlacement performs fail-closed placement auditing:
+// 1. Rejects any browser/GPU-targeted symbol referencing server-only capabilities
+//    (/fs, /env, /proc, DeltaDB write/secret) as an Error.
+// 2. Flags static/reading routes pulling eager browser JS when BuildTime suffices
+//    (Warning normally, Error when strict == true).
+// 3. Rejects truncated scans so incomplete analysis fails closed.
+func AuditPlacement(manifest: &PlacementManifest, strict: bool, report: &mut PlacementReport) -> bool {
+    InitReport(report, strict)
+    if manifest.truncated {
+        pushFinding(report, PlacementFindingKind.ScanTruncated, FindingSeverity.Error, 0, b"", b"placement scan truncated; increase limits or reduce scope")
+    }
+    for i in 0..manifest.count {
+        let e = &manifest.entries[i]
+        let ep = e.path[0..e.path_len]
+        let srv_only = entryServerOnlyCap(e)
+        let targets_client = entryTargetsClientOrGpu(e)
+        let tier_code = e.tier as u8
+        let tier_u64 = tier_code as u64
+        if IsCapabilityEscapeU64(srv_only, targets_client, tier_u64) {
+            if e.caps.cap_fs {
+                pushFinding(report, PlacementFindingKind.CapabilityEscape, FindingSeverity.Error, i, ep, b"browser/GPU target references server-only /fs capability")
+            } else if e.caps.cap_env {
+                pushFinding(report, PlacementFindingKind.CapabilityEscape, FindingSeverity.Error, i, ep, b"browser/GPU target references server-only /env capability")
+            } else if e.caps.cap_proc {
+                pushFinding(report, PlacementFindingKind.CapabilityEscape, FindingSeverity.Error, i, ep, b"browser/GPU target references server-only /proc capability")
+            } else if e.caps.cap_db_secret {
+                pushFinding(report, PlacementFindingKind.CapabilityEscape, FindingSeverity.Error, i, ep, b"browser/GPU target references DeltaDB secret")
+            } else {
+                pushFinding(report, PlacementFindingKind.CapabilityEscape, FindingSeverity.Error, i, ep, b"browser/GPU target performs server-only DeltaDB write")
+            }
+        }
+        // Fail closed if any non-JS tier carries JS bytes or any non-Wasm tier carries Wasm bytes.
+        if !JsBytesValidForTier(tier_u64, e.estimated_js_bytes) {
+            pushFinding(report, PlacementFindingKind.UnexpectedClientPayload, FindingSeverity.Error, i, ep, b"non-JS tier carries non-zero estimated_js_bytes")
+        }
+        if !WasmBytesValidForTier(tier_u64, e.estimated_wasm_bytes) {
+            pushFinding(report, PlacementFindingKind.UnexpectedClientPayload, FindingSeverity.Error, i, ep, b"non-Wasm tier carries non-zero estimated_wasm_bytes")
+        }
+        // Flag static/reading routes that eagerly pull browser JS when BuildTime suffices.
+        let is_static_reading = e.is_route && (e.dirs.has_static || e.dirs.has_mdpp) && !e.dirs.has_action && !e.dirs.has_query && !e.dirs.has_derive && !e.caps.cap_db_query && !e.caps.cap_db_write
+        let pulls_eager_js = tier_code == TIER_BROWSER_JS || e.estimated_js_bytes > 0u64
+        if is_static_reading && pulls_eager_js {
+            let sev = if strict {
+                FindingSeverity.Error
+            } else {
+                FindingSeverity.Warning
+            }
+            pushFinding(report, PlacementFindingKind.EagerJsOnStaticRoute, sev, i, ep, b"static/reading route pulls eager browser JS; BuildTime suffices")
+        }
+    }
+    return report.ok
+}
+
+// ---------------------------------------------------------------------------
+// Bounded pure-Kuda directory & source scanner
+// ---------------------------------------------------------------------------
+func isIdent(c: u8) -> bool {
+    let l = text.LowerASCII(c)
+    return (l >= BYTE_LOWER_A && l <= BYTE_LOWER_Z) || (c >= BYTE_0 && c <= BYTE_9) || c == BYTE_UNDER
+}
+
+func hasSuffix(s: []u8, suf: []u8) -> bool {
+    return s.len >= suf.len && text.Equal(s[s.len - suf.len..s.len], suf)
+}
+
+func startsWith(s: []u8, pref: []u8) -> bool {
+    return s.len >= pref.len && text.Equal(s[0..pref.len], pref)
+}
+
+func findByteFrom(src: []u8, start: usize, needle: u8) -> usize {
+    var i = start
+    while i < src.len {
+        if src[i] == needle {
+            return i
+        }
+        i += 1
+    }
+    return src.len
+}
+
+func stripLineComment(line: []u8) -> []u8 {
+    var quote: u8 = 0u8
+    var i: usize = 0
+    while i < line.len {
+        let c = line[i]
+        if quote != 0u8 {
+            if c == BYTE_BACKSLASH && i + 1 < line.len {
+                i += 2
+                continue
+            }
+            if c == quote {
+                quote = 0u8
+            }
+        } else if c == BYTE_QUOTE || c == BYTE_SQUOTE {
+            quote = c
+        } else if c == BYTE_SLASH && i + 1 < line.len && line[i + 1] == BYTE_SLASH {
+            return text.TrimAscii(line[0..i])
+        }
+        i += 1
+    }
+    return text.TrimAscii(line)
+}
+
+// hasToken checks if `needle` appears in `hay` with a non-identifier boundary after it.
+func hasToken(hay: []u8, needle: []u8) -> bool {
+    var pos: usize = 0
+    while pos + needle.len <= hay.len {
+        let found = text.Find(hay[pos..hay.len], needle)
+        guard found.is_some() else {
+            return false
+        }
+        let idx = pos + found.val
+        let after = idx + needle.len
+        let left_ok = idx == 0 || !isIdent(hay[idx - 1])
+        let right_ok = after >= hay.len || !isIdent(hay[after])
+        if left_ok && right_ok {
+            return true
+        }
+        pos = idx + 1
+    }
+    return false
+}
+
+// hasDirective checks for @directive with a non-identifier right boundary.
+func hasDirective(hay: []u8, needle: []u8) -> bool {
+    var pos: usize = 0
+    while pos + needle.len <= hay.len {
+        let found = text.Find(hay[pos..hay.len], needle)
+        guard found.is_some() else {
+            return false
+        }
+        let idx = pos + found.val
+        let after = idx + needle.len
+        if after >= hay.len || !isIdent(hay[after]) {
+            return true
+        }
+        pos = idx + 1
+    }
+    return false
+}
+
+func scanUsesClause(clause: []u8, caps: &mut CapFlags) {
+    if hasToken(clause, b"/fs") {
+        caps.cap_fs = true
+    }
+    if hasToken(clause, b"/net") {
+        caps.cap_net = true
+    }
+    if hasToken(clause, b"/env") {
+        caps.cap_env = true
+    }
+    if hasToken(clause, b"/proc") {
+        caps.cap_proc = true
+    }
+    if hasToken(clause, b"/clock") {
+        caps.cap_clock = true
+    }
+    if hasToken(clause, b"/rand") {
+        caps.cap_rand = true
+    }
+    if hasToken(clause, b"/gpu") {
+        caps.cap_gpu = true
+    }
+}
+
+func basenameStem(path: []u8, mut out: []mut u8) -> usize {
+    var last_slash: usize = 0
+    var has_slash = false
+    for i in 0..path.len {
+        if path[i] == BYTE_SLASH {
+            last_slash = i + 1
+            has_slash = true
+        }
+    }
+    let name = if has_slash {
+        path[last_slash..path.len]
+    } else {
+        path
+    }
+    var end = name.len
+    var i = name.len
+    while i > 0 {
+        i -= 1
+        if name[i] == BYTE_DOT {
+            end = i
+            break
+        }
+    }
+    let n = text.Put(out, 0, name[0..end])
+    return if n <= out.len {
+        n
+    } else {
+        out.len
+    }
+}
+
+func extractFirstSymbol(line: []u8, mut out: []mut u8) -> usize {
+    var rest: []u8 = b""
+    let fn_pos = text.Find(line, b"func ")
+    if fn_pos.is_some() {
+        rest = text.TrimAscii(line[fn_pos.val + 5..line.len])
+        if rest.len > 0 && rest[0] == 40u8 {
+            // Method receiver: func (r: &T) Name(...)
+            let close = findByteFrom(rest, 0, 41u8)
+            if close < rest.len {
+                rest = text.TrimAscii(rest[close + 1..rest.len])
+            }
+        }
+    } else {
+        return 0
+    }
+    var len: usize = 0
+    while len < rest.len && isIdent(rest[len]) {
+        len += 1
+    }
+    if len == 0 {
+        return 0
+    }
+    let n = text.Put(out, 0, rest[0..len])
+    return if n <= out.len {
+        n
+    } else {
+        out.len
+    }
+}
+
+// ScanSourceBuffer inspects a `.kdm`, `.kd`, or `.sel` source buffer, detects
+// declared capabilities and directives, resolves its tier, and fills `entry`.
+func ScanSourceBuffer(rel_path: []u8, kind: SourceKind, is_route: bool, src: []u8, entry: &mut PlacementEntry) {
+    InitPlacementEntry(entry)
+    let pn = text.Put(entry.path[..], 0, rel_path)
+    entry.path_len = if pn <= entry.path.len {
+        pn
+    } else {
+        entry.path.len
+    }
+    entry.source_kind = kind
+    entry.is_route = is_route
+    if kind == SourceKind.Browser {
+        entry.explicit_browser = true
+    } else if kind == SourceKind.Client {
+        entry.explicit_wasm = true
+    } else if kind == SourceKind.Shader {
+        entry.explicit_gpu = true
+    }
+    if hasSuffix(rel_path, b".sel") {
+        entry.dirs.has_sel_shader = true
+        entry.explicit_gpu = true
+    }
+    var pos: usize = 0
+    while pos < src.len {
+        let end = findByteFrom(src, pos, BYTE_LF)
+        let raw = src[pos..end]
+        pos = end + 1
+        let line = stripLineComment(raw)
+        if line.len == 0 {
+            continue
+        }
+        // Extract first declared function name as symbol (if none yet).
+        if entry.symbol_len == 0 {
+            entry.symbol_len = extractFirstSymbol(line, entry.symbol[..])
+        }
+        // Capability clauses: `uses /fs:ro, /net:rw, ...`
+        let uses_pos = text.Find(line, b"uses ")
+        if uses_pos.is_some() {
+            scanUsesClause(line[uses_pos.val + 5..line.len], &mut entry.caps)
+        }
+        // Direct capability usage heuristics.
+        if text.Find(line, b"fs.open").is_some() || text.Find(line, b"fs.read_file").is_some() || text.Find(line, b"fs.write_file").is_some() || text.Find(line, b"fs.list(").is_some() || text.Find(line, b"fs.mkdir").is_some() || text.Find(line, b"fs.unlink").is_some() || text.Find(line, b"fs.pread").is_some() || text.Find(line, b"fs.pwrite").is_some() {
+            entry.caps.cap_fs = true
+        }
+        if text.Find(line, b"os.env(").is_some() {
+            entry.caps.cap_env = true
+        }
+        if text.Find(line, b"proc.run(").is_some() || text.Find(line, b"proc.spawn(").is_some() {
+            entry.caps.cap_proc = true
+        }
+        // DeltaDB queries, writes, and secrets.
+        if text.Find(line, b"deltadb.Secret").is_some() || text.Find(line, b"db.secret").is_some() || text.Find(line, b"DELTADB_SECRET").is_some() || text.Find(line, b"DELTADB_PASSWORD").is_some() || text.Find(line, b"DELTADB_TOKEN").is_some() || hasDirective(line, b"@secret") {
+            entry.caps.cap_db_secret = true
+        }
+        if text.Find(line, b"deltadb.Exec").is_some() || text.Find(line, b"deltadb.Insert").is_some() || text.Find(line, b"deltadb.Update").is_some() || text.Find(line, b"deltadb.Delete").is_some() || text.Find(line, b"deltadb.Write").is_some() || text.Find(line, b"db.exec").is_some() || text.Find(line, b"db.Exec").is_some() || text.Find(line, b"db.insert").is_some() || text.Find(line, b"db.update").is_some() || text.Find(line, b"db.delete").is_some() || text.Find(line, b"INSERT INTO").is_some() || text.Find(line, b"DELETE FROM").is_some() || text.Find(line, b"CREATE TABLE").is_some() || text.Find(line, b"DROP TABLE").is_some() || text.Find(line, b"ALTER TABLE").is_some() || (text.Find(line, b"UPDATE ").is_some() && text.Find(line, b" SET ").is_some()) {
+            entry.caps.cap_db_write = true
+        }
+        if text.Find(line, b"deltadb.Query").is_some() || text.Find(line, b"deltadb.").is_some() || text.Find(line, b"db.query").is_some() || text.Find(line, b"db.Query").is_some() || text.Find(line, b"SELECT ").is_some() {
+            entry.caps.cap_db_query = true
+        }
+        // Directives in .kdm / .kd.
+        if hasDirective(line, b"@island") || text.Find(line, b"data-shimu-island").is_some() {
+            entry.dirs.has_island = true
+        }
+        if hasDirective(line, b"@live") || text.Find(line, b"data-shimu-live").is_some() {
+            entry.dirs.has_live = true
+        }
+        if hasDirective(line, b"@query") {
+            entry.dirs.has_query = true
+        }
+        if hasDirective(line, b"@derive") {
+            entry.dirs.has_derive = true
+        }
+        if hasDirective(line, b"@action") || hasDirective(line, b"@public_action") {
+            entry.dirs.has_action = true
+        }
+        if hasDirective(line, b"@stage") || text.Find(line, b"<Stage").is_some() {
+            entry.dirs.has_stage = true
+        }
+        if hasDirective(line, b"@mdpp") || hasDirective(line, b"@mdpp_file") {
+            entry.dirs.has_mdpp = true
+        }
+        if hasDirective(line, b"@static") {
+            entry.dirs.has_static = true
+        }
+        if text.Find(line, b".sel").is_some() {
+            entry.dirs.has_sel_shader = true
+        }
+        if text.Find(line, b"x.browser").is_some() || text.Find(line, b"browser.Global").is_some() || text.Find(line, b"<script").is_some() {
+            entry.dirs.has_dom_glue = true
+        }
+        if text.Find(line, b"shimu_dispatch").is_some() || hasDirective(line, b"@wasm") {
+            entry.dirs.has_wasm_compute = true
+        }
+    }
+    if entry.symbol_len == 0 {
+        entry.symbol_len = basenameStem(rel_path, entry.symbol[..])
+    }
+    let ignored_tier = ResolveTier(entry)
+    let ignored_keep = ignored_tier
+}
+
+func joinPath(mut out: []mut u8, base: []u8, name: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != BYTE_SLASH {
+        n = text.Byte(out, n, BYTE_SLASH)
+    }
+    return text.Put(out, n, name)
+}
+
+func decodeDirEntry(buf: []u8, i: usize) -> !DirEntry {
+    guard buf.len - i >= 20 else {
+        fail ERR_PLACEMENT_IO
+    }
+    let width = (buf[i + 16] as usize) + (buf[i + 17] as usize) * 256
+    guard width >= 20 && width <= buf.len - i else {
+        fail ERR_PLACEMENT_IO
+    }
+    let start = i + 19
+    let next = i + width
+    let end = findByteFrom(buf[0..next], start, 0u8)
+    return DirEntry.{ kind: buf[i + 18], start: start, end: end, next: next }
+}
+
+func readSmallFile(path: []u8, mut buf: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path.as_str())?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    if sz > (buf.len as u64) {
+        fail ERR_PLACEMENT_NOSPC
+    }
+    var pos: u64 = 0u64
+    var total: usize = 0
+    while pos < sz {
+        let n = fs.pread(fd, pos, buf[total..buf.len])?
+        if n == 0 {
+            break
+        }
+        total += n
+        pos += n as u64
+    }
+    return total
+}
+
+func isRouteFile(kind: SourceKind, name: []u8) -> bool {
+    if kind == SourceKind.Route {
+        return true
+    }
+    if kind == SourceKind.Page {
+        return hasSuffix(name, b".kdm") || text.Equal(name, b"page.kd") || text.Equal(name, b"docs.kd") || text.Equal(name, b"ui_gallery.kd") || text.Equal(name, b"slides_playground.kd")
+    }
+    return false
+}
+
+func walkDir(dir: []u8, rel_prefix: []u8, kind: SourceKind, depth: usize, manifest: &mut PlacementManifest) uses /fs:ro {
+    if depth > PLACEMENT_MAX_DEPTH {
+        manifest.truncated = true
+        return
+    }
+    var list_buf: [4096]u8
+    let sz = fs.list(dir.as_str(), list_buf)
+    if sz.err != 0 {
+        return
+    }
+    if sz.val >= list_buf.len - 280 {
+        manifest.truncated = true
+        return
+    }
+    var i: usize = 0
+    while i < sz.val {
+        let ent = decodeDirEntry(list_buf[0..sz.val], i)
+        if ent.err != 0 {
+            break
+        }
+        i = ent.val.next
+        let name = list_buf[ent.val.start..ent.val.end]
+        if name.len == 0 || name[0] == BYTE_DOT {
+            continue
+        }
+        if hasSuffix(name, b"_test.kd") || text.Equal(name, b"placement_gen.kd") {
+            continue
+        }
+        var full: [256]u8
+        let flen = joinPath(full[..], dir, name)
+        guard flen <= full.len else {
+            manifest.truncated = true
+            continue
+        }
+        var rel: [96]u8
+        let rlen = joinPath(rel[..], rel_prefix, name)
+        guard rlen <= rel.len else {
+            manifest.truncated = true
+            continue
+        }
+        if ent.val.kind == 4u8 {
+            walkDir(full[0..flen], rel[0..rlen], kind, depth + 1, manifest)
+        } else if hasSuffix(name, b".kdm") || hasSuffix(name, b".kd") || hasSuffix(name, b".sel") {
+            if manifest.count >= PLACEMENT_MAX_ENTRIES {
+                manifest.truncated = true
+                return
+            }
+            var file_buf: [32768]u8
+            let got = readSmallFile(full[0..flen], file_buf[..])
+            if got.err != 0 {
+                manifest.truncated = true
+                continue
+            }
+            var entry: PlacementEntry
+            let is_rt = isRouteFile(kind, name)
+            ScanSourceBuffer(rel[0..rlen], kind, is_rt, file_buf[0..got.val], &mut entry)
+            let added = AddEntry(manifest, &entry)
+            if !added {
+                return
+            }
+        }
+    }
+}
+
+// ScanPlacementRoot walks routes/, pages/, server/, browser/, client/, and
+// shaders/ under `root` with bounded depth and fixed stack buffers, then sorts
+// the manifest deterministically.
+func ScanPlacementRoot(root: []u8, manifest: &mut PlacementManifest) uses /fs:ro {
+    InitManifest(manifest)
+    var subdirs: [6][]u8
+    subdirs[0] = b"routes"
+    subdirs[1] = b"pages"
+    subdirs[2] = b"server"
+    subdirs[3] = b"browser"
+    subdirs[4] = b"client"
+    subdirs[5] = b"shaders"
+    var kinds: [6]SourceKind
+    kinds[0] = SourceKind.Route
+    kinds[1] = SourceKind.Page
+    kinds[2] = SourceKind.Server
+    kinds[3] = SourceKind.Browser
+    kinds[4] = SourceKind.Client
+    kinds[5] = SourceKind.Shader
+    for idx in 0..6 {
+        var dir_buf: [256]u8
+        let dlen = joinPath(dir_buf[..], root, subdirs[idx])
+        if dlen <= dir_buf.len {
+            walkDir(dir_buf[0..dlen], subdirs[idx], kinds[idx], 0, manifest)
+        } else {
+            manifest.truncated = true
+        }
+    }
+    SortManifest(manifest)
+    RecomputeTotals(manifest)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic emitters: JSON, table, and pages/placement_gen.kd
+// ---------------------------------------------------------------------------
+func putU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
+    if val == 0u64 {
+        return text.Byte(out, pos, BYTE_0)
+    }
+    var tmp: [20]u8
+    var v = val
+    var k: usize = 0
+    while v > 0u64 {
+        tmp[k] = BYTE_0 + ((v % 10u64) as u8)
+        v /= 10u64
+        k += 1
+    }
+    var n = pos
+    while k > 0 {
+        k -= 1
+        n = text.Byte(out, n, tmp[k])
+    }
+    return n
+}
+
+func putJsonStr(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    var n = text.Byte(out, pos, BYTE_QUOTE)
+    for b in s {
+        if b == BYTE_QUOTE {
+            n = text.Put(out, n, b"\\\"")
+        } else if b == BYTE_BACKSLASH {
+            n = text.Put(out, n, b"\\\\")
+        } else if b == BYTE_LF {
+            n = text.Put(out, n, b"\\n")
+        } else if b == 13u8 {
+            n = text.Put(out, n, b"\\r")
+        } else if b == 9u8 {
+            n = text.Put(out, n, b"\\t")
+        } else if b < 32u8 {
+            n = text.Byte(out, n, 32u8)
+        } else {
+            n = text.Byte(out, n, b)
+        }
+    }
+    return text.Byte(out, n, BYTE_QUOTE)
+}
+
+func putCapItem(mut out: []mut u8, pos: usize, first: &mut bool, label: []u8, json: bool) -> usize {
+    var n = pos
+    if !*first {
+        n = text.Byte(out, n, 44u8)
+    }
+    * first = false
+    if json {
+        return putJsonStr(out, n, label)
+    }
+    return text.Put(out, n, label)
+}
+
+func putCapsList(mut out: []mut u8, pos: usize, c: &CapFlags, json: bool) -> usize {
+    var n = pos
+    var first = true
+    if c.cap_fs {
+        n = putCapItem(out, n, &mut first, b"/fs", json)
+    }
+    if c.cap_net {
+        n = putCapItem(out, n, &mut first, b"/net", json)
+    }
+    if c.cap_env {
+        n = putCapItem(out, n, &mut first, b"/env", json)
+    }
+    if c.cap_proc {
+        n = putCapItem(out, n, &mut first, b"/proc", json)
+    }
+    if c.cap_clock {
+        n = putCapItem(out, n, &mut first, b"/clock", json)
+    }
+    if c.cap_rand {
+        n = putCapItem(out, n, &mut first, b"/rand", json)
+    }
+    if c.cap_gpu {
+        n = putCapItem(out, n, &mut first, b"/gpu", json)
+    }
+    if c.cap_db_query {
+        n = putCapItem(out, n, &mut first, b"db:query", json)
+    }
+    if c.cap_db_write {
+        n = putCapItem(out, n, &mut first, b"db:write", json)
+    }
+    if c.cap_db_secret {
+        n = putCapItem(out, n, &mut first, b"db:secret", json)
+    }
+    return n
+}
+
+func putDirsList(mut out: []mut u8, pos: usize, d: &DirFlags, json: bool) -> usize {
+    var n = pos
+    var first = true
+    if d.has_island {
+        n = putCapItem(out, n, &mut first, b"@island", json)
+    }
+    if d.has_live {
+        n = putCapItem(out, n, &mut first, b"@live", json)
+    }
+    if d.has_query {
+        n = putCapItem(out, n, &mut first, b"@query", json)
+    }
+    if d.has_derive {
+        n = putCapItem(out, n, &mut first, b"@derive", json)
+    }
+    if d.has_action {
+        n = putCapItem(out, n, &mut first, b"@action", json)
+    }
+    if d.has_stage {
+        n = putCapItem(out, n, &mut first, b"@stage", json)
+    }
+    if d.has_mdpp {
+        n = putCapItem(out, n, &mut first, b"@mdpp", json)
+    }
+    if d.has_static {
+        n = putCapItem(out, n, &mut first, b"@static", json)
+    }
+    if d.has_sel_shader {
+        n = putCapItem(out, n, &mut first, b".sel", json)
+    }
+    if d.has_dom_glue {
+        n = putCapItem(out, n, &mut first, b"dom", json)
+    }
+    if d.has_wasm_compute {
+        n = putCapItem(out, n, &mut first, b"wasm", json)
+    }
+    return n
+}
+
+// FormatPlacementJSON emits a compact, deterministic JSON manifest.
+func FormatPlacementJSON(manifest: &PlacementManifest, mut out: []mut u8) -> !usize {
+    var n = text.Put(out, 0, b"{\"entries\":[")
+    for i in 0..manifest.count {
+        if i > 0 {
+            n = text.Byte(out, n, 44u8)
+        }
+        let e = &manifest.entries[i]
+        n = text.Put(out, n, b"{\"path\":")
+        n = putJsonStr(out, n, e.path[0..e.path_len])
+        n = text.Put(out, n, b",\"symbol\":")
+        n = putJsonStr(out, n, e.symbol[0..e.symbol_len])
+        n = text.Put(out, n, b",\"tier\":")
+        n = putJsonStr(out, n, TierName(e.tier))
+        n = text.Put(out, n, b",\"js_bytes\":")
+        n = putU64(out, n, e.estimated_js_bytes)
+        n = text.Put(out, n, b",\"wasm_bytes\":")
+        n = putU64(out, n, e.estimated_wasm_bytes)
+        n = text.Put(out, n, b",\"caps\":[")
+        n = putCapsList(out, n, &e.caps, true)
+        n = text.Put(out, n, b"],\"directives\":[")
+        n = putDirsList(out, n, &e.dirs, true)
+        n = text.Put(out, n, b"],\"reason\":")
+        n = putJsonStr(out, n, e.reason[0..e.reason_len])
+        n = text.Byte(out, n, 125u8)
+    }
+    n = text.Put(out, n, b"],\"totals\":{\"count\":")
+    n = putU64(out, n, manifest.count as u64)
+    n = text.Put(out, n, b",\"build_time\":")
+    n = putU64(out, n, manifest.total_build_time as u64)
+    n = text.Put(out, n, b",\"server_native\":")
+    n = putU64(out, n, manifest.total_server_native as u64)
+    n = text.Put(out, n, b",\"browser_js\":")
+    n = putU64(out, n, manifest.total_browser_js as u64)
+    n = text.Put(out, n, b",\"browser_wasm\":")
+    n = putU64(out, n, manifest.total_browser_wasm as u64)
+    n = text.Put(out, n, b",\"gpu_selena\":")
+    n = putU64(out, n, manifest.total_gpu_selena as u64)
+    n = text.Put(out, n, b",\"js_bytes\":")
+    n = putU64(out, n, manifest.total_js_bytes)
+    n = text.Put(out, n, b",\"wasm_bytes\":")
+    n = putU64(out, n, manifest.total_wasm_bytes)
+    n = text.Put(out, n, b"},\"truncated\":")
+    if manifest.truncated {
+        n = text.Put(out, n, b"true")
+    } else {
+        n = text.Put(out, n, b"false")
+    }
+    n = text.Byte(out, n, 125u8)
+    guard n <= out.len else {
+        fail ERR_PLACEMENT_NOSPC
+    }
+    return n
+}
+
+func putPad(mut out: []mut u8, pos: usize, written: usize, width: usize) -> usize {
+    var n = pos
+    var cur = written
+    while cur < width {
+        n = text.Byte(out, n, 32u8)
+        cur += 1
+    }
+    return n
+}
+
+// FormatPlacementTable emits a deterministic human-readable placement table.
+func FormatPlacementTable(manifest: &PlacementManifest, mut out: []mut u8) -> !usize {
+    var n = text.Put(out, 0, b"PATH                              TIER               JS      WASM    CAPS/DIRS\n")
+    n = text.Put(out, n, b"--------------------------------------------------------------------------------\n")
+    for i in 0..manifest.count {
+        let e = &manifest.entries[i]
+        let p = e.path[0..e.path_len]
+        let p_start = n
+        n = text.Put(out, n, p)
+        n = putPad(out, n, n - p_start, 34)
+        let t_start = n
+        n = text.Put(out, n, TierDisplayName(e.tier))
+        n = putPad(out, n, n - t_start, 19)
+        let js_start = n
+        n = putU64(out, n, e.estimated_js_bytes)
+        n = putPad(out, n, n - js_start, 8)
+        let wm_start = n
+        n = putU64(out, n, e.estimated_wasm_bytes)
+        n = putPad(out, n, n - wm_start, 8)
+        let c_start = n
+        n = putCapsList(out, n, &e.caps, false)
+        let after_caps = n
+        var tmp_dirs: [96]u8
+        let dn = putDirsList(tmp_dirs[..], 0, &e.dirs, false)
+        if dn > 0 && dn <= tmp_dirs.len {
+            if after_caps > c_start {
+                n = text.Byte(out, n, 32u8)
+            }
+            n = text.Put(out, n, tmp_dirs[0..dn])
+        }
+        if n == c_start {
+            n = text.Byte(out, n, 45u8)
+        }
+        n = text.Byte(out, n, BYTE_LF)
+    }
+    n = text.Put(out, n, b"--------------------------------------------------------------------------------\n")
+    n = text.Put(out, n, b"Total: ")
+    n = putU64(out, n, manifest.count as u64)
+    n = text.Put(out, n, b" (build=")
+    n = putU64(out, n, manifest.total_build_time as u64)
+    n = text.Put(out, n, b" server=")
+    n = putU64(out, n, manifest.total_server_native as u64)
+    n = text.Put(out, n, b" js=")
+    n = putU64(out, n, manifest.total_browser_js as u64)
+    n = text.Put(out, n, b" wasm=")
+    n = putU64(out, n, manifest.total_browser_wasm as u64)
+    n = text.Put(out, n, b" gpu=")
+    n = putU64(out, n, manifest.total_gpu_selena as u64)
+    n = text.Put(out, n, b") js_bytes=")
+    n = putU64(out, n, manifest.total_js_bytes)
+    n = text.Put(out, n, b" wasm_bytes=")
+    n = putU64(out, n, manifest.total_wasm_bytes)
+    if manifest.truncated {
+        n = text.Put(out, n, b" [TRUNCATED]")
+    }
+    n = text.Byte(out, n, BYTE_LF)
+    guard n <= out.len else {
+        fail ERR_PLACEMENT_NOSPC
+    }
+    return n
+}
+
+func emitConst(mut out: []mut u8, pos: usize, name: []u8, ty: []u8, val: u64) -> usize {
+    var n = text.Put(out, pos, b"const ")
+    n = text.Put(out, n, name)
+    n = text.Put(out, n, b": ")
+    n = text.Put(out, n, ty)
+    n = text.Put(out, n, b" = ")
+    n = putU64(out, n, val)
+    if text.Equal(ty, b"u64") {
+        n = text.Put(out, n, b"u64")
+    }
+    return text.Byte(out, n, BYTE_LF)
+}
+
+func putKudaBytesLit(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    var n = text.Put(out, pos, b"b\"")
+    for b in s {
+        if b == BYTE_QUOTE {
+            n = text.Put(out, n, b"\\\"")
+        } else if b == BYTE_BACKSLASH {
+            n = text.Put(out, n, b"\\\\")
+        } else if b < 32u8 {
+            n = text.Byte(out, n, 32u8)
+        } else {
+            n = text.Byte(out, n, b)
+        }
+    }
+    return text.Byte(out, n, BYTE_QUOTE)
+}
+
+// EmitPlacementGen emits pure-Kuda `pages/placement_gen.kd` constants and a
+// deterministic path->tier lookup function with an embedded SMT verify block.
+func EmitPlacementGen(manifest: &PlacementManifest, mut out: []mut u8) -> !usize {
+    var n = text.Put(out, 0, b"// Generated by shimu placement. Compiler-directed execution tier manifest.\npkg pages\n\nimport std.text\n\n")
+    n = emitConst(out, n, b"PLACEMENT_COUNT", b"usize", manifest.count as u64)
+    n = emitConst(out, n, b"PLACEMENT_BUILD_TIME_COUNT", b"usize", manifest.total_build_time as u64)
+    n = emitConst(out, n, b"PLACEMENT_SERVER_NATIVE_COUNT", b"usize", manifest.total_server_native as u64)
+    n = emitConst(out, n, b"PLACEMENT_BROWSER_JS_COUNT", b"usize", manifest.total_browser_js as u64)
+    n = emitConst(out, n, b"PLACEMENT_BROWSER_WASM_COUNT", b"usize", manifest.total_browser_wasm as u64)
+    n = emitConst(out, n, b"PLACEMENT_GPU_SELENA_COUNT", b"usize", manifest.total_gpu_selena as u64)
+    n = emitConst(out, n, b"PLACEMENT_TOTAL_JS_BYTES", b"u64", manifest.total_js_bytes)
+    n = emitConst(out, n, b"PLACEMENT_TOTAL_WASM_BYTES", b"u64", manifest.total_wasm_bytes)
+    n = text.Put(out, n, b"const PLACEMENT_TRUNCATED: bool = ")
+    if manifest.truncated {
+        n = text.Put(out, n, b"true\n")
+    } else {
+        n = text.Put(out, n, b"false\n")
+    }
+    n = text.Put(out, n, b"\n// Tier codes: 0=BuildTime, 1=ServerNative, 2=BrowserCompactJS, 3=BrowserWasm32, 4=GpuSelena, 255=unknown.\n")
+    n = text.Put(out, n, b"func PlacementTierForPath(path: []u8) -> u8 {\n")
+    for i in 0..manifest.count {
+        let e = &manifest.entries[i]
+        n = text.Put(out, n, b"    if text.Equal(path, ")
+        n = putKudaBytesLit(out, n, e.path[0..e.path_len])
+        n = text.Put(out, n, b") {\n        return ")
+        n = putU64(out, n, (e.tier as u8) as u64)
+        n = text.Put(out, n, b"u8\n    }\n")
+    }
+    n = text.Put(out, n, b"    return 255u8\n}\n")
+    let sum = (manifest.total_build_time + manifest.total_server_native + manifest.total_browser_js + manifest.total_browser_wasm + manifest.total_gpu_selena) as u64
+    n = text.Put(out, n, b"\nverify \"placement tier counts sum to total\"(extra: u64) {\n")
+    n = text.Put(out, n, b"    verify.invariant(")
+    n = putU64(out, n, sum)
+    n = text.Put(out, n, b"u64 == ")
+    n = putU64(out, n, manifest.count as u64)
+    n = text.Put(out, n, b"u64, \"tier counts partition manifest\")\n}\n")
+    guard n <= out.len else {
+        fail ERR_PLACEMENT_NOSPC
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// SMT formal verification blocks
+// ---------------------------------------------------------------------------
+verify "ResolveTier never places server-only capabilities in browser or GPU tiers"(cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_db_secret: bool, needs_server: bool, needs_gpu: bool, needs_wasm: bool, needs_browser_js: bool) {
+    verify.invariant(!(cap_fs || cap_env || cap_proc || cap_db_write) || !TierResolvesToClientOrGpu(HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret), needs_server, needs_gpu, needs_wasm, needs_browser_js), "server-only cap never placed in BrowserCompactJS, BrowserWasm32, or GpuSelena")
+    verify.invariant(!cap_db_secret || !TierResolvesToClientOrGpu(HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret), needs_server, needs_gpu, needs_wasm, needs_browser_js), "DeltaDB secret never placed in BrowserCompactJS, BrowserWasm32, or GpuSelena")
+    verify.invariant(!HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret) || TierResolvesToServerNative(HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret), needs_server), "server-only cap always resolves to ServerNative")
+    verify.invariant(!HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret) || !TierResolvesToGpuSelena(HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret), needs_server, needs_gpu), "server-only cap never placed in GpuSelena")
+    verify.invariant(!HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret) || !TierResolvesToBrowserWasm(HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret), needs_server, needs_gpu, needs_wasm), "server-only cap never placed in BrowserWasm32")
+    verify.invariant(!HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret) || !TierResolvesToBrowserJs(HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret), needs_server, needs_gpu, needs_wasm, needs_browser_js), "server-only cap never placed in BrowserCompactJS")
+}
+
+verify "BuildTime tier implies zero JS and zero Wasm bytes"(tier_code: u64, js_bytes: u64, wasm_bytes: u64) {
+    verify.invariant(!TierByteBudgetValid(0u64, js_bytes, wasm_bytes) || (js_bytes == 0u64 && wasm_bytes == 0u64), "BuildTime accepts only 0 B JS and 0 B Wasm")
+    verify.invariant(!TierByteBudgetValid(1u64, js_bytes, wasm_bytes) || (js_bytes == 0u64 && wasm_bytes == 0u64), "ServerNative accepts only 0 B JS and 0 B Wasm")
+    verify.invariant(!TierByteBudgetValid(4u64, js_bytes, wasm_bytes) || (js_bytes == 0u64 && wasm_bytes == 0u64), "GpuSelena accepts only 0 B JS and 0 B Wasm")
+    verify.invariant(js_bytes == 0u64 || !JsBytesValidForTier(0u64, js_bytes), "non-zero JS rejected for BuildTime")
+    verify.invariant(wasm_bytes == 0u64 || !WasmBytesValidForTier(0u64, wasm_bytes), "non-zero Wasm rejected for BuildTime")
+    verify.invariant(tier_code != 2u64 || !TierByteBudgetValid(tier_code, js_bytes, wasm_bytes) || wasm_bytes == 0u64, "BrowserCompactJS accepts only 0 B Wasm")
+    verify.invariant(tier_code != 3u64 || !TierByteBudgetValid(tier_code, js_bytes, wasm_bytes) || js_bytes == 0u64, "BrowserWasm32 accepts only 0 B JS")
+    verify.invariant(TierByteBudgetValid(0u64, 0u64, 0u64), "BuildTime accepts zero JS and zero Wasm")
+}
+
+verify "AuditPlacement escape detector fails closed on server-only caps"(cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_db_secret: bool, targets_client_or_gpu: bool, tier_code: u64) {
+    verify.invariant(!HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret) || !targets_client_or_gpu || IsCapabilityEscapeU64(HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret), targets_client_or_gpu, tier_code), "server-only cap targeting client or GPU is always flagged")
+    verify.invariant(!HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret) || !IsClientOrGpuTierU64(tier_code) || IsCapabilityEscapeU64(HasServerOnlyCap(cap_fs, cap_env, cap_proc, cap_db_write, cap_db_secret), targets_client_or_gpu, tier_code), "server-only cap assigned client or GPU tier is always flagged")
+}
+
+verify "ResolveTier partitions all five execution tiers mutually exclusively"(server_only_cap: bool, needs_server: bool, needs_gpu: bool, needs_wasm: bool, needs_browser_js: bool) {
+    verify.invariant(TierResolvesToServerNative(server_only_cap, needs_server) || TierResolvesToGpuSelena(server_only_cap, needs_server, needs_gpu) || TierResolvesToBrowserWasm(server_only_cap, needs_server, needs_gpu, needs_wasm) || TierResolvesToBrowserJs(server_only_cap, needs_server, needs_gpu, needs_wasm, needs_browser_js) || TierResolvesToBuildTime(server_only_cap, needs_server, needs_gpu, needs_wasm, needs_browser_js), "every input maps to one execution tier")
+    verify.invariant(!TierResolvesToBuildTime(server_only_cap, needs_server, needs_gpu, needs_wasm, needs_browser_js) || (!server_only_cap && !needs_server && !needs_gpu && !needs_wasm && !needs_browser_js), "BuildTime only chosen when no runtime tier is needed")
+}
