@@ -143,17 +143,31 @@ function b64ToBytes(b64) {
   }
 }
 
-// 7. No-op 200 response with empty kdb_b64 settles tx cleanly (pending === 0).
+// 7. No-op 200 response with empty kdb_b64 + exact echoed txId settles tx cleanly (pending === 0);
+//    missing txId MUST NOT settle the pending transaction.
 {
   const { root } = makeDom(["5", "5", "odd"]);
+  const cNoEcho = mod.createReactiveClient({
+    root,
+    csrf: "t",
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, revision: 1, kdb_b64: "" }) }),
+  });
+  await cNoEcho.submitAction("create_task", "5", {});
+  if (cNoEcho.state().pending !== 1) {
+    throw new Error("missing txId must NOT clear pending tx: " + JSON.stringify(cNoEcho.state()));
+  }
+
   const c = mod.createReactiveClient({
     root,
     csrf: "t",
-    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, revision: 9, kdb_b64: "" }) }),
+    fetch: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, revision: 1, txId: body.txId, kdb_b64: "" }) };
+    },
   });
   const r = await c.submitAction("create_task", "5", {});
   if (!r.ok || c.state().pending !== 0) {
-    throw new Error("no-op 200 left transaction pending: " + JSON.stringify(c.state()));
+    throw new Error("no-op 200 with matching txId left tx pending: " + JSON.stringify(c.state()));
   }
 }
 
@@ -162,21 +176,26 @@ function b64ToBytes(b64) {
   const { root, get } = makeDom(["2", "2", "even"]);
   let resolveOld;
   let resolveNew;
+  let txNew = "";
   let call = 0;
   const c = mod.createReactiveClient({
     root,
     csrf: "t",
-    fetch: () => {
+    fetch: (_url, opts) => {
       call += 1;
+      const body = JSON.parse(opts.body);
       if (call === 1) return new Promise((r) => { resolveOld = r; });
+      txNew = body.txId;
       return new Promise((r) => { resolveNew = r; });
     },
   });
   const pOld = c.submitAction("create_task", "11", {});
   const pNew = c.submitAction("create_task", "5", {});
-  resolveNew({ ok: true, status: 200, json: async () => ({ ok: true, revision: 2, kdb_b64: kdbRevAB64 }) });
+  resolveNew({ ok: true, status: 200, json: async () => ({ ok: true, revision: 2, txId: txNew, kdb_b64: kdbRevAB64 }) });
   const rNew = await pNew;
-  if (!rNew.ok || get("tasks_total") !== "5") throw new Error("newer tx did not commit");
+  if (!rNew.ok || get("tasks_total") !== "5" || c.state().pending !== 0) {
+    throw new Error("newer tx did not commit cleanly");
+  }
   resolveOld({ ok: false, status: 403, json: async () => ({ ok: false }) });
   const rOld = await pOld;
   if (rOld.ok || rOld.rolledBack) throw new Error("stale failure should not report rolledBack=true");
@@ -219,31 +238,34 @@ function b64ToBytes(b64) {
 }
 
 // 11. Revision gap detection (rev 3 arriving while at rev 1) skips gapped delta and triggers /api/state resync.
+//     Empty-response rev gap (rev 9 at rev 3) ALSO triggers resync instead of jumping lastRev;
+//     stale snapshot (rev 2 < rev 3) MUST NOT mutate DOM.
 {
   const { root, get } = makeDom(["2", "2", "even"]);
   let resyncCalls = 0;
+  let nextSnapRev = 3;
   const c = mod.createReactiveClient({
     root,
     csrf: "t",
-    fetch: async (url) => {
+    fetch: async (url, opts) => {
       if (url.endsWith("/api/state")) {
         resyncCalls += 1;
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            revision: 3,
-            nodes: { tasks_total: "6", open_count: "6", parity: "even" },
+            revision: nextSnapRev,
+            nodes: { tasks_total: nextSnapRev === 2 ? "999" : "6", open_count: "6", parity: "even" },
           }),
         };
       }
-      return { ok: true, status: 200, json: async () => ({ ok: true, revision: 1, kdb_b64: "" }) };
+      const body = JSON.parse(opts.body);
+      const rev = body.value === "jump" ? 9 : 1;
+      return { ok: true, status: 200, json: async () => ({ ok: true, revision: rev, txId: body.txId, kdb_b64: "" }) };
     },
   });
-  // Seed client at rev 1 via no-op response.
   await c.submitAction("create_task", "2", {});
   if (c.state().rev !== 1) throw new Error("expected rev=1 seed, got " + c.state().rev);
-  // Frame B is rev 3 -> gap (3 > 1 + 1)! Must NOT apply delta directly; must trigger /api/state resync.
   const gapRes = c.reconcileKdb(b64ToBytes(kdbRevBB64));
   if (!gapRes.gap || gapRes.applied !== 0 || resyncCalls !== 1) {
     throw new Error("expected gap detection + resync, got " + JSON.stringify(gapRes) + " calls=" + resyncCalls);
@@ -251,6 +273,14 @@ function b64ToBytes(b64) {
   await new Promise((r) => setTimeout(r, 10));
   if (c.state().rev !== 3 || get("tasks_total") !== "6" || get("parity") !== "even") {
     throw new Error("resync did not restore authoritative rev 3 state");
+  }
+  // Empty action response with gapped revision (9 > 3 + 1) must NOT jump lastRev to 9;
+  // stale snapshot (rev 2 < 3) must NOT overwrite DOM with "999".
+  nextSnapRev = 2;
+  await c.submitAction("create_task", "jump", {});
+  await new Promise((r) => setTimeout(r, 10));
+  if (c.state().rev !== 3 || resyncCalls !== 2 || get("tasks_total") === "999") {
+    throw new Error("empty-response gap or stale snapshot check failed: rev=" + c.state().rev + " val=" + get("tasks_total"));
   }
 }
 
