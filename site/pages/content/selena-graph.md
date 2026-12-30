@@ -80,6 +80,31 @@ Try `0.22` instead of `0.09`. Regenerate the assets and compile to a second file
 
 The orbit starts at byte 112. A 4 by 4 matrix takes 64 bytes and each of the three normal-matrix columns occupies 16 bytes including padding. The motion function updates the existing 176-byte view so the material values survive every frame.
 
+## Pose a wing in a transparent scene
+
+On the [homepage](/), pause the flying pig and select **Flight**. Drag the **Wing lift** slider. Each feather moves with its quill while the camera stays put. Try **Aurora** or **Rose** and drag Shimu to see the colors change with the light. Select **Reset** to return to the natural finish. You can also [open the player by itself](/flight.html) to orbit and zoom.
+
+In `site/scene/flight/feathers.kd`, Kuda shapes ten long flight feathers and four overlapping rows of shorter feathers on each wing. Each feather is a series of elliptical sections swept along a curved shaft. The vertex shader turns the wing about the shoulder. Each vertex carries two UV coordinates. Their whole parts identify the material and the joint. The fractional parts describe where the vertex sits across the vane and along the shaft. The fragment shader uses these coordinates to place fine barbs on both sides of the feather.
+
+Tap the pig or focus its canvas and press **W** to wink. The wink runs independently of the eight-second flight loop, so you can try it while paused. The motion module shares a 160-byte view with the GPU. `Animate` fills the first 128 bytes with the camera matrices, wing beat, feather lag, vertical motion and blink. It also writes the focal length at byte 140. `Control` writes the following settings on demand.
+
+| Channel | Value | Byte offset |
+| --- | --- | --- |
+| 0 | Halo off or on, 0 or 1 | 128 |
+| 1 | Wing lift from 0 to 1 | 132 |
+| 2 | Natural, Aurora or Rose, numbered 0 to 2 | 136 |
+| 3 | Light position, x and y from −1 to 1 | 144 and 148 |
+| 4 | Eyelid closure from 0 to 1 | 152 |
+
+To change the cadence, open `site/scene/flight/motion.kd` and replace `let beat = phase * 8.0` with `let beat = phase * 12.0`. The loop lasts eight seconds, so twelve beats produce 1.5 beats per second. Build from `site/` with a fresh output name.
+
+```sh
+kuda run scene/flight -- dist/flight-assets
+kuda build --target=webgpu --assets dist/flight-assets --motion scene/flight/motion.kd -o dist/flight.html scene/flight/graph.sel
+```
+
+The homepage requests `/flight.html?paused&embed&transparent&size=768`. The graph clears the background to transparent black. The browser composites the pig over the orbit ribbon. Shimu waits for a completed frame and the player's transparency flag before hiding the illustration.
+
 ## Pick the right example
 
 Use the [galaxy](/scene3d) to see Kuda calculate star positions in WebAssembly. Use the rosette to see compute generate a draw directly on the GPU. The [3D guide](/docs/scene3d-webgpu) shows how to write one instance by hand.
