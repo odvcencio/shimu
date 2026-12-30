@@ -25,7 +25,7 @@ The same language also reaches the browser as WebAssembly, so games, 3D scenes a
 
 ### Platform highlights (Cycles 1–4)
 
-Built and verified on **Kuda `v0.21.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.8.0`**.
+Built and verified on **Kuda `v0.23.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.8.0`**.
 
 - **Cycle 1 — Reactive DAG, verification & unified stage:** Declarative `@query`, `@derive`, and `@live` DAG directives compiled into `pages/graph_gen.kd` (`web/graph`), whole-app security/budget auditing (`shimu verify --app` with `--facts` zero-alloc enforcement and emitted `pages/capacities_gen.kd` / `.kuda/app_security.protocol`), zero-alloc schema/migration codegen (`web/schema`, `shimu generate`), verified `<Stage>` runtime (`web/stage`), and generalized game primitives (`game/{entity,state,ai}`).
 - **Cycle 2 — Placement, streaming SSR & reproducible releases:** Compiler-directed execution tier analyzer (`shimu plan`), out-of-order streaming SSR, zero-hydration resumable islands, proven speculative prefetch, and reproducible sealed release receipts (`shimu release`).
