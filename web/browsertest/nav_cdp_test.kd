@@ -1,0 +1,227 @@
+// Live Chrome CDP tests for web/nav/navigation.js, web/kdb/kdb.js, and web/live/live.js.
+pkg shimu.web.browsertest
+
+import std.text
+
+test "nav CDP suite exercises kdb multi-op patching, navigation SPA lifecycle, and live transports" {
+    var chromePath: [512]u8
+    if FindChrome(chromePath[..]) == 0 {
+        println("SKIP nav CDP suite: no executable Chrome found")
+        return
+    }
+    let html = str.as_bytes("""
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Shimu Nav/KDB/Live CDP Suite</title></head>
+<body>
+<div id="kdb-root">
+  <span data-kdb="status">idle</span>
+  <a data-kdb="link" data-old="yes" href="#">Link</a>
+  <div data-kdb="box" class="base">Box</div>
+</div>
+<div id="live-root" data-shimu-live="ws://127.0.0.1:1/live">
+  <span data-kdb="live-msg">wait</span>
+</div>
+<script type="module">
+let passed = 0;
+let failed = 0;
+const errors = [];
+function check(name, cond) {
+  if (cond) {
+    passed += 1;
+  } else {
+    failed += 1;
+    errors.push(name);
+  }
+}
+function encodeKdbPacket(ops, rev) {
+  const enc = new TextEncoder();
+  const encoded = ops.map((op) => ({
+    id: op.id,
+    kind: op.kind,
+    flags: op.flags || 0,
+    key: enc.encode(op.key || ""),
+    val: enc.encode(op.val || "")
+  }));
+  const hasRev = rev !== undefined && rev !== null;
+  const hdrLen = hasRev ? 12 : 8;
+  let total = hdrLen;
+  for (const op of encoded) total += 12 + op.key.length + op.val.length;
+  const buf = new Uint8Array(total);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, 0x3142444b, true);
+  const flagsVer = 1 | (hasRev ? (16 << 8) : 0);
+  dv.setUint16(4, flagsVer, true);
+  dv.setUint16(6, encoded.length, true);
+  if (hasRev) dv.setUint32(8, rev >>> 0, true);
+  let pos = hdrLen;
+  for (const op of encoded) {
+    dv.setUint32(pos, op.id >>> 0, true);
+    dv.setUint32(pos + 4, op.val.length, true);
+    dv.setUint16(pos + 8, op.key.length, true);
+    buf[pos + 10] = op.kind;
+    buf[pos + 11] = op.flags;
+    pos += 12;
+    buf.set(op.key, pos);
+    pos += op.key.length;
+    buf.set(op.val, pos);
+    pos += op.val.length;
+  }
+  return buf;
+}
+function toBase64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 1) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+try {
+  const kdb = await import("/web/kdb/kdb.js");
+  const nav = await import("/web/nav/navigation.js");
+  const live = await import("/web/live/live.js");
+
+  check("kdb.hashId", kdb.hashId("") === 0x811c9dc5 && kdb.hashId("status") === kdb.hashId(new TextEncoder().encode("status")) && kdb.hashId("status") !== kdb.hashId("box"));
+
+  const root = document.getElementById("kdb-root");
+  const pkt = encodeKdbPacket([
+    { id: kdb.hashId("status"), kind: 1, val: "active" },
+    { id: kdb.hashId("link"), kind: 2, key: "title", val: "Hello" },
+    { id: kdb.hashId("link"), kind: 2, key: "data-old", val: "", flags: 1 },
+    { id: kdb.hashId("box"), kind: 4, key: "hot", val: "toggle" },
+    { id: kdb.hashId("box"), kind: 5, key: "color", val: "rgb(1, 2, 3)" }
+  ], 7);
+  const res = kdb.applyKdb(pkt, root);
+  const statusEl = root.querySelector("[data-kdb='status']");
+  const linkEl = root.querySelector("[data-kdb='link']");
+  const boxEl = root.querySelector("[data-kdb='box']");
+  check("kdb.multi-op", res && res.a === 5 && res.rev === 7 && statusEl.textContent === "active" && linkEl.getAttribute("title") === "Hello" && linkEl.getAttribute("data-old") === null && boxEl.classList.contains("hot") && boxEl.style.color === "rgb(1, 2, 3)");
+
+  const toggleOff = encodeKdbPacket([{ id: kdb.hashId("box"), kind: 4, key: "hot", val: "toggle" }], 8);
+  const res2 = kdb.applyKdb(toggleOff, root);
+  check("kdb.toggle-off", res2 && res2.a === 1 && res2.rev === 8 && !boxEl.classList.contains("hot"));
+
+  check("kdb.reject-bad", kdb.applyKdb(new Uint8Array([1, 2, 3, 4]), root) === 0 && kdb.applyKdb(new Uint8Array(12), root) === 0);
+
+  const reqUrls = [];
+  const makeResp = (body, cc = "public, max-age=60") => new Response(body, {
+    headers: { "X-Shimu-Nav": "1", "Content-Type": "text/html", "Cache-Control": cc }
+  });
+  const win = new EventTarget();
+  const doc = win.document = new EventTarget();
+  let mainNode;
+  const mkEl = (val) => ({
+    value: val,
+    hasAttribute: () => false,
+    setAttribute() {},
+    focus() {},
+    cloneNode: () => mkEl(val),
+    replaceWith(next) { mainNode = next; }
+  });
+  mainNode = mkEl("home");
+  doc.querySelector = () => mainNode;
+  win.DOMParser = class {
+    parseFromString(text) {
+      return {
+        title: text,
+        querySelector: (sel) => sel === "main" ? mkEl(text) : null,
+        querySelectorAll: () => [mkEl(text)]
+      };
+    }
+  };
+  win.fetch = (url, opts) => {
+    if (!opts || opts.headers["X-Shimu-Nav"] !== "1") throw new Error("missing nav header");
+    reqUrls.push(url);
+    return Promise.resolve(makeResp(new URL(url).pathname));
+  };
+  win.location = new URL("https://app.test/home");
+  win.location.assign = (u) => { win.fallback = u; };
+  win.history = {
+    scrollRestoration: "auto",
+    state: { keep: 1 },
+    replaceState(s) { this.state = s; },
+    pushState(s, _, href) { this.state = s; win.location.href = href; }
+  };
+  win.scrollX = 0;
+  win.scrollY = 42;
+  win.scrollTo = (x, y) => { win.scrollX = x; win.scrollY = y; };
+  let navEvents = 0;
+  doc.addEventListener("shimu:navigated", () => { navEvents += 1; });
+  const dispatchLink = (href, type = "click") => {
+    doc.closest = () => ({ href, hasAttribute: (k) => k === "data-shimu-prefetch" });
+    const ev = Object.assign(new Event(type, { cancelable: true }), { button: 0 });
+    doc.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  };
+  const origNav = nav.navigation;
+  const disposeNav = origNav(win);
+  dispatchLink("/about", "pointerover");
+  const prevented = dispatchLink("/about", "click");
+  await new Promise((r) => setTimeout(r, 20));
+  const navOk = prevented && reqUrls.length === 1 && mainNode.value === "/about" && doc.title === "/about" && navEvents === 1 && win.scrollY === 0;
+  const extPrevented = dispatchLink("https://other.test/", "click");
+  doc.dispatchEvent(new Event("shimu:invalidate"));
+  dispatchLink("/about", "click");
+  disposeNav();
+  check("nav.prefetch+swap+external+dispose", typeof origNav === "function" && navOk && extPrevented === false && win.history.scrollRestoration === "auto");
+
+  const origWs = globalThis.WebSocket;
+  const origEs = globalThis.EventSource;
+  const wsList = [];
+  const esList = [];
+  globalThis.WebSocket = class {
+    constructor(url) { this.url = url; this.closed = false; this.listeners = new Map(); wsList.push(this); }
+    addEventListener(t, fn) { this.listeners.set(t, fn); }
+    emit(t, ev) { const fn = this.listeners.get(t); if (fn) fn(ev); }
+    close() { this.closed = true; }
+  };
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.closed = false; this.listeners = new Map(); esList.push(this); }
+    addEventListener(t, fn) { this.listeners.set(t, fn); }
+    emit(t, ev) { const fn = this.listeners.get(t); if (fn) fn(ev); }
+    close() { this.closed = true; }
+  };
+  try {
+    const liveRoot = document.getElementById("live-root");
+    const liveEl = liveRoot.querySelector("[data-kdb='live-msg']");
+    const wsConn = live.connectLive("ws://127.0.0.1:9999/ws", { root: liveRoot });
+    const f1 = encodeKdbPacket([{ id: kdb.hashId("live-msg"), kind: 1, val: "v2" }], 2);
+    const fStale = encodeKdbPacket([{ id: kdb.hashId("live-msg"), kind: 1, val: "stale" }], 1);
+    wsList[0].emit("message", { data: f1.buffer });
+    wsList[0].emit("message", { data: fStale.buffer });
+    wsConn.close();
+    check("live.ws+rev-dedup", wsConn.transport === "ws" && liveEl.textContent === "v2" && wsList[0].closed === true);
+
+    const sseConn = live.connectLive("/events", { root: liveRoot });
+    const f2 = encodeKdbPacket([{ id: kdb.hashId("live-msg"), kind: 1, val: "sse-v3" }], 3);
+    esList[0].emit("kdb", { data: toBase64(f2) });
+    sseConn.close();
+    check("live.sse-base64", sseConn.transport === "sse" && liveEl.textContent === "sse-v3" && esList[0].closed === true);
+
+    const autoCount = live.autoConnectLive(document);
+    check("live.autoConnect", autoCount === 1 && wsList.length === 2);
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.EventSource = origEs;
+  }
+} catch (err) {
+  failed += 1;
+  errors.push(String(err && err.message ? err.message : err));
+}
+window.__shimuSuite = { done: true, ok: failed === 0, passed, failed, errors };
+</script>
+</body>
+</html>
+""")
+    var report: SuiteReport
+    let ok = RunBrowserSuite(b"", html, 8u32, &mut report)
+    if !ok {
+        println("FAIL nav CDP suite: {} json={}", report.error_msg[0..report.error_msg_len].as_str(), report.result_json[0..report.result_json_len].as_str())
+    }
+    assert(report.chrome_found)
+    assert(report.audit_ok)
+    assert(ok)
+    assert(report.passed == 8u32)
+    assert(report.failed == 0u32)
+    assert(report.console_errors == 0)
+    assert(report.page_errors == 0)
+    println("PASS nav CDP suite passed={} json={}", report.passed, report.result_json[0..report.result_json_len].as_str())
+}
