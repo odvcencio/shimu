@@ -12,6 +12,7 @@ const (
     DevCache = "Cache-Control: no-store\r\n"
     DevConnections: usize = 32
     DevBodyBytes: usize = 1048576
+    ERR_SYMLINK: i32 = 40
 )
 
 enum DevMode {
@@ -278,11 +279,17 @@ func studioWriteFileAtomic(path: []u8, data: []u8) -> !void uses /fs:rw {
     guard studio.IsSafeStudioPath(path) else {
         fail ERR_PROTO
     }
+    guard studio.RejectSymlinkPath(b".", path) else {
+        fail ERR_SYMLINK
+    }
     var tmpPath: [256]u8
     var tn = text.Put(tmpPath[..], 0, path)
     tn = text.Put(tmpPath[..], tn, b".studio-tmp")
     guard tn <= tmpPath.len else {
         fail ERR_NAMETOOLONG
+    }
+    guard studio.RejectSymlinkPath(b".", tmpPath[0..tn]) else {
+        fail ERR_SYMLINK
     }
     let tmpStr = tmpPath[0..tn].as_str()
     fs.unlink(tmpStr)
@@ -333,10 +340,16 @@ func studioStatusHttpCode(st: studio.PatchStatus) -> i32 {
     return 400
 }
 
-func studioHandleState(fd: i32, req: &http.Request, eng: &studio.StudioEngine) uses /net:rw {
+func studioHandleState(fd: i32, req: &http.Request, eng: &studio.StudioEngine) uses /fs:ro, /net:rw {
     guard studio.VerifyOrigin(req.Header(b"host"), req.Header(b"origin")) else {
         http.SendPlain(fd, 403, DevCache.bytes(), b"Expected a loopback Host and Origin")
         return
+    }
+    for i in 0..studio.MAX_STUDIO_TABS {
+        if eng.tabs[i].used && !studio.RejectSymlinkPath(b".", eng.tabs[i].path[0..eng.tabs[i].path_len]) {
+            http.SendPlain(fd, 403, DevCache.bytes(), b"Symlink path rejected")
+            return
+        }
     }
     var buf: [16384]u8
     let n = eng.FormatStateJSON(buf[..])
@@ -379,6 +392,11 @@ func studioApplyAndWrite(
     path: []u8,
     patchRes: &mut studio.PatchResult,
 ) -> i32 uses /fs:rw {
+    guard studio.RejectSymlinkPath(b".", path) else {
+        patchRes.status = studio.PatchStatus.InvalidPath
+        patchRes.error_msg_len = text.Put(patchRes.error_msg[..], 0, b"symlink path rejected")
+        return 403
+    }
     let applied = studio.ApplyGuardedPatch(eng, patchReq, patchRes)
     if !(applied.err == 0 && applied.val && patchRes.status == studio.PatchStatus.Ok) {
         return studioStatusHttpCode(patchRes.status)
@@ -389,6 +407,11 @@ func studioApplyAndWrite(
         let wr = studioWriteFileAtomic(path, eng.tabs[idx].data[0..eng.tabs[idx].data_len])
         if wr.err != 0 {
             let _ = eng.RestoreLatestBackup(path)
+            if wr.err == ERR_SYMLINK {
+                patchRes.status = studio.PatchStatus.InvalidPath
+                patchRes.error_msg_len = text.Put(patchRes.error_msg[..], 0, b"symlink path rejected")
+                return 403
+            }
             return 500
         }
     }
@@ -430,11 +453,17 @@ func studioHandlePatch(
     let tcLen = studioJsonFieldStr(req.body, b"targetC", targetCBuf[..])
     let valLen = studioJsonFieldStr(req.body, b"value", valBuf[..])
 
-    if pathLen > 0 && studio.IsSafeStudioPath(pathBuf[0..pathLen]) && eng.FindTab(pathBuf[0..pathLen]).is_none() {
-        var fileBuf: [16384]u8
-        let loaded = studioReadFileLimited(pathBuf[0..pathLen], fileBuf[..])
-        if loaded.err == 0 {
-            let _ = eng.OpenOrSeedFile(pathBuf[0..pathLen], fileBuf[0..loaded.val])
+    if pathLen > 0 && studio.IsSafeStudioPath(pathBuf[0..pathLen]) {
+        guard studio.RejectSymlinkPath(b".", pathBuf[0..pathLen]) else {
+            http.SendPlain(fd, 403, DevCache.bytes(), b"Symlink path rejected")
+            return false
+        }
+        if eng.FindTab(pathBuf[0..pathLen]).is_none() {
+            var fileBuf: [16384]u8
+            let loaded = studioReadFileLimited(pathBuf[0..pathLen], fileBuf[..])
+            if loaded.err == 0 {
+                let _ = eng.OpenOrSeedFile(pathBuf[0..pathLen], fileBuf[0..loaded.val])
+            }
         }
     }
 
@@ -455,6 +484,10 @@ func studioHandlePatch(
     let code = studioApplyAndWrite(eng, &patchReq, pathBuf[0..pathLen], &mut patchRes)
     if code == 500 {
         http.SendPlain(fd, 500, DevCache.bytes(), b"Atomic disk write failed")
+        return false
+    }
+    if code == 403 && patchRes.status != studio.PatchStatus.ForbiddenOrigin {
+        http.SendPlain(fd, 403, DevCache.bytes(), b"Symlink path rejected")
         return false
     }
     if code == 200 {
