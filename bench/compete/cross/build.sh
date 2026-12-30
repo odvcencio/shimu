@@ -11,6 +11,9 @@ SHIMU_IO_MODE="${SHIMU_IO_MODE:-uring}"
 SHIMU_BUILD_FLAGS="-O2 --io=${SHIMU_IO_MODE}"
 
 mkdir -p "${ROOT}/bin"
+# Invalidate any previous manifest before rebuilding so a partial failure can
+# never leave stale toolchain/build flags beside a newly compiled binary.
+rm -f "${ROOT}/bin/build-manifest.json" "${ROOT}/bin/build-manifest.json.tmp"
 
 echo "[1/4] Building Shimu server (${KUDA_BIN} build ${SHIMU_BUILD_FLAGS})..."
 if ! (cd "${REPO_ROOT}" && "${KUDA_BIN}" build -O2 "--io=${SHIMU_IO_MODE}" -o "${ROOT}/bin/shimu_srv" ./bench/compete/cross/servers/shimu_srv); then
@@ -44,7 +47,7 @@ if [ -n "${NODE_BIN}" ]; then
   NODE_VER="$("${NODE_BIN}" --version 2>/dev/null | head -n 1 || true)"
 fi
 
-python3 - "${ROOT}/bin/build-manifest.json" "${KUDA_BIN}" "${KUDA_VER}" "${SHIMU_IO_MODE}" "${SHIMU_BUILD_FLAGS}" "${GO_BIN}" "${GO_VER}" "${RUST_VER}" "${NODE_BIN}" "${NODE_VER}" <<'PY'
+python3 - "${ROOT}/bin/build-manifest.json.tmp" "${KUDA_BIN}" "${KUDA_VER}" "${SHIMU_IO_MODE}" "${SHIMU_BUILD_FLAGS}" "${GO_BIN}" "${GO_VER}" "${RUST_VER}" "${NODE_BIN}" "${NODE_VER}" <<'PY'
 import json, sys, datetime
 out, kuda_bin, kuda_ver, shimu_io_mode, shimu_build_flags, go_bin, go_ver, rust_ver, node_bin, node_ver = sys.argv[1:11]
 data = {
@@ -63,6 +66,7 @@ with open(out, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
 PY
+mv "${ROOT}/bin/build-manifest.json.tmp" "${ROOT}/bin/build-manifest.json"
 
 echo "Built all artifacts in ${ROOT}/bin:"
 ls -lh "${ROOT}/bin"

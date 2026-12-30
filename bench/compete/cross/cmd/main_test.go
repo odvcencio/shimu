@@ -173,3 +173,26 @@ func TestFormatNodeLabel(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestFormatMarkdownShowsBuildFlagsWithoutKudaVersion(t *testing.T) {
+	rep := Report{
+		Host: HostInfo{
+			OS:              "linux",
+			Arch:            "amd64",
+			NumCPU:          8,
+			GoVer:           "go1.25.1",
+			KudaVer:         "",
+			ShimuIOMode:     "uring",
+			ShimuBuildFlags: "-O2 --io=uring",
+			ManifestFound:   true,
+		},
+		PayloadBytes: map[string]int{"/": 512, "/api/json": 185, "/health": 3},
+	}
+	md := formatMarkdown(rep)
+	if !strings.Contains(md, "-O2 --io=uring") {
+		t.Fatalf("expected build flags in markdown even when KudaVer is empty, got:\n%s", md)
+	}
+	if !strings.Contains(md, "runtime ring backend not probed") {
+		t.Fatalf("expected compiled vs runtime distinction in markdown, got:\n%s", md)
+	}
+}

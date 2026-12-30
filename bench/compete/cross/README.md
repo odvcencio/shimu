@@ -101,19 +101,32 @@ Exact artifact byte counts from this build:
 
 ### Cold-Burst Before/After (`128` Concurrent Connections)
 
-Two separate effects drove the earlier `1,467 req/s` (`p99 87,229 µs`) single-shot cold-burst result:
+Two separate considerations apply when interpreting the earlier `1,467 req/s` (`p99 87,229 µs`) single-shot cold-burst result:
 
-1. **Server scaling & I/O mode (real bottleneck, fixed in `net/server/` + `build.sh`)**:
-   - The previous `shimu_srv` used `--io=poll` (128-slot listen backlog, 128 total task cap) and `8` fixed workers over a `128`-slot channel.
-   - `shimu.net.server` now exports `PoolConfig`, `DefaultPoolConfig()` (`64` workers, `256`-slot queue), `UringPoolConfig()` (`128` workers, `256`-slot queue), clamping/validation helpers, and `AcceptWithTimeout`. `SendKeepAliveBytes` already coalesces response headers + body into a single `2048 B` stack buffer write, and `Connection: close` exits immediately without looping back to `Receive`.
-   - `shimu_srv` spawns `64` workers as an 8×8 flat group (`74` total tasks including `main` and `Accept`, fitting inside both `--io=poll` and `--io=uring`) over a `256`-slot accept channel, and `build.sh` compiles with `-O2 --io=uring` (4 active `io_uring` rings on Linux 6.18.58, with automatic runtime `ppoll` fallback and `SHIMU_IO_MODE=poll` build fallback).
-2. **WSL2/Hyper-V scheduling stalls (affects all runtimes equally)**:
-   - Single-shot cold-burst runs on this WSL2 host experience occasional 25–40 ms global pauses where 50–128 concurrent connections complete within 1–6 µs of each other upon resume (seen across Go, Axum, and Shimu alike). Across 10 repeated rounds on the same host (median / max / p50 / p99):
-     - `shimu_srv` (`64w`, `c256`, `--io=poll`): `13,853 req/s` med (max `16,566`, `p50 5,933 µs`, `p99 9,182 µs`)
-     - `shimu_srv` (`64w`, `c256`, `--io=uring`): `33,434 req/s` med (max `47,857`, `p50 2,696 µs`, `p99 3,924 µs`) — **2.4× faster** than `--io=poll`
-     - `rust_axum` (`axum 0.8` + `tokio`): `53,638 req/s` med (max `71,402`, `p50 1,996 µs`, `p99 2,518 µs`)
-     - `go_http` (`net/http`): `44,336 req/s` med (max `69,899`, `p50 2,256 µs`, `p99 2,806 µs`)
-   - In the single-shot full `crossbench` run above (`kuda 0.23.0`, `-O2 --io=uring`), Shimu rose from **`1,467 req/s` (`87,229 µs`)** to **`4,898 req/s` (`26,090 µs`)**, ahead of both Rust Axum (`4,317`, `29,536 µs`) and Go (`3,128`, `40,895 µs`), with `0` errors and byte-exact responses across all 4 servers.
+1. **Server scaling & I/O mode (verified improvement in `net/server/` + `build.sh`)**:
+   - The previous `shimu_srv` built with `--io=poll` (128-slot listen backlog, 128 total task cap) and `8` fixed workers over a `128`-slot channel.
+   - `shimu.net.server` now exports `PoolConfig`, mode-aware worker bounds (`ClampPoolWorkers` / `ValidPoolConfig` capped at `MAX_POLL_POOL_WORKERS = 64`; `ClampUringPoolWorkers` / `ValidUringPoolConfig` capped at `MAX_URING_POOL_WORKERS = 4000`), `DefaultPoolConfig()` (`64` workers, `256`-slot queue), `UringPoolConfig()` (`128` workers, `256`-slot queue), and `AcceptWithTimeout`. `SendKeepAliveBytes` already coalesces response headers + body into a single `2048 B` stack buffer write, and `Connection: close` already exits immediately without looping back to `Receive`.
+   - `shimu_srv` derives `WORKER_COUNT` from `WORKER_GROUPS * WORKERS_PER_GROUP` (`8 × 8 = 64`, `74` total tasks including `main` and `Accept`, fitting inside both `--io=poll` and `--io=uring`) over a validated `256`-slot accept channel, and `build.sh` invalidates any stale `build-manifest.json` before compiling with `-O2 --io=uring` (with `SHIMU_IO_MODE=poll` fallback and runtime `ppoll` fallback when the kernel refuses `io_uring`).
+   - Verify live `io_uring` rings on Linux with:
+     ```bash
+     ./bench/compete/cross/bin/shimu_srv --port 0 &
+     pid=$!; sleep 0.1
+     ls -l "/proc/${pid}/fd" | grep io_uring
+     kill "${pid}"
+     ```
+2. **Single-shot dispersion vs 10-round medians (and scheduling-stall hypothesis)**:
+   - On this WSL2 host, individual single-shot bursts exhibited occasional 25–40 ms pauses where 50–128 concurrent connections completed within 1–6 µs of each other upon resume (seen across Go, Axum, and Shimu). Host/VM scheduling jitter is a **hypothesis** for this dispersion; the data collected here does not independently prove equal impact across all runtimes.
+   - **Important**: comparing single-shot vs 10-round medians **reverses** the relative ordering against Rust Axum and Go. The single-shot run favored Shimu (`4,898` vs `4,317` Axum / `3,128` Go), whereas the 10-round medians favor Rust Axum and Go:
+
+| Server | Single-shot `crossbench` req/s (`p99 µs`) | 10-round median req/s (max, `p50` / `p99 µs`) |
+| --- | ---: | ---: |
+| `shimu_srv` (`64w`, `c256`, `--io=uring`) | 4,898 (26,090) | 33,434 (47,857, 2,696 / 3,924) |
+| `shimu_srv` (`64w`, `c256`, `--io=poll`) | — | 13,853 (16,566, 5,933 / 9,182) |
+| `rust_axum` (`axum 0.8` + `tokio`) | 4,317 (29,536) | 53,638 (71,402, 1,996 / 2,518) |
+| `go_http` (`net/http`) | 3,128 (40,895) | 44,336 (69,899, 2,256 / 2,806) |
+
+   - The 10-round comparison isolates **`--io=uring` vs `--io=poll`** at `64w/c256` (`2.4×` median throughput improvement); no repeated `8w` baseline was captured in that same 10-round sweep to separate worker-count gain from `--io=uring` alone.
+   - **10-round aggregation & reproduction**: Each round runs a barrier-released 128-goroutine `GET /health` (`Connection: close`, `TCP_NODELAY`) burst measuring latency from the shared release timestamp. Per-round `p50` and `p99` use nearest-rank `sorted[(p*n+99)/100-1]`, and the reported numbers are the median of those 10 per-round values (`req/s`, `p50`, `p99`). To repeat against any compiled server binary in `bin/`, loop `./bench/compete/cross/bin/crossbench --root ./bench/compete/cross --json` 10 times and aggregate `.results[].cold_burst` medians (or run an equivalent standalone barrier-burst loop against `--port 0` + `READY <port>`).
 
 ## Concurrency & Methodology Notes
 

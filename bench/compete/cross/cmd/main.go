@@ -1097,11 +1097,12 @@ func formatMarkdown(rep Report) string {
 	fmt.Fprintf(&b, "- **Host**: %s/%s, %d CPUs\n", rep.Host.OS, rep.Host.Arch, rep.Host.NumCPU)
 	fmt.Fprintf(&b, "- **Toolchains**: %s", rep.Host.GoVer)
 	if rep.Host.KudaVer != "" {
-		if rep.Host.ShimuBuildFlags != "" {
-			fmt.Fprintf(&b, " | %s [%s]", rep.Host.KudaVer, rep.Host.ShimuBuildFlags)
-		} else {
-			fmt.Fprintf(&b, " | %s", rep.Host.KudaVer)
-		}
+		fmt.Fprintf(&b, " | %s", rep.Host.KudaVer)
+	}
+	if rep.Host.ShimuBuildFlags != "" {
+		fmt.Fprintf(&b, " [shimu compiled: %s; runtime ring backend not probed by driver]", rep.Host.ShimuBuildFlags)
+	} else if rep.Host.ShimuIOMode != "" {
+		fmt.Fprintf(&b, " [shimu compiled: --io=%s; runtime ring backend not probed by driver]", rep.Host.ShimuIOMode)
 	}
 	if rep.Host.RustVer != "" {
 		fmt.Fprintf(&b, " | %s", rep.Host.RustVer)

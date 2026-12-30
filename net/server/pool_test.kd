@@ -5,27 +5,89 @@ import (
     std.text
 )
 
-test "PoolConfig defaults and clamping keep Kuda channel and worker bounds valid" {
+test "PoolConfig defaults, mode-aware worker clamping, and validation bounds" {
     let def = DefaultPoolConfig()
     assert(def.workers == DEFAULT_POOL_WORKERS)
     assert(def.queue_cap == DEFAULT_ACCEPT_QUEUE_CAP)
     assert(def.accept_timeout_ms == DEFAULT_ACCEPT_TIMEOUT_MS)
     assert(ValidPoolConfig(&def))
+    assert(ValidUringPoolConfig(&def))
 
     let uring = UringPoolConfig()
     assert(uring.workers == URING_POOL_WORKERS)
     assert(uring.queue_cap == MAX_ACCEPT_QUEUE_CAP)
-    assert(ValidPoolConfig(&uring))
+    assert(!ValidPoolConfig(&uring))
+    assert(ValidUringPoolConfig(&uring))
 
     assert(ClampQueueCap(0) == DEFAULT_ACCEPT_QUEUE_CAP)
     assert(ClampQueueCap(1) == 1)
     assert(ClampQueueCap(128) == 128)
     assert(ClampQueueCap(256) == 256)
+    assert(ClampQueueCap(257) == MAX_ACCEPT_QUEUE_CAP)
     assert(ClampQueueCap(512) == MAX_ACCEPT_QUEUE_CAP)
 
+    // Poll-safe worker clamping: 0 -> default, max, max+1, huge.
     assert(ClampPoolWorkers(0) == DEFAULT_POOL_WORKERS)
+    assert(ClampPoolWorkers(1) == 1)
     assert(ClampPoolWorkers(8) == 8)
-    assert(ClampPoolWorkers(128) == 128)
+    assert(ClampPoolWorkers(MAX_POLL_POOL_WORKERS) == MAX_POLL_POOL_WORKERS)
+    assert(ClampPoolWorkers(MAX_POLL_POOL_WORKERS + 1) == MAX_POLL_POOL_WORKERS)
+    assert(ClampPoolWorkers(4097) == MAX_POLL_POOL_WORKERS)
+
+    // Uring-safe worker clamping: 0 -> default, max, max+1, huge.
+    assert(ClampUringPoolWorkers(0) == URING_POOL_WORKERS)
+    assert(ClampUringPoolWorkers(1) == 1)
+    assert(ClampUringPoolWorkers(MAX_URING_POOL_WORKERS) == MAX_URING_POOL_WORKERS)
+    assert(ClampUringPoolWorkers(MAX_URING_POOL_WORKERS + 1) == MAX_URING_POOL_WORKERS)
+    assert(ClampUringPoolWorkers(4097) == MAX_URING_POOL_WORKERS)
+    assert(MAX_URING_POOL_WORKERS + POOL_OVERHEAD_TASKS <= URING_RUNTIME_TASK_LIMIT)
+    assert(MAX_POLL_POOL_WORKERS + POOL_OVERHEAD_TASKS <= POLL_RUNTIME_TASK_LIMIT)
+
+    // Validation boundaries: max valid, max+1 rejected, 4097 rejected.
+    let pollMax = PoolConfig.{
+        workers: MAX_POLL_POOL_WORKERS,
+        queue_cap: MAX_ACCEPT_QUEUE_CAP,
+        accept_timeout_ms: 1000,
+        policy: DefaultConnectionPolicy(),
+    }
+    assert(ValidPoolConfig(&pollMax))
+    assert(ValidUringPoolConfig(&pollMax))
+
+    let pollOver = PoolConfig.{
+        workers: MAX_POLL_POOL_WORKERS + 1,
+        queue_cap: MAX_ACCEPT_QUEUE_CAP,
+        accept_timeout_ms: 1000,
+        policy: DefaultConnectionPolicy(),
+    }
+    assert(!ValidPoolConfig(&pollOver))
+    assert(ValidUringPoolConfig(&pollOver))
+
+    let uringMax = PoolConfig.{
+        workers: MAX_URING_POOL_WORKERS,
+        queue_cap: MAX_ACCEPT_QUEUE_CAP,
+        accept_timeout_ms: 1000,
+        policy: DefaultConnectionPolicy(),
+    }
+    assert(!ValidPoolConfig(&uringMax))
+    assert(ValidUringPoolConfig(&uringMax))
+
+    let uringOver = PoolConfig.{
+        workers: MAX_URING_POOL_WORKERS + 1,
+        queue_cap: MAX_ACCEPT_QUEUE_CAP,
+        accept_timeout_ms: 1000,
+        policy: DefaultConnectionPolicy(),
+    }
+    assert(!ValidPoolConfig(&uringOver))
+    assert(!ValidUringPoolConfig(&uringOver))
+
+    let hugeWorkers = PoolConfig.{
+        workers: 4097,
+        queue_cap: 64,
+        accept_timeout_ms: 1000,
+        policy: DefaultConnectionPolicy(),
+    }
+    assert(!ValidPoolConfig(&hugeWorkers))
+    assert(!ValidUringPoolConfig(&hugeWorkers))
 
     let badQueueZero = PoolConfig.{
         workers: 8,
@@ -60,62 +122,67 @@ test "PoolConfig defaults and clamping keep Kuda channel and worker bounds valid
     assert(!ValidPoolConfig(&badTimeout))
 }
 
-test "SendKeepAliveBytes coalesces small response header and body into a single socket write" uses /net:rw {
+test "SendKeepAliveBytes handles exact 2048B coalesced boundary and 2049B fallback" uses /net:rw {
+    var payload: [2048]u8
+    for i in 0..payload.len {
+        payload[i] = 65u8 + ((i % 26) as u8)
+    }
+
+    // Determine exact header length for a 4-digit Content-Length (1800..1999 B).
+    var hdrBuf: [KEEPALIVE_BUF_CAP]u8
+    let hdrLen = FormatKeepAliveResponse(200, b"application/octet-stream", b"", payload[0..1800], false, hdrBuf[..], false)
+    assert(hdrLen > 0 && hdrLen < KEEPALIVE_BUF_CAP)
+    let exactBodyLen = KEEPALIVE_BUF_CAP - hdrLen
+    assert(exactBodyLen >= 1000 && exactBodyLen <= 1999)
+    let overBodyLen = exactBodyLen + 1
+    assert(overBodyLen >= 1000 && overBodyLen <= 2000)
+
+    // Exact 2,048 B response coalesces into one buffer write.
+    var wire: [KEEPALIVE_BUF_CAP]u8
+    let coalescedLen = FormatKeepAliveResponse(200, b"application/octet-stream", b"", payload[0..exactBodyLen], false, wire[..], true)
+    assert(coalescedLen == KEEPALIVE_BUF_CAP)
+    assert(text.Equal(wire[hdrLen..KEEPALIVE_BUF_CAP], payload[0..exactBodyLen]))
+
+    // Exact 2,049 B response rejects single-buffer coalescing and falls back cleanly.
+    assert(FormatKeepAliveResponse(200, b"application/octet-stream", b"", payload[0..overBodyLen], false, wire[..], true) == 0)
+    assert(FormatKeepAliveResponse(200, b"application/octet-stream", b"", payload[0..overBodyLen], false, wire[..], false) == hdrLen)
+
+    // Round-trip both exact boundary sizes over TCP using framed response parsing.
     let l = http.Bind("127.0.0.1:0")?
     defer l.Close()
-    let peer = dialListener(&l)?
-    defer net.close(peer)
-    let fd = l.AcceptClient(1000) ?? -1
-    assert(fd >= 0)
-    defer net.close(fd)
 
-    let body = b"coalesced-ok\n"
-    assert(SendKeepAlivePlain(fd, 200, b"", body, false))
+    // Case 1: exact 2,048 B coalesced send.
+    let peer1 = dialListener(&l)?
+    defer net.close(peer1)
+    let fd1 = l.AcceptClient(1000) ?? -1
+    assert(fd1 >= 0)
+    defer net.close(fd1)
+    assert(SendKeepAliveBytes(fd1, 200, b"application/octet-stream", b"", payload[0..exactBodyLen], false))
+    var rx1: [4096]u8
+    var buf1: usize = 0
+    let total1 = readOneFramedResponse(peer1, rx1[..], &mut buf1)
+    assert(total1 == KEEPALIVE_BUF_CAP)
+    let bodyStart1 = (text.IndexOfSub(rx1[0..total1], b"\r\n\r\n") as usize) + 4
+    assert(total1 - bodyStart1 == exactBodyLen)
+    assert(text.Equal(rx1[bodyStart1..total1], payload[0..exactBodyLen]))
 
-    var raw: [2048]u8
-    let firstRead = net.read_timeout(peer, raw[..], 1000)
-    assert(firstRead.err == 0 && firstRead.val > 0)
-    let got = raw[0..firstRead.val]
-    assert(text.IndexOfSub(got, b"HTTP/1.1 200 OK\r\n") == 0)
-    assert(text.IndexOfSub(got, b"Content-Length: 13\r\n") >= 0)
-    assert(text.IndexOfSub(got, b"Connection: close\r\n\r\ncoalesced-ok\n") >= 0)
+    // Case 2: exact 2,049 B header+body fallback send (single close via defer).
+    let peer2 = dialListener(&l)?
+    defer net.close(peer2)
+    let fd2 = l.AcceptClient(1000) ?? -1
+    assert(fd2 >= 0)
+    defer net.close(fd2)
+    assert(SendKeepAliveBytes(fd2, 200, b"application/octet-stream", b"", payload[0..overBodyLen], false))
+    var rx2: [4096]u8
+    var buf2: usize = 0
+    let total2 = readOneFramedResponse(peer2, rx2[..], &mut buf2)
+    assert(total2 == KEEPALIVE_BUF_CAP + 1)
+    let bodyStart2 = (text.IndexOfSub(rx2[0..total2], b"\r\n\r\n") as usize) + 4
+    assert(total2 - bodyStart2 == overBodyLen)
+    assert(text.Equal(rx2[bodyStart2..total2], payload[0..overBodyLen]))
 }
 
-test "SendKeepAliveBytes handles bodies larger than 2048 bytes via fallback header+body write" uses /net:rw {
-    let l = http.Bind("127.0.0.1:0")?
-    defer l.Close()
-    let peer = dialListener(&l)?
-    defer net.close(peer)
-    let fd = l.AcceptClient(1000) ?? -1
-    assert(fd >= 0)
-    defer net.close(fd)
-
-    var big: [2500]u8
-    for i in 0..big.len {
-        big[i] = 65u8 + ((i % 26) as u8)
-    }
-    assert(SendKeepAliveBytes(fd, 200, b"application/octet-stream", b"", big[..], false))
-    net.close(fd)
-
-    var rx: [4096]u8
-    var total: usize = 0
-    while total < rx.len {
-        let rd = net.read_timeout(peer, rx[total..rx.len], 1000)
-        if rd.err != 0 || rd.val == 0 {
-            break
-        }
-        total += rd.val
-    }
-    let got = rx[0..total]
-    let hdrEnd = text.IndexOfSub(got, b"\r\n\r\n")
-    assert(hdrEnd >= 0)
-    assert(text.IndexOfSub(got[0..hdrEnd as usize], b"Content-Length: 2500") >= 0)
-    let bodyStart = (hdrEnd as usize) + 4
-    assert(total - bodyStart == big.len)
-    assert(text.Equal(got[bodyStart..total], big[..]))
-}
-
-func testBurstWorker(clients: chan<i32>, done: chan<u8>) uses /net:rw {
+func testBurstWorker(clients: chan<i32>, done: chan<u8>, exited: chan<u8>) uses /net:rw {
     let pol = ConnectionPolicy.{
         max_requests: 0,
         idle_timeout_ms: 2000,
@@ -143,26 +210,31 @@ func testBurstWorker(clients: chan<i32>, done: chan<u8>) uses /net:rw {
         done <- 1u8
         n += 1
     }
+    exited <- 1u8
 }
 
-func testBurstGroup8(clients: chan<i32>, done: chan<u8>) uses /net:rw {
+func testBurstGroup8(clients: chan<i32>, done: chan<u8>, exited: chan<u8>) uses /net:rw {
     par {
-        { testBurstWorker(clients, done) }
-        { testBurstWorker(clients, done) }
-        { testBurstWorker(clients, done) }
-        { testBurstWorker(clients, done) }
-        { testBurstWorker(clients, done) }
-        { testBurstWorker(clients, done) }
-        { testBurstWorker(clients, done) }
-        { testBurstWorker(clients, done) }
+        { testBurstWorker(clients, done, exited) }
+        { testBurstWorker(clients, done, exited) }
+        { testBurstWorker(clients, done, exited) }
+        { testBurstWorker(clients, done, exited) }
+        { testBurstWorker(clients, done, exited) }
+        { testBurstWorker(clients, done, exited) }
+        { testBurstWorker(clients, done, exited) }
+        { testBurstWorker(clients, done, exited) }
     }
 }
 
-test "32-worker pool drains a 128-connection cold burst through a 256-slot accept queue" uses /net:rw {
-    let WORKERS: usize = 32
-    let BURST: usize = 128
+test "64-worker 8x8 pool drains concurrent cold-burst batches and exits all workers cleanly" uses /net:rw {
+    let GROUPS: usize = 8
+    let WORKERS_PER_GROUP: usize = 8
+    let WORKERS: usize = GROUPS * WORKERS_PER_GROUP
+    let BATCH: usize = 32
+    let WAVES: usize = 4
+    let TOTAL: usize = BATCH * WAVES
+
     let l = http.Bind("127.0.0.1:0")?
-    defer l.Close()
     let port = l.LocalPort()?
     var addrBuf: [32]u8
     var ab = text.NewStringBuilder(addrBuf[..])
@@ -172,51 +244,87 @@ test "32-worker pool drains a 128-connection cold burst through a 256-slot accep
 
     let clients = chan<i32>(256)
     let done = chan<u8>(256)
-    var acceptStatus: i32 = 0
+    let exited = chan<u8>(256)
     var okCount: usize = 0
+    var dialFailed = false
 
-    // Keep total concurrent tasks comfortably below --io=poll's 128-task ceiling:
-    // main (1) + Accept (1) + 4 groups (4) + 32 workers (32) + client loop (1) = 39.
+    // Total concurrent tasks stay within --io=poll's 128-task ceiling:
+    // main (1) + Accept (1) + 8 groups (8) + 64 workers (64) + client (1) = 75.
+    // limit=0 plus explicit l.Close() in the client branch guarantees Accept exits
+    // even if a dial fails, preventing any par-join hang.
     par {
-        { acceptStatus = AcceptWithTimeout(&l, clients, WORKERS, BURST, 2000) }
-        { testBurstGroup8(clients, done) }
-        { testBurstGroup8(clients, done) }
-        { testBurstGroup8(clients, done) }
-        { testBurstGroup8(clients, done) }
         {
-            var buf: [512]u8
+            let _status = AcceptWithTimeout(&l, clients, WORKERS, 0, 500)
+        }
+        { testBurstGroup8(clients, done, exited) }
+        { testBurstGroup8(clients, done, exited) }
+        { testBurstGroup8(clients, done, exited) }
+        { testBurstGroup8(clients, done, exited) }
+        { testBurstGroup8(clients, done, exited) }
+        { testBurstGroup8(clients, done, exited) }
+        { testBurstGroup8(clients, done, exited) }
+        { testBurstGroup8(clients, done, exited) }
+        {
+            var fds: [32]i32
+            var buf: [1024]u8
             let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-            for i in 0..BURST {
-                let d = net.dial(addr)
-                if d.err != 0 {
-                    continue
+            for wave in 0..WAVES {
+                // Phase 1: open all BATCH connections before writing/reading any response
+                // so the accept queue and workers absorb real concurrent pressure.
+                var opened: usize = 0
+                for i in 0..BATCH {
+                    let d = net.dial(addr)
+                    if d.err != 0 {
+                        dialFailed = true
+                        break
+                    }
+                    fds[opened] = d.val
+                    opened += 1
                 }
-                let sock = d.val
-                let w = net.write_timeout(sock, req, 2000)
-                if w.err == 0 && w.val == req.len {
-                    var n: usize = 0
-                    while n < buf.len {
-                        let r = net.read_timeout(sock, buf[n..buf.len], 2000)
-                        if r.err != 0 || r.val == 0 {
-                            break
+                // Phase 2: write all requests in one burst so workers execute concurrently.
+                var written: usize = 0
+                for i in 0..opened {
+                    let w = net.write_timeout(fds[i], req, 2000)
+                    if w.err == 0 && w.val == req.len {
+                        written += 1
+                    }
+                }
+                // Phase 3: read and strictly frame-validate every response.
+                if !dialFailed && written == opened {
+                    for i in 0..opened {
+                        var buffered: usize = 0
+                        let n = readOneFramedResponse(fds[i], buf[..], &mut buffered)
+                        let resp = buf[0..n]
+                        if text.IndexOfSub(resp, b"HTTP/1.1 200 OK\r\n") == 0 && text.IndexOfSub(resp, b"Connection: close\r\n\r\nok\n") >= 0 {
+                            okCount += 1
                         }
-                        n += r.val
-                    }
-                    let resp = buf[0..n]
-                    if text.IndexOfSub(resp, b"HTTP/1.1 200 OK\r\n") == 0 && text.IndexOfSub(resp, b"Connection: close\r\n\r\nok\n") >= 0 {
-                        okCount += 1
                     }
                 }
-                net.close(sock)
+                for i in 0..opened {
+                    net.close(fds[i])
+                }
+                if dialFailed {
+                    break
+                }
             }
+            // Close the listener unconditionally so AcceptWithTimeout exits and
+            // delivers all WORKERS sentinels whether the burst succeeded or failed.
+            l.Close()
         }
     }
-    assert(acceptStatus == 0)
-    assert(okCount == BURST)
+
+    assert(!dialFailed)
+    assert(okCount == TOTAL)
     var finished: usize = 0
-    while finished < BURST {
+    while finished < TOTAL {
         let _tick = <-done
         finished += 1
     }
-    assert(finished == BURST)
+    var workersExited: usize = 0
+    while workersExited < WORKERS {
+        let _bye = <-exited
+        workersExited += 1
+    }
+    assert(finished == TOTAL)
+    assert(workersExited == WORKERS)
 }
