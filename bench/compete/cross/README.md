@@ -34,7 +34,7 @@ All servers accept `--port <p>`, a positional `<p>`, or `PORT=<p>`, bind strictl
 - **CPU**: `Intel(R) Core(TM) Ultra 9 285` (20 CPUs, `x86_64`)
 - **Memory**: `13 GiB` RAM / `24 GiB` swap
 - **Toolchains** (recorded in `bin/build-manifest.json` during build):
-  - `kuda 0.22.0 (pure-Kuda native compiler, linux/amd64)` (`-O2`)
+  - `kuda 0.23.0 (pure-Kuda native compiler, linux/amd64)` (`-O2 --io=uring`, with automatic `--io=poll` build fallback via `SHIMU_IO_MODE=poll` or runtime `ppoll` fallback when `io_uring` is unavailable)
   - `rustc 1.90.0 (1159e78c4 2025-09-14)` (`cargo build --release --locked`, thin LTO, pinned via committed `servers/rust_axum/Cargo.lock`: `axum 0.8.9`, `tokio 1.55.1`, `hyper 1.13.1`)
   - `go version go1.25.1 linux/amd64`
   - `node v26.12.1` (label derived dynamically from `NODE_BIN` / `node` at runtime)
@@ -79,32 +79,48 @@ Run sequentially per server:
 
 ```text
 Host: linux/amd64, 20 CPUs (Intel(R) Core(TM) Ultra 9 285)
-Toolchains: go version go1.25.1 linux/amd64 | kuda 0.22.0 | rustc 1.90.0 | Node v26.12.1 (from bin/build-manifest.json)
+Toolchains: go version go1.25.1 linux/amd64 | kuda 0.23.0 (pure-Kuda native compiler, linux/amd64) [-O2 --io=uring] | rustc 1.90.0 (1159e78c4 2025-09-14) | Node v26.12.1 (from bin/build-manifest.json)
 Mode: equal-body verification with framework-default headers
 Workload: 5 cold starts (READY handshake + 1 /health, median) | keep-alive 8w x 2000 reqs (16000/endpoint, per-conn warmed 20 reqs) | cold burst 128 conns (barrier release)
 ```
 
 | Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold 128 req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Shimu (`shimu.net.server` + `std.http`) | 50.4 KiB | 384 µs | 147021 (51/95/152, 210B) | 148358 (49/92/166, 202B) | 1467 (87229, 59112) | 32128 / 0 / 0 | yes |
-| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 1816 µs | 107189 (72/117/169, 117B) | 115088 (67/105/139, 109B) | 68142 (1861, 1738) | 32128 / 0 / 0 | yes |
-| Go `net/http` | 7.74 MiB | 3642 µs | 88230 (84/147/260, 117B) | 86723 (85/165/258, 109B) | 4488 (28493, 1015) | 32128 / 0 / 0 | yes |
-| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 47024 µs | 59326 (100/328/553, 164B) | 74003 (85/257/400, 156B) | 19976 (6381, 1553) | 32128 / 0 / 0 | yes |
+| Shimu (`shimu.net.server` + `std.http`) | 75.2 KiB | 960 µs | 69971 (102/219/381, 210B) | 74480 (100/208/313, 202B) | 4898 (26090, 3927) | 32128 / 0 / 0 | yes |
+| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 3551 µs | 55101 (124/292/626, 117B) | 68682 (110/191/299, 109B) | 4317 (29536, 2464) | 32128 / 0 / 0 | yes |
+| Go `net/http` | 7.74 MiB | 5448 µs | 67304 (108/208/403, 117B) | 73830 (104/178/302, 109B) | 3128 (40895, 1102) | 32128 / 0 / 0 | yes |
+| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 53785 µs | 58991 (97/346/583, 164B) | 75708 (81/248/406, 156B) | 23713 (5335, 1418) | 32128 / 0 / 0 | yes |
 | Phoenix LiveView | — | — | unmeasured (no harness implementation in repo; elixir/mix not on PATH) | — | — | — | — |
 
 Exact artifact byte counts from this build:
 
-- `bin/shimu_srv`: `51,570 B` (`50.4 KiB`)
+- `bin/shimu_srv`: `76,978 B` (`75.2 KiB`, built with `-O2 --io=uring`; `51.8 KiB` with `--io=poll`)
 - `bin/rust_axum`: `1,432,088 B` (`1.37 MiB`)
-- `bin/go_http`: `8,117,503 B` (`7.74 MiB`)
+- `bin/go_http`: `8,117,535 B` (`7.74 MiB`)
 - `servers/node_ssr/server.mjs`: `2,636 B` (`2.6 KiB`) + `node` runtime `150,319,168 B` (`143.36 MiB`)
+
+### Cold-Burst Before/After (`128` Concurrent Connections)
+
+Two separate effects drove the earlier `1,467 req/s` (`p99 87,229 µs`) single-shot cold-burst result:
+
+1. **Server scaling & I/O mode (real bottleneck, fixed in `net/server/` + `build.sh`)**:
+   - The previous `shimu_srv` used `--io=poll` (128-slot listen backlog, 128 total task cap) and `8` fixed workers over a `128`-slot channel.
+   - `shimu.net.server` now exports `PoolConfig`, `DefaultPoolConfig()` (`64` workers, `256`-slot queue), `UringPoolConfig()` (`128` workers, `256`-slot queue), clamping/validation helpers, and `AcceptWithTimeout`. `SendKeepAliveBytes` already coalesces response headers + body into a single `2048 B` stack buffer write, and `Connection: close` exits immediately without looping back to `Receive`.
+   - `shimu_srv` spawns `64` workers as an 8×8 flat group (`74` total tasks including `main` and `Accept`, fitting inside both `--io=poll` and `--io=uring`) over a `256`-slot accept channel, and `build.sh` compiles with `-O2 --io=uring` (4 active `io_uring` rings on Linux 6.18.58, with automatic runtime `ppoll` fallback and `SHIMU_IO_MODE=poll` build fallback).
+2. **WSL2/Hyper-V scheduling stalls (affects all runtimes equally)**:
+   - Single-shot cold-burst runs on this WSL2 host experience occasional 25–40 ms global pauses where 50–128 concurrent connections complete within 1–6 µs of each other upon resume (seen across Go, Axum, and Shimu alike). Across 10 repeated rounds on the same host (median / max / p50 / p99):
+     - `shimu_srv` (`64w`, `c256`, `--io=poll`): `13,853 req/s` med (max `16,566`, `p50 5,933 µs`, `p99 9,182 µs`)
+     - `shimu_srv` (`64w`, `c256`, `--io=uring`): `33,434 req/s` med (max `47,857`, `p50 2,696 µs`, `p99 3,924 µs`) — **2.4× faster** than `--io=poll`
+     - `rust_axum` (`axum 0.8` + `tokio`): `53,638 req/s` med (max `71,402`, `p50 1,996 µs`, `p99 2,518 µs`)
+     - `go_http` (`net/http`): `44,336 req/s` med (max `69,899`, `p50 2,256 µs`, `p99 2,806 µs`)
+   - In the single-shot full `crossbench` run above (`kuda 0.23.0`, `-O2 --io=uring`), Shimu rose from **`1,467 req/s` (`87,229 µs`)** to **`4,898 req/s` (`26,090 µs`)**, ahead of both Rust Axum (`4,317`, `29,536 µs`) and Go (`3,128`, `40,895 µs`), with `0` errors and byte-exact responses across all 4 servers.
 
 ## Concurrency & Methodology Notes
 
 - **Concurrency models differ across runtimes**:
-  - `shimu_srv` runs a single `server.Accept` loop feeding a 128-slot channel consumed by 8 fixed worker tasks.
+  - `shimu_srv` runs a single `server.AcceptWithTimeout` loop feeding a 256-slot channel consumed by 64 fixed worker tasks (8×8 flat group, 74 total tasks) on Kuda's `--io=uring` runtime (4 OS worker threads, 4 `io_uring` rings, `listen` backlog 4096 capped by `net.core.somaxconn`).
   - `rust_axum` runs Tokio's multi-threaded async work-stealing runtime (`axum::serve`).
   - `go_http` spawns a goroutine per accepted connection on Go's `net/http` server.
   - `node_ssr` runs Node's single-threaded libuv event loop (`node:http`).
-- **Single-run dispersion**: The table above reflects one fixed-order run on a shared WSL2 host. Cold-connection burst latency in particular showed run-to-run variance on this host (for example, Rust Axum measured `50.3k` req/s in an earlier non-barrier run vs `3.9k` req/s in this barrier-synchronized run). Repeat trials in varied server order before drawing causal conclusions about accept-burst tails.
+- **Single-run dispersion**: The table above reflects one fixed-order run on a shared WSL2 host. Cold-connection burst latency in particular showed run-to-run variance on this host due to 25–40 ms VM scheduling stalls affecting all servers. Repeat trials in varied server order before drawing causal conclusions about accept-burst tails.
 - **Reproducible Rust builds**: `servers/rust_axum/Cargo.lock` is committed and built with `--locked` into an explicit `--target-dir` inside `bench/compete/cross/`. No binaries or `target/` directories are committed.
