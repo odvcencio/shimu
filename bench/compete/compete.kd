@@ -13,13 +13,17 @@ import (
     std.fs as stdfs
     std.http
     std.text
+    shimu.net.server
     shimu.web.graph
     shimu.web.kdb
     shimu.web.live
 )
 
 const MAX_PATH_LEN: usize = 512
-const MAX_HTTP_SAMPLES: usize = 1024
+const MAX_HTTP_WORKERS: usize = 8
+const MAX_HTTP_PER_WORKER: usize = 1000
+const MAX_HTTP_SAMPLES: usize = 8000
+const MAX_COLD_SAMPLES: usize = 128
 const MAX_PAYLOAD_ENTRIES: usize = 8
 const MAX_SCAN_DEPTH: usize = 16
 const SCAN_DIR_CAP: usize = 16384
@@ -92,12 +96,26 @@ struct LiveGraphResult {
 
 struct HttpBenchResult {
     ok: bool,
+    workers: usize,
+    reqs_per_worker: usize,
     requested: usize,
     completed: usize,
     failed: usize,
     elapsed_ns: u64,
     req_per_sec: u64,
     latency: Percentiles,
+    cold_requested: usize,
+    cold_completed: usize,
+    cold_failed: usize,
+    cold_elapsed_ns: u64,
+    cold_req_per_sec: u64,
+    cold_p50_us: u64,
+}
+
+struct HttpWorkerResult {
+    completed: usize,
+    failed: usize,
+    samples: [1000]u64,
 }
 
 struct FootprintResult {
@@ -300,17 +318,48 @@ func InitOptions(opt: &mut Options, root: []u8, quick: bool, json_mode: bool) ->
 
 // ── Math helpers (tested directly) ───────────────────────────────────────────
 
-func sortU64(mut vals: []mut u64) {
-    var i: usize = 1
-    while i < vals.len {
-        let key = vals[i]
-        var j = i
-        while j > 0 && vals[j - 1] > key {
-            vals[j] = vals[j - 1]
-            j -= 1
+func siftDownU64(mut vals: []mut u64, start: usize, end: usize) {
+    var root = start
+    while true {
+        let left = root * 2 + 1
+        if left >= end {
+            break
         }
-        vals[j] = key
-        i += 1
+        var swapIdx = root
+        if vals[swapIdx] < vals[left] {
+            swapIdx = left
+        }
+        let right = left + 1
+        if right < end && vals[swapIdx] < vals[right] {
+            swapIdx = right
+        }
+        if swapIdx == root {
+            break
+        }
+        let tmp = vals[root]
+        vals[root] = vals[swapIdx]
+        vals[swapIdx] = tmp
+        root = swapIdx
+    }
+}
+
+func sortU64(mut vals: []mut u64) {
+    let n = vals.len
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownU64(vals, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        let tmp = vals[0]
+        vals[0] = vals[end]
+        vals[end] = tmp
+        siftDownU64(vals, 0, end)
     }
 }
 
@@ -633,7 +682,190 @@ func BenchLiveGraph(mutations: usize) -> LiveGraphResult uses /clock:ro {
 
 // ── 4. Native HTTP Loopback Throughput & Tail Latency (vs Axum) ──────────────
 
-func benchServeLoop(listen_fd: i32, max_reqs: usize) uses /net:rw {
+func writeAllBench(fd: i32, data: []u8, timeout_ms: i32) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < data.len {
+        let w = net.write_timeout(fd, data[sent..data.len], timeout_ms)
+        if w.err != 0 || w.val == 0 {
+            return false
+        }
+        sent += w.val
+    }
+    return true
+}
+
+func parseContentLength(hdrs: []u8) -> ?usize {
+    let needle = b"content-length:"
+    var lineStart: usize = 0
+    while lineStart < hdrs.len {
+        var lineEnd = lineStart
+        while lineEnd < hdrs.len && hdrs[lineEnd] != 10u8 {
+            lineEnd += 1
+        }
+        var end = lineEnd
+        if end > lineStart && hdrs[end - 1] == 13u8 {
+            end -= 1
+        }
+        if end - lineStart >= needle.len && text.EqIgnoreCaseASCII(hdrs[lineStart..lineStart + needle.len], needle) {
+            let valSlice = text.TrimAscii(hdrs[lineStart + needle.len..end])
+            guard valSlice.len > 0 else {
+                return none
+            }
+            var val: usize = 0
+            for b in valSlice {
+                guard b >= 48u8 && b <= 57u8 else {
+                    return none
+                }
+                val = val * 10 + ((b - 48u8) as usize)
+            }
+            return some(val)
+        }
+        lineStart = lineEnd + 1
+    }
+    return none
+}
+
+func readKeepAliveResp(fd: i32, mut buf: []mut u8, buffered: &mut usize) -> bool uses /net:rw {
+    var hdrEnd: i64 = -1
+    var bodyStart: usize = 0
+    var totalNeeded: usize = 0
+    var statusOk = false
+
+    while true {
+        if *buffered > 0 && hdrEnd < 0 {
+            hdrEnd = text.IndexOfSub(buf[0..*buffered], b"\r\n\r\n")
+            if hdrEnd >= 0 {
+                let hEnd = hdrEnd as usize
+                if hEnd < 12 || !text.Equal(buf[0..12], b"HTTP/1.1 200") {
+                    return false
+                }
+                statusOk = true
+                bodyStart = hEnd + 4
+                let clOpt = parseContentLength(buf[0..hEnd])
+                guard clOpt.is_some() else {
+                    return false
+                }
+                totalNeeded = bodyStart + clOpt.val
+                guard totalNeeded <= buf.len else {
+                    return false
+                }
+            }
+        }
+        if hdrEnd >= 0 && *buffered >= totalNeeded {
+            let rem = *buffered - totalNeeded
+            for i in 0..rem {
+                buf[i] = buf[totalNeeded + i]
+            }
+            *buffered = rem
+            return statusOk
+        }
+        guard *buffered < buf.len else {
+            return false
+        }
+        let rd = net.read_timeout(fd, buf[*buffered..buf.len], 5000)
+        guard rd.err == 0 && rd.val > 0 else {
+            return false
+        }
+        *buffered += rd.val
+    }
+    return false
+}
+
+func benchServeKeepAliveWorker(active: bool, clients: chan<i32>, max_reqs: usize) uses /net:rw {
+    if !active {
+        return
+    }
+    let pol = server.ConnectionPolicy.{
+        max_requests: max_reqs,
+        idle_timeout_ms: 5000,
+        allow_http10_keepalive: false,
+    }
+    var reqBuf: [2048]u8
+    while true {
+        let fd = <-clients
+        if fd < 0 {
+            break
+        }
+        // Uses shimu.net.server.Receive + ShouldKeepAlive + SendKeepAlivePlain directly
+        // (avoids calling a function value inside a par branch per Kuda KD2415).
+        var served: usize = 0
+        while pol.max_requests == 0 || served < pol.max_requests {
+            let reqOpt = server.Receive(fd, reqBuf[..], pol.idle_timeout_ms)
+            guard reqOpt.is_some() else {
+                break
+            }
+            let req = reqOpt.val
+            let keep = server.ShouldKeepAlive(&req, served + 1, &pol)
+            let ok = server.SendKeepAlivePlain(req.fd, 200, b"", b"ok", keep)
+            served += 1
+            if !ok || !keep {
+                break
+            }
+        }
+        net.close(fd)
+    }
+}
+
+func benchClientKeepAliveWorker(active: bool, port: u16, count: usize, out: &mut HttpWorkerResult) uses /net:rw, /clock:ro {
+    out.completed = 0
+    out.failed = 0
+    if !active || count == 0 {
+        return
+    }
+    var n = count
+    if n > MAX_HTTP_PER_WORKER {
+        n = MAX_HTTP_PER_WORKER
+    }
+    var addrBuf: [64]u8
+    var aw: BufWriter
+    aw.Init(addrBuf[..])
+    aw.Bytes(b"127.0.0.1:")
+    aw.U64(port as u64)
+    let an = aw.Finish()
+    let dialRes = net.dial(addrBuf[0..an].as_str())
+    guard dialRes.err == 0 else {
+        out.failed = n
+        return
+    }
+    let fd = dialRes.val
+    defer net.close(fd)
+
+    let reqKeep = b"GET /bench HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+    let reqClose = b"GET /bench HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    var respBuf: [2048]u8
+    var buffered: usize = 0
+
+    for i in 0..n {
+        let req = if i + 1 < n { reqKeep } else { reqClose }
+        let t0 = clock.mono_ns()
+        let wOk = writeAllBench(fd, req, 5000)
+        var rOk = false
+        if wOk {
+            rOk = readKeepAliveResp(fd, respBuf[..], &mut buffered)
+        }
+        let t1 = clock.mono_ns()
+        if wOk && rOk {
+            out.samples[out.completed] = (t1 - t0) / 1000u64
+            out.completed += 1
+        } else {
+            out.failed = n - out.completed
+            break
+        }
+    }
+}
+
+func appendWorkerSamples(src: &HttpWorkerResult, mut dst: []mut u64, dst_pos: &mut usize, completed: &mut usize, failed: &mut usize) {
+    *completed += src.completed
+    *failed += src.failed
+    for i in 0..src.completed {
+        if *dst_pos < dst.len {
+            dst[*dst_pos] = src.samples[i]
+            *dst_pos += 1
+        }
+    }
+}
+
+func benchServeColdLoop(listen_fd: i32, max_reqs: usize) uses /net:rw {
     let ln = http.Listener.{ fd: listen_fd }
     var served: usize = 0
     var timeouts: usize = 0
@@ -648,14 +880,14 @@ func benchServeLoop(listen_fd: i32, max_reqs: usize) uses /net:rw {
         let fd = conn.val
         let reqRes = http.Receive(fd, reqBuf[..], 1000)
         if reqRes.err == 0 {
-            http.SendPlain(fd, 200, b"", b"ok")
+            server.SendKeepAlivePlain(fd, 200, b"", b"ok", false)
             served += 1
         }
         net.close(fd)
     }
 }
 
-func benchClientLoop(port: u16, count: usize, res: &mut HttpBenchResult) uses /net:rw, /clock:ro {
+func benchClientColdLoop(port: u16, count: usize, res: &mut HttpBenchResult) uses /net:rw, /clock:ro {
     var addrBuf: [64]u8
     var aw: BufWriter
     aw.Init(addrBuf[..])
@@ -664,7 +896,7 @@ func benchClientLoop(port: u16, count: usize, res: &mut HttpBenchResult) uses /n
     let an = aw.Finish()
     let addr = addrBuf[0..an].as_str()
 
-    var samples: [1024]u64
+    var samples: [128]u64
     var respBuf: [1024]u8
     var completed: usize = 0
     var failed: usize = 0
@@ -683,19 +915,21 @@ func benchClientLoop(port: u16, count: usize, res: &mut HttpBenchResult) uses /n
     }
     let batchEnd = clock.mono_ns()
 
-    res.requested = count
-    res.completed = completed
-    res.failed = failed
-    res.elapsed_ns = batchEnd - batchStart
-    res.req_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
-    res.latency = ComputePercentiles(samples[0..completed])
-    res.ok = completed == count && failed == 0
+    res.cold_requested = count
+    res.cold_completed = completed
+    res.cold_failed = failed
+    res.cold_elapsed_ns = batchEnd - batchStart
+    res.cold_req_per_sec = ratePerSec(completed as u64, res.cold_elapsed_ns)
+    let p = ComputePercentiles(samples[0..completed])
+    res.cold_p50_us = p.p50_us
 }
 
-func BenchLoopbackHTTP(requested: usize) -> HttpBenchResult uses /net:rw, /clock:ro {
+func BenchLoopbackHTTP(workers: usize, reqs_per_worker: usize, cold_reqs: usize) -> HttpBenchResult uses /net:rw, /clock:ro {
     var res: HttpBenchResult
     res.ok = false
-    res.requested = requested
+    res.workers = 0
+    res.reqs_per_worker = 0
+    res.requested = 0
     res.completed = 0
     res.failed = 0
     res.elapsed_ns = 0u64
@@ -707,14 +941,32 @@ func BenchLoopbackHTTP(requested: usize) -> HttpBenchResult uses /net:rw, /clock
     res.latency.p99_us = 0u64
     res.latency.max_us = 0u64
     res.latency.avg_us = 0u64
+    res.cold_requested = 0
+    res.cold_completed = 0
+    res.cold_failed = 0
+    res.cold_elapsed_ns = 0u64
+    res.cold_req_per_sec = 0u64
+    res.cold_p50_us = 0u64
 
-    var count = requested
-    if count == 0 {
+    var nw = workers
+    if nw == 0 || reqs_per_worker == 0 {
         return res
     }
-    if count > MAX_HTTP_SAMPLES {
-        count = MAX_HTTP_SAMPLES
+    if nw > MAX_HTTP_WORKERS {
+        nw = MAX_HTTP_WORKERS
     }
+    var rpw = reqs_per_worker
+    if rpw > MAX_HTTP_PER_WORKER {
+        rpw = MAX_HTTP_PER_WORKER
+    }
+    var coldN = cold_reqs
+    if coldN > MAX_COLD_SAMPLES {
+        coldN = MAX_COLD_SAMPLES
+    }
+
+    res.workers = nw
+    res.reqs_per_worker = rpw
+    res.requested = nw * rpw
 
     let lnRes = http.Bind("127.0.0.1:0")
     guard lnRes.err == 0 else {
@@ -727,12 +979,77 @@ func BenchLoopbackHTTP(requested: usize) -> HttpBenchResult uses /net:rw, /clock
         return res
     }
     let port = portRes.val
-    let listenFd = ln.fd
 
+    let clients = chan<i32>(16)
+    var w0: HttpWorkerResult
+    var w1: HttpWorkerResult
+    var w2: HttpWorkerResult
+    var w3: HttpWorkerResult
+    var w4: HttpWorkerResult
+    var w5: HttpWorkerResult
+    var w6: HttpWorkerResult
+    var w7: HttpWorkerResult
+
+    let kaStart = clock.mono_ns()
     par {
-        { benchServeLoop(listenFd, count) }
-        { benchClientLoop(port, count, &mut res) }
+        { let _ = server.Accept(&ln, clients, nw, nw) }
+        { benchServeKeepAliveWorker(0 < nw, clients, rpw) }
+        { benchServeKeepAliveWorker(1 < nw, clients, rpw) }
+        { benchServeKeepAliveWorker(2 < nw, clients, rpw) }
+        { benchServeKeepAliveWorker(3 < nw, clients, rpw) }
+        { benchServeKeepAliveWorker(4 < nw, clients, rpw) }
+        { benchServeKeepAliveWorker(5 < nw, clients, rpw) }
+        { benchServeKeepAliveWorker(6 < nw, clients, rpw) }
+        { benchServeKeepAliveWorker(7 < nw, clients, rpw) }
+        { benchClientKeepAliveWorker(0 < nw, port, rpw, &mut w0) }
+        { benchClientKeepAliveWorker(1 < nw, port, rpw, &mut w1) }
+        { benchClientKeepAliveWorker(2 < nw, port, rpw, &mut w2) }
+        { benchClientKeepAliveWorker(3 < nw, port, rpw, &mut w3) }
+        { benchClientKeepAliveWorker(4 < nw, port, rpw, &mut w4) }
+        { benchClientKeepAliveWorker(5 < nw, port, rpw, &mut w5) }
+        { benchClientKeepAliveWorker(6 < nw, port, rpw, &mut w6) }
+        { benchClientKeepAliveWorker(7 < nw, port, rpw, &mut w7) }
     }
+    let kaEnd = clock.mono_ns()
+
+    var allSamples: [8000]u64
+    var samplePos: usize = 0
+    var completed: usize = 0
+    var failed: usize = 0
+    appendWorkerSamples(&w0, allSamples[..], &mut samplePos, &mut completed, &mut failed)
+    appendWorkerSamples(&w1, allSamples[..], &mut samplePos, &mut completed, &mut failed)
+    appendWorkerSamples(&w2, allSamples[..], &mut samplePos, &mut completed, &mut failed)
+    appendWorkerSamples(&w3, allSamples[..], &mut samplePos, &mut completed, &mut failed)
+    appendWorkerSamples(&w4, allSamples[..], &mut samplePos, &mut completed, &mut failed)
+    appendWorkerSamples(&w5, allSamples[..], &mut samplePos, &mut completed, &mut failed)
+    appendWorkerSamples(&w6, allSamples[..], &mut samplePos, &mut completed, &mut failed)
+    appendWorkerSamples(&w7, allSamples[..], &mut samplePos, &mut completed, &mut failed)
+
+    res.completed = completed
+    res.failed = failed
+    res.elapsed_ns = kaEnd - kaStart
+    res.req_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
+    res.latency = ComputePercentiles(allSamples[0..samplePos])
+
+    // Sequential cold-connect baseline on a fresh listener.
+    if coldN > 0 {
+        let coldLnRes = http.Bind("127.0.0.1:0")
+        if coldLnRes.err == 0 {
+            let coldLn = coldLnRes.val
+            defer coldLn.Close()
+            let coldPortRes = coldLn.LocalPort()
+            if coldPortRes.err == 0 {
+                let coldPort = coldPortRes.val
+                let coldFd = coldLn.fd
+                par {
+                    { benchServeColdLoop(coldFd, coldN) }
+                    { benchClientColdLoop(coldPort, coldN, &mut res) }
+                }
+            }
+        }
+    }
+
+    res.ok = completed == res.requested && failed == 0 && (coldN == 0 || (res.cold_completed == coldN && res.cold_failed == 0))
     return res
 }
 
@@ -962,11 +1279,15 @@ func BenchCorrectness(root: []u8) -> CorrectnessResult uses /fs:ro {
 func RunAll(opt: &Options) -> Scoreboard uses /fs:ro, /net:rw, /proc:exec, /clock:ro {
     let root = opt.root[0..opt.root_len]
     var mutations: usize = 5000
-    var httpReqs: usize = 500
+    var httpWorkers: usize = 8
+    var httpReqsPerWorker: usize = 1000
+    var httpColdReqs: usize = 100
     var coldRuns: usize = 10
     if opt.quick {
         mutations = 500
-        httpReqs = 100
+        httpWorkers = 4
+        httpReqsPerWorker = 250
+        httpColdReqs = 50
         coldRuns = 3
     }
 
@@ -975,7 +1296,7 @@ func RunAll(opt: &Options) -> Scoreboard uses /fs:ro, /net:rw, /proc:exec, /cloc
     sb.static_res = BenchStaticReading(root)
     sb.payloads = BenchPayloads(root)
     sb.live = BenchLiveGraph(mutations)
-    sb.http_res = BenchLoopbackHTTP(httpReqs)
+    sb.http_res = BenchLoopbackHTTP(httpWorkers, httpReqsPerWorker, httpColdReqs)
     sb.footprint = BenchFootprint(root, coldRuns)
     sb.correctness = BenchCorrectness(root)
     return sb
@@ -1036,8 +1357,12 @@ func FormatScoreboardMarkdown(s: &Scoreboard, mut out: []mut u8) -> usize {
     w.Fixed2(s.live.ratio.json_over_kdb_x100)
     w.Bytes(b"x smaller) |\n")
 
-    // 4. Native HTTP Loopback
-    w.Bytes(b"| 4. HTTP Loopback (vs Axum) | Throughput / p50 / p95 / p99 | ")
+    // 4. Native HTTP Loopback (multi-worker persistent keep-alive + cold-connect baseline)
+    w.Bytes(b"| 4. HTTP Loopback (vs Axum) | Keep-alive (")
+    w.U64(s.http_res.workers as u64)
+    w.Bytes(b"w x ")
+    w.U64(s.http_res.reqs_per_worker as u64)
+    w.Bytes(b") / p50 / p95 / p99 | ")
     w.U64(s.http_res.req_per_sec)
     w.Bytes(b" req/s | p50=")
     w.U64(s.http_res.latency.p50_us)
@@ -1049,6 +1374,12 @@ func FormatScoreboardMarkdown(s: &Scoreboard, mut out: []mut u8) -> usize {
     w.U64(s.http_res.completed as u64)
     w.Bytes(b", fail=")
     w.U64(s.http_res.failed as u64)
+    w.Bytes(b"); cold=")
+    w.U64(s.http_res.cold_req_per_sec)
+    w.Bytes(b" req/s p50=")
+    w.U64(s.http_res.cold_p50_us)
+    w.Bytes(b"us (n=")
+    w.U64(s.http_res.cold_completed as u64)
     w.Bytes(b") |\n")
 
     // 5. Desktop & Single-Binary Footprint
@@ -1180,6 +1511,10 @@ func FormatScoreboardJSON(s: &Scoreboard, mut out: []mut u8) -> usize {
 
     w.Bytes(b",\"http_loopback\":{\"ok\":")
     w.Bool(s.http_res.ok)
+    w.Bytes(b",\"workers\":")
+    w.U64(s.http_res.workers as u64)
+    w.Bytes(b",\"reqs_per_worker\":")
+    w.U64(s.http_res.reqs_per_worker as u64)
     w.Bytes(b",\"requested\":")
     w.U64(s.http_res.requested as u64)
     w.Bytes(b",\"completed\":")
@@ -1202,6 +1537,18 @@ func FormatScoreboardJSON(s: &Scoreboard, mut out: []mut u8) -> usize {
     w.U64(s.http_res.latency.max_us)
     w.Bytes(b",\"avg_us\":")
     w.U64(s.http_res.latency.avg_us)
+    w.Bytes(b",\"cold_requested\":")
+    w.U64(s.http_res.cold_requested as u64)
+    w.Bytes(b",\"cold_completed\":")
+    w.U64(s.http_res.cold_completed as u64)
+    w.Bytes(b",\"cold_failed\":")
+    w.U64(s.http_res.cold_failed as u64)
+    w.Bytes(b",\"cold_elapsed_ns\":")
+    w.U64(s.http_res.cold_elapsed_ns)
+    w.Bytes(b",\"cold_req_per_sec\":")
+    w.U64(s.http_res.cold_req_per_sec)
+    w.Bytes(b",\"cold_p50_us\":")
+    w.U64(s.http_res.cold_p50_us)
     w.Byte(125u8)
 
     w.Bytes(b",\"footprint\":{\"binary_present\":")
