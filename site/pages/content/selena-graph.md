@@ -23,6 +23,25 @@ kuda build --target=webgpu --assets dist/selena-assets --motion scene/selena/mot
 
 Open `dist/rosette.html` in a WebGPU browser. Drag to orbit and scroll to zoom. To serve it from localhost, use the [site build](/docs/testing-ci#build-this-site) and visit `/selena.html`.
 
+## Explore the material
+
+On the [Shimu homepage](/), select a view below the rosette. Drag to rotate or focus the canvas and use the arrow keys. Press Home to reset. With reduced motion enabled, select **Play** to animate.
+
+| View | What to look for |
+| --- | --- |
+| [Mesh](/selena-mesh.html) | Fine lines show how the petal and its stone are tessellated. |
+| [Refract](/selena-refract.html) | Light bends at the stone surface. The shader models absorption and one internal reflection. |
+| [Composite](/selena.html) | Gold, a thin film and reflected highlights surround each stone. |
+
+Each view runs all three passes. It changes the material selector at byte 152 of `view.bin`. The next four bytes hold the refractive index. Switching views loads a fresh scene with the camera reset.
+
+To build the refraction view alone, add `refract` after the asset directory when running the generator. Use the same build command with a fresh output file. Replace `refract` with `mesh` for the wire view.
+
+```sh
+kuda run scene/selena -- dist/selena-assets refract
+kuda build --target=webgpu --assets dist/selena-assets --motion scene/selena/motion.kd -o dist/refract.html ../scene3d/shaders/sample_graph.sel
+```
+
 ## Follow the buffers
 
 The generator in `site/scene/selena/main.kd` creates one indexed mesh. Each instance reuses the same vertices and indices.
