@@ -1,6 +1,6 @@
 # Shimu’s website
 
-Build the [Shimu site](https://shimu.m31labs.dev) with native Kuda. The landing page, guides and searchable API use HTML and CSS. The demos load the modules they need.
+Build the [Shimu site](https://shimu.m31labs.dev) with native Kuda. The guides and searchable API use HTML and CSS alone. The homepage starts as a KDM document with vector illustrations. A Kuda browser module adds a KDB signal control and, on WebGPU devices, an interactive Selena rosette.
 
 ## Run locally
 
@@ -19,7 +19,7 @@ Open http://127.0.0.1:8080/. The server reads `public/` and `api.catalog` from t
 
 | Address | What it does | Where to edit it |
 | --- | --- | --- |
-| `/` | Landing page and tutorial links | `pages/views.kdm` and `pages/render.kd` |
+| `/` | Homepage, signal trace and selectable rosette | `pages/views.kdm`, `pages/render.kd` and `browser/orbit.kd` |
 | `/docs`, `/docs/<name>` | Chapter navigation and section links | `pages/content/*.md` and `pages/docs.kd` |
 | `/docs/api`, `/docs/api/web/auth` | Package list, signatures and source links | `scripts/reference.kd`, `../web/apiref/` and `pages/reference.kd` |
 | `/docs/search?q=SetNumber` | Search guides and API symbols | `pages/reference.kd` |
@@ -52,6 +52,8 @@ kuda build --target=webgpu --assets dist/selena-assets --motion scene/selena/mot
 ```
 
 Drag to rotate the rosette and scroll to zoom. The [Selena guide](pages/content/selena-graph.md) explains the three GPU passes and how to change one motion parameter.
+
+On the homepage, select **Mesh**, **Refract** and **Composite** to explore the material. When the embedded Selena player supports material controls, switching views preserves the camera and playback position. In **Refract**, adjust the refractive index from 1.00 to 2.40. For older compilers the site has three standalone scenes. In that case switching loads a fresh frame with a reset camera and the index stays at 1.56. The player pauses offscreen and starts paused when you request reduced motion. Without a WebGPU adapter the illustration stays visible. **Send signal** uses the same WebAssembly packet writer and KDB decoder as the studio. The trace plots the bytes of the latest packet.
 
 ## Deploy
 
