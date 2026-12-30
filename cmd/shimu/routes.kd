@@ -526,7 +526,170 @@ func injectCsrfInput(src: []u8, mut out: []mut u8) -> !usize {
     return n
 }
 
-func (p: &mut Project) KdmPage(index: usize, dir: []u8, pattern: []u8, cfg: &RouteConfig) -> !void uses /fs:rw, /io/stdout:wo {
+func isKdmPrerenderEligible(cfg: &RouteConfig, pattern: []u8, loaderLen: usize, hasAction: bool, needsCsrf: bool, params: []u8) -> bool {
+    return cfg.prerenderSet && cfg.prerender && loaderLen == 0 && !hasAction && !needsCsrf && text.FindByte(pattern, 91).is_none() && text.Find(params, b"csrf:").is_none() && text.Find(params, b"data:").is_none()
+}
+
+func formatHexBytes(src: []u8, mut out: []mut u8) -> usize {
+    let digits = b"0123456789abcdef"
+    var n: usize = 0
+    for b in src {
+        if n + 2 > out.len {
+            break
+        }
+        out[n] = digits[((b >> 4u8) & 0xfu8) as usize]
+        out[n + 1] = digits[(b & 0xfu8) as usize]
+        n += 2
+    }
+    return n
+}
+
+func rewriteKdmForPrerender(src: []u8, mut out: []mut u8) -> !usize {
+    var pos: usize = 0
+    var n: usize = 0
+    var rewrotePkg = false
+    while pos < src.len {
+        let end = web.Find(src, pos, 10)
+        let line = src[pos..end]
+        let hasNl = end < src.len
+        var lead: usize = 0
+        while lead < line.len && (line[lead] == 32 || line[lead] == 9) {
+            lead += 1
+        }
+        let body = line[lead..line.len]
+        if !rewrotePkg && text.Equal(text.TrimAscii(body), b"pkg pages") {
+            n = text.Put(out, n, b"pkg main")
+            rewrotePkg = true
+        } else if body.len >= 17 && text.Equal(body[0..17], b"stream component ") {
+            n = text.Put(out, n, line[0..lead])
+            n = text.Put(out, n, b"component ")
+            n = text.Put(out, n, body[17..body.len])
+        } else if body.len >= 18 && text.Equal(body[0..18], b"@stream component ") {
+            n = text.Put(out, n, line[0..lead])
+            n = text.Put(out, n, b"component ")
+            n = text.Put(out, n, body[18..body.len])
+        } else {
+            n = text.Put(out, n, line)
+        }
+        if hasNl {
+            n = text.Byte(out, n, 10)
+        }
+        guard n <= out.len else {
+            fail ERR_NOSPC
+        }
+        if !hasNl {
+            break
+        }
+        pos = end + 1
+    }
+    return n
+}
+
+func normalizePrerenderDoctype(src: []u8, mut out: []mut u8) -> !usize {
+    let escaped = b"&lt;!doctype html>"
+    var lead: usize = 0
+    while lead < src.len && isAsciiWs(src[lead]) {
+        lead += 1
+    }
+    let rem = src[lead..src.len]
+    if rem.len >= escaped.len && text.EqIgnoreCaseASCII(rem[0..escaped.len], escaped) {
+        var n = text.Put(out, 0, b"<!doctype html>")
+        n = text.Put(out, n, rem[escaped.len..rem.len])
+        guard n <= out.len else {
+            fail ERR_NOSPC
+        }
+        return n
+    }
+    let n = text.Put(out, 0, src)
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func cleanupPrerenderDir(dir: []u8) uses /fs:rw {
+    var path: [4096]u8
+    let names = [b"kuda.toml", b"page.kdm", b"main.kd", b"out.html", b"prerender"]
+    for name in names {
+        let n = join(path[..], dir, name)
+        if n <= path.len {
+            fs.unlink(path[0..n].as_str())
+        }
+    }
+    fs.rmdir(dir.as_str())
+}
+
+func prerenderKdm(kdmSrc: []u8, callName: []u8, mut out: []mut u8) -> !usize uses /env:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo {
+    var kudaBin: [4096]u8
+    let kn = binary(kudaBin[..], b"kuda")
+    guard kn > 0 && kn <= kudaBin.len else {
+        println("Kuda not found for .kdm prerender. Set KUDA_BIN or PATH.")
+        fail ERR_NOENT
+    }
+    var kdmBuf: [65536]u8
+    let kdmLen = rewriteKdmForPrerender(kdmSrc, kdmBuf[..])?
+
+    var base = os.env("TMPDIR") ?? "/tmp"
+    if base.len == 0 {
+        base = "/tmp"
+    }
+    var rnd: [8]u8
+    os.random(rnd[..])?
+    var suffix: [16]u8
+    let sn = formatHexBytes(rnd[..], suffix[..])
+    var nameBuf: [40]u8
+    var nn = text.Put(nameBuf[..], 0, b"shimu-prerender-")
+    nn = text.Put(nameBuf[..], nn, suffix[0..sn])
+    var dirBuf: [3900]u8
+    let dn = join(dirBuf[..], str.as_bytes(base), nameBuf[0..nn])
+    guard dn <= dirBuf.len else {
+        fail ERR_NAMETOOLONG
+    }
+    let dir = dirBuf[0..dn]
+    fs.mkdir_all(dir.as_str())?
+    defer cleanupPrerenderDir(dir)
+
+    let manifest = b"[package]\nname = \"shimu_prerender\"\nmodule = \"local/shimu_prerender\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[capabilities]\nallow = [\"/fs:rw\", \"/io/stdout:wo\"]\n"
+    var mainBuf: [1024]u8
+    var mn = text.Put(mainBuf[..], 0, b"pkg main\n\nfunc main() -> i32 uses /fs:rw {\n    if os.argc() < 2 {\n        return 2\n    }\n    var out: [32768]u8\n    let n = Render")
+    mn = text.Put(mainBuf[..], mn, callName)
+    mn = text.Put(mainBuf[..], mn, b"(out[..], b\"\", b\"\")\n    if n > out.len {\n        return 1\n    }\n    let w = fs.write_file(os.argv(1), out[0..n])\n    if w.err != 0 || w.val != n {\n        return 1\n    }\n    return 0\n}\n")
+    guard mn <= mainBuf.len else {
+        fail ERR_NOSPC
+    }
+
+    generated(dir, b"kuda.toml", manifest)?
+    generated(dir, b"page.kdm", kdmBuf[0..kdmLen])?
+    generated(dir, b"main.kd", mainBuf[0..mn])?
+
+    var exeBuf: [4096]u8
+    let en = join(exeBuf[..], dir, b"prerender")
+    var outPathBuf: [4096]u8
+    let on = join(outPathBuf[..], dir, b"out.html")
+    guard en <= exeBuf.len && on <= outPathBuf.len else {
+        fail ERR_NAMETOOLONG
+    }
+
+    var buildArgs: [4]str = ["build", "-o", exeBuf[0..en].as_str(), dir.as_str()]
+    let built = proc.spawn(kudaBin[0..kn].as_str(), buildArgs[..])
+    guard built.err == 0 && built.val == 0 else {
+        println("Failed to compile .kdm prerender driver.")
+        fail ERR_PROTO
+    }
+    var runArgs: [1]str = [outPathBuf[0..on].as_str()]
+    let ran = proc.spawn(exeBuf[0..en].as_str(), runArgs[..])
+    guard ran.err == 0 && ran.val == 0 else {
+        println("Failed to execute .kdm prerender driver.")
+        fail ERR_PROTO
+    }
+    let sz = read(outPathBuf[0..on], out)?
+    guard sz <= out.len else {
+        fail ERR_NOSPC
+    }
+    return sz
+}
+
+func (p: &mut Project) KdmPage(index: usize, dir: []u8, pattern: []u8, cfg: &RouteConfig) -> !void uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec, /rand:ro {
     var pageBuf: [32768]u8
     var temp: [32768]u8
     var layer: [16384]u8
@@ -545,12 +708,9 @@ func (p: &mut Project) KdmPage(index: usize, dir: []u8, pattern: []u8, cfg: &Rou
     p.files[index].hasCsrf = needsCsrf
 
     let css = sourceFile(dir, b"page.css", pageCSS[..])?
-    var loader: usize = 0
-    if !p.exportPages {
-        loader = sourceFile(dir, b"page.server.kd", temp[..])?
-        if loader > 0 {
-            p.Loader(temp[0..loader], pattern)?
-        }
+    let loader = sourceFile(dir, b"page.server.kd", temp[..])?
+    if !p.exportPages && loader > 0 {
+        p.Loader(temp[0..loader], pattern)?
     }
 
     var pageDecl: KdmDecl
@@ -692,10 +852,35 @@ func (p: &mut Project) KdmPage(index: usize, dir: []u8, pattern: []u8, cfg: &Rou
     ofn = text.Put(outFile[..], ofn, numSlice)
     ofn = text.Put(outFile[..], ofn, b"_gen.kdm")
 
+    let staticKdm = isKdmPrerenderEligible(cfg, pattern, loader, pDir.hasAction, needsCsrf, pageDecl.params[0..pageDecl.paramsLen])
     if p.list || p.exportPages {
-        println("{} kdm-stream ({} B kdm, {} B CSS)", pattern.as_str(), gn, cssBytes)
+        if staticKdm {
+            println("{} kdm-static ({} B kdm, {} B CSS)", pattern.as_str(), gn, cssBytes)
+        } else {
+            println("{} kdm-stream ({} B kdm, {} B CSS)", pattern.as_str(), gn, cssBytes)
+        }
     }
-    if !p.list && !p.exportPages {
+    if staticKdm && (p.exportPages || p.checkExport) {
+        var rawHtml: [32768]u8
+        let rawLen = prerenderKdm(kdmOut[0..gn], callName, rawHtml[..])?
+        var finalHtml: [32768]u8
+        let htmlLen = normalizePrerenderDoctype(rawHtml[0..rawLen], finalHtml[..])?
+        var path: [280]u8
+        let end = text.Put(path[..], text.Put(path[..], 0, b"dist"), pattern)
+        if p.checkExport {
+            sameFile(path[0..end], b"index.html", finalHtml[0..htmlLen])?
+            sameFile(b"dist/_shimu", sheet, styles[0..cssBytes])?
+            p.files[index].exported = true
+        } else {
+            fs.mkdir_all(path[0..end].as_str())?
+            generated(b"dist/_shimu", sheet, styles[0..cssBytes])?
+            generated(path[0..end], b"index.html", finalHtml[0..htmlLen])?
+        }
+    }
+    if p.exportPages {
+        return
+    }
+    if !p.list {
         generated(b"public/_shimu", sheet, styles[0..cssBytes])?
         generated(b"pages", outFile[0..ofn], kdmOut[0..gn])?
     }
@@ -757,7 +942,7 @@ func (p: &mut Project) emitSpecialKdm(file: []u8, compName: []u8, outName: []u8)
 }
 
 // The not-found page follows the discovered routes.
-func (p: &mut Project) Page(index: usize) -> !void uses /fs:rw, /io/stdout:wo {
+func (p: &mut Project) Page(index: usize) -> !void uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec, /rand:ro {
     let missing = index == p.count
     var pattern = b""
     var fsRel = b"/"
@@ -934,7 +1119,7 @@ func (p: &mut Project) emitActionsGen() -> !void uses /fs:rw {
     generated(b"pages", b"actions_gen.kd", buf[0..n])?
 }
 
-func generate(list: bool, exportPages: bool, checkExport: bool) -> !void uses /env:ro, /fs:rw, /io/stdout:wo {
+func generate(list: bool, exportPages: bool, checkExport: bool) -> !void uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec, /rand:ro {
     var p: Project
     p.checkExport = checkExport
     p.list = list
