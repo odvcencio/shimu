@@ -5,158 +5,396 @@ import (
     std.text
 )
 
-// Keep the public ES modules importable without a compiler on the host page.
-struct Module {
-    source: str,
-    output: str,
-}
-
+// Auto-discover browser ES modules from `// shimu:browser out=<path> [compact] [embed=<k>=<v>...]`
+// and optional `// shimu:browser-embed <k>=<v>` header directives inside `**/browser/*.kd`.
 const (
-    ShaderModule: str = "web/scene3d/browser/shaders.kd"
-    GalaxyModule: str = "site/browser/galaxy.kd"
-    KdbModule: str = "web/kdb/browser/kdb.kd"
+    MaxModules: usize = 128
+    MaxEmbeds: usize = 24
     MaxModuleBytes: usize = 131072
+    MaxHeaderBytes: usize = 4096
+    MaxArenaBytes: usize = 65536
+    MaxDepth: usize = 8
     ERR_IO: i32 = 5
     ERR_NOSPC: i32 = 28
     ERR_PROTO: i32 = 71
+    BYTE_SLASH: u8 = 47u8
+    BYTE_SPACE: u8 = 32u8
+    BYTE_TAB: u8 = 9u8
+    BYTE_NL: u8 = 10u8
+    BYTE_CR: u8 = 13u8
+    BYTE_DOT: u8 = 46u8
 )
 
-func (m: &Module) compile(compiler: str, path: str) -> !i32 uses /proc:exec {
-    if m.source == KdbModule {
-        let args = [compiler, "build", "--target=browser", "--compact", m.source, path]
-        return proc.spawn("/usr/bin/env", args[..])?
-    }
-    if m.source == GalaxyModule {
-        let args = [compiler, "build", "--target=browser", "--embed", "galaxy=site/browser/galaxy.wgsl", m.source, path]
-        return proc.spawn("/usr/bin/env", args[..])?
-    }
-    if m.source == ShaderModule {
-        let names = ["shadow", "pbr", "foundry_steel", "surge_vfx", "ribbon", "particle", "decal", "bloom", "post", "contact_shadow", "contact_ink", "ember_compute", "ember_render", "fxaa_post", "arena_floor"]
-        var args: [64]str
-        var storage: [2048]u8
-        var n = 0usize
-        var count = 3usize
-        args[0] = compiler
-        args[1] = "build"
-        args[2] = "--target=browser"
-        for name in names {
-            guard count + 4 <= args.len && n + 2 * name.len + b"=web/scene3d/shaders/.wgsl".len <= storage.len else {
-                fail ERR_NOSPC
-            }
-            let start = n
-            n = text.Put(storage[..], n, name.bytes())
-            n = text.Put(storage[..], n, b"=web/scene3d/shaders/")
-            n = text.Put(storage[..], n, name.bytes())
-            n = text.Put(storage[..], n, b".wgsl")
-            args[count] = "--embed"
-            args[count + 1] = storage[start..n].as_str()
-            count += 2
-        }
-        args[count] = m.source
-        args[count + 1] = path
-        return proc.spawn("/usr/bin/env", args[..count + 2])?
-    }
-    let args = [compiler, "build", "--target=browser", m.source, path]
-    return proc.spawn("/usr/bin/env", args[..])?
+struct Span {
+    start: usize,
+    len: usize,
 }
 
-func (m: &Module) Build(compiler: str, path: str, check: bool) -> !void uses /fs:rw, /rand:ro, /proc:exec, /io/stdout:wo {
-    defer fs.unlink(path)
-    guard m.compile(compiler, path)? == 0 else {
-        println("Could not compile {}", m.source)
+struct Module {
+    source: Span,
+    output: Span,
+    compact: bool,
+    embeds: [MaxEmbeds]Span,
+    embedCount: usize,
+}
+
+struct Registry {
+    modules: [MaxModules]Module,
+    count: usize,
+    arena: [MaxArenaBytes]u8,
+    arenaLen: usize,
+}
+
+func (r: &mut Registry) Store(s: []u8) -> !Span {
+    guard s.len <= r.arena.len - r.arenaLen else {
+        fail ERR_NOSPC
+    }
+    let start = r.arenaLen
+    r.arenaLen = text.Put(r.arena[..], start, s)
+    return Span.{ start: start, len: s.len }
+}
+
+func (r: &Registry) Slice(sp: Span) -> []u8 {
+    return r.arena[sp.start..sp.start + sp.len]
+}
+
+func findByte(buf: []u8, start: usize, needle: u8) -> usize {
+    var i = start
+    while i < buf.len {
+        if buf[i] == needle {
+            return i
+        }
+        i += 1
+    }
+    return buf.len
+}
+
+func hasSuffix(s: []u8, suf: []u8) -> bool {
+    return s.len >= suf.len && text.Equal(s[s.len - suf.len..s.len], suf)
+}
+
+func startsWith(s: []u8, prefix: []u8) -> bool {
+    return s.len >= prefix.len && text.Equal(s[0..prefix.len], prefix)
+}
+
+func joinPath(mut out: []mut u8, base: []u8, name: []u8) -> !usize {
+    if base.len == 0 || text.Equal(base, b".") {
+        guard name.len <= out.len else {
+            fail ERR_NOSPC
+        }
+        return text.Put(out, 0, name)
+    }
+    var n = text.Put(out, 0, base)
+    if base[base.len - 1] != BYTE_SLASH {
+        n = text.Byte(out, n, BYTE_SLASH)
+    }
+    n = text.Put(out, n, name)
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func skipDir(name: []u8) -> bool {
+    return name.len == 0 || name[0] == BYTE_DOT || text.Equal(name, b"dist") || text.Equal(name, b"node_modules") || text.Equal(name, b"templates") || text.Equal(name, b"testdata") || text.Equal(name, b"tmp")
+}
+
+func lessBytes(a: []u8, b: []u8) -> bool {
+    var i: usize = 0
+    while i < a.len && i < b.len {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i += 1
+    }
+    return a.len < b.len
+}
+
+func parseDirectiveTokens(r: &mut Registry, m: &mut Module, rest: []u8) -> !bool {
+    var foundOut = false
+    var i: usize = 0
+    while i < rest.len {
+        while i < rest.len && (rest[i] == BYTE_SPACE || rest[i] == BYTE_TAB) {
+            i += 1
+        }
+        if i >= rest.len {
+            break
+        }
+        let start = i
+        while i < rest.len && rest[i] != BYTE_SPACE && rest[i] != BYTE_TAB {
+            i += 1
+        }
+        let tok = rest[start..i]
+        if startsWith(tok, b"out=") {
+            let val = tok[4..tok.len]
+            guard val.len > 0 else {
+                fail ERR_PROTO
+            }
+            m.output = r.Store(val)?
+            foundOut = true
+        } else if text.Equal(tok, b"compact") {
+            m.compact = true
+        } else if startsWith(tok, b"embed=") {
+            let val = tok[6..tok.len]
+            guard val.len > 0 && m.embedCount < MaxEmbeds else {
+                fail ERR_PROTO
+            }
+            m.embeds[m.embedCount] = r.Store(val)?
+            m.embedCount += 1
+        } else {
+            fail ERR_PROTO
+        }
+    }
+    return foundOut
+}
+
+func (r: &mut Registry) InspectFile(relPath: []u8) -> !void uses /fs:ro {
+    let fd = fs.open_ro(relPath.as_str())?
+    defer fs.close(fd)
+    var head: [MaxHeaderBytes]u8
+    let got = fs.pread(fd, 0u64, head[..])?
+    let src = head[0..got]
+    if text.Find(src, b"// shimu:browser ").is_none() {
+        return
+    }
+    var m: Module
+    var hasDirective = false
+    var pos: usize = 0
+    while pos < src.len {
+        let end = findByte(src, pos, BYTE_NL)
+        var line = src[pos..end]
+        if line.len > 0 && line[line.len - 1] == BYTE_CR {
+            line = line[0..line.len - 1]
+        }
+        let trimmed = text.TrimAscii(line)
+        if startsWith(trimmed, b"// shimu:browser ") {
+            if parseDirectiveTokens(r, &mut m, trimmed[17..trimmed.len])? {
+                hasDirective = true
+            }
+        } else if startsWith(trimmed, b"// shimu:browser-embed ") {
+            let val = text.TrimAscii(trimmed[23..trimmed.len])
+            guard val.len > 0 && m.embedCount < MaxEmbeds else {
+                fail ERR_PROTO
+            }
+            m.embeds[m.embedCount] = r.Store(val)?
+            m.embedCount += 1
+        } else if startsWith(trimmed, b"pkg ") {
+            break
+        }
+        if end >= src.len {
+            break
+        }
+        pos = end + 1
+    }
+    guard hasDirective else {
+        return
+    }
+    guard r.count < MaxModules else {
+        fail ERR_NOSPC
+    }
+    m.source = r.Store(relPath)?
+    r.modules[r.count] = m
+    r.count += 1
+}
+
+// fs.list returns packed directory records: 16-byte header, u16 reclen, u8 kind, NUL-terminated name.
+func (r: &mut Registry) Walk(dir: []u8, depth: usize) -> !void uses /fs:ro {
+    guard depth <= MaxDepth else {
+        return
+    }
+    var buf: [16384]u8
+    let size = fs.list(dir.as_str(), buf)?
+    guard size < buf.len - 280 else {
+        fail ERR_NOSPC
+    }
+    var i: usize = 0
+    while i < size {
+        guard size - i >= 20 else {
+            fail ERR_IO
+        }
+        let width = (buf[i + 16] as usize) + (buf[i + 17] as usize) * 256
+        guard width >= 20 && width <= size - i else {
+            fail ERR_IO
+        }
+        let kind = buf[i + 18]
+        let start = i + 19
+        let next = i + width
+        let end = findByte(buf[0..next], start, 0u8)
+        let name = buf[start..end]
+        i = next
+        if name.len == 0 || name[0] == BYTE_DOT {
+            continue
+        }
+        var child: [512]u8
+        let cn = joinPath(child[..], dir, name)?
+        if kind == 4 {
+            if !skipDir(name) {
+                if text.Equal(name, b"browser") {
+                    r.ScanBrowserDir(child[0..cn])?
+                } else {
+                    r.Walk(child[0..cn], depth + 1)?
+                }
+            }
+        }
+    }
+}
+
+func (r: &mut Registry) ScanBrowserDir(dir: []u8) -> !void uses /fs:ro {
+    var buf: [16384]u8
+    let size = fs.list(dir.as_str(), buf)?
+    guard size < buf.len - 280 else {
+        fail ERR_NOSPC
+    }
+    var i: usize = 0
+    while i < size {
+        guard size - i >= 20 else {
+            fail ERR_IO
+        }
+        let width = (buf[i + 16] as usize) + (buf[i + 17] as usize) * 256
+        guard width >= 20 && width <= size - i else {
+            fail ERR_IO
+        }
+        let kind = buf[i + 18]
+        let start = i + 19
+        let next = i + width
+        let end = findByte(buf[0..next], start, 0u8)
+        let name = buf[start..end]
+        i = next
+        if kind == 8 && name.len > 3 && name[0] != BYTE_DOT && hasSuffix(name, b".kd") && !hasSuffix(name, b"_test.kd") {
+            var full: [512]u8
+            let fn_len = joinPath(full[..], dir, name)?
+            r.InspectFile(full[0..fn_len])?
+        }
+    }
+}
+
+func (r: &mut Registry) Sort() {
+    var i: usize = 1
+    while i < r.count {
+        let cur = r.modules[i]
+        let curOut = r.Slice(cur.output)
+        var j = i
+        while j > 0 && lessBytes(curOut, r.Slice(r.modules[j - 1].output)) {
+            r.modules[j] = r.modules[j - 1]
+            j -= 1
+        }
+        r.modules[j] = cur
+        i += 1
+    }
+}
+
+func (r: &Registry) Compile(idx: usize, compiler: str, outPath: str) -> !i32 uses /proc:exec {
+    let m = &r.modules[idx]
+    var args: [64]str
+    var count: usize = 0
+    args[count] = compiler
+    count += 1
+    args[count] = "build"
+    count += 1
+    args[count] = "--target=browser"
+    count += 1
+    if m.compact {
+        args[count] = "--compact"
+        count += 1
+    }
+    for e in 0..m.embedCount {
+        guard count + 4 <= args.len else {
+            fail ERR_NOSPC
+        }
+        args[count] = "--embed"
+        count += 1
+        args[count] = r.Slice(m.embeds[e]).as_str()
+        count += 1
+    }
+    args[count] = r.Slice(m.source).as_str()
+    count += 1
+    args[count] = outPath
+    count += 1
+    return proc.spawn("/usr/bin/env", args[0..count])?
+}
+
+func (r: &Registry) BuildOne(idx: usize, compiler: str, scratch: str, check: bool) -> !void uses /fs:rw, /rand:ro, /proc:exec, /io/stdout:wo {
+    let m = &r.modules[idx]
+    let src = r.Slice(m.source)
+    let out = r.Slice(m.output)
+    defer fs.unlink(scratch)
+    guard r.Compile(idx, compiler, scratch)? == 0 else {
+        println("Could not compile {}", src.as_str())
         fail ERR_PROTO
     }
-    let code = fs.mmap_ro(path)?
+    let code = fs.mmap_ro(scratch)?
     defer fs.munmap(code)
     var data: [MaxModuleBytes]u8
     var n = text.Put(data[..], 0, b"// Compiled from ")
-    n = text.Put(data[..], n, m.source.bytes())
+    n = text.Put(data[..], n, src)
     n = text.Put(data[..], n, b". Rebuild with kuda run cmd/browser.\n")
     guard n <= data.len && code.len <= data.len - n else {
         fail ERR_NOSPC
     }
     n = text.Put(data[..], n, code)
     if check {
-        let current = fs.mmap_ro(m.output)?
+        let current = fs.mmap_ro(out.as_str())?
         defer fs.munmap(current)
         guard text.Equal(current, data[..n]) else {
-            println("Stale browser module {}. Run kuda run cmd/browser.", m.output)
+            println("Stale browser module {}. Run kuda run cmd/browser.", out.as_str())
             fail ERR_PROTO
         }
     } else {
-        guard stdfs.WriteFileAtomic(m.output, data[..n])? == n else {
+        guard stdfs.WriteFileAtomic(out.as_str(), data[..n])? == n else {
             fail ERR_IO
         }
     }
-    println("{} ({} B)", m.output, n)
+    println("{} ({} B)", out.as_str(), n)
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /rand:ro, /proc:exec, /io/stdout:wo {
     let check = os.argc() == 2 && os.argv(1) == "--check"
-    guard os.argc() == 1 || check else {
-        println("Usage: kuda run cmd/browser [-- --check]")
+    let listOnly = os.argc() == 2 && os.argv(1) == "--list"
+    guard os.argc() == 1 || check || listOnly else {
+        println("Usage: kuda run cmd/browser [-- --check|--list]")
         return 2
     }
-    let compiler = os.env("KUDA_BIN") ?? "kuda"
-    let stage = Module.{ source: "web/client/browser/stage.kd", output: "web/client/stage.mjs" }
-    let transforms = Module.{ source: "web/scene3d/browser/transforms.kd", output: "web/scene3d/transforms.mjs" }
-    let environment = Module.{ source: "web/scene3d/browser/environment.kd", output: "web/scene3d/environment.mjs" }
-    let dispatch = Module.{ source: "web/scene3d/browser/dispatch.kd", output: "web/scene3d/dispatch.mjs" }
-    let boot = Module.{ source: "web/runtime/browser/boot.kd", output: "web/runtime/boot.js" }
-    let engine = Module.{ source: "web/runtime/browser/engine.kd", output: "web/runtime/engine.js" }
-    let island = Module.{ source: "web/runtime/browser/island.kd", output: "web/runtime/island.js" }
-    let islands = Module.{ source: "web/runtime/browser/islands.kd", output: "web/runtime/islands.js" }
-    let focus = Module.{ source: "web/runtime/browser/focus.kd", output: "web/runtime/focus.js" }
-    let game = Module.{ source: "web/runtime/browser/game.kd", output: "web/runtime/game.js" }
-    let hub = Module.{ source: "web/runtime/browser/hub.kd", output: "web/runtime/hub.js" }
-    let motion = Module.{ source: "web/runtime/browser/motion.kd", output: "web/runtime/motion.js" }
-    let primitives = Module.{ source: "web/runtime/browser/primitives.kd", output: "web/runtime/primitives.js" }
-    let nav = Module.{ source: "web/nav/browser/navigation.kd", output: "web/nav/navigation.js" }
-    let shell = Module.{ source: "web/shell/browser/shell.kd", output: "web/shell/shell.mjs" }
-    let devtools = Module.{ source: "web/devtools/browser/devtools.kd", output: "web/devtools/devtools.mjs" }
-    let kst1 = Module.{ source: "web/client/browser/kst1.kd", output: "web/client/kst1.mjs" }
-    let galaxy = Module.{ source: GalaxyModule, output: "site/public/galaxy-host.js" }
-    let inspector = Module.{ source: "site/browser/inspector.kd", output: "site/public/kdb-inspector.js" }
-    let uiGallery = Module.{ source: "site/browser/ui_gallery.kd", output: "site/public/ui-gallery.js" }
-    let slidesPlayground = Module.{ source: "site/browser/slides_playground.kd", output: "site/public/slides-playground.js" }
-    let liveClient = Module.{ source: "web/live/browser/live.kd", output: "web/live/live.js" }
-    let graph = Module.{ source: "web/scene3d/browser/graph.kd", output: "web/scene3d/graph.mjs" }
-    let texture = Module.{ source: "web/scene3d/browser/texture.kd", output: "web/scene3d/texture.mjs" }
-    let shaders = Module.{ source: ShaderModule, output: "web/scene3d/shaders.mjs" }
-    let selenaBridge = Module.{ source: "web/scene3d/browser/selena_bridge.kd", output: "web/scene3d/selena_bridge.mjs" }
-    let selenaGraph = Module.{ source: "web/scene3d/browser/selena_graph.kd", output: "web/scene3d/selena_graph.mjs" }
-    let frame = Module.{ source: "web/scene3d/browser/frame.kd", output: "web/scene3d/frame.mjs" }
-    let gpu = Module.{ source: "web/scene3d/browser/gpu.kd", output: "web/scene3d/gpu.mjs" }
-    let wasmArena = Module.{ source: "web/client/browser/wasm_arena.kd", output: "web/client/wasm_arena.mjs" }
-    let netBridge = Module.{ source: "web/client/browser/net_bridge.kd", output: "web/client/net_bridge.mjs" }
-    let inputBridge = Module.{ source: "web/client/browser/input_bridge.kd", output: "web/client/input_bridge.mjs" }
-    let sceneHost = Module.{ source: "web/client/browser/scene_host.kd", output: "web/client/scene_host.mjs" }
-    let audioBridge = Module.{ source: "web/client/browser/audio_bridge.kd", output: "web/client/audio_bridge.mjs" }
-    let gltfBridge = Module.{ source: "web/client/browser/gltf_bridge.kd", output: "web/client/gltf_bridge.mjs" }
-    let shimuUI = Module.{ source: "ui/browser/ui.kd", output: "ui/browser/ui.js" }
-    let slidesDeck = Module.{ source: "slides/browser/deck.kd", output: "slides/browser/deck.mjs" }
-    let slidesMotionStudio = Module.{ source: "slides/browser/motion_studio.kd", output: "slides/browser/motion_studio.mjs" }
-    let slidesMorph = Module.{ source: "slides/browser/morph.kd", output: "slides/browser/morph.mjs" }
-    let slidesInk = Module.{ source: "slides/browser/ink.kd", output: "slides/browser/ink.mjs" }
-    let slidesOverview = Module.{ source: "slides/browser/overview.kd", output: "slides/browser/overview.mjs" }
-    let kdb = Module.{ source: KdbModule, output: "web/kdb/kdb.js" }
-    let modules = [kdb, liveClient, wasmArena, netBridge, inputBridge, sceneHost, audioBridge, gltfBridge, kst1, frame, gpu, selenaBridge, selenaGraph, shaders, stage, transforms, environment, dispatch, graph, texture, boot, engine, island, islands, focus, game, hub, motion, primitives, nav, shell, devtools, galaxy, inspector, uiGallery, slidesPlayground, shimuUI, slidesDeck, slidesMotionStudio, slidesMorph, slidesInk, slidesOverview]
-    var path: [64]u8
-    var n = text.Put(path[..], 0, b".kuda/browser-")
-    let pid = text.FormatU64(os.pid() as u64, path[n..]) ?? b""
-    guard pid.len > 0 else {
+    var reg: Registry
+    let walked = reg.Walk(b".", 0)
+    if walked.err != 0 {
+        println("Error {} discovering browser modules", walked.err)
         return 1
     }
-    n += pid.len
-    n = text.Put(path[..], n, b".mjs")
+    guard reg.count > 0 else {
+        println("No // shimu:browser modules discovered")
+        return 1
+    }
+    reg.Sort()
+    if listOnly {
+        for i in 0..reg.count {
+            println("{}", reg.Slice(reg.modules[i].output).as_str())
+        }
+        return 0
+    }
+    let compiler = os.env("KUDA_BIN") ?? "kuda"
     guard fs.mkdir_all(".kuda").err == 0 else {
         println("Could not create .kuda")
         return 1
     }
-    for module in modules {
-        let result = module.Build(compiler, path[..n].as_str(), check)
+    let pid = os.pid() as u64
+    for i in 0..reg.count {
+        var path: [96]u8
+        var n = text.Put(path[..], 0, b".kuda/browser-")
+        let pidStr = text.FormatU64(pid, path[n..]) ?? b""
+        guard pidStr.len > 0 else {
+            return 1
+        }
+        n += pidStr.len
+        n = text.Put(path[..], n, b"-")
+        let idxStr = text.FormatU64(i as u64, path[n..]) ?? b""
+        guard idxStr.len > 0 else {
+            return 1
+        }
+        n += idxStr.len
+        n = text.Put(path[..], n, b".mjs")
+        let result = reg.BuildOne(i, compiler, path[0..n].as_str(), check)
         if result.err != 0 {
-            println("Error {} processing {}", result.err, module.source)
+            println("Error {} processing {}", result.err, reg.Slice(reg.modules[i].source).as_str())
             return 1
         }
     }

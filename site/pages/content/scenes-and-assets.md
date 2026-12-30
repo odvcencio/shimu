@@ -21,6 +21,8 @@ During compilation, `shimu` validates the stage identifier and safe relative pat
 
 Pages that do not declare a `<Stage>` or `@stage` emit zero stage runtime code.
 
+The unified stage contract and browser runtime live in `web/stage/` (`stage.kd`, `stage.protocol`, and `web/stage/browser/stage_runtime.kd` compiled to `web/stage/stage_runtime.js` via `kuda run cmd/browser`).
+
 ## `shimu assets build`
 
 Build deterministic, content-addressed assets with zero heap allocation:
