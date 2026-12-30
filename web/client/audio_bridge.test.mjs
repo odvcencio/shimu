@@ -96,6 +96,21 @@ test('createAudioWorkletBridge unlocks, transfers WASM, routes cues/state/macros
   assert.equal(posted[2].cue.seq, 12);
   assert.equal(posted[2].cue.pan, 0.5);
 
+  // Object cues accept canonical escalation/variantId and legacy combo/actorId/charId aliases.
+  assert.equal(bridge.play({ code: 6, bus: 1, escalation: 5, variantId: 7, intensityQ1000: 850, panQ1000: -350, depthQ1000: -120, flags: 0x050a, seq: 0x12345678 }), true);
+  assert.equal(posted[3].cue.escalation, 5);
+  assert.equal(posted[3].cue.variantId, 7);
+  assert.equal(posted[3].cue.combo, 5);
+  assert.equal(posted[3].cue.actorId, 7);
+  assert.equal(bridge.play({ code: 6, bus: 1, combo: 4, charId: 3, seq: 14 }), true);
+  assert.equal(posted[4].cue.escalation, 4);
+  assert.equal(posted[4].cue.variantId, 3);
+  assert.equal(posted[4].cue.combo, 4);
+  assert.equal(posted[4].cue.actorId, 3);
+  assert.equal(bridge.play({ code: 6, bus: 1, combo: 2, actorId: 9, charId: 3, seq: 15 }), true);
+  assert.equal(posted[5].cue.escalation, 2);
+  assert.equal(posted[5].cue.variantId, 9);
+
   // Unmapped cue rejected cleanly.
   assert.equal(bridge.play(makeCueBytes(99, 13)), false);
 

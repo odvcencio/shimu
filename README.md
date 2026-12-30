@@ -423,7 +423,7 @@ func Seconds(file: []u8) -> f64 {
 
 ## Read input: `input/`
 
-`input/actions` turns keys and buttons into actions that a simulation can read once per step. It also remembers early button presses, matches motions and chords, and rebinds controls. `input/gamepad` applies dead zones, `input/controller` steps a virtual pad, and `input/prompt` names the buttons of the player's own controller.
+`input/actions` turns keys and buttons into actions that a simulation can read once per step. It also remembers early button presses, matches chords, and rebinds controls. `input/gamepad` applies dead zones, `input/controller` steps a virtual pad, and `input/prompt` names the buttons of the player's own controller.
 
 ```kuda
 import shimu.input.actions

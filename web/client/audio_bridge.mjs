@@ -40,10 +40,12 @@ if((kd_cueRecord16.byteLength<16)){
 return null;
 }
 const kd_dv=new (kd_env.DataView)(kd_cueRecord16.buffer,kd_cueRecord16.byteOffset,16);
-return ({code:kd_cueRecord16[0],bus:kd_cueRecord16[1],combo:kd_cueRecord16[2],actorId:kd_cueRecord16[3],intensity:(kd_dv.getUint16(4,true)/1000),pan:(kd_dv.getInt16(6,true)/1000),depth:(kd_dv.getInt16(8,true)/1000),flags:kd_dv.getUint16(10,true),seq:kd_dv.getUint32(12,true),});
+return ({code:kd_cueRecord16[0],bus:kd_cueRecord16[1],escalation:kd_cueRecord16[2],variantId:kd_cueRecord16[3],combo:kd_cueRecord16[2],actorId:kd_cueRecord16[3],intensity:(kd_dv.getUint16(4,true)/1000),pan:(kd_dv.getInt16(6,true)/1000),depth:(kd_dv.getInt16(8,true)/1000),flags:kd_dv.getUint16(10,true),seq:kd_dv.getUint32(12,true),});
 }
 if((((typeof kd_cueRecord16)==="object")&&((typeof kd_cueRecord16.code)==="number"))){
-return ({code:(kd_cueRecord16.code>>>0),bus:((kd_cueRecord16.bus??0)>>>0),combo:((kd_cueRecord16.combo??0)>>>0),actorId:((((kd_cueRecord16.actorId??kd_cueRecord16.charId))??0)>>>0),intensity:(((typeof kd_cueRecord16.intensity)==="number")?kd_cueRecord16.intensity:(((kd_cueRecord16.intensityQ1000??1000))/1000)),pan:(((typeof kd_cueRecord16.pan)==="number")?kd_cueRecord16.pan:(((kd_cueRecord16.panQ1000??0))/1000)),depth:(((typeof kd_cueRecord16.depth)==="number")?kd_cueRecord16.depth:(((kd_cueRecord16.depthQ1000??0))/1000)),flags:((kd_cueRecord16.flags??0)>>>0),seq:((kd_cueRecord16.seq??0)>>>0),});
+const kd_escalation=((((kd_cueRecord16.escalation??kd_cueRecord16.combo))??0)>>>0);
+const kd_variantId=((((((kd_cueRecord16.variantId??kd_cueRecord16.actorId))??kd_cueRecord16.charId))??0)>>>0);
+return ({code:(kd_cueRecord16.code>>>0),bus:((kd_cueRecord16.bus??0)>>>0),escalation:kd_escalation,variantId:kd_variantId,combo:kd_escalation,actorId:kd_variantId,intensity:(((typeof kd_cueRecord16.intensity)==="number")?kd_cueRecord16.intensity:(((kd_cueRecord16.intensityQ1000??1000))/1000)),pan:(((typeof kd_cueRecord16.pan)==="number")?kd_cueRecord16.pan:(((kd_cueRecord16.panQ1000??0))/1000)),depth:(((typeof kd_cueRecord16.depth)==="number")?kd_cueRecord16.depth:(((kd_cueRecord16.depthQ1000??0))/1000)),flags:((kd_cueRecord16.flags??0)>>>0),seq:((kd_cueRecord16.seq??0)>>>0),});
 }
 return null;
 }

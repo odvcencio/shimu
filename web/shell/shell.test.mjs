@@ -98,6 +98,8 @@ test('decodeAudioCues16 parses CueRecord16 16-byte LE records', () => {
   assert.equal(cues.length, 1);
   assert.equal(cues[0].code, 19);
   assert.equal(cues[0].bus, 2);
+  assert.equal(cues[0].escalation, 4);
+  assert.equal(cues[0].variantId, 3);
   assert.equal(cues[0].combo, 4);
   assert.equal(cues[0].charId, 3);
   assert.equal(cues[0].intensityQ1000, 750);
@@ -107,6 +109,28 @@ test('decodeAudioCues16 parses CueRecord16 16-byte LE records', () => {
   assert.equal(cues[0].seq, 7);
   assert.ok(Math.abs(cues[0].gain - 0.75) < 1e-6);
   assert.ok(Math.abs(cues[0].pan - -0.5) < 1e-6);
+});
+
+test('decodeAudioCues16 decodes fixed 16-byte LE wire fixture with negative signed fields and multibyte seq', () => {
+  const fixture = new Uint8Array([
+    0x13, 0x02, 0x05, 0x07,
+    0x52, 0x03, 0xa2, 0xfe,
+    0x88, 0xff, 0x0a, 0x05,
+    0x78, 0x56, 0x34, 0x12,
+  ]);
+  const cues = decodeAudioCues16(fixture);
+  assert.equal(cues.length, 1);
+  assert.equal(cues[0].code, 19);
+  assert.equal(cues[0].bus, 2);
+  assert.equal(cues[0].escalation, 5);
+  assert.equal(cues[0].variantId, 7);
+  assert.equal(cues[0].combo, 5);
+  assert.equal(cues[0].charId, 7);
+  assert.equal(cues[0].intensityQ1000, 850);
+  assert.equal(cues[0].panQ1000, -350);
+  assert.equal(cues[0].depthQ1000, -120);
+  assert.equal(cues[0].flags, 0x050a);
+  assert.equal(cues[0].seq, 0x12345678);
 });
 
 test('createShimuShell boots wasm, clamps fixed steps, pumps KST1/KDB1/audio, handles WS & dispose', async () => {

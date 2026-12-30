@@ -34,7 +34,7 @@ let kd_off=0;
 while(((kd_off+kd_AUDIO_RECORD_BYTES)<=kd_u8.byteLength)){
 const kd_intensityQ1000=kd_dv.getUint16((kd_off+4),true);
 const kd_panQ1000=kd_dv.getInt16((kd_off+6),true);
-kd_out.push(({code:kd_u8[kd_off],bus:kd_u8[(kd_off+1)],combo:kd_u8[(kd_off+2)],charId:kd_u8[(kd_off+3)],intensityQ1000:kd_intensityQ1000,panQ1000:kd_panQ1000,depthQ1000:kd_dv.getInt16((kd_off+8),true),flags:kd_dv.getUint16((kd_off+10),true),seq:kd_dv.getUint32((kd_off+12),true),gain:(kd_intensityQ1000/1000),pan:(kd_panQ1000/1000),}));
+kd_out.push(({code:kd_u8[kd_off],bus:kd_u8[(kd_off+1)],escalation:kd_u8[(kd_off+2)],variantId:kd_u8[(kd_off+3)],combo:kd_u8[(kd_off+2)],charId:kd_u8[(kd_off+3)],intensityQ1000:kd_intensityQ1000,panQ1000:kd_panQ1000,depthQ1000:kd_dv.getInt16((kd_off+8),true),flags:kd_dv.getUint16((kd_off+10),true),seq:kd_dv.getUint32((kd_off+12),true),gain:(kd_intensityQ1000/1000),pan:(kd_panQ1000/1000),}));
 kd_off+=kd_AUDIO_RECORD_BYTES;
 }
 return kd_out;
