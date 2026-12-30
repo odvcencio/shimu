@@ -1,0 +1,289 @@
+// Typed @action metadata bridge for shimu.web.webmcp.
+// Exposes ActionToolSpec, ActionManifest, and DispatchActionTool emitting
+// /.well-known/webmcp JSON manifests plus Streamable HTTP JSON-RPC 2.0 tool
+// dispatch gated by @constant_time RBAC checks and per-key rate limits.
+pkg shimu.web.webmcp
+
+import (
+    std.http
+    std.text
+    shimu.web.ratelimit
+)
+
+const WELL_KNOWN_WEBMCP_PATH: []u8 = b"/.well-known/webmcp"
+
+const DEFAULT_ACTION_ROUTE_PREFIX: []u8 = b"/__actions/"
+
+const ACTION_BYTE_COMMA: u8 = 44u8
+
+// ActionToolSpec describes a typed .kdm @action exposed both as a progressive
+// HTML form endpoint (/__actions/<name>) and as a WebMCP/MCP tool.
+struct ActionToolSpec {
+    name: []u8,
+    description: []u8,
+    route: []u8,
+    input_schema: []u8,
+    required_role: []u8,
+    read_only: bool,
+    destructive: bool,
+    requires_csrf: bool,
+}
+
+// ActionManifest bridges registered @action specs into /.well-known/webmcp
+// discovery and an origin/RBAC/rate-limit-gated Streamable HTTP MCP Server.
+struct ActionManifest {
+    server: Server,
+    specs: [32]ActionToolSpec,
+    spec_count: usize,
+    manifest_path: []u8,
+}
+
+@constant_time
+func asciiLowerCT(b: u8) -> u8 {
+    let is_upper: u8 = ((b >= 65u8) as u8) & ((b <= 90u8) as u8)
+    return b + (is_upper << 5u8)
+}
+
+// Constant-time ASCII case-insensitive role comparison for RBAC gates.
+@constant_time
+func ctRoleEqFold(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len && a.len > 0 else {
+        return false
+    }
+    var diff: u8 = 0u8
+    for i in 0..a.len {
+        diff |= asciiLowerCT(a[i]) ^ asciiLowerCT(b[i])
+    }
+    return diff == 0u8
+}
+
+// ActionRoleAllowed enforces fail-closed constant-time RBAC checks against a
+// comma-separated caller role list. Empty required_role allows all callers.
+func ActionRoleAllowed(caller_roles_csv: []u8, required_role: []u8) -> bool {
+    let want = text.TrimAscii(required_role)
+    if want.len == 0 {
+        return true
+    }
+    guard caller_roles_csv.len > 0 else {
+        return false
+    }
+    var pos: usize = 0
+    var matched: u8 = 0u8
+    while pos <= caller_roles_csv.len {
+        let sp = text.SplitNext(caller_roles_csv, pos, ACTION_BYTE_COMMA)
+        guard sp.is_some() else {
+            break
+        }
+        let part = text.TrimAscii(caller_roles_csv[sp.val.start..sp.val.end])
+        if ctRoleEqFold(part, want) {
+            matched |= 1u8
+        }
+        if sp.val.end >= caller_roles_csv.len {
+            break
+        }
+        pos = sp.val.next
+    }
+    return matched != 0u8
+}
+
+func CanDispatchAction(origin_ok: bool, rate_ok: bool, role_ok: bool) -> bool {
+    return origin_ok && rate_ok && role_ok
+}
+
+func (mut m: &mut ActionManifest) Init(server_name: []u8, server_version: []u8, mcp_endpoint: []u8, cfg: ServerConfig) {
+    m.server.Init(server_name, server_version, mcp_endpoint, cfg)
+    m.spec_count = 0
+    m.manifest_path = WELL_KNOWN_WEBMCP_PATH
+}
+
+func (m: &ActionManifest) FindAction(name: []u8) -> ?usize {
+    for i in 0..m.spec_count {
+        if text.Equal(m.specs[i].name, name) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+// Register adds or updates a typed @action tool in both the manifest and the
+// underlying Streamable HTTP JSON-RPC Server.
+func (mut m: &mut ActionManifest) Register(spec: ActionToolSpec) -> bool {
+    guard spec.name.len > 0 else {
+        return false
+    }
+    let existing = m.FindAction(spec.name)
+    let def = ToolDef.{ name: spec.name, description: spec.description, input_schema: spec.input_schema, read_only: spec.read_only, destructive: spec.destructive }
+    guard m.server.AddToolWithRole(def, spec.required_role) else {
+        return false
+    }
+    if existing.is_some() {
+        m.specs[existing.val] = spec
+        return true
+    }
+    guard m.spec_count < MAX_TOOLS else {
+        return false
+    }
+    m.specs[m.spec_count] = spec
+    m.spec_count += 1
+    return true
+}
+
+func (m: &ActionManifest) specAllowed(idx: usize, caller_role: []u8) -> bool {
+    if !m.server.cfg.enforce_rbac {
+        return true
+    }
+    return ActionRoleAllowed(caller_role, m.specs[idx].required_role)
+}
+
+func putActionRoute(mut out: []mut u8, pos: usize, spec: &ActionToolSpec) -> usize {
+    if spec.route.len > 0 {
+        return putJsonEscaped(out, pos, spec.route)
+    }
+    var p = text.Byte(out, pos, BYTE_DQUOTE)
+    p = text.Put(out, p, DEFAULT_ACTION_ROUTE_PREFIX)
+    var i: usize = 0
+    while i < spec.name.len {
+        let b = spec.name[i]
+        if b == BYTE_DQUOTE || b == BYTE_BACKSLASH {
+            p = text.Byte(out, p, BYTE_BACKSLASH)
+        }
+        p = text.Byte(out, p, b)
+        guard p <= out.len else {
+            return text.Bad()
+        }
+        i += 1
+    }
+    return text.Byte(out, p, BYTE_DQUOTE)
+}
+
+// WriteManifestJSON emits the /.well-known/webmcp discovery document filtered
+// by constant-time RBAC checks for caller_role.
+func (m: &ActionManifest) WriteManifestJSON(caller_role: []u8, mut out: []mut u8) -> usize {
+    var pos = text.Put(out, 0, b"{\"protocol\":")
+    pos = putJsonEscaped(out, pos, ManifestProtocol())
+    pos = text.Put(out, pos, b",\"mcpEndpoint\":")
+    pos = putJsonEscaped(out, pos, m.server.registry.endpoint_path)
+    pos = text.Put(out, pos, b",\"transport\":\"streamable-http\"")
+    if caller_role.len > 0 {
+        pos = text.Put(out, pos, b",\"role\":")
+        pos = putJsonEscaped(out, pos, caller_role)
+    }
+    pos = text.Put(out, pos, b",\"tools\":[")
+    var emitted: usize = 0
+    for i in 0..m.spec_count {
+        if !m.specAllowed(i, caller_role) {
+            continue
+        }
+        if emitted > 0 {
+            pos = text.Byte(out, pos, ACTION_BYTE_COMMA)
+        }
+        let s = m.specs[i]
+        pos = text.Put(out, pos, b"{\"name\":")
+        pos = putJsonEscaped(out, pos, s.name)
+        pos = text.Put(out, pos, b",\"description\":")
+        pos = putJsonEscaped(out, pos, s.description)
+        pos = text.Put(out, pos, b",\"route\":")
+        pos = putActionRoute(out, pos, &s)
+        pos = text.Put(out, pos, b",\"requiresCsrf\":")
+        pos = putBool(out, pos, s.requires_csrf)
+        if s.required_role.len > 0 {
+            pos = text.Put(out, pos, b",\"requiredRole\":")
+            pos = putJsonEscaped(out, pos, s.required_role)
+        }
+        pos = text.Put(out, pos, b",\"inputSchema\":")
+        pos = putSchemaObject(out, pos, s.input_schema)
+        pos = text.Put(out, pos, b",\"annotations\":{\"readOnlyHint\":")
+        pos = putBool(out, pos, s.read_only)
+        pos = text.Put(out, pos, b",\"destructiveHint\":")
+        pos = putBool(out, pos, s.destructive)
+        pos = text.Put(out, pos, b",\"idempotentHint\":")
+        pos = putBool(out, pos, s.read_only)
+        pos = text.Put(out, pos, b",\"openWorldHint\":false}}")
+        guard pos <= out.len else {
+            return text.Bad()
+        }
+        emitted += 1
+    }
+    pos = text.Put(out, pos, b"]}")
+    guard pos <= out.len else {
+        return text.Bad()
+    }
+    return pos
+}
+
+// WriteActionFormAttrs renders progressive <form> attributes wiring an HTML
+// form to both its typed action endpoint and its W3C WebMCP tool name.
+func WriteActionFormAttrs(spec: &ActionToolSpec, mut out: []mut u8) -> usize {
+    let base = WriteFormToolAttrs(spec.name, spec.description, out)
+    guard base > 0 && base != text.Bad() else {
+        return base
+    }
+    var pos = text.Put(out, base, b" data-action-route=\"")
+    if spec.route.len > 0 {
+        pos = putHtmlEscaped(out, pos, spec.route)
+    } else {
+        pos = text.Put(out, pos, DEFAULT_ACTION_ROUTE_PREFIX)
+        pos = putHtmlEscaped(out, pos, spec.name)
+    }
+    pos = text.Byte(out, pos, BYTE_DQUOTE)
+    guard pos <= out.len else {
+        return text.Bad()
+    }
+    return pos
+}
+
+// DispatchActionTool serves GET /.well-known/webmcp discovery manifests and
+// dispatches POST Streamable HTTP JSON-RPC 2.0 tool requests gated by Origin
+// validation, rate limits, and @constant_time RBAC checks.
+func DispatchActionTool(mut m: &mut ActionManifest, ctx: &DispatchCtx, mut out: []mut u8) -> DispatchResult {
+    var empty_req: RPCReq
+    var res = DispatchResult.{ http_status: 500u16, body_len: 0, is_notification: false, needs_exec: false, tool_index: none, req: empty_req }
+    let path = stripQuery(ctx.path)
+    if text.Equal(path, m.manifest_path) {
+        if !text.EqIgnoreAsciiCase(ctx.method, b"GET") {
+            res.http_status = 405u16
+            res.body_len = m.server.registry.WriteRPCErrorJSON(b"null", CODE_INVALID_REQUEST, b"method not allowed", out)
+            return res
+        }
+        if !OriginAllowed(ctx.origin, ctx.host, m.server.cfg.tls, m.server.cfg.allowed_origins) {
+            res.http_status = 403u16
+            res.body_len = m.server.registry.WriteRPCErrorJSON(b"null", CODE_FORBIDDEN, b"origin not allowed", out)
+            return res
+        }
+        if m.server.cfg.rate_limit > 0u32 && m.server.cfg.rate_window_ms > 0 {
+            let rk = if ctx.rate_key.len > 0 { ctx.rate_key } else { ctx.host }
+            if !m.server.limiter.Allow(rk, m.server.cfg.rate_limit, m.server.cfg.rate_window_ms, ctx.now_ms) {
+                res.http_status = 429u16
+                res.body_len = m.server.registry.WriteRPCErrorJSON(b"null", CODE_RATE_LIMITED, b"rate limit exceeded", out)
+                return res
+            }
+        }
+        res.http_status = 200u16
+        res.body_len = m.WriteManifestJSON(ctx.role, out)
+        return res
+    }
+    let rpc = m.server.Dispatch(ctx, out)
+    if rpc.needs_exec && rpc.tool_index.is_some() {
+        let idx = rpc.tool_index.val
+        let role_ok = m.specAllowed(idx, ctx.role)
+        if !CanDispatchAction(true, true, role_ok) {
+            res.http_status = 403u16
+            res.body_len = m.server.registry.WriteRPCErrorJSON(rpc.req.id_raw, CODE_FORBIDDEN, b"forbidden", out)
+            return res
+        }
+    }
+    return rpc
+}
+
+// DispatchActionHTTP adapts a std.http.Request to DispatchActionTool.
+func DispatchActionHTTP(mut m: &mut ActionManifest, req: &http.Request, role: []u8, rate_key: []u8, now_ms: i64, mut out: []mut u8) -> DispatchResult {
+    let ctx = DispatchCtx.{ method: httpMethodBytes(req.method), path: req.path, origin: req.Header(b"Origin"), host: req.Host(), body: req.body, role: role, rate_key: rate_key, now_ms: now_ms }
+    return DispatchActionTool(m, &ctx, out)
+}
+
+verify "action dispatch requires origin, rate limit, and RBAC"(origin_ok: bool, rate_ok: bool, role_ok: bool) {
+    verify.invariant(!CanDispatchAction(origin_ok, rate_ok, role_ok) || (origin_ok && rate_ok && role_ok), "action dispatch fails closed if any gate denies")
+    verify.invariant(origin_ok || !CanDispatchAction(origin_ok, rate_ok, role_ok), "disallowed origin blocks dispatch")
+    verify.invariant(rate_ok || !CanDispatchAction(origin_ok, rate_ok, role_ok), "rate limited request blocks dispatch")
+    verify.invariant(role_ok || !CanDispatchAction(origin_ok, rate_ok, role_ok), "unauthorized role blocks dispatch")
+}
