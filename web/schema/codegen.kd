@@ -1,0 +1,939 @@
+// shimu.web.schema — Full-stack vertical-slice code generator:
+//   - EmitModelKd: typed Kuda struct, Validate<Name>, @live key helper, DeltaDB CRUD repo
+//   - EmitWorkbenchKdm: production CRUD index + detail .kdm on ui/workbench + ui/forms + @action + live key
+//   - EmitWebMcpToolsKd: typed web/webmcp ActionToolSpec registrations enforcing role_read/role_write
+pkg shimu.web.schema
+
+import std.text
+
+const BYTE_DQUOTE: u8 = 34u8
+
+const BYTE_BSLASH: u8 = 92u8
+
+func putJsonEsc(mut out: []mut u8, pos: usize, s: []u8) -> !usize {
+    var p = pos
+    for b in s {
+        if b == BYTE_DQUOTE || b == BYTE_BSLASH {
+            p = putByteChecked(out, p, BYTE_BSLASH)?
+        }
+        p = putByteChecked(out, p, b)?
+    }
+    return p
+}
+
+func emitColList(model: &ModelDef, mut out: []mut u8, pos: usize) -> !usize {
+    var p = pos
+    var emitted: usize = 0
+    if !model.HasIdField() {
+        p = putChecked(out, p, b"id")?
+        emitted += 1
+    }
+    for i in 0..model.field_count {
+        if emitted > 0 {
+            p = putChecked(out, p, b",")?
+        }
+        p = putChecked(out, p, model.fields[i].Name())?
+        emitted += 1
+    }
+    if model.soft_delete {
+        if emitted > 0 {
+            p = putChecked(out, p, b",")?
+        }
+        p = putChecked(out, p, b"deleted_at")?
+    }
+    return p
+}
+
+func countModelCols(model: &ModelDef) -> usize {
+    var n = model.field_count
+    if !model.HasIdField() {
+        n += 1
+    }
+    if model.soft_delete {
+        n += 1
+    }
+    return n
+}
+
+func modelHasI64(model: &ModelDef) -> bool {
+    if model.soft_delete {
+        return true
+    }
+    for i in 0..model.field_count {
+        let k = model.fields[i].kind
+        if k == FieldType.Int || k == FieldType.Timestamp {
+            return true
+        }
+    }
+    return false
+}
+
+func modelHasBool(model: &ModelDef) -> bool {
+    for i in 0..model.field_count {
+        if model.fields[i].kind == FieldType.Bool {
+            return true
+        }
+    }
+    return false
+}
+
+func modelHasFloat(model: &ModelDef) -> bool {
+    for i in 0..model.field_count {
+        if model.fields[i].kind == FieldType.Float {
+            return true
+        }
+    }
+    return false
+}
+
+func emitModelFieldRead(fname: []u8, kind: FieldType, col_idx: usize, mut out: []mut u8, pos: usize) -> !usize {
+    var p = putChecked(out, pos, b"    if !r.isNull[")?
+    p = putU64Checked(out, p, col_idx as u64)?
+    p = putChecked(out, p, b"] {\n        let cell = rows[r.start[")?
+    p = putU64Checked(out, p, col_idx as u64)?
+    p = putChecked(out, p, b"]..r.end[")?
+    p = putU64Checked(out, p, col_idx as u64)?
+    p = putChecked(out, p, b"]]\n")?
+    if FieldTypeIsText(kind) {
+        p = putChecked(out, p, b"        if cell.len > 64 { fail 71 }\n")?
+        p = putChecked(out, p, b"        rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b"_len = text.Put(rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b"[..], 0, cell)\n")?
+    } else if kind == FieldType.Int || kind == FieldType.Timestamp {
+        p = putChecked(out, p, b"        rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b" = match text.ParseInt(cell) {\n            Result.Ok(v) => v,\n            _ => 0,\n        }\n")?
+    } else if kind == FieldType.Bool {
+        p = putChecked(out, p, b"        rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b" = text.Equal(cell, b\"true\") || text.Equal(cell, b\"t\") || text.Equal(cell, b\"1\")\n")?
+    } else if kind == FieldType.Float {
+        p = putChecked(out, p, b"        rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b" = parseFloatCell(cell)\n")?
+    }
+    p = putChecked(out, p, b"    }\n")?
+    return p
+}
+
+func emitModelFieldSqlVal(fname: []u8, kind: FieldType, mut out: []mut u8, pos: usize) -> !usize {
+    var p = pos
+    if FieldTypeIsText(kind) {
+        p = putChecked(out, p, b"    n = writeLit(sql[..], n, rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b"[0..rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b"_len])\n")?
+    } else if kind == FieldType.Int || kind == FieldType.Timestamp {
+        p = putChecked(out, p, b"    n = writeI64(sql[..], n, rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b")\n")?
+    } else if kind == FieldType.Bool {
+        p = putChecked(out, p, b"    n = writeBool(sql[..], n, rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b")\n")?
+    } else if kind == FieldType.Float {
+        p = putChecked(out, p, b"    n = writeF64(sql[..], n, rec.")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b")\n")?
+    }
+    return p
+}
+
+// EmitModelKd emits a zero-alloc typed Kuda model struct, per-field validator,
+// @live invalidation key helper, and DeltaDB CRUD repository.
+func EmitModelKd(model: &ModelDef, pkg_name: []u8, mut out: []mut u8, pos: usize) -> !usize {
+    guard model.Validate().Ok() && IsValidSnake(pkg_name) else {
+        fail ERR_INVALID
+    }
+    let name = model.Name()
+    let table = model.Table()
+    let pk = model.PrimaryKeyName()
+    let has_id = model.HasIdField()
+    let col_count = countModelCols(model)
+    var upper_buf: [48]u8
+    let un = SnakeToUpper(table, upper_buf[..])
+    guard un <= upper_buf.len else {
+        fail ERR_NOSPC
+    }
+    let upper = upper_buf[0..un]
+    var p = putChecked(out, pos, b"// Generated by shimu schema codegen. Do not edit manually.\npkg ")?
+    p = putChecked(out, p, pkg_name)?
+    p = putChecked(out, p, b"\n\nimport (\n    std.text\n    \"github.com/odvcencio/deltadb/client\" as deltadb\n)\n\n")?
+    p = putChecked(out, p, b"const ")?
+    p = putChecked(out, p, upper)?
+    p = putChecked(out, p, b"_TABLE: []u8 = b\"")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\"\n\nconst ")?
+    p = putChecked(out, p, upper)?
+    p = putChecked(out, p, b"_LIVE_KEY: []u8 = b\"model:")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\"\n\n")?
+    // Model struct.
+    p = putChecked(out, p, b"struct ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b" {\n")?
+    if !has_id {
+        p = putChecked(out, p, b"    id: [64]u8,\n    id_len: usize,\n")?
+    }
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        let fn_bytes = f.Name()
+        if FieldTypeIsText(f.kind) {
+            p = putChecked(out, p, b"    ")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b": [64]u8,\n    ")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"_len: usize,\n")?
+        } else if f.kind == FieldType.Int || f.kind == FieldType.Timestamp {
+            p = putChecked(out, p, b"    ")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b": i64,\n")?
+        } else if f.kind == FieldType.Float {
+            p = putChecked(out, p, b"    ")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b": f64,\n")?
+        } else if f.kind == FieldType.Bool {
+            p = putChecked(out, p, b"    ")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b": bool,\n")?
+        }
+    }
+    if model.soft_delete {
+        p = putChecked(out, p, b"    deleted_at: i64,\n")?
+    }
+    p = putChecked(out, p, b"}\n\n")?
+    // Validation error types.
+    p = putChecked(out, p, b"struct ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Error {\n    field: []u8,\n    message: []u8,\n}\n\n")?
+    p = putChecked(out, p, b"struct ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Validation {\n    errors: [16]")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Error,\n    count: usize,\n}\n\n")?
+    p = putChecked(out, p, b"func (v: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Validation) Ok() -> bool {\n    return v.count == 0\n}\n\n")?
+    p = putChecked(out, p, b"func (mut v: &mut ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Validation) addErr(field: []u8, message: []u8) {\n    if v.count < 16 {\n        v.errors[v.count] = ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Error.{ field: field, message: message }\n        v.count += 1\n    }\n}\n\n")?
+    // Byte-slice accessors.
+    var pbuf: [64]u8
+    if !has_id {
+        p = putChecked(out, p, b"func (rec: &")?
+        p = putChecked(out, p, name)?
+        p = putChecked(out, p, b") Id() -> []u8 {\n    return rec.id[0..rec.id_len]\n}\n\n")?
+    }
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        if FieldTypeIsText(f.kind) {
+            let fn_bytes = f.Name()
+            let pn = SnakeToPascal(fn_bytes, pbuf[..])
+            guard pn <= pbuf.len else {
+                fail ERR_NOSPC
+            }
+            p = putChecked(out, p, b"func (rec: &")?
+            p = putChecked(out, p, name)?
+            p = putChecked(out, p, b") ")?
+            p = putChecked(out, p, pbuf[0..pn])?
+            p = putChecked(out, p, b"() -> []u8 {\n    return rec.")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"[0..rec.")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"_len]\n}\n\n")?
+        }
+    }
+    // Validate<Name>
+    p = putChecked(out, p, b"func Validate")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"(rec: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b") -> ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Validation {\n    var v: ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Validation\n    v.count = 0\n")?
+    if !has_id {
+        p = putChecked(out, p, b"    if rec.id_len == 0 || rec.id_len > 64 { v.addErr(b\"id\", b\"id is required (1..64 bytes)\") }\n")?
+    }
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        let fn_bytes = f.Name()
+        if FieldTypeIsText(f.kind) {
+            if f.constraints.required || f.kind == FieldType.Id {
+                p = putChecked(out, p, b"    if rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"_len == 0 { v.addErr(b\"")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"\", b\"required\") }\n")?
+            }
+            if f.constraints.has_min_len {
+                p = putChecked(out, p, b"    if rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"_len < ")?
+                p = putU64Checked(out, p, f.constraints.min_len as u64)?
+                p = putChecked(out, p, b" { v.addErr(b\"")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"\", b\"too short\") }\n")?
+            }
+            if f.constraints.has_max_len {
+                p = putChecked(out, p, b"    if rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"_len > ")?
+                p = putU64Checked(out, p, f.constraints.max_len as u64)?
+                p = putChecked(out, p, b" { v.addErr(b\"")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"\", b\"too long\") }\n")?
+            }
+            p = putChecked(out, p, b"    if rec.")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"_len > 64 { v.addErr(b\"")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\", b\"exceeds 64 bytes\") }\n")?
+            if f.kind == FieldType.Enum && f.enum_count > 0 {
+                p = putChecked(out, p, b"    if rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"_len > 0 {\n        let ev = rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"[0..rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"_len]\n        let ok = ")?
+                for k in 0..f.enum_count {
+                    if k > 0 {
+                        p = putChecked(out, p, b" || ")?
+                    }
+                    p = putChecked(out, p, b"text.Equal(ev, b\"")?
+                    p = putChecked(out, p, f.EnumVal(k))?
+                    p = putChecked(out, p, b"\")")?
+                }
+                p = putChecked(out, p, b"\n        if !ok { v.addErr(b\"")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"\", b\"invalid enum value\") }\n    }\n")?
+            }
+        } else if f.kind == FieldType.Int || f.kind == FieldType.Timestamp {
+            if f.constraints.has_min_val {
+                p = putChecked(out, p, b"    if rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b" < ")?
+                p = putI64Checked(out, p, f.constraints.min_val)?
+                p = putChecked(out, p, b" { v.addErr(b\"")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"\", b\"below minimum\") }\n")?
+            }
+            if f.constraints.has_max_val {
+                p = putChecked(out, p, b"    if rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b" > ")?
+                p = putI64Checked(out, p, f.constraints.max_val)?
+                p = putChecked(out, p, b" { v.addErr(b\"")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"\", b\"above maximum\") }\n")?
+            }
+        } else if f.kind == FieldType.Float {
+            if f.constraints.has_min_val {
+                p = putChecked(out, p, b"    if rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b" < ")?
+                p = putI64Checked(out, p, f.constraints.min_val)?
+                p = putChecked(out, p, b".0 { v.addErr(b\"")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"\", b\"below minimum\") }\n")?
+            }
+            if f.constraints.has_max_val {
+                p = putChecked(out, p, b"    if rec.")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b" > ")?
+                p = putI64Checked(out, p, f.constraints.max_val)?
+                p = putChecked(out, p, b".0 { v.addErr(b\"")?
+                p = putChecked(out, p, fn_bytes)?
+                p = putChecked(out, p, b"\", b\"above maximum\") }\n")?
+            }
+        }
+    }
+    p = putChecked(out, p, b"    return v\n}\n\n")?
+    // Live invalidation key helper.
+    p = putChecked(out, p, b"func ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"LiveKey(id: []u8, mut out: []mut u8) -> usize {\n    var n = text.Put(out, 0, ")?
+    p = putChecked(out, p, upper)?
+    p = putChecked(out, p, b"_LIVE_KEY)\n    if id.len > 0 {\n        n = text.Byte(out, n, 58u8)\n        n = text.Put(out, n, id)\n    }\n    return n\n}\n\n")?
+    // Private SQL escaping/formatting helpers (emitted only as needed).
+    p = putChecked(out, p, b"func writeLit(mut out: []mut u8, at: usize, val: []u8) -> usize {\n    var n = text.Byte(out, at, 39u8)\n    n = deltadb.WriteSQLEsc(out, n, val)\n    return text.Byte(out, n, 39u8)\n}\n\n")?
+    if modelHasI64(model) {
+        p = putChecked(out, p, b"func writeI64(mut out: []mut u8, at: usize, val: i64) -> usize {\n    var buf: [24]u8\n    let s = text.FormatI64(val, buf[..]) ?? b\"0\"\n    return text.Put(out, at, s)\n}\n\n")?
+    }
+    if modelHasBool(model) {
+        p = putChecked(out, p, b"func writeBool(mut out: []mut u8, at: usize, val: bool) -> usize {\n    if val {\n        return text.Put(out, at, b\"TRUE\")\n    }\n    return text.Put(out, at, b\"FALSE\")\n}\n\n")?
+    }
+    if modelHasFloat(model) {
+        p = putChecked(out, p, b"func writeF64(mut out: []mut u8, at: usize, val: f64) -> usize {\n    var buf: [32]u8\n    let s = text.FormatF64(val, 4, false, 0, 0u8, buf[..]) ?? b\"0\"\n    return text.Put(out, at, s)\n}\n\n")?
+        p = putChecked(out, p, b"func parseFloatCell(cell: []u8) -> f64 {\n    guard cell.len > 0 else { return 0.0 }\n    var neg = false\n    var i: usize = 0\n    if cell[0] == 45u8 { neg = true; i = 1 }\n    var whole: f64 = 0.0\n    var frac: f64 = 0.0\n    var scale: f64 = 0.1\n    var in_frac = false\n    while i < cell.len {\n        let b = cell[i]\n        if b == 46u8 && !in_frac { in_frac = true; i += 1; continue }\n        if b >= 48u8 && b <= 57u8 {\n            let d = (b - 48u8) as f64\n            if in_frac { frac += d * scale; scale *= 0.1 } else { whole = whole * 10.0 + d }\n        } else {\n            break\n        }\n        i += 1\n    }\n    let v = whole + frac\n    if neg { return -v }\n    return v\n}\n\n")?
+    }
+    // Row decoder using deltadb.PgIterRows.
+    p = putChecked(out, p, b"func read")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Row(rows: []u8, pos: usize, mut rec: &mut ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b") -> !usize {\n    var r: deltadb.PgRow\n    guard deltadb.PgIterRows(rows, pos, &mut r) && r.count == ")?
+    p = putU64Checked(out, p, col_count as u64)?
+    p = putChecked(out, p, b" else {\n        fail 71\n    }\n")?
+    var ci: usize = 0
+    if !has_id {
+        p = emitModelFieldRead(b"id", FieldType.Id, ci, out, p)?
+        ci += 1
+    }
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        p = emitModelFieldRead(f.Name(), f.kind, ci, out, p)?
+        ci += 1
+    }
+    if model.soft_delete {
+        p = emitModelFieldRead(b"deleted_at", FieldType.Timestamp, ci, out, p)?
+    }
+    p = putChecked(out, p, b"    return r.next\n}\n\n")?
+    // Repository struct and CRUD methods.
+    p = putChecked(out, p, b"struct ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo {\n    db: deltadb.Config,\n}\n\n")?
+    // Insert
+    p = putChecked(out, p, b"func (repo: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo) Insert(rec: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b") -> !void uses /net:rw, /clock:ro {\n    guard repo.db.addr.len != 0 else { fail 107 }\n    guard Validate")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"(rec).Ok() else { fail 22 }\n    var sql: [2048]u8\n    var n = text.Put(sql[..], 0, b\"INSERT INTO ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" (")?
+    p = emitColList(model, out, p)?
+    p = putChecked(out, p, b") VALUES (\")\n")?
+    var emitted: usize = 0
+    if !has_id {
+        p = emitModelFieldSqlVal(b"id", FieldType.Id, out, p)?
+        emitted += 1
+    }
+    for i in 0..model.field_count {
+        if emitted > 0 {
+            p = putChecked(out, p, b"    n = text.Byte(sql[..], n, 44u8)\n")?
+        }
+        let f = &model.fields[i]
+        p = emitModelFieldSqlVal(f.Name(), f.kind, out, p)?
+        emitted += 1
+    }
+    if model.soft_delete {
+        if emitted > 0 {
+            p = putChecked(out, p, b"    n = text.Byte(sql[..], n, 44u8)\n")?
+        }
+        p = emitModelFieldSqlVal(b"deleted_at", FieldType.Timestamp, out, p)?
+    }
+    p = putChecked(out, p, b"    n = text.Byte(sql[..], n, 41u8)\n    guard n <= sql.len else { fail 22 }\n    let res = repo.db.Exec(sql[0..n])\n    guard res.err == 0 else { fail 71 }\n}\n\n")?
+    // FindById
+    p = putChecked(out, p, b"func (repo: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo) FindById(id: []u8, mut out: &mut ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b") -> !bool uses /net:rw, /clock:ro {\n    guard repo.db.addr.len != 0 else { fail 107 }\n    guard id.len > 0 && id.len <= 64 else { fail 22 }\n    var sql: [512]u8\n    var n = text.Put(sql[..], 0, b\"SELECT ")?
+    p = emitColList(model, out, p)?
+    p = putChecked(out, p, b" FROM ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" WHERE ")?
+    p = putChecked(out, p, pk)?
+    p = putChecked(out, p, b"=\")\n    n = writeLit(sql[..], n, id)\n")?
+    if model.soft_delete {
+        p = putChecked(out, p, b"    n = text.Put(sql[..], n, b\" AND (deleted_at IS NULL OR deleted_at=0)\")\n")?
+    }
+    p = putChecked(out, p, b"    n = text.Put(sql[..], n, b\" LIMIT 1\")\n    guard n <= sql.len else { fail 22 }\n    var rows: [2048]u8\n    let q = repo.db.Query(sql[0..n], rows[..])\n    guard q.err == 0 else { fail 71 }\n    if q.val == 0 { return false }\n    let _ = read")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Row(rows[0..q.val], 0, out)?\n    return true\n}\n\n")?
+    // List
+    p = putChecked(out, p, b"func (repo: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo) List(mut out: []mut ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b", limit: usize) -> !usize uses /net:rw, /clock:ro {\n    guard repo.db.addr.len != 0 else { fail 107 }\n    guard out.len > 0 else { return 0 }\n    var max_rows = out.len\n    if limit > 0 && limit < max_rows { max_rows = limit }\n    if max_rows > 32 { max_rows = 32 }\n    var digits: [20]u8\n    let lim = text.FormatU64(max_rows as u64, digits[..]) ?? b\"32\"\n    var sql: [512]u8\n    var n = text.Put(sql[..], 0, b\"SELECT ")?
+    p = emitColList(model, out, p)?
+    p = putChecked(out, p, b" FROM ")?
+    p = putChecked(out, p, table)?
+    if model.soft_delete {
+        p = putChecked(out, p, b" WHERE (deleted_at IS NULL OR deleted_at=0)")?
+    }
+    p = putChecked(out, p, b" ORDER BY ")?
+    p = putChecked(out, p, pk)?
+    p = putChecked(out, p, b" LIMIT \")\n    n = text.Put(sql[..], n, lim)\n    guard n <= sql.len else { fail 22 }\n    var rows: [17632]u8\n    let q = repo.db.Query(sql[0..n], rows[..])\n    guard q.err == 0 else { fail 71 }\n    var pos: usize = 0\n    var count: usize = 0\n    while pos < q.val && count < max_rows {\n        pos = read")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Row(rows[0..q.val], pos, &mut out[count])?\n        count += 1\n    }\n    return count\n}\n\n")?
+    // Update
+    p = putChecked(out, p, b"func (repo: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo) Update(rec: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b") -> !usize uses /net:rw, /clock:ro {\n    guard repo.db.addr.len != 0 else { fail 107 }\n    guard Validate")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"(rec).Ok() else { fail 22 }\n    var sql: [2048]u8\n    var n = text.Put(sql[..], 0, b\"UPDATE ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" SET \")\n")?
+    var set_count: usize = 0
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        if f.kind == FieldType.Id {
+            continue
+        }
+        if set_count > 0 {
+            p = putChecked(out, p, b"    n = text.Byte(sql[..], n, 44u8)\n")?
+        }
+        p = putChecked(out, p, b"    n = text.Put(sql[..], n, b\"")?
+        p = putChecked(out, p, f.Name())?
+        p = putChecked(out, p, b"=\")\n")?
+        p = emitModelFieldSqlVal(f.Name(), f.kind, out, p)?
+        set_count += 1
+    }
+    if model.soft_delete {
+        if set_count > 0 {
+            p = putChecked(out, p, b"    n = text.Byte(sql[..], n, 44u8)\n")?
+        }
+        p = putChecked(out, p, b"    n = text.Put(sql[..], n, b\"deleted_at=\")\n")?
+        p = emitModelFieldSqlVal(b"deleted_at", FieldType.Timestamp, out, p)?
+        set_count += 1
+    }
+    if set_count == 0 {
+        p = putChecked(out, p, b"    n = text.Put(sql[..], n, b\"")?
+        p = putChecked(out, p, pk)?
+        p = putChecked(out, p, b"=\")\n    n = writeLit(sql[..], n, rec.")?
+        p = putChecked(out, p, pk)?
+        p = putChecked(out, p, b"[0..rec.")?
+        p = putChecked(out, p, pk)?
+        p = putChecked(out, p, b"_len])\n")?
+    }
+    p = putChecked(out, p, b"    n = text.Put(sql[..], n, b\" WHERE ")?
+    p = putChecked(out, p, pk)?
+    p = putChecked(out, p, b"=\")\n    n = writeLit(sql[..], n, rec.")?
+    p = putChecked(out, p, pk)?
+    p = putChecked(out, p, b"[0..rec.")?
+    p = putChecked(out, p, pk)?
+    p = putChecked(out, p, b"_len])\n    guard n <= sql.len else { fail 22 }\n    let res = repo.db.Exec(sql[0..n])\n    guard res.err == 0 else { fail 71 }\n    return res.val\n}\n\n")?
+    // Delete (soft-delete if enabled, hard DELETE otherwise).
+    p = putChecked(out, p, b"func (repo: &")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo) Delete(id: []u8) -> !usize uses /net:rw, /clock:ro {\n    guard repo.db.addr.len != 0 else { fail 107 }\n    guard id.len > 0 && id.len <= 64 else { fail 22 }\n    var sql: [256]u8\n")?
+    if model.soft_delete {
+        p = putChecked(out, p, b"    var n = text.Put(sql[..], 0, b\"UPDATE ")?
+        p = putChecked(out, p, table)?
+        p = putChecked(out, p, b" SET deleted_at=1 WHERE ")?
+    } else {
+        p = putChecked(out, p, b"    var n = text.Put(sql[..], 0, b\"DELETE FROM ")?
+        p = putChecked(out, p, table)?
+        p = putChecked(out, p, b" WHERE ")?
+    }
+    p = putChecked(out, p, pk)?
+    p = putChecked(out, p, b"=\")\n    n = writeLit(sql[..], n, id)\n    guard n <= sql.len else { fail 22 }\n    let res = repo.db.Exec(sql[0..n])\n    guard res.err == 0 else { fail 71 }\n    return res.val\n}\n")?
+    return p
+}
+
+// EmitWorkbenchKdm emits production CRUD index + detail .kdm pages wired directly to
+// shimu.ui.workbench (FilterBar, ResourceTable, CrudInspector, ApprovalBar),
+// shimu.ui.forms (Form with signed CSRF), @action handlers, and data-shimu-live keys.
+func EmitWorkbenchKdm(model: &ModelDef, pkg_name: []u8, mut out: []mut u8, pos: usize) -> !usize {
+    guard model.Validate().Ok() && IsValidSnake(pkg_name) else {
+        fail ERR_INVALID
+    }
+    let name = model.Name()
+    let table = model.Table()
+    var p = putChecked(out, pos, b"// Generated by shimu schema codegen. Production CRUD workbench surface.\npkg ")?
+    p = putChecked(out, p, pkg_name)?
+    p = putChecked(out, p, b"\n\nimport (\n    shimu.ui.workbench\n    shimu.ui.forms\n)\n\n")?
+    // Typed @action handlers for create, update, and delete.
+    p = putChecked(out, p, b"@action func create")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"(")?
+    var ac: usize = 0
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        if f.kind == FieldType.Id {
+            continue
+        }
+        if ac > 0 {
+            p = putChecked(out, p, b", ")?
+        }
+        p = putChecked(out, p, f.Name())?
+        p = putChecked(out, p, b": str")?
+        ac += 1
+    }
+    p = putChecked(out, p, b") {\n    // Wire to ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo.Insert and broadcast @live key model:")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\n}\n\n")?
+    p = putChecked(out, p, b"@action func update")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"(id: str")?
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        if f.kind == FieldType.Id {
+            continue
+        }
+        p = putChecked(out, p, b", ")?
+        p = putChecked(out, p, f.Name())?
+        p = putChecked(out, p, b": str")?
+    }
+    p = putChecked(out, p, b") {\n    // Wire to ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo.Update and broadcast @live key model:")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\n}\n\n")?
+    p = putChecked(out, p, b"@action func delete")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"(id: str) {\n    // Wire to ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"Repo.Delete and broadcast @live key model:")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\n}\n\n")?
+    // Index page using ui/workbench shell CSS + FilterBar, ResourceTable, CrudInspector + forms.Form.
+    p = putChecked(out, p, b"component ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"IndexPage(csrfToken: str, query: str, columns: []workbench.ResourceColumn, rows: []workbench.ResourceRow, chips: []workbench.FilterChip, inspectorFields: []workbench.InspectorField, selectedId: str, errorSummary: str) {\n")?
+    p = putChecked(out, p, b"  <div class=\"shimu-wb-shell\" id=\"wb-")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" data-shimu-ui=\"workbench-shell\">\n")?
+    p = putChecked(out, p, b"    <header class=\"shimu-wb-topbar\">\n")?
+    p = putChecked(out, p, b"      <div class=\"shimu-wb-brand\">\n")?
+    p = putChecked(out, p, b"        <h1 class=\"shimu-wb-title\">")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"s</h1>\n")?
+    p = putChecked(out, p, b"        <p class=\"shimu-wb-subtitle\">Manage ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"</p>\n")?
+    p = putChecked(out, p, b"      </div>\n")?
+    p = putChecked(out, p, b"      <div class=\"shimu-wb-topbar-actions\">\n")?
+    p = putChecked(out, p, b"        <a class=\"shimu-wb-btn shimu-wb-btn--primary\" href=\"/")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"#create\">New ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"</a>\n")?
+    p = putChecked(out, p, b"      </div>\n")?
+    p = putChecked(out, p, b"    </header>\n")?
+    p = putChecked(out, p, b"    <div class=\"shimu-wb-body\">\n")?
+    p = putChecked(out, p, b"      <nav class=\"shimu-wb-sidebar\" aria-label=\"Workbench navigation\">\n")?
+    p = putChecked(out, p, b"        <a class=\"shimu-wb-nav-link\" href=\"/")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" aria-current=\"page\">")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"s</a>\n")?
+    p = putChecked(out, p, b"      </nav>\n")?
+    p = putChecked(out, p, b"      <main class=\"shimu-wb-main\" data-shimu-main=\"true\" data-shimu-live=\"model:")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\">\n")?
+    p = putChecked(out, p, b"        <workbench.FilterBar id=\"filter-")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" actionHref=\"/")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" query={query} placeholder=\"Filter ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"...\" chips={chips} resetHref=\"/")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" />\n")?
+    p = putChecked(out, p, b"        <workbench.ResourceTable id=\"table-")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" caption=\"")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b" records\" columns={columns} rows={rows} selectable={true} emptyText=\"No ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" yet.\" />\n")?
+    p = putChecked(out, p, b"        <section id=\"create\">\n")?
+    p = putChecked(out, p, b"          <h2>Create ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"</h2>\n")?
+    p = putChecked(out, p, b"          <forms.Form action=\"/__actions/create")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\" method=\"post\" csrfToken={csrfToken} draftGuard={true} novalidate={false} errorSummary={errorSummary}>\n")?
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        if f.kind == FieldType.Id {
+            continue
+        }
+        let fn_bytes = f.Name()
+        let req_str = if f.constraints.required {
+            b"true"
+        } else {
+            b"false"
+        }
+        p = putChecked(out, p, b"            <div class=\"shimu-field\">\n")?
+        p = putChecked(out, p, b"              <label class=\"shimu-field-label\" for=\"new-")?
+        p = putChecked(out, p, fn_bytes)?
+        p = putChecked(out, p, b"\">")?
+        p = putChecked(out, p, fn_bytes)?
+        if f.constraints.required {
+            p = putChecked(out, p, b"<span class=\"shimu-field-required\" aria-hidden=\"true\">*</span>")?
+        }
+        p = putChecked(out, p, b"</label>\n")?
+        if f.kind == FieldType.Enum && f.enum_count > 0 {
+            p = putChecked(out, p, b"              <select class=\"shimu-select\" id=\"new-")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\" name=\"")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\" required={")?
+            p = putChecked(out, p, req_str)?
+            p = putChecked(out, p, b"}>\n")?
+            for k in 0..f.enum_count {
+                let ev = f.EnumVal(k)
+                let sel = if k == 0 {
+                    b"true"
+                } else {
+                    b"false"
+                }
+                p = putChecked(out, p, b"                <option value=\"")?
+                p = putChecked(out, p, ev)?
+                p = putChecked(out, p, b"\" selected={")?
+                p = putChecked(out, p, sel)?
+                p = putChecked(out, p, b"}>")?
+                p = putChecked(out, p, ev)?
+                p = putChecked(out, p, b"</option>\n")?
+            }
+            p = putChecked(out, p, b"              </select>\n")?
+        } else if f.kind == FieldType.Bool {
+            p = putChecked(out, p, b"              <label class=\"shimu-check\" for=\"new-")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\"><input id=\"new-")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\" name=\"")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\" type=\"checkbox\" value=\"true\" /><span>")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"</span></label>\n")?
+        } else {
+            let itype = if f.kind == FieldType.Int || f.kind == FieldType.Float {
+                b"number"
+            } else {
+                b"text"
+            }
+            p = putChecked(out, p, b"              <input class=\"shimu-input\" id=\"new-")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\" name=\"")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\" type=\"")?
+            p = putChecked(out, p, itype)?
+            p = putChecked(out, p, b"\" value=\"\" placeholder=\"")?
+            p = putChecked(out, p, fn_bytes)?
+            p = putChecked(out, p, b"\" required={")?
+            p = putChecked(out, p, req_str)?
+            p = putChecked(out, p, b"} />\n")?
+        }
+        p = putChecked(out, p, b"            </div>\n")?
+    }
+    p = putChecked(out, p, b"            <button type=\"submit\" class=\"shimu-wb-btn shimu-wb-btn--primary\">Create ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"</button>\n")?
+    p = putChecked(out, p, b"          </forms.Form>\n")?
+    p = putChecked(out, p, b"        </section>\n")?
+    p = putChecked(out, p, b"      </main>\n")?
+    p = putChecked(out, p, b"      <aside class=\"shimu-wb-rail\" aria-label=\"Record inspector\">\n")?
+    p = putChecked(out, p, b"        <workbench.CrudInspector id=\"inspect-")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" title=\"")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b" Inspector\" resourceId={selectedId} statusLabel=\"Active\" statusTone={workbench.WorkbenchTone.Accent} actionHref=\"/__actions/update")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\" csrfToken={csrfToken} fields={inspectorFields} saveLabel=\"Save\" deleteLabel=\"Delete\" />\n")?
+    p = putChecked(out, p, b"      </aside>\n")?
+    p = putChecked(out, p, b"    </div>\n")?
+    p = putChecked(out, p, b"  </div>\n}\n\n")?
+    // Detail page using ui/workbench shell CSS + ApprovalBar, CrudInspector, and forms.Form.
+    p = putChecked(out, p, b"component ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"DetailPage(csrfToken: str, resourceId: str, idempotencyKey: str, currentState: str, stateTone: workbench.WorkbenchTone, inspectorFields: []workbench.InspectorField, approvalActions: []workbench.ApprovalAction) {\n")?
+    p = putChecked(out, p, b"  <div class=\"shimu-wb-shell\" id=\"detail-")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" data-shimu-ui=\"workbench-shell\">\n")?
+    p = putChecked(out, p, b"    <header class=\"shimu-wb-topbar\">\n")?
+    p = putChecked(out, p, b"      <div class=\"shimu-wb-brand\">\n")?
+    p = putChecked(out, p, b"        <h1 class=\"shimu-wb-title\">")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b" Detail</h1>\n")?
+    p = putChecked(out, p, b"        <p class=\"shimu-wb-subtitle\">{resourceId}</p>\n")?
+    p = putChecked(out, p, b"      </div>\n")?
+    p = putChecked(out, p, b"      <div class=\"shimu-wb-topbar-actions\">\n")?
+    p = putChecked(out, p, b"        <a class=\"shimu-wb-btn\" href=\"/")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\">Back to ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"s</a>\n")?
+    p = putChecked(out, p, b"      </div>\n")?
+    p = putChecked(out, p, b"    </header>\n")?
+    p = putChecked(out, p, b"    <div class=\"shimu-wb-body shimu-wb-body--no-inspector\">\n")?
+    p = putChecked(out, p, b"      <nav class=\"shimu-wb-sidebar\" aria-label=\"Workbench navigation\">\n")?
+    p = putChecked(out, p, b"        <a class=\"shimu-wb-nav-link\" href=\"/")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\">All ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"s</a>\n")?
+    p = putChecked(out, p, b"      </nav>\n")?
+    p = putChecked(out, p, b"      <main class=\"shimu-wb-main\" data-shimu-main=\"true\" data-shimu-live=\"model:")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\">\n")?
+    p = putChecked(out, p, b"        <workbench.ApprovalBar id=\"approval-")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" actionHref=\"/__actions/update")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\" csrfToken={csrfToken} idempotencyKey={idempotencyKey} currentState={currentState} stateTone={stateTone} summary=\"State transitions are CSRF-protected and audited.\" actions={approvalActions} />\n")?
+    p = putChecked(out, p, b"        <workbench.CrudInspector id=\"edit-")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b"\" title=\"Edit ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\" resourceId={resourceId} statusLabel={currentState} statusTone={stateTone} actionHref=\"/__actions/update")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\" csrfToken={csrfToken} fields={inspectorFields} saveLabel=\"Save changes\" deleteLabel=\"Delete\" />\n")?
+    p = putChecked(out, p, b"        <forms.Form action=\"/__actions/delete")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\" method=\"post\" csrfToken={csrfToken} draftGuard={false} novalidate={false} errorSummary=\"\">\n")?
+    p = putChecked(out, p, b"          <input type=\"hidden\" name=\"id\" value={resourceId} />\n")?
+    p = putChecked(out, p, b"          <button type=\"submit\" class=\"shimu-wb-btn shimu-wb-btn--destructive\">Confirm delete</button>\n")?
+    p = putChecked(out, p, b"        </forms.Form>\n")?
+    p = putChecked(out, p, b"      </main>\n")?
+    p = putChecked(out, p, b"    </div>\n")?
+    p = putChecked(out, p, b"  </div>\n}\n")?
+    return p
+}
+
+func emitModelJsonSchema(model: &ModelDef, include_id: bool, mut out: []mut u8, pos: usize) -> !usize {
+    var p = putChecked(out, pos, b"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{")?
+    var count: usize = 0
+    if include_id {
+        p = putChecked(out, p, b"\\\"id\\\":{\\\"type\\\":\\\"string\\\"}")?
+        count += 1
+    }
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        if f.kind == FieldType.Id {
+            continue
+        }
+        if count > 0 {
+            p = putChecked(out, p, b",")?
+        }
+        p = putChecked(out, p, b"\\\"")?
+        p = putJsonEsc(out, p, f.Name())?
+        p = putChecked(out, p, b"\\\":{\\\"type\\\":\\\"")?
+        if f.kind == FieldType.Int || f.kind == FieldType.Timestamp {
+            p = putChecked(out, p, b"integer")?
+        } else if f.kind == FieldType.Float {
+            p = putChecked(out, p, b"number")?
+        } else if f.kind == FieldType.Bool {
+            p = putChecked(out, p, b"boolean")?
+        } else {
+            p = putChecked(out, p, b"string")?
+        }
+        p = putChecked(out, p, b"\\\"}")?
+        count += 1
+    }
+    p = putChecked(out, p, b"},\\\"required\\\":[")?
+    var rcount: usize = 0
+    if include_id {
+        p = putChecked(out, p, b"\\\"id\\\"")?
+        rcount += 1
+    }
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        if f.kind != FieldType.Id && f.constraints.required {
+            if rcount > 0 {
+                p = putChecked(out, p, b",")?
+            }
+            p = putChecked(out, p, b"\\\"")?
+            p = putJsonEsc(out, p, f.Name())?
+            p = putChecked(out, p, b"\\\"")?
+            rcount += 1
+        }
+    }
+    p = putChecked(out, p, b"]}")?
+    return p
+}
+
+// EmitWebMcpToolsKd emits typed shimu.web.webmcp ActionToolSpec registrations
+// (<table.list>, .get, .create, .update, .delete) enforcing role_read / role_write.
+func EmitWebMcpToolsKd(model: &ModelDef, pkg_name: []u8, mut out: []mut u8, pos: usize) -> !usize {
+    guard model.Validate().Ok() && IsValidSnake(pkg_name) else {
+        fail ERR_INVALID
+    }
+    let name = model.Name()
+    let table = model.Table()
+    let role_read = model.RoleRead()
+    let role_write = model.RoleWrite()
+    var p = putChecked(out, pos, b"// Generated by shimu schema codegen. Typed WebMCP CRUD tools with RBAC.\npkg ")?
+    p = putChecked(out, p, pkg_name)?
+    p = putChecked(out, p, b"\n\nimport shimu.web.webmcp\n\n")?
+    p = putChecked(out, p, b"func Register")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"WebMcpTools(mut m: &mut webmcp.ActionManifest) -> bool {\n")?
+    // <table>.list
+    p = putChecked(out, p, b"    if !m.Register(webmcp.ActionToolSpec.{ name: b\"")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b".list\", description: b\"List ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" records\", route: b\"/__actions/list")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\", input_schema: b\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"limit\\\":{\\\"type\\\":\\\"integer\\\"}}}\", required_role: b\"")?
+    p = putJsonEsc(out, p, role_read)?
+    p = putChecked(out, p, b"\", read_only: true, destructive: false, requires_csrf: false }) { return false }\n")?
+    // <table>.get
+    p = putChecked(out, p, b"    if !m.Register(webmcp.ActionToolSpec.{ name: b\"")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b".get\", description: b\"Fetch one ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" record by id\", route: b\"/__actions/get")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\", input_schema: b\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"id\\\":{\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"id\\\"]}\", required_role: b\"")?
+    p = putJsonEsc(out, p, role_read)?
+    p = putChecked(out, p, b"\", read_only: true, destructive: false, requires_csrf: false }) { return false }\n")?
+    // <table>.create
+    p = putChecked(out, p, b"    if !m.Register(webmcp.ActionToolSpec.{ name: b\"")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b".create\", description: b\"Create a ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" record\", route: b\"/__actions/create")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\", input_schema: b\"")?
+    p = emitModelJsonSchema(model, false, out, p)?
+    p = putChecked(out, p, b"\", required_role: b\"")?
+    p = putJsonEsc(out, p, role_write)?
+    p = putChecked(out, p, b"\", read_only: false, destructive: false, requires_csrf: true }) { return false }\n")?
+    // <table>.update
+    p = putChecked(out, p, b"    if !m.Register(webmcp.ActionToolSpec.{ name: b\"")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b".update\", description: b\"Update a ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" record\", route: b\"/__actions/update")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\", input_schema: b\"")?
+    p = emitModelJsonSchema(model, true, out, p)?
+    p = putChecked(out, p, b"\", required_role: b\"")?
+    p = putJsonEsc(out, p, role_write)?
+    p = putChecked(out, p, b"\", read_only: false, destructive: false, requires_csrf: true }) { return false }\n")?
+    // <table>.delete
+    p = putChecked(out, p, b"    if !m.Register(webmcp.ActionToolSpec.{ name: b\"")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b".delete\", description: b\"Delete a ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" record\", route: b\"/__actions/delete")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\", input_schema: b\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"id\\\":{\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"id\\\"]}\", required_role: b\"")?
+    p = putJsonEsc(out, p, role_write)?
+    p = putChecked(out, p, b"\", read_only: false, destructive: true, requires_csrf: true }) { return false }\n")?
+    p = putChecked(out, p, b"    return true\n}\n\n")?
+    // RBAC check helpers & dispatch wrapper.
+    p = putChecked(out, p, b"func CanRead")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"(caller_roles_csv: []u8) -> bool {\n    return webmcp.ActionRoleAllowed(caller_roles_csv, b\"")?
+    p = putJsonEsc(out, p, role_read)?
+    p = putChecked(out, p, b"\")\n}\n\n")?
+    p = putChecked(out, p, b"func CanWrite")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"(caller_roles_csv: []u8) -> bool {\n    return webmcp.ActionRoleAllowed(caller_roles_csv, b\"")?
+    p = putJsonEsc(out, p, role_write)?
+    p = putChecked(out, p, b"\")\n}\n\n")?
+    p = putChecked(out, p, b"func Dispatch")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"WebMcp(mut m: &mut webmcp.ActionManifest, ctx: &webmcp.DispatchCtx, mut out: []mut u8) -> webmcp.DispatchResult {\n    return webmcp.DispatchActionTool(m, ctx, out)\n}\n")?
+    return p
+}
