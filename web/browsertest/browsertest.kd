@@ -1544,7 +1544,8 @@ func NavigateAndAudit(
 
 // CaptureScreenshotPNGInto sends Page.captureScreenshot using the caller's
 // shared WebSocket receive buffer and event counters so no console/page errors
-// or buffered partial frames are dropped. Checks resp.ok and base64 overflow.
+// or buffered partial frames are dropped. Enforces a single monotonic deadline
+// and checks resp.ok and base64 overflow.
 func CaptureScreenshotPNGInto(
     sess: &mut HeadlessSession,
     mut rx_buf: []mut u8,
@@ -1553,7 +1554,7 @@ func CaptureScreenshotPNGInto(
     console_errors: &mut i64,
     page_errors: &mut i64,
     mut out_png: []mut u8,
-) -> (usize, bool) uses /net:rw {
+) -> (usize, bool) uses /net:rw, /clock:ro {
     guard sess.ws_fd >= 0 && rx_buf.len >= 4096 && payload.len >= 4096 else {
         return (0, false)
     }
@@ -1564,7 +1565,30 @@ func CaptureScreenshotPNGInto(
     guard sn > 0 && sendCdpRaw(sess, cmdBuf[0..sn]) else {
         return (0, false)
     }
-    let n = readUntilId(sess, idShot, rx_buf, rx_have, payload, console_errors, page_errors, 15000)
+    let deadline = clock.mono_ns() + 15000000000u64
+    var n: usize = 0
+    while clock.mono_ns() < deadline {
+        let remNs = deadline - clock.mono_ns()
+        let remMs = (remNs / 1000000u64) as i32
+        let pollMs = if remMs < 500 { if remMs > 10 { remMs } else { 10 } } else { 500 }
+        let m = ReadCdpMessage(sess, rx_buf, rx_have, payload, pollMs)
+        if m == 0 {
+            continue
+        }
+        let msg = payload[0..m]
+        if text.Find(msg, b"\"method\":\"Runtime.exceptionThrown\"").is_some() {
+            *page_errors += 1
+            continue
+        }
+        if text.Find(msg, b"\"method\":\"Runtime.consoleAPICalled\"").is_some() && text.Find(msg, b"\"type\":\"error\"").is_some() {
+            *console_errors += 1
+            continue
+        }
+        if MatchResponseID(msg, idShot) {
+            n = m
+            break
+        }
+    }
     guard n > 0 else {
         return (0, false)
     }
@@ -1586,13 +1610,23 @@ func CaptureScreenshotPNG(
     mut frame_scratch: []mut u8,
     mut out_png: []mut u8,
 ) -> usize uses /net:rw {
-    guard frame_scratch.len >= 8192 else {
+    guard sess.ws_fd >= 0 && frame_scratch.len >= 8192 else {
+        return 0
+    }
+    var cmdBuf: [256]u8
+    let idShot = sess.next_id
+    sess.next_id += 1u32
+    let sn = CmdCaptureScreenshot(idShot, b"png", cmdBuf[..])
+    guard sn > 0 && sendCdpRaw(sess, cmdBuf[0..sn]) else {
         return 0
     }
     let half = frame_scratch.len / 2
     var rx_have: usize = 0
     var cErr: i64 = 0
     var pErr: i64 = 0
-    let (n, ok) = CaptureScreenshotPNGInto(sess, frame_scratch[0..half], &mut rx_have, frame_scratch[half..], &mut cErr, &mut pErr, out_png)
-    return if ok { n } else { 0 }
+    let n = readUntilId(sess, idShot, frame_scratch[0..half], &mut rx_have, frame_scratch[half..], &mut cErr, &mut pErr, 15000)
+    guard n > 0 else {
+        return 0
+    }
+    return ExtractScreenshotData(frame_scratch[half..half + n], out_png)
 }
