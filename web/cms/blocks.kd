@@ -1,0 +1,473 @@
+// shimu.web.cms — typed CMS block studio document model with strict HTML/URL
+// escaping, JSON & DeltaDB SQL serialization, and progressive SSR rendering.
+pkg shimu.web.cms
+
+import (
+    std.json
+    std.text
+    x.web
+    "github.com/odvcencio/deltadb/client" as deltadb
+)
+
+const (
+    BLOCK_MAX_ITEMS: usize = 32
+    BLOCK_MAX_ID: usize = 48
+    BLOCK_MAX_TITLE: usize = 128
+    BLOCK_MAX_BODY: usize = 512
+    BLOCK_MAX_URL: usize = 256
+    BLOCK_MAX_LABEL: usize = 64
+    BLOCK_MAX_META: usize = 128
+)
+
+// BlockKind enumerates the six typed CMS studio block primitives.
+enum BlockKind : u8 {
+    Hero = 0,
+    RichText = 1,
+    SplitMedia = 2,
+    Callout = 3,
+    PricingGrid = 4,
+    EmbedCard = 5,
+}
+
+func BlockKindName(k: BlockKind) -> []u8 {
+    match k {
+        BlockKind.Hero => { return b"hero" },
+        BlockKind.RichText => { return b"rich_text" },
+        BlockKind.SplitMedia => { return b"split_media" },
+        BlockKind.Callout => { return b"callout" },
+        BlockKind.PricingGrid => { return b"pricing_grid" },
+        BlockKind.EmbedCard => { return b"embed_card" },
+    }
+}
+
+func ParseBlockKind(name: []u8) -> ?BlockKind {
+    if text.EqIgnoreCaseASCII(name, b"hero") {
+        return some(BlockKind.Hero)
+    }
+    if text.EqIgnoreCaseASCII(name, b"rich_text") {
+        return some(BlockKind.RichText)
+    }
+    if text.EqIgnoreCaseASCII(name, b"split_media") {
+        return some(BlockKind.SplitMedia)
+    }
+    if text.EqIgnoreCaseASCII(name, b"callout") {
+        return some(BlockKind.Callout)
+    }
+    if text.EqIgnoreCaseASCII(name, b"pricing_grid") {
+        return some(BlockKind.PricingGrid)
+    }
+    if text.EqIgnoreCaseASCII(name, b"embed_card") {
+        return some(BlockKind.EmbedCard)
+    }
+    return none
+}
+
+// Block stores one bounded, zero-allocation content block in a BlockDoc.
+// PricingGrid uses body for comma-separated plan lines ("Tier|Price|Summary");
+// SplitMedia and EmbedCard use mediaUrl/actionUrl with strict URL validation.
+struct Block {
+    kind: BlockKind,
+    id: [48]u8,
+    idLen: usize,
+    title: [128]u8,
+    titleLen: usize,
+    body: [512]u8,
+    bodyLen: usize,
+    mediaUrl: [256]u8,
+    mediaUrlLen: usize,
+    actionUrl: [256]u8,
+    actionUrlLen: usize,
+    actionLabel: [64]u8,
+    actionLabelLen: usize,
+    meta: [128]u8,
+    metaLen: usize,
+}
+
+func (b: &Block) Id() -> []u8 {
+    return b.id[0..b.idLen]
+}
+
+func (b: &Block) Title() -> []u8 {
+    return b.title[0..b.titleLen]
+}
+
+func (b: &Block) Body() -> []u8 {
+    return b.body[0..b.bodyLen]
+}
+
+func (b: &Block) MediaUrl() -> []u8 {
+    return b.mediaUrl[0..b.mediaUrlLen]
+}
+
+func (b: &Block) ActionUrl() -> []u8 {
+    return b.actionUrl[0..b.actionUrlLen]
+}
+
+func (b: &Block) ActionLabel() -> []u8 {
+    return b.actionLabel[0..b.actionLabelLen]
+}
+
+func (b: &Block) Meta() -> []u8 {
+    return b.meta[0..b.metaLen]
+}
+
+struct BlockDoc {
+    slug: [64]u8,
+    slugLen: usize,
+    title: [128]u8,
+    titleLen: usize,
+    blocks: [32]Block,
+    count: usize,
+    rev: u32,
+}
+
+func (d: &BlockDoc) Slug() -> []u8 {
+    return d.slug[0..d.slugLen]
+}
+
+func (d: &BlockDoc) Title() -> []u8 {
+    return d.title[0..d.titleLen]
+}
+
+// IsSafeBlockURL rejects javascript:, data:, vbscript:, control chars,
+// protocol-relative //, and whitespace-padded schemes. Allows empty, relative
+// paths (/ or #), https://, and http://.
+func IsSafeBlockURL(raw: []u8) -> bool {
+    if raw.len == 0 {
+        return true
+    }
+    if raw.len > BLOCK_MAX_URL {
+        return false
+    }
+    for ch in raw {
+        if ch <= 31u8 || ch == 127u8 || ch == 34u8 || ch == 39u8 || ch == 60u8 || ch == 62u8 || ch == 92u8 {
+            return false
+        }
+    }
+    if raw[0] == 35u8 { // '#'
+        return true
+    }
+    if raw[0] == 47u8 { // '/' (reject protocol-relative '//')
+        return raw.len == 1 || raw[1] != 47u8
+    }
+    if raw.len >= 8 && text.EqIgnoreCaseASCII(raw[0..8], b"https://") {
+        return true
+    }
+    if raw.len >= 7 && text.EqIgnoreCaseASCII(raw[0..7], b"http://") {
+        return true
+    }
+    return false
+}
+
+func validBlockId(id: []u8) -> bool {
+    guard id.len > 0 && id.len <= BLOCK_MAX_ID else {
+        return false
+    }
+    for b in id {
+        let c = text.LowerASCII(b)
+        let ok = (c >= BYTE_LOWER_A && c <= BYTE_LOWER_Z) || (c >= BYTE_ZERO && c <= BYTE_NINE) || c == BYTE_UNDER || c == 45u8
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+func NewBlockDoc(slug: []u8, title: []u8) -> ?BlockDoc {
+    guard validSlug(slug) && title.len <= BLOCK_MAX_TITLE else {
+        return none
+    }
+    var doc: BlockDoc
+    doc.slugLen = text.Put(doc.slug[..], 0, slug)
+    doc.titleLen = text.Put(doc.title[..], 0, title)
+    doc.count = 0
+    doc.rev = 1u32
+    return some(doc)
+}
+
+func InitBlock(kind: BlockKind, id: []u8, title: []u8, body: []u8, mediaUrl: []u8, actionUrl: []u8, actionLabel: []u8, meta: []u8) -> ?Block {
+    guard validBlockId(id) else {
+        return none
+    }
+    guard title.len <= BLOCK_MAX_TITLE && body.len <= BLOCK_MAX_BODY && actionLabel.len <= BLOCK_MAX_LABEL && meta.len <= BLOCK_MAX_META else {
+        return none
+    }
+    guard IsSafeBlockURL(mediaUrl) && IsSafeBlockURL(actionUrl) else {
+        return none
+    }
+    var blk: Block
+    blk.kind = kind
+    blk.idLen = text.Put(blk.id[..], 0, id)
+    blk.titleLen = text.Put(blk.title[..], 0, title)
+    blk.bodyLen = text.Put(blk.body[..], 0, body)
+    blk.mediaUrlLen = text.Put(blk.mediaUrl[..], 0, mediaUrl)
+    blk.actionUrlLen = text.Put(blk.actionUrl[..], 0, actionUrl)
+    blk.actionLabelLen = text.Put(blk.actionLabel[..], 0, actionLabel)
+    blk.metaLen = text.Put(blk.meta[..], 0, meta)
+    return some(blk)
+}
+
+func (mut d: &mut BlockDoc) AddBlock(blk: &Block) -> bool {
+    guard d.count < BLOCK_MAX_ITEMS else {
+        return false
+    }
+    guard validBlockId(blk.Id()) && IsSafeBlockURL(blk.MediaUrl()) && IsSafeBlockURL(blk.ActionUrl()) else {
+        return false
+    }
+    for i in 0..d.count {
+        if text.Equal(d.blocks[i].Id(), blk.Id()) {
+            return false
+        }
+    }
+    d.blocks[d.count] = *blk
+    d.count += 1
+    d.rev += 1u32
+    return true
+}
+
+func (d: &BlockDoc) WriteJSON(mut out: []mut u8) -> usize {
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"slug")
+    json.StrVal(&mut w, out, d.Slug())
+    json.Key(&mut w, out, b"title")
+    json.StrVal(&mut w, out, d.Title())
+    json.Key(&mut w, out, b"rev")
+    json.U64Val(&mut w, out, d.rev as u64)
+    json.Key(&mut w, out, b"blocks")
+    json.ArrBegin(&mut w, out)
+    for i in 0..d.count {
+        let b = &d.blocks[i]
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"id")
+        json.StrVal(&mut w, out, b.Id())
+        json.Key(&mut w, out, b"kind")
+        json.StrVal(&mut w, out, BlockKindName(b.kind))
+        json.Key(&mut w, out, b"title")
+        json.StrVal(&mut w, out, b.Title())
+        json.Key(&mut w, out, b"body")
+        json.StrVal(&mut w, out, b.Body())
+        if b.mediaUrlLen > 0 {
+            json.Key(&mut w, out, b"mediaUrl")
+            json.StrVal(&mut w, out, b.MediaUrl())
+        }
+        if b.actionUrlLen > 0 {
+            json.Key(&mut w, out, b"actionUrl")
+            json.StrVal(&mut w, out, b.ActionUrl())
+        }
+        if b.actionLabelLen > 0 {
+            json.Key(&mut w, out, b"actionLabel")
+            json.StrVal(&mut w, out, b.ActionLabel())
+        }
+        if b.metaLen > 0 {
+            json.Key(&mut w, out, b"meta")
+            json.StrVal(&mut w, out, b.Meta())
+        }
+        json.ObjEnd(&mut w, out)
+    }
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    guard !w.overflow else {
+        return text.Bad()
+    }
+    return w.pos
+}
+
+func blockTable(mut sql: []mut u8, verb: []u8, prefix: []u8) -> usize {
+    guard ValidPrefix(prefix) else {
+        return text.Bad()
+    }
+    var n = text.Put(sql, 0, verb)
+    n = text.Put(sql, n, prefix)
+    return text.Put(sql, n, b"blocks")
+}
+
+// WriteBlockCreateSQL emits the DeltaDB schema for typed studio blocks.
+func WriteBlockCreateSQL(mut sql: []mut u8, prefix: []u8) -> usize {
+    var n = blockTable(sql, b"CREATE TABLE ", prefix)
+    n = text.Put(sql, n, b" (id TEXT PRIMARY KEY,slug TEXT,pos TEXT,kind TEXT,title TEXT,body TEXT,media_url TEXT,action_url TEXT)")
+    if n > sql.len {
+        return text.Bad()
+    }
+    return n
+}
+
+// WriteBlockInsertSQL emits an escaped DeltaDB INSERT statement for one block.
+func WriteBlockInsertSQL(mut sql: []mut u8, prefix: []u8, slug: []u8, pos: usize, b: &Block) -> usize {
+    guard validSlug(slug) && validBlockId(b.Id()) && IsSafeBlockURL(b.MediaUrl()) && IsSafeBlockURL(b.ActionUrl()) else {
+        return text.Bad()
+    }
+    var posDigits: [20]u8
+    let posSlice = text.FormatU64(pos as u64, posDigits[..]) ?? b"0"
+    var n = blockTable(sql, b"INSERT INTO ", prefix)
+    n = text.Put(sql, n, b" VALUES (")
+    n = literal(sql, n, b.Id())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, slug)
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, posSlice)
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, BlockKindName(b.kind))
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, b.Title())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, b.Body())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, b.MediaUrl())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, b.ActionUrl())
+    n = text.Byte(sql, n, BYTE_RPAREN)
+    if n > sql.len {
+        return text.Bad()
+    }
+    return n
+}
+
+func htmlPut(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    if pos == text.Bad() || pos > out.len {
+        return text.Bad()
+    }
+    let next = text.Put(out, pos, s)
+    if next > out.len {
+        return text.Bad()
+    }
+    return next
+}
+
+func htmlEsc(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    if pos == text.Bad() || pos > out.len {
+        return text.Bad()
+    }
+    let next = web.Escaped(out, pos, s)
+    if next > out.len {
+        return text.Bad()
+    }
+    return next
+}
+
+// RenderBlockHTML renders one Block into progressive, escaped HTML5.
+func RenderBlockHTML(b: &Block, mut out: []mut u8, at: usize) -> usize {
+    var n = at
+    let kindName = BlockKindName(b.kind)
+    n = htmlPut(out, n, b"<section class=\"shimu-block shimu-block--")
+    n = htmlPut(out, n, kindName)
+    n = htmlPut(out, n, b"\" data-block-id=\"")
+    n = htmlEsc(out, n, b.Id())
+    n = htmlPut(out, n, b"\" data-block-kind=\"")
+    n = htmlPut(out, n, kindName)
+    n = htmlPut(out, n, b"\">")
+
+    match b.kind {
+        BlockKind.Hero => {
+            if b.metaLen > 0 {
+                n = htmlPut(out, n, b"<p class=\"shimu-block-eyebrow\">")
+                n = htmlEsc(out, n, b.Meta())
+                n = htmlPut(out, n, b"</p>")
+            }
+            n = htmlPut(out, n, b"<h1>")
+            n = htmlEsc(out, n, b.Title())
+            n = htmlPut(out, n, b"</h1><p>")
+            n = htmlEsc(out, n, b.Body())
+            n = htmlPut(out, n, b"</p>")
+            if b.actionUrlLen > 0 && IsSafeBlockURL(b.ActionUrl()) {
+                n = htmlPut(out, n, b"<a class=\"shimu-btn\" href=\"")
+                n = htmlEsc(out, n, b.ActionUrl())
+                n = htmlPut(out, n, b"\">")
+                if b.actionLabelLen > 0 {
+                    n = htmlEsc(out, n, b.ActionLabel())
+                } else {
+                    n = htmlPut(out, n, b"Learn more")
+                }
+                n = htmlPut(out, n, b"</a>")
+            }
+        },
+        BlockKind.RichText => {
+            if b.titleLen > 0 {
+                n = htmlPut(out, n, b"<h2>")
+                n = htmlEsc(out, n, b.Title())
+                n = htmlPut(out, n, b"</h2>")
+            }
+            n = htmlPut(out, n, b"<div class=\"shimu-prose\"><p>")
+            n = htmlEsc(out, n, b.Body())
+            n = htmlPut(out, n, b"</p></div>")
+        },
+        BlockKind.SplitMedia => {
+            n = htmlPut(out, n, b"<div class=\"shimu-split-copy\"><h2>")
+            n = htmlEsc(out, n, b.Title())
+            n = htmlPut(out, n, b"</h2><p>")
+            n = htmlEsc(out, n, b.Body())
+            n = htmlPut(out, n, b"</p></div>")
+            if b.mediaUrlLen > 0 && IsSafeBlockURL(b.MediaUrl()) {
+                n = htmlPut(out, n, b"<figure class=\"shimu-split-media\"><img src=\"")
+                n = htmlEsc(out, n, b.MediaUrl())
+                n = htmlPut(out, n, b"\" alt=\"")
+                n = htmlEsc(out, n, b.Title())
+                n = htmlPut(out, n, b"\" loading=\"lazy\" /></figure>")
+            }
+        },
+        BlockKind.Callout => {
+            let tone = if b.metaLen > 0 { b.Meta() } else { b"info" }
+            n = htmlPut(out, n, b"<aside class=\"shimu-callout\" role=\"note\" data-tone=\"")
+            n = htmlEsc(out, n, tone)
+            n = htmlPut(out, n, b"\"><strong>")
+            n = htmlEsc(out, n, b.Title())
+            n = htmlPut(out, n, b"</strong><p>")
+            n = htmlEsc(out, n, b.Body())
+            n = htmlPut(out, n, b"</p></aside>")
+        },
+        BlockKind.PricingGrid => {
+            n = htmlPut(out, n, b"<h2>")
+            n = htmlEsc(out, n, b.Title())
+            n = htmlPut(out, n, b"</h2><div class=\"shimu-pricing-grid\">")
+            let body = b.Body()
+            var start: usize = 0
+            for i in 0..=body.len {
+                if i == body.len || body[i] == BYTE_COMMA {
+                    if i > start {
+                        n = htmlPut(out, n, b"<article class=\"shimu-pricing-tier\">")
+                        n = htmlEsc(out, n, body[start..i])
+                        n = htmlPut(out, n, b"</article>")
+                    }
+                    start = i + 1
+                }
+            }
+            n = htmlPut(out, n, b"</div>")
+        },
+        BlockKind.EmbedCard => {
+            n = htmlPut(out, n, b"<article class=\"shimu-embed-card\"><h3>")
+            n = htmlEsc(out, n, b.Title())
+            n = htmlPut(out, n, b"</h3><p>")
+            n = htmlEsc(out, n, b.Body())
+            n = htmlPut(out, n, b"</p>")
+            if b.actionUrlLen > 0 && IsSafeBlockURL(b.ActionUrl()) {
+                n = htmlPut(out, n, b"<a href=\"")
+                n = htmlEsc(out, n, b.ActionUrl())
+                n = htmlPut(out, n, b"\" rel=\"noopener noreferrer\">")
+                if b.actionLabelLen > 0 {
+                    n = htmlEsc(out, n, b.ActionLabel())
+                } else {
+                    n = htmlEsc(out, n, b.ActionUrl())
+                }
+                n = htmlPut(out, n, b"</a>")
+            }
+            n = htmlPut(out, n, b"</article>")
+        },
+    }
+
+    n = htmlPut(out, n, b"</section>")
+    return n
+}
+
+func RenderDocHTML(d: &BlockDoc, mut out: []mut u8) -> usize {
+    var n = htmlPut(out, 0, b"<article class=\"shimu-block-doc\" data-doc-slug=\"")
+    n = htmlEsc(out, n, d.Slug())
+    n = htmlPut(out, n, b"\">")
+    for i in 0..d.count {
+        n = RenderBlockHTML(&d.blocks[i], out, n)
+        if n == text.Bad() {
+            return text.Bad()
+        }
+    }
+    n = htmlPut(out, n, b"</article>")
+    return n
+}

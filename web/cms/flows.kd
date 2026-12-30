@@ -1,0 +1,412 @@
+// shimu.web.cms — @fsm-verified multi-step approval & commerce workflow engine
+// with bounded audit trail, zero-alloc idempotency key deduplication, web/action
+// dispatch adapter, and DeltaDB SQL persistence helpers.
+pkg shimu.web.cms
+
+import (
+    shimu.web.action
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+)
+
+const (
+    FLOW_MAX_AUDIT: usize = 32
+    FLOW_MAX_IDEMPOTENCY: usize = 32
+    FLOW_MAX_KEY: usize = 64
+    FLOW_MAX_ACTOR: usize = 48
+    FLOW_MAX_NOTE: usize = 96
+)
+
+// ApprovalState models the multi-step editorial approval workflow.
+@fsm(initial = Draft, terminal = "Archived")
+@transition(
+    "Draft -> PendingReview | Archived",
+    "PendingReview -> Approved | Rejected | Draft",
+    "Approved -> Published | Rejected | Archived",
+    "Rejected -> Draft | Archived",
+    "Published -> Archived"
+)
+enum ApprovalState : u8 {
+    Draft = 0,
+    PendingReview = 1,
+    Approved = 2,
+    Published = 3,
+    Rejected = 4,
+    Archived = 5,
+}
+
+func ApprovalStateName(s: ApprovalState) -> []u8 {
+    match s {
+        ApprovalState.Draft => { return b"Draft" },
+        ApprovalState.PendingReview => { return b"PendingReview" },
+        ApprovalState.Approved => { return b"Approved" },
+        ApprovalState.Published => { return b"Published" },
+        ApprovalState.Rejected => { return b"Rejected" },
+        ApprovalState.Archived => { return b"Archived" },
+    }
+}
+
+func ParseApprovalState(raw: []u8) -> ?ApprovalState {
+    if text.EqIgnoreCaseASCII(raw, b"Draft") {
+        return some(ApprovalState.Draft)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"PendingReview") {
+        return some(ApprovalState.PendingReview)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"Approved") {
+        return some(ApprovalState.Approved)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"Published") {
+        return some(ApprovalState.Published)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"Rejected") {
+        return some(ApprovalState.Rejected)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"Archived") {
+        return some(ApprovalState.Archived)
+    }
+    return none
+}
+
+func CanApprovalTransition(from: ApprovalState, to: ApprovalState) -> bool {
+    return ApprovalState_can_transition(from, to)
+}
+
+// CommerceState models the multi-step order/payment lifecycle.
+@fsm(initial = Cart, terminal = "Refunded")
+@transition(
+    "Cart -> Checkout | Refunded",
+    "Checkout -> Authorized | Cart | Refunded",
+    "Authorized -> Captured | Refunded",
+    "Captured -> Refunded"
+)
+enum CommerceState : u8 {
+    Cart = 0,
+    Checkout = 1,
+    Authorized = 2,
+    Captured = 3,
+    Refunded = 4,
+}
+
+func CommerceStateName(s: CommerceState) -> []u8 {
+    match s {
+        CommerceState.Cart => { return b"Cart" },
+        CommerceState.Checkout => { return b"Checkout" },
+        CommerceState.Authorized => { return b"Authorized" },
+        CommerceState.Captured => { return b"Captured" },
+        CommerceState.Refunded => { return b"Refunded" },
+    }
+}
+
+func ParseCommerceState(raw: []u8) -> ?CommerceState {
+    if text.EqIgnoreCaseASCII(raw, b"Cart") {
+        return some(CommerceState.Cart)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"Checkout") {
+        return some(CommerceState.Checkout)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"Authorized") {
+        return some(CommerceState.Authorized)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"Captured") {
+        return some(CommerceState.Captured)
+    }
+    if text.EqIgnoreCaseASCII(raw, b"Refunded") {
+        return some(CommerceState.Refunded)
+    }
+    return none
+}
+
+func CanCommerceTransition(from: CommerceState, to: CommerceState) -> bool {
+    return CommerceState_can_transition(from, to)
+}
+
+enum TransitionStatus : u8 {
+    Applied = 0,
+    Duplicate = 1,
+    InvalidTransition = 2,
+    InvalidInput = 3,
+    CapacityFull = 4,
+}
+
+struct AuditEntry {
+    seq: u64,
+    timestamp: u64,
+    fromState: [24]u8,
+    fromLen: usize,
+    toState: [24]u8,
+    toLen: usize,
+    actor: [48]u8,
+    actorLen: usize,
+    key: [64]u8,
+    keyLen: usize,
+    note: [96]u8,
+    noteLen: usize,
+}
+
+func (e: &AuditEntry) From() -> []u8 {
+    return e.fromState[0..e.fromLen]
+}
+
+func (e: &AuditEntry) To() -> []u8 {
+    return e.toState[0..e.toLen]
+}
+
+func (e: &AuditEntry) Actor() -> []u8 {
+    return e.actor[0..e.actorLen]
+}
+
+func (e: &AuditEntry) Key() -> []u8 {
+    return e.key[0..e.keyLen]
+}
+
+func (e: &AuditEntry) Note() -> []u8 {
+    return e.note[0..e.noteLen]
+}
+
+struct idempotencySlot {
+    key: [64]u8,
+    keyLen: usize,
+    used: bool,
+}
+
+struct IdempotencyTable {
+    slots: [32]idempotencySlot,
+    count: usize,
+}
+
+func (t: &IdempotencyTable) Contains(key: []u8) -> bool {
+    for i in 0..t.count {
+        if t.slots[i].used && text.Equal(t.slots[i].key[0..t.slots[i].keyLen], key) {
+            return true
+        }
+    }
+    return false
+}
+
+func (mut t: &mut IdempotencyTable) Record(key: []u8) -> bool {
+    guard key.len > 0 && key.len <= FLOW_MAX_KEY else {
+        return false
+    }
+    guard !t.Contains(key) else {
+        return false
+    }
+    guard t.count < FLOW_MAX_IDEMPOTENCY else {
+        return false
+    }
+    let idx = t.count
+    t.slots[idx].keyLen = text.Put(t.slots[idx].key[..], 0, key)
+    t.slots[idx].used = true
+    t.count = idx + 1
+    return true
+}
+
+struct ApprovalFlow {
+    entityId: [64]u8,
+    entityLen: usize,
+    state: ApprovalState,
+    audit: [32]AuditEntry,
+    auditCount: usize,
+    nextSeq: u64,
+    seen: IdempotencyTable,
+}
+
+func NewApprovalFlow(entityId: []u8) -> ?ApprovalFlow {
+    guard validSlug(entityId) else {
+        return none
+    }
+    var f: ApprovalFlow
+    f.entityLen = text.Put(f.entityId[..], 0, entityId)
+    f.state = ApprovalState.Draft
+    f.auditCount = 0
+    f.nextSeq = 1u64
+    return some(f)
+}
+
+func (f: &ApprovalFlow) EntityId() -> []u8 {
+    return f.entityId[0..f.entityLen]
+}
+
+func writeAuditSlot(mut slot: &mut AuditEntry, seq: u64, fromName: []u8, toName: []u8, actor: []u8, key: []u8, note: []u8, now: u64) {
+    slot.seq = seq
+    slot.timestamp = now
+    slot.fromLen = text.Put(slot.fromState[..], 0, fromName)
+    slot.toLen = text.Put(slot.toState[..], 0, toName)
+    slot.actorLen = text.Put(slot.actor[..], 0, actor)
+    slot.keyLen = text.Put(slot.key[..], 0, key)
+    slot.noteLen = text.Put(slot.note[..], 0, note)
+}
+
+func (mut f: &mut ApprovalFlow) Transition(to: ApprovalState, actor: []u8, idemKey: []u8, note: []u8, now: u64) -> TransitionStatus {
+    guard actor.len > 0 && actor.len <= FLOW_MAX_ACTOR && idemKey.len > 0 && idemKey.len <= FLOW_MAX_KEY && note.len <= FLOW_MAX_NOTE else {
+        return TransitionStatus.InvalidInput
+    }
+    if f.seen.Contains(idemKey) {
+        return TransitionStatus.Duplicate
+    }
+    let nextRes = ApprovalState_transition(f.state, to)
+    if nextRes.err != 0 {
+        return TransitionStatus.InvalidTransition
+    }
+    guard f.auditCount < FLOW_MAX_AUDIT && f.seen.count < FLOW_MAX_IDEMPOTENCY else {
+        return TransitionStatus.CapacityFull
+    }
+    let fromName = ApprovalStateName(f.state)
+    let toName = ApprovalStateName(nextRes.val)
+    let _ = f.seen.Record(idemKey)
+    let ai = f.auditCount
+    writeAuditSlot(&mut f.audit[ai], f.nextSeq, fromName, toName, actor, idemKey, note, now)
+    f.auditCount = ai + 1
+    f.nextSeq = f.nextSeq + 1u64
+    f.state = nextRes.val
+    return TransitionStatus.Applied
+}
+
+// ApplyApprovalAction parses a web/action POST payload (form-urlencoded or JSON)
+// containing _transition, _idempotency_key, _actor, and optional note.
+func (mut f: &mut ApprovalFlow) ApplyApprovalAction(body: []u8, contentType: []u8, now: u64) -> TransitionStatus {
+    let enc = action.Encoding(contentType)
+    guard enc == 1 || enc == 2 else {
+        return TransitionStatus.InvalidInput
+    }
+    var targetBuf: [32]u8
+    let tn = action.Field(body, enc, b"_transition", targetBuf[..])
+    guard tn <= targetBuf.len else {
+        return TransitionStatus.InvalidInput
+    }
+    let targetOpt = ParseApprovalState(targetBuf[0..tn])
+    guard targetOpt.is_some() else {
+        return TransitionStatus.InvalidInput
+    }
+    var actorBuf: [48]u8
+    let an = action.Field(body, enc, b"_actor", actorBuf[..])
+    guard an <= actorBuf.len else {
+        return TransitionStatus.InvalidInput
+    }
+    var keyBuf: [64]u8
+    let kn = action.Field(body, enc, b"_idempotency_key", keyBuf[..])
+    guard kn <= keyBuf.len else {
+        return TransitionStatus.InvalidInput
+    }
+    var noteBuf: [96]u8
+    let nn = action.Field(body, enc, b"note", noteBuf[..])
+    var note: []u8 = b""
+    if nn <= noteBuf.len {
+        note = noteBuf[0..nn]
+    }
+    return f.Transition(targetOpt.val, actorBuf[0..an], keyBuf[0..kn], note, now)
+}
+
+struct CommerceFlow {
+    orderId: [64]u8,
+    orderLen: usize,
+    amountCents: u64,
+    state: CommerceState,
+    audit: [32]AuditEntry,
+    auditCount: usize,
+    nextSeq: u64,
+    seen: IdempotencyTable,
+}
+
+func NewCommerceFlow(orderId: []u8, amountCents: u64) -> ?CommerceFlow {
+    guard validSlug(orderId) && amountCents > 0u64 else {
+        return none
+    }
+    var f: CommerceFlow
+    f.orderLen = text.Put(f.orderId[..], 0, orderId)
+    f.amountCents = amountCents
+    f.state = CommerceState.Cart
+    f.auditCount = 0
+    f.nextSeq = 1u64
+    return some(f)
+}
+
+func (f: &CommerceFlow) OrderId() -> []u8 {
+    return f.orderId[0..f.orderLen]
+}
+
+func (mut f: &mut CommerceFlow) Transition(to: CommerceState, actor: []u8, idemKey: []u8, note: []u8, now: u64) -> TransitionStatus {
+    guard actor.len > 0 && actor.len <= FLOW_MAX_ACTOR && idemKey.len > 0 && idemKey.len <= FLOW_MAX_KEY && note.len <= FLOW_MAX_NOTE else {
+        return TransitionStatus.InvalidInput
+    }
+    if f.seen.Contains(idemKey) {
+        return TransitionStatus.Duplicate
+    }
+    let nextRes = CommerceState_transition(f.state, to)
+    if nextRes.err != 0 {
+        return TransitionStatus.InvalidTransition
+    }
+    guard f.auditCount < FLOW_MAX_AUDIT && f.seen.count < FLOW_MAX_IDEMPOTENCY else {
+        return TransitionStatus.CapacityFull
+    }
+    let fromName = CommerceStateName(f.state)
+    let toName = CommerceStateName(nextRes.val)
+    let _ = f.seen.Record(idemKey)
+    let ai = f.auditCount
+    writeAuditSlot(&mut f.audit[ai], f.nextSeq, fromName, toName, actor, idemKey, note, now)
+    f.auditCount = ai + 1
+    f.nextSeq = f.nextSeq + 1u64
+    f.state = nextRes.val
+    return TransitionStatus.Applied
+}
+
+func flowTable(mut sql: []mut u8, verb: []u8, prefix: []u8, suffix: []u8) -> usize {
+    guard ValidPrefix(prefix) else {
+        return text.Bad()
+    }
+    var n = text.Put(sql, 0, verb)
+    n = text.Put(sql, n, prefix)
+    return text.Put(sql, n, suffix)
+}
+
+// WriteFlowStateSQL emits a DeltaDB UPDATE/UPSERT-style statement persisting an entity's workflow state.
+func WriteFlowStateSQL(mut sql: []mut u8, prefix: []u8, entityId: []u8, stateName: []u8, seq: u64) -> usize {
+    guard validSlug(entityId) && stateName.len > 0 && stateName.len <= 24 else {
+        return text.Bad()
+    }
+    var seqBuf: [20]u8
+    let seqSlice = text.FormatU64(seq, seqBuf[..]) ?? b"0"
+    var n = flowTable(sql, b"INSERT INTO ", prefix, b"flow_states VALUES (")
+    n = literal(sql, n, entityId)
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, stateName)
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, seqSlice)
+    n = text.Byte(sql, n, BYTE_RPAREN)
+    if n > sql.len {
+        return text.Bad()
+    }
+    return n
+}
+
+// WriteFlowAuditSQL emits an escaped DeltaDB INSERT statement for an audit log row.
+func WriteFlowAuditSQL(mut sql: []mut u8, prefix: []u8, entityId: []u8, entry: &AuditEntry) -> usize {
+    guard validSlug(entityId) && entry.keyLen > 0 else {
+        return text.Bad()
+    }
+    var seqBuf: [20]u8
+    var tsBuf: [20]u8
+    let seqSlice = text.FormatU64(entry.seq, seqBuf[..]) ?? b"0"
+    let tsSlice = text.FormatU64(entry.timestamp, tsBuf[..]) ?? b"0"
+    var n = flowTable(sql, b"INSERT INTO ", prefix, b"flow_audit VALUES (")
+    n = literal(sql, n, entry.Key())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, entityId)
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, seqSlice)
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, entry.From())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, entry.To())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, entry.Actor())
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, tsSlice)
+    n = text.Byte(sql, n, BYTE_COMMA)
+    n = literal(sql, n, entry.Note())
+    n = text.Byte(sql, n, BYTE_RPAREN)
+    if n > sql.len {
+        return text.Bad()
+    }
+    return n
+}
