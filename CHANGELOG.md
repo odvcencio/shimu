@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased (Cycle 4 — PR #122)
+## v0.9.0 (2026-12-30)
+
+Built and verified on **Kuda `v0.23.0`** (`79871660`, `std.*` stdlib layout) with zero `.go`, `.sh`, or `Makefile` files in the framework.
+
+### Added
+- **Live WebGPU CGI viewport & binary `std430` endpoints (`#124`, `#125`):** `web/cgi/` + `examples/cgi_studio/` serve 6 binary `std430` GPU buffers (`/api/gpu/buf/{meta,bvh,tri,mat,light,env}`), `/api/gpu/wgsl`, `/api/gpu/descriptor`, multi-part OpenEXR 2.0+, pose-aware USD provenance `/api/pick`, and live progressive WebGPU path tracing (`cgi_viewport.js`, 26,822 B) with exclusive WebGPU/Canvas2D canvases, Kuda ACES2/AgX/PBR Neutral parity, validation error scopes, and automatic `device.lost` recovery.
+- **Zero-glue reactive `.kdm` compiler & DeltaDB PGWire v3 persistence (`#128`, `#133`):** `web/split/` compiles a single `.kdm` file declaring `@query`, `@derive`, `@action`, `@live`, `@optimistic`, and optional `@store deltadb table("...")` into a runnable `shimu.web.graph.Graph` + `KDB1`/SSE replay + HMAC session RBAC server and `@optimistic` client (`island.js` 6.1 KiB) with pre-COMMIT scratch-graph dry-run, pre-COMMIT per-op CAS `affected == 1` checks via `deltadb.PgOpen`, `WriteSQLEsc`, NUL rejection, honest `409`/`503` conflict rollback, and **7/7 SMT verify blocks (33 invariants)**.
+- **Scalable `net/server` pool & cross-framework loopback benchmark harness (`#126`, `#131`):** `net/server/pool.kd` (`64w/c256` default, `128w/c256` `--io=uring`, flat vs grouped fan-out task budgets) and `AcceptWithTimeout`; `bench/compete/cross/` compares Shimu, Rust Axum 0.8.9, Go 1.25.1, and Node v26.12.1 byte-for-byte with `READY <port>` port-0 binding, strict HTTP/1.1 validation, and disclosed header bytes (10-round cold-128 median improved 2.4× from 13,853 to 33,434 req/s on `--io=uring`).
+- **Live Chrome 156 CDP & WebGPU certification (`#132`):** `web/browsertest/frontier_e2e_cdp_test.kd` certifies `examples/cgi_studio`, `examples/reactive_kdm`, and `examples/html_in_3d` over loopback HTTP in real Chrome 156 (`24/24` passed, 0 console/page errors; WebGPU SwiftShader adapter acquired, both WGSL pipelines compiled, clean `device.lost` recovery to `canvas2d`), with confirmed process reaping (`CleanupProcessTimed` / `CloseSessionChecked`), monotonic deadlines, and fallible `defer`-safe helpers.
+- **First-class DX templates & `Kuda v0.23.0` doctor (`#130`):** added `shimu new --template reactive` (with `--check`/`--split`/`--build`/`--serve`) and `--template cgi`, starter `reactive_test.kd`/`cgi_test.kd` suites, exact semver parsing + `web/cgi` probe in `shimu doctor`, atomic repeat builds, complete preflight collision checks, and refreshed `README.md`.
+- **Cycle 4 foundation (`#122`):** 5-tier `.kdm` splitter, atomic PGWire v3 group-commit & reactive DAG (`web/graph/batch.kd`), local-first optimistic KDB1+CRDT (`web/optimistic`), native TLS 1.3/mTLS/ALPN/H2 (`net/tls_server`), PQ mesh hub (`web/mesh_hub`), `SHRP` replay (`web/replay`), and W3C HTML-in-3D-Canvas (`web/canvas_html`).
+
+### Changed
+- **Generalized built-in game systems (`#127`):** removed fighting-game, Foundry, and Beast-specific cruft from `animation/secondary`, `audio/{score,synth,mixer}`, and deleted `input/actions/motion.kd` while preserving all 40 numeric cue/intensity IDs and 16-byte LE wire layout (canonical `escalation`/`variantId` with legacy browser aliases).
+- **Kuda `v0.23.0` pin & `COMPILER_GAPS.md` closure (`#129`):** updated CI seed to `v0.23.0` (`79871660`) and marked `--target=wasm32` selective imports, `!T`/`void ! E` error unions (`std.json.ReadU64`), and `gpu.dispatch_spirv` resolved.
+
+## Cycle 4 (PR #122) — included in v0.9.0
 
 Merged at `3f353d9` (`36 files changed, 20337 insertions(+), 83 deletions(-)`). Built and verified against Kuda `v0.21.0` (`c83d12eb`, `std.*` stdlib layout).
 
