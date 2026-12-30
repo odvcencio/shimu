@@ -34,15 +34,18 @@ The new app builds against your checkout: its `kuda.toml` has a `[replace]` entr
 | `shimu doctor` | Checks the compiler, the templates and the types of the server |
 | `shimu check` | Turns the pages into Kuda, builds the browser package and checks the types |
 | `shimu test` | Does the same, then runs the tests in the project folder, `server/`, `pages/` and `client/` |
-| `shimu build` | Writes the server to `bin/app` and the browser package to `public/client.wasm` |
-| `shimu dev` | Builds once and starts the app. Run it again after a change. |
+| `shimu build [--platform=<os/arch>]` | Writes the server to `bin/app` and the browser package to `public/client.wasm`, or packages a desktop/mobile bundle (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `ios/arm64`) |
+| `shimu dev [--watch\|--studio]` | Builds once and starts the app, watches for edits (`--watch`), or launches the 2-way visual studio (`--studio`) |
+| `shimu test [--browser]` | Runs native tests in `.`, `server/`, `pages/` and `client/`, or headless Chrome E2E QA with `--browser` |
+| `shimu visual --check` | Audits viewport overflow/errors in headless Chrome and writes a PNG screenshot |
 | `shimu routes` | Lists the pages, with the size of their HTML and CSS |
 | `shimu export` | Writes the static pages and their CSS to `dist/` |
 | `shimu export --check` | Fails when a file in `dist/` is missing, changed or left over |
-| `shimu ui add <name>` | Copies any of the 68 components (and dependencies) from `shimu.ui.registry` into the app. Browse them at [/ui](/ui). |
+| `shimu ui add <name>` | Copies any of the 76 components (and dependencies) from `shimu.ui.registry` into the app. Browse them at [/ui](/ui). |
 | `shimu ui diff <name>` | Compares your copy with the original |
 | `shimu slides` | Builds, serves, or exports Markdown++ decks (`x.mdpp` + MathML, SVG charts, 22 directives, 16-tool WebMCP studio) |
 | `shimu deploy check` | Builds the app and checks the files for a container |
+| `shimu deploy bundle` | Emits hardened `app.service`, `Containerfile` and `manifest.json` into `dist/deploy/` |
 | `shimu version`, `shimu help` | Print the version and the options |
 
 `routes`, `export` and `ui` work in an app with file routes, which is what the `dashboard` template makes.

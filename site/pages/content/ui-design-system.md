@@ -1,6 +1,6 @@
 # Shimu UI design system
 
-Shimu ships a 68-component design system written in pure Kuda and `.kdm` across eight categories (`tokens`, `themes`, `primitives`, `forms`, `layout`, `overlays`, `navigation`, `data`). Try every theme and copy install commands on the live [Shimu UI gallery](/ui).
+Shimu ships a 76-component design system written in pure Kuda and `.kdm` across nine categories (`tokens`, `themes`, `primitives`, `forms`, `layout`, `overlays`, `navigation`, `data`, `workbench`). Try every theme and copy install commands on the live [Shimu UI gallery](/ui).
 
 ## Six OKLCH themes
 
@@ -26,15 +26,17 @@ import (
     shimu.ui.primitives
     shimu.ui.forms
     shimu.ui.layout
+    shimu.ui.workbench
 )
 
-var css: [131072]u8
+var css: [163840]u8
 var n: usize = 0
 n = tokens.LayerOrderCSS(css[..], n)
 n = tokens.ResetCSS(css[..], n)
 n = tokens.TokensCSS(css[..], n)
 n = themes.ThemeCSS(css[..], n)
 n = primitives.PrimitivesCSS(css[..], n)
+n = workbench.WorkbenchCSS(css[..], n)
 ```
 
 Components that need no interaction (`button`, `badge`, `card`, `alert`, `stat-card`, `table`, `breadcrumb`, and more) ship zero JavaScript. Interactive controls (`dialog`, `sheet`, `popover`, `combobox`, `input-otp`, `split-pane`, `command-palette`) attach progressive enhancement through `ui/browser/ui.js`.
