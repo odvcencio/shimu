@@ -726,27 +726,116 @@ func FetchTargetsHTTP(host: []u8, port: u16, timeout_ms: i32, mut out: []mut u8)
 }
 
 // CleanupProcess terminates a spawned browser process cleanly (SIGTERM, wait,
-// then SIGKILL fallback). Returns true once the process is confirmed gone.
+// then SIGKILL fallback). Honors an already-reaped PID without signaling it.
+// Returns true once the process is confirmed gone.
 func CleanupProcess(pid: i32) -> bool uses /proc:exec {
     guard pid > 0 else {
         return true
     }
     var status: i32 = 0
-    if proc.wait_nb(pid, &mut status).err == 0 {
-        // Already exited or still running; check kill(pid, 0) below.
+    let w0 = proc.wait_nb(pid, &mut status)
+    if w0.err == 0 && w0.val {
+        return true
+    }
+    if w0.err != 0 {
+        return false
     }
     proc.kill(pid, 15)
     var tries: usize = 0
-    while tries < 20 {
+    while tries < 200 {
         let w = proc.wait_nb(pid, &mut status)
         if w.err == 0 && w.val {
             return true
         }
+        if w.err != 0 {
+            return false
+        }
         tries += 1
     }
     proc.kill(pid, 9)
-    let w2 = proc.wait_nb(pid, &mut status)
-    return w2.err == 0 && w2.val
+    var ktries: usize = 0
+    while ktries < 200 {
+        let w2 = proc.wait_nb(pid, &mut status)
+        if w2.err == 0 && w2.val {
+            return true
+        }
+        if w2.err != 0 {
+            return false
+        }
+        ktries += 1
+    }
+    return false
+}
+
+// CleanupProcessTimed terminates pid with a real monotonic grace period before
+// SIGKILL and confirms reaping afterward. Honors an already-reaped PID without
+// sending any signal.
+func CleanupProcessTimed(pid: i32, grace_ms: i64) -> bool uses /proc:exec, /clock:ro {
+    guard pid > 0 else {
+        return true
+    }
+    var status: i32 = 0
+    let w0 = proc.wait_nb(pid, &mut status)
+    if w0.err == 0 && w0.val {
+        return true
+    }
+    if w0.err != 0 {
+        return false
+    }
+    let _ = proc.kill(pid, 15)
+    let effGrace = if grace_ms > 0i64 { grace_ms } else { 500i64 }
+    let termDeadline = clock.mono_ns() + (effGrace as u64) * 1000000u64
+    while true {
+        let w = proc.wait_nb(pid, &mut status)
+        if w.err == 0 && w.val {
+            return true
+        }
+        if w.err != 0 {
+            return false
+        }
+        if clock.mono_ns() >= termDeadline {
+            break
+        }
+        clock.sleep_ms(20)
+    }
+    let _ = proc.kill(pid, 9)
+    let killDeadline = clock.mono_ns() + 1500000000u64
+    while true {
+        let w2 = proc.wait_nb(pid, &mut status)
+        if w2.err == 0 && w2.val {
+            return true
+        }
+        if w2.err != 0 {
+            return false
+        }
+        if clock.mono_ns() >= killDeadline {
+            break
+        }
+        clock.sleep_ms(20)
+    }
+    return false
+}
+
+// ParsePortStrict parses a decimal TCP port strictly within 1..65535.
+func ParsePortStrict(raw: []u8) -> (u16, bool) {
+    let s = text.TrimAscii(raw)
+    guard s.len > 0 && s.len <= 5 else {
+        return (0u16, false)
+    }
+    var acc: u32 = 0u32
+    for b in s {
+        guard b >= 48u8 && b <= 57u8 else {
+            return (0u16, false)
+        }
+        acc = acc * 10u32 + ((b - 48u8) as u32)
+        guard acc <= 65535u32 else {
+            return (0u16, false)
+        }
+    }
+    guard acc >= 1u32 && acc <= 65535u32 else {
+        return (0u16, false)
+    }
+    return (acc as u16, true)
 }
 
 func b64Val(b: u8) -> i32 {
@@ -843,9 +932,258 @@ func CloseSession(sess: &mut HeadlessSession) uses /net:rw, /proc:exec {
         sess.ws_fd = -1
     }
     if sess.pid > 0 {
-        let _ = CleanupProcess(sess.pid)
+        if CleanupProcess(sess.pid) {
+            sess.pid = 0
+        }
+    }
+}
+
+// CloseSessionChecked closes the CDP WebSocket and terminates Chrome with a
+// bounded monotonic grace period, clearing sess.pid only once reaping is confirmed.
+func CloseSessionChecked(sess: &mut HeadlessSession) -> bool uses /net:rw, /proc:exec, /clock:ro {
+    if sess.ws_fd >= 0 {
+        net.close(sess.ws_fd)
+        sess.ws_fd = -1
+    }
+    if sess.pid > 0 {
+        if !CleanupProcessTimed(sess.pid, 2000i64) {
+            return false
+        }
         sess.pid = 0
     }
+    return true
+}
+
+func readActiveDebugPort(profile_dir: []u8) -> (u16, bool) uses /fs:ro {
+    var path: [512]u8
+    guard profile_dir.len + 19 <= path.len else {
+        return (0u16, false)
+    }
+    var n = text.Put(path[..], 0, profile_dir)
+    if n > 0 && path[n - 1] != 47u8 {
+        n = text.Byte(path[..], n, 47u8)
+    }
+    n = text.Put(path[..], n, b"DevToolsActivePort")
+    let f = fs.open_ro(path[0..n].as_str())
+    guard f.err == 0 else {
+        return (0u16, false)
+    }
+    defer fs.close(f.val)
+    var buf: [256]u8
+    let rd = fs.pread(f.val, 0u64, buf[..])
+    guard rd.err == 0 && rd.val > 0 else {
+        return (0u16, false)
+    }
+    let slice = buf[0..rd.val]
+    let nl = text.FindByte(slice, 10u8)
+    let line = if nl.is_some() { slice[0..nl.val] } else { slice }
+    return ParsePortStrict(line)
+}
+
+func finishHeadlessLaunchAt(cfg: SessionConfig, pid: i32, port: u16, sess: &mut HeadlessSession) -> bool uses /net:rw, /proc:exec, /clock:ro {
+    sess.pid = pid
+    sess.port = port
+
+    var body: [16384]u8
+    var targets: [8]TargetInfo
+    let deadline = clock.mono_ns() + (cfg.timeout_ms as u64) * 1000000u64
+    var pageIdx: ?usize = none
+    var count: usize = 0
+    while clock.mono_ns() < deadline {
+        var st: i32 = 0
+        let w = proc.wait_nb(pid, &mut st)
+        if w.err == 0 && w.val {
+            sess.pid = 0
+            return false
+        }
+        let bn = FetchTargetsHTTP(b"127.0.0.1", port, 300, body[..])
+        if bn > 0 {
+            count = ParseTargets(body[0..bn], targets[..])
+            pageIdx = FindPageTarget(targets[..], count)
+            if pageIdx.is_some() {
+                break
+            }
+        }
+        clock.sleep_ms(100)
+    }
+    guard pageIdx.is_some() else {
+        let _ = CloseSessionChecked(sess)
+        return false
+    }
+    let t = targets[pageIdx.val]
+    let path = ExtractWsPath(t.ws_url[0..t.ws_url_len])
+    guard path.len > 0 && path.len <= sess.target_path.len else {
+        let _ = CloseSessionChecked(sess)
+        return false
+    }
+    sess.target_path_len = copyBytes(sess.target_path[..], path)
+
+    var addrBuf: [64]u8
+    let an = formatLoopbackAddr(port, addrBuf[..])
+    let dial = net.dial_timeout(addrBuf[0..an].as_str(), 2000)
+    guard dial.err == 0 else {
+        let _ = CloseSessionChecked(sess)
+        return false
+    }
+    let fd = dial.val
+    var upgrade: [1024]u8
+    let un = BuildClientUpgrade(b"127.0.0.1", port, path, b"dGhlIHNhbXBsZSBub25jZQ==", upgrade[..])
+    guard un > 0 && ws.Send(fd, upgrade[0..un]) else {
+        net.close(fd)
+        let _ = CloseSessionChecked(sess)
+        return false
+    }
+    var resp: [2048]u8
+    var have: usize = 0
+    let upDeadline = clock.mono_ns() + 3000000000u64
+    while have < resp.len && clock.mono_ns() < upDeadline {
+        let rd = net.read_timeout(fd, resp[have..], 1000)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        have += rd.val
+        if text.Find(resp[0..have], b"\r\n\r\n").is_some() {
+            break
+        }
+    }
+    guard text.Find(resp[0..have], b" 101 ").is_some() else {
+        net.close(fd)
+        let _ = CloseSessionChecked(sess)
+        return false
+    }
+    sess.ws_fd = fd
+    return true
+}
+
+func finishHeadlessLaunch(cfg: SessionConfig, pid: i32, sess: &mut HeadlessSession) -> bool uses /net:rw, /proc:exec, /clock:ro {
+    return finishHeadlessLaunchAt(cfg, pid, cfg.debug_port, sess)
+}
+
+// LaunchHeadlessOwned spawns Chrome using a caller-owned unique profile_dir and
+// --remote-debugging-port=0, discovering the OS-assigned CDP port via
+// DevToolsActivePort (no pre-launch port-probe race).
+func LaunchHeadlessOwned(
+    cfg: SessionConfig,
+    start_url: []u8,
+    webgpu: bool,
+    enable_vulkan: bool,
+    profile_dir: []u8,
+    sess: &mut HeadlessSession,
+) -> bool uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    sess.pid = 0
+    sess.ws_fd = -1
+    sess.port = 0u16
+    sess.next_id = 1u32
+    sess.timeout_ms = cfg.timeout_ms
+    sess.target_path_len = 0
+    sess.chrome_path_len = 0
+
+    guard profile_dir.len > 0 else {
+        return false
+    }
+    let cn = FindChrome(sess.chrome_path[..])
+    guard cn > 0 && cn <= sess.chrome_path.len else {
+        return false
+    }
+    sess.chrome_path_len = cn
+
+    var dataFlag: [544]u8
+    guard profile_dir.len + 16 <= dataFlag.len else {
+        return false
+    }
+    var dfn = text.Put(dataFlag[..], 0, b"--user-data-dir=")
+    dfn = text.Put(dataFlag[..], dfn, profile_dir)
+    let initialUrl = if start_url.len > 0 { start_url.as_str() } else { "about:blank" }
+    var env: [0]str
+    var started_err: i32 = 0
+    var started_pid: i32 = 0
+    if webgpu && enable_vulkan {
+        var args: [15]str = [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--enable-unsafe-webgpu",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+            "--enable-features=Vulkan",
+            "--window-size=1280,800",
+            "--disable-background-timer-throttling",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
+            dataFlag[0..dfn].as_str(),
+            initialUrl,
+        ]
+        let st = proc.start(sess.chrome_path[0..cn].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+        started_err = st.err
+        started_pid = st.val
+    } else if webgpu {
+        var args: [14]str = [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--enable-unsafe-webgpu",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+            "--window-size=1280,800",
+            "--disable-background-timer-throttling",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
+            dataFlag[0..dfn].as_str(),
+            initialUrl,
+        ]
+        let st = proc.start(sess.chrome_path[0..cn].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+        started_err = st.err
+        started_pid = st.val
+    } else {
+        var args: [11]str = [
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--window-size=1280,800",
+            "--disable-background-timer-throttling",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
+            dataFlag[0..dfn].as_str(),
+            initialUrl,
+        ]
+        let st = proc.start(sess.chrome_path[0..cn].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+        started_err = st.err
+        started_pid = st.val
+    }
+    guard started_err == 0 && started_pid > 0 else {
+        return false
+    }
+    sess.pid = started_pid
+
+    let deadline = clock.mono_ns() + (cfg.timeout_ms as u64) * 1000000u64
+    var port: u16 = 0u16
+    var found = false
+    while clock.mono_ns() < deadline {
+        var st: i32 = 0
+        let w = proc.wait_nb(started_pid, &mut st)
+        if w.err == 0 && w.val {
+            sess.pid = 0
+            return false
+        }
+        let (p, ok) = readActiveDebugPort(profile_dir)
+        if ok {
+            port = p
+            found = true
+            break
+        }
+        clock.sleep_ms(50)
+    }
+    guard found else {
+        let _ = CloseSessionChecked(sess)
+        return false
+    }
+    return finishHeadlessLaunchAt(cfg, started_pid, port, sess)
 }
 
 // LaunchHeadless spawns a runnable Chrome/Chromium binary with loopback CDP,
@@ -889,71 +1227,91 @@ func LaunchHeadless(cfg: SessionConfig, start_url: []u8, sess: &mut HeadlessSess
     guard started.err == 0 && started.val > 0 else {
         return false
     }
-    sess.pid = started.val
+    return finishHeadlessLaunch(cfg, started.val, sess)
+}
 
-    var body: [16384]u8
-    var targets: [8]TargetInfo
-    var elapsed: i32 = 0
-    var pageIdx: ?usize = none
-    var count: usize = 0
-    while elapsed < cfg.timeout_ms {
-        let bn = FetchTargetsHTTP(b"127.0.0.1", cfg.debug_port, 300, body[..])
-        if bn > 0 {
-            count = ParseTargets(body[0..bn], targets[..])
-            pageIdx = FindPageTarget(targets[..], count)
-            if pageIdx.is_some() {
-                break
-            }
-        }
-        clock.sleep_ms(100)
-        elapsed += 100
-    }
-    guard pageIdx.is_some() else {
-        CloseSession(sess)
-        return false
-    }
-    let t = targets[pageIdx.val]
-    let path = ExtractWsPath(t.ws_url[0..t.ws_url_len])
-    guard path.len > 0 && path.len <= sess.target_path.len else {
-        CloseSession(sess)
-        return false
-    }
-    sess.target_path_len = copyBytes(sess.target_path[..], path)
+// LaunchHeadlessWebGPU spawns Chrome/Chromium with WebGPU enabled via ANGLE
+// SwiftShader software rendering so headless hosts without hardware Vulkan DRI
+// permissions can still probe navigator.gpu honestly and render WebGPU or
+// fall back cleanly to Canvas2D. Set enable_vulkan=true to additionally pass
+// --enable-features=Vulkan.
+func LaunchHeadlessWebGPU(
+    cfg: SessionConfig,
+    start_url: []u8,
+    enable_vulkan: bool,
+    sess: &mut HeadlessSession,
+) -> bool uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    sess.pid = 0
+    sess.ws_fd = -1
+    sess.port = cfg.debug_port
+    sess.next_id = 1u32
+    sess.timeout_ms = cfg.timeout_ms
+    sess.target_path_len = 0
+    sess.chrome_path_len = 0
 
-    var addrBuf: [64]u8
-    let an = formatLoopbackAddr(cfg.debug_port, addrBuf[..])
-    let dial = net.dial_timeout(addrBuf[0..an].as_str(), 2000)
-    guard dial.err == 0 else {
-        CloseSession(sess)
+    let cn = FindChrome(sess.chrome_path[..])
+    guard cn > 0 && cn <= sess.chrome_path.len else {
         return false
     }
-    let fd = dial.val
-    var upgrade: [1024]u8
-    let un = BuildClientUpgrade(b"127.0.0.1", cfg.debug_port, path, b"dGhlIHNhbXBsZSBub25jZQ==", upgrade[..])
-    guard un > 0 && ws.Send(fd, upgrade[0..un]) else {
-        net.close(fd)
-        CloseSession(sess)
+    sess.chrome_path_len = cn
+
+    var portFlag: [64]u8
+    let pfn = FormatRemoteDebugFlag(cfg.debug_port, portFlag[..])
+    var dataFlag: [96]u8
+    let dfn = formatUserDataFlag(cfg.debug_port, dataFlag[..])
+    guard pfn > 0 && dfn > 0 else {
         return false
     }
-    var resp: [2048]u8
-    var have: usize = 0
-    while have < resp.len {
-        let rd = net.read_timeout(fd, resp[have..], 2000)
-        if rd.err != 0 || rd.val == 0 {
-            break
-        }
-        have += rd.val
-        if text.Find(resp[0..have], b"\r\n\r\n").is_some() {
-            break
-        }
+    let initialUrl = if start_url.len > 0 { start_url.as_str() } else { "about:blank" }
+    var env: [0]str
+    var started_err: i32 = 0
+    var started_pid: i32 = 0
+    if enable_vulkan {
+        var args: [15]str = [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--enable-unsafe-webgpu",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+            "--enable-features=Vulkan",
+            "--window-size=1280,800",
+            "--disable-background-timer-throttling",
+            "--remote-debugging-address=127.0.0.1",
+            portFlag[0..pfn].as_str(),
+            dataFlag[0..dfn].as_str(),
+            initialUrl,
+        ]
+        let st = proc.start(sess.chrome_path[0..cn].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+        started_err = st.err
+        started_pid = st.val
+    } else {
+        var args: [14]str = [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--enable-unsafe-webgpu",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+            "--window-size=1280,800",
+            "--disable-background-timer-throttling",
+            "--remote-debugging-address=127.0.0.1",
+            portFlag[0..pfn].as_str(),
+            dataFlag[0..dfn].as_str(),
+            initialUrl,
+        ]
+        let st = proc.start(sess.chrome_path[0..cn].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+        started_err = st.err
+        started_pid = st.val
     }
-    guard text.Find(resp[0..have], b" 101 ").is_some() else {
-        net.close(fd)
-        CloseSession(sess)
+    guard started_err == 0 && started_pid > 0 else {
         return false
     }
-    sess.ws_fd = fd
-    return true
+    return finishHeadlessLaunch(cfg, started_pid, sess)
 }
 
 func sendCdpRaw(sess: &mut HeadlessSession, payload: []u8) -> bool uses /net:rw {
@@ -1184,6 +1542,67 @@ func NavigateAndAudit(
     return false
 }
 
+// CaptureScreenshotPNGInto sends Page.captureScreenshot using the caller's
+// shared WebSocket receive buffer and event counters so no console/page errors
+// or buffered partial frames are dropped. Enforces a single monotonic deadline
+// and checks resp.ok and base64 overflow.
+func CaptureScreenshotPNGInto(
+    sess: &mut HeadlessSession,
+    mut rx_buf: []mut u8,
+    rx_have: &mut usize,
+    mut payload: []mut u8,
+    console_errors: &mut i64,
+    page_errors: &mut i64,
+    mut out_png: []mut u8,
+) -> (usize, bool) uses /net:rw, /clock:ro {
+    guard sess.ws_fd >= 0 && rx_buf.len >= 4096 && payload.len >= 4096 else {
+        return (0, false)
+    }
+    var cmdBuf: [256]u8
+    let idShot = sess.next_id
+    sess.next_id += 1u32
+    let sn = CmdCaptureScreenshot(idShot, b"png", cmdBuf[..])
+    guard sn > 0 && sendCdpRaw(sess, cmdBuf[0..sn]) else {
+        return (0, false)
+    }
+    let deadline = clock.mono_ns() + 15000000000u64
+    var n: usize = 0
+    while clock.mono_ns() < deadline {
+        let remNs = deadline - clock.mono_ns()
+        let remMs = (remNs / 1000000u64) as i32
+        let pollMs = if remMs < 500 { if remMs > 10 { remMs } else { 10 } } else { 500 }
+        let m = ReadCdpMessage(sess, rx_buf, rx_have, payload, pollMs)
+        if m == 0 {
+            continue
+        }
+        let msg = payload[0..m]
+        if text.Find(msg, b"\"method\":\"Runtime.exceptionThrown\"").is_some() {
+            *page_errors += 1
+            continue
+        }
+        if text.Find(msg, b"\"method\":\"Runtime.consoleAPICalled\"").is_some() && text.Find(msg, b"\"type\":\"error\"").is_some() {
+            *console_errors += 1
+            continue
+        }
+        if MatchResponseID(msg, idShot) {
+            n = m
+            break
+        }
+    }
+    guard n > 0 else {
+        return (0, false)
+    }
+    var resp: CdpResponse
+    guard ParseResponse(payload[0..n], &mut resp) && resp.ok else {
+        return (0, false)
+    }
+    let decoded = ExtractScreenshotData(payload[0..n], out_png)
+    guard decoded > 0 else {
+        return (0, false)
+    }
+    return (decoded, true)
+}
+
 // CaptureScreenshotPNG sends Page.captureScreenshot and decodes the PNG into out_png.
 // Caller supplies frame_scratch for zero-allocation WebSocket frame assembly.
 func CaptureScreenshotPNG(
@@ -1191,7 +1610,7 @@ func CaptureScreenshotPNG(
     mut frame_scratch: []mut u8,
     mut out_png: []mut u8,
 ) -> usize uses /net:rw {
-    guard sess.ws_fd >= 0 && frame_scratch.len >= 4096 else {
+    guard sess.ws_fd >= 0 && frame_scratch.len >= 8192 else {
         return 0
     }
     var cmdBuf: [256]u8
