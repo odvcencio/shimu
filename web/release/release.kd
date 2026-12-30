@@ -1,0 +1,786 @@
+// shimu.web.release — Zero-allocation deterministic release receipt builder and verifier.
+//
+// Produces canonical JSON release receipts binding:
+//   - target platform (allowlisted: linux/amd64, linux/arm64, darwin/arm64, windows/amd64, ios/arm64)
+//   - SOURCE_DATE_EPOCH-normalized UTC timestamp
+//   - streaming FIPS 180-4 SHA-256 digests of compiled binary and deterministically sorted assets
+//   - required verification gates (verify_passed, facts_passed, zero_alloc_main)
+//   - seal policy (requested vs platform-supported)
+//
+// All file hashing streams through fixed stack buffers (no mmap, no heap allocation),
+// allowing cmd/shimu/main.kd to call this package under @assert_fact(allocates == none).
+pkg shimu.web.release
+
+import (
+    std.crypto
+    std.env
+    std.text
+    std.time
+)
+
+const SCHEMA_VERSION: u32 = 1u32
+const MAX_ASSETS: usize = 32
+const MAX_PATH_LEN: usize = 192
+const MAX_BIN_PATH_LEN: usize = 256
+const MAX_NAME_LEN: usize = 64
+const MAX_VERSION_LEN: usize = 32
+const MAX_PLATFORM_LEN: usize = 32
+const MAX_REASON_LEN: usize = 128
+const MAX_TIME_LEN: usize = 32
+const HASH_CHUNK_BYTES: usize = 4096
+const MAX_UNIX_SECONDS: u64 = 253402300799u64
+const ERR_OK: i32 = 0
+
+func hexLowerDigit(v: u8) -> u8 {
+    let n = v & 0x0fu8
+    if n < 10u8 {
+        return 48u8 + n
+    }
+    return 87u8 + n
+}
+
+struct AssetDigest {
+    path: [192]u8,
+    path_len: usize,
+    size: u64,
+    sha256: [32]u8,
+}
+
+struct AssetInput {
+    path: [192]u8,
+    path_len: usize,
+}
+
+struct ReleaseConfig {
+    app_name: [64]u8,
+    app_name_len: usize,
+    app_version: [32]u8,
+    app_version_len: usize,
+    platform: [32]u8,
+    platform_len: usize,
+    binary_path: [256]u8,
+    binary_path_len: usize,
+    assets: [32]AssetInput,
+    asset_count: usize,
+    source_date_epoch: u64,
+    verify_passed: bool,
+    facts_passed: bool,
+    zero_alloc_main: bool,
+    seal_requested: bool,
+}
+
+struct ReleaseReceipt {
+    schema_version: u32,
+    app_name: [64]u8,
+    app_name_len: usize,
+    app_version: [32]u8,
+    app_version_len: usize,
+    platform: [32]u8,
+    platform_len: usize,
+    binary_path: [256]u8,
+    binary_path_len: usize,
+    binary_size: u64,
+    binary_sha256: [32]u8,
+    source_date_epoch: u64,
+    built_at: [32]u8,
+    built_at_len: usize,
+    verify_passed: bool,
+    facts_passed: bool,
+    zero_alloc_main: bool,
+    seal_requested: bool,
+    seal_supported: bool,
+    sealed: bool,
+    assets: [32]AssetDigest,
+    asset_count: usize,
+}
+
+struct VerifyReport {
+    ok: bool,
+    platform_ok: bool,
+    binary_ok: bool,
+    assets_ok: bool,
+    gates_ok: bool,
+    seal_ok: bool,
+    mismatched_assets: usize,
+    reason: [128]u8,
+    reason_len: usize,
+}
+
+struct EpochResult {
+    epoch: u64,
+    ok: bool,
+}
+
+struct BufWriter {
+    buf: []mut u8,
+    pos: usize,
+    failed: bool,
+}
+
+// ── Formal policy predicates (reused by runtime logic & SMT verify) ──────────
+
+func CanAddAsset(count: u64, max_assets: u64) -> bool {
+    return max_assets > 0u64 && count < max_assets
+}
+
+func IsValidEpoch(epoch: u64) -> bool {
+    return epoch <= MAX_UNIX_SECONDS
+}
+
+func SealSatisfied(seal_requested: bool, seal_supported: bool) -> bool {
+    return !seal_requested || seal_supported
+}
+
+func ReceiptAcceptable(
+    binary_digest_ok: bool,
+    assets_digest_ok: bool,
+    verify_passed: bool,
+    facts_passed: bool,
+    zero_alloc_main: bool,
+    seal_requested: bool,
+    seal_supported: bool,
+) -> bool {
+    return binary_digest_ok &&
+        assets_digest_ok &&
+        verify_passed &&
+        facts_passed &&
+        zero_alloc_main &&
+        (!seal_requested || seal_supported)
+}
+
+// ── Platform validation ──────────────────────────────────────────────────────
+
+func IsSupportedPlatform(platform: []u8) -> bool {
+    return text.Equal(platform, b"linux/amd64") ||
+        text.Equal(platform, b"linux/arm64") ||
+        text.Equal(platform, b"darwin/arm64") ||
+        text.Equal(platform, b"windows/amd64") ||
+        text.Equal(platform, b"ios/arm64")
+}
+
+// PlatformSupportsSeal reports whether native sealed single-binary distribution
+// is supported for the given target platform.
+func PlatformSupportsSeal(platform: []u8) -> bool {
+    return text.Equal(platform, b"linux/amd64") ||
+        text.Equal(platform, b"linux/arm64") ||
+        text.Equal(platform, b"darwin/arm64")
+}
+
+// ── Zero-alloc byte and JSON writer helpers ──────────────────────────────────
+
+func copySlice(mut dst: []mut u8, src: []u8) -> usize {
+    guard src.len <= dst.len else {
+        return 0
+    }
+    for i in 0..src.len {
+        dst[i] = src[i]
+    }
+    return src.len
+}
+
+func compareBytes(a: []u8, b: []u8) -> i32 {
+    var limit = a.len
+    if b.len < limit {
+        limit = b.len
+    }
+    for i in 0..limit {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    return 0
+}
+
+func setReason(report: &mut VerifyReport, msg: []u8) {
+    var n = msg.len
+    if n > report.reason.len {
+        n = report.reason.len
+    }
+    for i in 0..n {
+        report.reason[i] = msg[i]
+    }
+    report.reason_len = n
+}
+
+func (w: &mut BufWriter) Init(mut buf: []mut u8) {
+    w.buf = buf
+    w.pos = 0
+    w.failed = false
+}
+
+func (w: &mut BufWriter) Byte(b: u8) {
+    if w.failed || w.pos >= w.buf.len {
+        w.failed = true
+        return
+    }
+    w.buf[w.pos] = b
+    w.pos += 1
+}
+
+func (w: &mut BufWriter) Bytes(data: []u8) {
+    if w.failed || data.len > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..data.len {
+        w.buf[w.pos + i] = data[i]
+    }
+    w.pos += data.len
+}
+
+func (w: &mut BufWriter) U64(v: u64) {
+    var digits: [24]u8
+    var n: usize = 0
+    var cur = v
+    if cur == 0u64 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while cur > 0u64 {
+            digits[n] = (48u64 + (cur % 10u64)) as u8
+            cur = cur / 10u64
+            n += 1
+        }
+    }
+    if w.failed || n > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..n {
+        w.buf[w.pos + i] = digits[n - 1 - i]
+    }
+    w.pos += n
+}
+
+func (w: &mut BufWriter) FixedDigits(v: u64, width: usize) {
+    if w.failed || width > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    var cur = v
+    var i = width
+    while i > 0 {
+        i -= 1
+        w.buf[w.pos + i] = (48u64 + (cur % 10u64)) as u8
+        cur = cur / 10u64
+    }
+    w.pos += width
+}
+
+func (w: &mut BufWriter) Hex32(digest: []u8) {
+    if w.failed || digest.len != 32 || 64 > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..32 {
+        let b = digest[i]
+        w.buf[w.pos] = hexLowerDigit(b >> 4u8)
+        w.buf[w.pos + 1] = hexLowerDigit(b)
+        w.pos += 2
+    }
+}
+
+func (w: &mut BufWriter) Bool(v: bool) {
+    if v {
+        w.Bytes(b"true")
+    } else {
+        w.Bytes(b"false")
+    }
+}
+
+func (w: &mut BufWriter) JSONString(s: []u8) {
+    w.Byte(34u8)
+    for b in s {
+        if b == 34u8 {
+            w.Bytes(b"\\\"")
+        } else if b == 92u8 {
+            w.Bytes(b"\\\\")
+        } else if b == 10u8 {
+            w.Bytes(b"\\n")
+        } else if b == 13u8 {
+            w.Bytes(b"\\r")
+        } else if b == 9u8 {
+            w.Bytes(b"\\t")
+        } else if b < 0x20u8 {
+            var esc: [6]u8
+            esc[0] = 92u8
+            esc[1] = 117u8
+            esc[2] = 48u8
+            esc[3] = 48u8
+            esc[4] = hexLowerDigit(b >> 4u8)
+            esc[5] = hexLowerDigit(b)
+            w.Bytes(esc[..])
+        } else {
+            w.Byte(b)
+        }
+    }
+    w.Byte(34u8)
+}
+
+func (w: &BufWriter) Finish() -> usize {
+    if w.failed {
+        return 0
+    }
+    return w.pos
+}
+
+// ── SOURCE_DATE_EPOCH normalization & RFC3339 formatting ─────────────────────
+
+func NormalizeSourceDateEpoch(raw: []u8, fallback: u64) -> EpochResult {
+    let trimmed = text.TrimAscii(raw)
+    if trimmed.len == 0 {
+        if !IsValidEpoch(fallback) {
+            return EpochResult.{ epoch: 0u64, ok: false }
+        }
+        return EpochResult.{ epoch: fallback, ok: true }
+    }
+    var acc: u64 = 0u64
+    for b in trimmed {
+        guard b >= 48u8 && b <= 57u8 else {
+            return EpochResult.{ epoch: 0u64, ok: false }
+        }
+        let d = (b - 48u8) as u64
+        guard acc <= (MAX_UNIX_SECONDS - d) / 10u64 else {
+            return EpochResult.{ epoch: 0u64, ok: false }
+        }
+        acc = acc * 10u64 + d
+    }
+    return EpochResult.{ epoch: acc, ok: true }
+}
+
+func ReadSourceDateEpoch(fallback: u64) -> EpochResult uses /env:ro {
+    let raw = env.Get("SOURCE_DATE_EPOCH")
+    return NormalizeSourceDateEpoch(str.as_bytes(raw), fallback)
+}
+
+func FormatUnixRFC3339(epoch: u64, mut out: []mut u8) -> usize {
+    guard IsValidEpoch(epoch) && out.len >= 20 else {
+        return 0
+    }
+    let days = (epoch / 86400u64) as i64
+    let rem = epoch % 86400u64
+    let hour = rem / 3600u64
+    let minute = (rem % 3600u64) / 60u64
+    let second = rem % 60u64
+    var date: time.CivilDate
+    guard time.CivilFromDaysInto(days, &mut date) else {
+        return 0
+    }
+    var w: BufWriter
+    w.Init(out)
+    w.FixedDigits(date.year as u64, 4)
+    w.Byte(45u8)
+    w.FixedDigits(date.month as u64, 2)
+    w.Byte(45u8)
+    w.FixedDigits(date.day as u64, 2)
+    w.Byte(84u8)
+    w.FixedDigits(hour, 2)
+    w.Byte(58u8)
+    w.FixedDigits(minute, 2)
+    w.Byte(58u8)
+    w.FixedDigits(second, 2)
+    w.Byte(90u8)
+    return w.Finish()
+}
+
+// ── Streaming zero-alloc SHA-256 file hashing ────────────────────────────────
+
+func HashFileSHA256(path: []u8, mut out_digest: []mut u8, out_size: &mut u64) -> bool uses /fs:ro {
+    guard path.len > 0 && out_digest.len == 32 else {
+        return false
+    }
+    let opened = fs.open_ro(path.as_str())
+    guard opened.err == ERR_OK else {
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+
+    let szRes = fs.fsize(fd)
+    guard szRes.err == ERR_OK else {
+        return false
+    }
+    let total = szRes.val as u64
+
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var chunk: [4096]u8
+    var off: u64 = 0u64
+    while off < total {
+        var want: usize = HASH_CHUNK_BYTES
+        let rem = total - off
+        if rem < (want as u64) {
+            want = rem as usize
+        }
+        let rd = fs.pread(fd, off, chunk[0..want])
+        guard rd.err == ERR_OK && rd.val > 0 else {
+            return false
+        }
+        let got = rd.val
+        crypto.Sha256Update(&mut st, chunk[0..got])
+        off += got as u64
+    }
+
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut digest)
+    for i in 0..32 {
+        out_digest[i] = digest.bytes[i]
+    }
+    *out_size = total
+    return true
+}
+
+// ── Config builders ──────────────────────────────────────────────────────────
+
+func InitConfig(
+    cfg: &mut ReleaseConfig,
+    app_name: []u8,
+    app_version: []u8,
+    platform: []u8,
+    binary_path: []u8,
+    source_date_epoch: u64,
+) -> bool {
+    cfg.app_name_len = 0
+    cfg.app_version_len = 0
+    cfg.platform_len = 0
+    cfg.binary_path_len = 0
+    cfg.asset_count = 0
+    cfg.source_date_epoch = source_date_epoch
+    cfg.verify_passed = false
+    cfg.facts_passed = false
+    cfg.zero_alloc_main = false
+    cfg.seal_requested = false
+
+    guard app_name.len > 0 && app_name.len <= cfg.app_name.len else {
+        return false
+    }
+    guard app_version.len > 0 && app_version.len <= cfg.app_version.len else {
+        return false
+    }
+    guard IsSupportedPlatform(platform) && platform.len <= cfg.platform.len else {
+        return false
+    }
+    guard binary_path.len > 0 && binary_path.len <= cfg.binary_path.len else {
+        return false
+    }
+    guard IsValidEpoch(source_date_epoch) else {
+        return false
+    }
+
+    cfg.app_name_len = copySlice(cfg.app_name[..], app_name)
+    cfg.app_version_len = copySlice(cfg.app_version[..], app_version)
+    cfg.platform_len = copySlice(cfg.platform[..], platform)
+    cfg.binary_path_len = copySlice(cfg.binary_path[..], binary_path)
+    return true
+}
+
+func AddConfigAsset(cfg: &mut ReleaseConfig, path: []u8) -> bool {
+    guard CanAddAsset(cfg.asset_count as u64, MAX_ASSETS as u64) else {
+        return false
+    }
+    guard path.len > 0 && path.len <= MAX_PATH_LEN else {
+        return false
+    }
+    let idx = cfg.asset_count
+    cfg.assets[idx].path_len = copySlice(cfg.assets[idx].path[..], path)
+    cfg.asset_count += 1
+    return true
+}
+
+// ── Deterministic asset sorting ──────────────────────────────────────────────
+
+func sortAssetIndices(assets: &[32]AssetInput, count: usize, mut order: []mut usize) {
+    for i in 0..count {
+        order[i] = i
+    }
+    var i: usize = 1
+    while i < count {
+        let keyIdx = order[i]
+        let keyPath = assets[keyIdx].path[0..assets[keyIdx].path_len]
+        var j = i
+        while j > 0 {
+            let prevIdx = order[j - 1]
+            let prevPath = assets[prevIdx].path[0..assets[prevIdx].path_len]
+            if compareBytes(prevPath, keyPath) <= 0 {
+                break
+            }
+            order[j] = prevIdx
+            j -= 1
+        }
+        order[j] = keyIdx
+        i += 1
+    }
+}
+
+// ── Receipt builder ──────────────────────────────────────────────────────────
+
+func BuildReceipt(cfg: &ReleaseConfig, receipt: &mut ReleaseReceipt) -> bool uses /fs:ro {
+    let plat = cfg.platform[0..cfg.platform_len]
+    guard IsSupportedPlatform(plat) else {
+        return false
+    }
+    guard cfg.app_name_len > 0 && cfg.app_version_len > 0 && cfg.binary_path_len > 0 else {
+        return false
+    }
+    guard cfg.asset_count <= MAX_ASSETS else {
+        return false
+    }
+    guard IsValidEpoch(cfg.source_date_epoch) else {
+        return false
+    }
+
+    receipt.schema_version = SCHEMA_VERSION
+    receipt.app_name_len = copySlice(receipt.app_name[..], cfg.app_name[0..cfg.app_name_len])
+    receipt.app_version_len = copySlice(receipt.app_version[..], cfg.app_version[0..cfg.app_version_len])
+    receipt.platform_len = copySlice(receipt.platform[..], plat)
+    receipt.binary_path_len = copySlice(receipt.binary_path[..], cfg.binary_path[0..cfg.binary_path_len])
+    receipt.source_date_epoch = cfg.source_date_epoch
+    receipt.built_at_len = FormatUnixRFC3339(cfg.source_date_epoch, receipt.built_at[..])
+    guard receipt.built_at_len > 0 else {
+        return false
+    }
+
+    receipt.verify_passed = cfg.verify_passed
+    receipt.facts_passed = cfg.facts_passed
+    receipt.zero_alloc_main = cfg.zero_alloc_main
+    receipt.seal_requested = cfg.seal_requested
+    receipt.seal_supported = PlatformSupportsSeal(plat)
+    receipt.sealed = false
+    receipt.asset_count = 0
+
+    var binSize: u64 = 0u64
+    guard HashFileSHA256(cfg.binary_path[0..cfg.binary_path_len], receipt.binary_sha256[..], &mut binSize) else {
+        return false
+    }
+    receipt.binary_size = binSize
+
+    var order: [32]usize
+    sortAssetIndices(&cfg.assets, cfg.asset_count, order[..])
+
+    for i in 0..cfg.asset_count {
+        let srcIdx = order[i]
+        let aPath = cfg.assets[srcIdx].path[0..cfg.assets[srcIdx].path_len]
+        var aSize: u64 = 0u64
+        guard HashFileSHA256(aPath, receipt.assets[i].sha256[..], &mut aSize) else {
+            return false
+        }
+        receipt.assets[i].path_len = copySlice(receipt.assets[i].path[..], aPath)
+        receipt.assets[i].size = aSize
+    }
+    receipt.asset_count = cfg.asset_count
+
+    receipt.sealed = cfg.seal_requested &&
+        receipt.seal_supported &&
+        receipt.verify_passed &&
+        receipt.facts_passed &&
+        receipt.zero_alloc_main
+    return true
+}
+
+// ── Deterministic canonical JSON emitter ─────────────────────────────────────
+
+func EmitReceiptJSON(r: &ReleaseReceipt, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+
+    w.Bytes(b"{\"schema_version\":")
+    w.U64(r.schema_version as u64)
+
+    w.Bytes(b",\"app_name\":")
+    w.JSONString(r.app_name[0..r.app_name_len])
+
+    w.Bytes(b",\"app_version\":")
+    w.JSONString(r.app_version[0..r.app_version_len])
+
+    w.Bytes(b",\"platform\":")
+    w.JSONString(r.platform[0..r.platform_len])
+
+    w.Bytes(b",\"source_date_epoch\":")
+    w.U64(r.source_date_epoch)
+
+    w.Bytes(b",\"built_at\":")
+    w.JSONString(r.built_at[0..r.built_at_len])
+
+    w.Bytes(b",\"binary\":{\"path\":")
+    w.JSONString(r.binary_path[0..r.binary_path_len])
+    w.Bytes(b",\"size\":")
+    w.U64(r.binary_size)
+    w.Bytes(b",\"sha256\":\"")
+    w.Hex32(r.binary_sha256[..])
+    w.Bytes(b"\"}")
+
+    w.Bytes(b",\"gates\":{\"verify_passed\":")
+    w.Bool(r.verify_passed)
+    w.Bytes(b",\"facts_passed\":")
+    w.Bool(r.facts_passed)
+    w.Bytes(b",\"zero_alloc_main\":")
+    w.Bool(r.zero_alloc_main)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"seal\":{\"requested\":")
+    w.Bool(r.seal_requested)
+    w.Bytes(b",\"supported\":")
+    w.Bool(r.seal_supported)
+    w.Bytes(b",\"sealed\":")
+    w.Bool(r.sealed)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"assets\":[")
+    for i in 0..r.asset_count {
+        if i > 0 {
+            w.Byte(44u8)
+        }
+        w.Bytes(b"{\"path\":")
+        w.JSONString(r.assets[i].path[0..r.assets[i].path_len])
+        w.Bytes(b",\"size\":")
+        w.U64(r.assets[i].size)
+        w.Bytes(b",\"sha256\":\"")
+        w.Hex32(r.assets[i].sha256[..])
+        w.Bytes(b"\"}")
+    }
+    w.Bytes(b"]}\n")
+    return w.Finish()
+}
+
+// ── Receipt verifier ─────────────────────────────────────────────────────────
+
+func VerifyReceipt(r: &ReleaseReceipt, report: &mut VerifyReport) -> bool uses /fs:ro {
+    report.ok = false
+    report.platform_ok = false
+    report.binary_ok = false
+    report.assets_ok = false
+    report.gates_ok = false
+    report.seal_ok = false
+    report.mismatched_assets = 0
+    report.reason_len = 0
+
+    let plat = r.platform[0..r.platform_len]
+    if !IsSupportedPlatform(plat) {
+        setReason(report, b"unsupported target platform")
+        return false
+    }
+    report.platform_ok = true
+
+    if !IsValidEpoch(r.source_date_epoch) {
+        setReason(report, b"invalid source_date_epoch")
+        return false
+    }
+
+    var binDigest: [32]u8
+    var binSize: u64 = 0u64
+    let binReadOk = HashFileSHA256(r.binary_path[0..r.binary_path_len], binDigest[..], &mut binSize)
+    if binReadOk && binSize == r.binary_size && crypto.ConstantTimeEq(binDigest[..], r.binary_sha256[..]) {
+        report.binary_ok = true
+    } else {
+        report.binary_ok = false
+    }
+
+    var assetsAllOk = r.asset_count <= MAX_ASSETS
+    if assetsAllOk {
+        for i in 0..r.asset_count {
+            var aDigest: [32]u8
+            var aSize: u64 = 0u64
+            let ok = HashFileSHA256(r.assets[i].path[0..r.assets[i].path_len], aDigest[..], &mut aSize)
+            if !ok || aSize != r.assets[i].size || !crypto.ConstantTimeEq(aDigest[..], r.assets[i].sha256[..]) {
+                assetsAllOk = false
+                report.mismatched_assets += 1
+            }
+        }
+    }
+    report.assets_ok = assetsAllOk
+
+    report.gates_ok = r.verify_passed && r.facts_passed && r.zero_alloc_main
+    let effectiveSealSupported = r.seal_supported && PlatformSupportsSeal(plat)
+    report.seal_ok = SealSatisfied(r.seal_requested, effectiveSealSupported)
+
+    let accepted = ReceiptAcceptable(
+        report.binary_ok,
+        report.assets_ok,
+        r.verify_passed,
+        r.facts_passed,
+        r.zero_alloc_main,
+        r.seal_requested,
+        effectiveSealSupported,
+    )
+    if !accepted {
+        if !report.binary_ok {
+            setReason(report, b"binary sha256 or size mismatch")
+        } else if !report.assets_ok {
+            setReason(report, b"asset sha256 or size mismatch")
+        } else if !r.verify_passed {
+            setReason(report, b"verify_passed gate failed")
+        } else if !r.facts_passed {
+            setReason(report, b"facts_passed gate failed")
+        } else if !r.zero_alloc_main {
+            setReason(report, b"zero_alloc_main gate failed")
+        } else if !report.seal_ok {
+            setReason(report, b"seal requested on unsupported platform")
+        } else {
+            setReason(report, b"receipt rejected by policy")
+        }
+        return false
+    }
+
+    report.ok = true
+    setReason(report, b"ok")
+    return true
+}
+
+// ── SMT Verification Proofs ──────────────────────────────────────────────────
+
+verify "ReceiptAcceptable rejects any digest mismatch"(
+    binary_digest_ok: bool,
+    assets_digest_ok: bool,
+    verify_passed: bool,
+    facts_passed: bool,
+    zero_alloc_main: bool,
+    seal_requested: bool,
+    seal_supported: bool,
+) {
+    let ok = ReceiptAcceptable(binary_digest_ok, assets_digest_ok, verify_passed, facts_passed, zero_alloc_main, seal_requested, seal_supported)
+    verify.invariant(binary_digest_ok || !ok, "binary digest mismatch always rejected")
+    verify.invariant(assets_digest_ok || !ok, "asset digest mismatch always rejected")
+}
+
+verify "ReceiptAcceptable rejects failed verification gates and unsupported sealing"(
+    binary_digest_ok: bool,
+    assets_digest_ok: bool,
+    verify_passed: bool,
+    facts_passed: bool,
+    zero_alloc_main: bool,
+    seal_requested: bool,
+    seal_supported: bool,
+) {
+    let ok = ReceiptAcceptable(binary_digest_ok, assets_digest_ok, verify_passed, facts_passed, zero_alloc_main, seal_requested, seal_supported)
+    verify.invariant(verify_passed || !ok, "verify_passed=false always rejected")
+    verify.invariant(facts_passed || !ok, "facts_passed=false always rejected")
+    verify.invariant(zero_alloc_main || !ok, "zero_alloc_main=false always rejected")
+    verify.invariant(!(seal_requested && !seal_supported) || !ok, "seal_requested without seal_supported always rejected")
+}
+
+verify "ReceiptAcceptable accepts iff all checks pass"(
+    binary_digest_ok: bool,
+    assets_digest_ok: bool,
+    verify_passed: bool,
+    facts_passed: bool,
+    zero_alloc_main: bool,
+    seal_requested: bool,
+    seal_supported: bool,
+) {
+    let ok = ReceiptAcceptable(binary_digest_ok, assets_digest_ok, verify_passed, facts_passed, zero_alloc_main, seal_requested, seal_supported)
+    verify.invariant(ok == (binary_digest_ok && assets_digest_ok && verify_passed && facts_passed && zero_alloc_main && (!seal_requested || seal_supported)), "ReceiptAcceptable exact iff characterization")
+}
+
+verify "asset capacity strictly bounded"(count: u64, max_assets: u64) {
+    verify.invariant(!CanAddAsset(count, max_assets) || count < max_assets, "admitted asset index strictly below capacity")
+    verify.invariant(max_assets > 0u64 || !CanAddAsset(count, max_assets), "zero asset capacity denies admission")
+}

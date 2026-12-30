@@ -1,0 +1,1239 @@
+// shimu.bench.compete — Honest, reproducible host competitive benchmark suite.
+//
+// Measures real host values across 6 categories (zero hardcoded or synthetic numbers):
+//   1. Static/Reading Wire Bytes (vs Astro target)
+//   2. Micro-Island & Frontier Runtime Payloads (vs Svelte / Leptos target)
+//   3. Binary Live Patch Wire Ratio & Reactive Fanout (vs Phoenix LiveView target)
+//   4. Native HTTP Loopback Throughput & Tail Latency (vs Axum target)
+//   5. Desktop & Single-Binary Footprint (vs Tauri target)
+//   6. Compile-Time Correctness Scoreboard (Shimu's own category)
+pkg shimu.bench.compete
+
+import (
+    std.fs as stdfs
+    std.http
+    std.text
+    shimu.web.graph
+    shimu.web.kdb
+    shimu.web.live
+)
+
+const MAX_PATH_LEN: usize = 512
+const MAX_HTTP_SAMPLES: usize = 1024
+const MAX_PAYLOAD_ENTRIES: usize = 8
+const MAX_SCAN_DEPTH: usize = 16
+const SCAN_DIR_CAP: usize = 16384
+const SCAN_CHUNK_CAP: usize = 8192
+const ERR_OK: i32 = 0
+
+// ── Data types ───────────────────────────────────────────────────────────────
+
+struct Options {
+    quick: bool,
+    json_mode: bool,
+    root: [512]u8,
+    root_len: usize,
+}
+
+struct Percentiles {
+    count: usize,
+    min_us: u64,
+    p50_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+    max_us: u64,
+    avg_us: u64,
+}
+
+struct WireRatio {
+    kdb_bytes: u64,
+    json_bytes: u64,
+    kdb_pct_x100: u64,
+    json_over_kdb_x100: u64,
+}
+
+struct StaticResult {
+    ok: bool,
+    landing_script_tags: usize,
+    docs_script_tags: usize,
+    static_js_bytes: u64,
+    boot_js_bytes: u64,
+    css_bytes: u64,
+    content_total_bytes: u64,
+    content_files: usize,
+}
+
+struct PayloadEntry {
+    label: [48]u8,
+    label_len: usize,
+    path: [96]u8,
+    path_len: usize,
+    present: bool,
+    optional: bool,
+    bytes: u64,
+}
+
+struct PayloadsResult {
+    entries: [8]PayloadEntry,
+    count: usize,
+    present_count: usize,
+    core_island_bytes: u64,
+    total_present_bytes: u64,
+}
+
+struct LiveGraphResult {
+    ok: bool,
+    mutations: usize,
+    elapsed_ns: u64,
+    mutations_per_sec: u64,
+    ops_total: u64,
+    ratio: WireRatio,
+}
+
+struct HttpBenchResult {
+    ok: bool,
+    requested: usize,
+    completed: usize,
+    failed: usize,
+    elapsed_ns: u64,
+    req_per_sec: u64,
+    latency: Percentiles,
+}
+
+struct FootprintResult {
+    binary_present: bool,
+    binary_bytes: u64,
+    cold_start_runs: usize,
+    cold_start_min_us: u64,
+    cold_start_p50_us: u64,
+    cold_start_avg_us: u64,
+}
+
+struct CorrectnessResult {
+    ok: bool,
+    kd_files: usize,
+    verify_packages: usize,
+    verify_blocks: usize,
+    protocol_files: usize,
+    fsm_annotations: usize,
+    assert_fact_annotations: usize,
+}
+
+struct Scoreboard {
+    quick: bool,
+    static_res: StaticResult,
+    payloads: PayloadsResult,
+    live: LiveGraphResult,
+    http_res: HttpBenchResult,
+    footprint: FootprintResult,
+    correctness: CorrectnessResult,
+}
+
+// ── Zero-alloc output writer ─────────────────────────────────────────────────
+
+struct BufWriter {
+    buf: []mut u8,
+    pos: usize,
+    failed: bool,
+}
+
+func (w: &mut BufWriter) Init(mut buf: []mut u8) {
+    w.buf = buf
+    w.pos = 0
+    w.failed = false
+}
+
+func (w: &mut BufWriter) Byte(b: u8) {
+    if w.failed || w.pos >= w.buf.len {
+        w.failed = true
+        return
+    }
+    w.buf[w.pos] = b
+    w.pos += 1
+}
+
+func (w: &mut BufWriter) Bytes(data: []u8) {
+    if w.failed || data.len > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..data.len {
+        w.buf[w.pos + i] = data[i]
+    }
+    w.pos += data.len
+}
+
+func (w: &mut BufWriter) U64(v: u64) {
+    var digits: [24]u8
+    var n: usize = 0
+    var cur = v
+    if cur == 0u64 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while cur > 0u64 {
+            digits[n] = (48u64 + (cur % 10u64)) as u8
+            cur = cur / 10u64
+            n += 1
+        }
+    }
+    if w.failed || n > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..n {
+        w.buf[w.pos + i] = digits[n - 1 - i]
+    }
+    w.pos += n
+}
+
+func (w: &mut BufWriter) Fixed2(x100: u64) {
+    w.U64(x100 / 100u64)
+    w.Byte(46u8)
+    let frac = x100 % 100u64
+    w.Byte((48u64 + (frac / 10u64)) as u8)
+    w.Byte((48u64 + (frac % 10u64)) as u8)
+}
+
+func (w: &mut BufWriter) Bool(v: bool) {
+    if v {
+        w.Bytes(b"true")
+    } else {
+        w.Bytes(b"false")
+    }
+}
+
+func (w: &mut BufWriter) JSONString(s: []u8) {
+    w.Byte(34u8)
+    for b in s {
+        if b == 34u8 {
+            w.Bytes(b"\\\"")
+        } else if b == 92u8 {
+            w.Bytes(b"\\\\")
+        } else if b == 10u8 {
+            w.Bytes(b"\\n")
+        } else if b == 13u8 {
+            w.Bytes(b"\\r")
+        } else if b == 9u8 {
+            w.Bytes(b"\\t")
+        } else {
+            w.Byte(b)
+        }
+    }
+    w.Byte(34u8)
+}
+
+func (w: &BufWriter) Finish() -> usize {
+    if w.failed {
+        return 0
+    }
+    return w.pos
+}
+
+// ── Byte / path helpers ──────────────────────────────────────────────────────
+
+func copySlice(mut dst: []mut u8, src: []u8) -> usize {
+    guard src.len <= dst.len else {
+        return 0
+    }
+    for i in 0..src.len {
+        dst[i] = src[i]
+    }
+    return src.len
+}
+
+func joinPath(root: []u8, rel: []u8, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    var rEnd = root.len
+    while rEnd > 1 && root[rEnd - 1] == 47u8 {
+        rEnd -= 1
+    }
+    w.Bytes(root[0..rEnd])
+    if rEnd > 0 && root[rEnd - 1] != 47u8 && rel.len > 0 && rel[0] != 47u8 {
+        w.Byte(47u8)
+    }
+    w.Bytes(rel)
+    return w.Finish()
+}
+
+func statFileSize(path: []u8, out_size: &mut u64) -> bool uses /fs:ro {
+    guard path.len > 0 else {
+        *out_size = 0u64
+        return false
+    }
+    let opened = fs.open_ro(path.as_str())
+    guard opened.err == ERR_OK else {
+        *out_size = 0u64
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    guard sz.err == ERR_OK else {
+        *out_size = 0u64
+        return false
+    }
+    *out_size = sz.val as u64
+    return true
+}
+
+func hasSuffix(s: []u8, suffix: []u8) -> bool {
+    guard s.len >= suffix.len else {
+        return false
+    }
+    let start = s.len - suffix.len
+    for i in 0..suffix.len {
+        if s[start + i] != suffix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func InitOptions(opt: &mut Options, root: []u8, quick: bool, json_mode: bool) -> bool {
+    opt.quick = quick
+    opt.json_mode = json_mode
+    opt.root_len = copySlice(opt.root[..], root)
+    return opt.root_len > 0
+}
+
+// ── Math helpers (tested directly) ───────────────────────────────────────────
+
+func sortU64(mut vals: []mut u64) {
+    var i: usize = 1
+    while i < vals.len {
+        let key = vals[i]
+        var j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+        i += 1
+    }
+}
+
+func percentileIdx(n: usize, pct: usize) -> usize {
+    guard n > 0 else {
+        return 0
+    }
+    // Nearest-rank ceiling: ceil(pct * n / 100) - 1
+    let num = pct * n + 99
+    var rank = num / 100
+    if rank == 0 {
+        rank = 1
+    }
+    if rank > n {
+        rank = n
+    }
+    return rank - 1
+}
+
+// ComputePercentiles sorts samples in place and computes min, p50, p95, p99, max, avg.
+func ComputePercentiles(mut samples: []mut u64) -> Percentiles {
+    var p: Percentiles
+    p.count = samples.len
+    p.min_us = 0u64
+    p.p50_us = 0u64
+    p.p95_us = 0u64
+    p.p99_us = 0u64
+    p.max_us = 0u64
+    p.avg_us = 0u64
+    guard samples.len > 0 else {
+        return p
+    }
+    sortU64(samples)
+    var sum: u64 = 0u64
+    for v in samples {
+        sum += v
+    }
+    p.min_us = samples[0]
+    p.p50_us = samples[percentileIdx(samples.len, 50)]
+    p.p95_us = samples[percentileIdx(samples.len, 95)]
+    p.p99_us = samples[percentileIdx(samples.len, 99)]
+    p.max_us = samples[samples.len - 1]
+    p.avg_us = sum / (samples.len as u64)
+    return p
+}
+
+// ComputeWireRatio computes exact KDB1 vs JSON wire ratio in fixed-point hundredths.
+func ComputeWireRatio(kdb_bytes: u64, json_bytes: u64) -> WireRatio {
+    var r: WireRatio
+    r.kdb_bytes = kdb_bytes
+    r.json_bytes = json_bytes
+    r.kdb_pct_x100 = 0u64
+    r.json_over_kdb_x100 = 0u64
+    if json_bytes > 0u64 {
+        r.kdb_pct_x100 = (kdb_bytes * 10000u64) / json_bytes
+    }
+    if kdb_bytes > 0u64 {
+        r.json_over_kdb_x100 = (json_bytes * 100u64) / kdb_bytes
+    }
+    return r
+}
+
+func ratePerSec(count: u64, elapsed_ns: u64) -> u64 {
+    guard elapsed_ns > 0u64 else {
+        return 0u64
+    }
+    return (count * 1000000000u64) / elapsed_ns
+}
+
+// ── 1. Static/Reading Wire Bytes (vs Astro target) ───────────────────────────
+
+func countScriptTagsInSlice(src: []u8) -> usize {
+    let needle = b"<script"
+    var count: usize = 0
+    var lineStart: usize = 0
+    while lineStart < src.len {
+        var lineEnd = lineStart
+        while lineEnd < src.len && src[lineEnd] != 10u8 {
+            lineEnd += 1
+        }
+        let line = text.TrimAscii(src[lineStart..lineEnd])
+        let isComment = line.len >= 2 && line[0] == 47u8 && line[1] == 47u8
+        if !isComment {
+            var pos: usize = 0
+            while pos + needle.len <= line.len {
+                let hit = text.Find(line[pos..line.len], needle)
+                if !hit.is_some() {
+                    break
+                }
+                count += 1
+                pos += hit.val + needle.len
+            }
+        }
+        lineStart = lineEnd + 1
+    }
+    return count
+}
+
+func countScriptTagsInFuncBody(src: []u8, marker: []u8) -> usize {
+    let startOpt = text.Find(src, marker)
+    guard startOpt.is_some() else {
+        return 0
+    }
+    let start = startOpt.val
+    var end = src.len
+    if start + 16 < src.len {
+        let nextFn = text.Find(src[start + 16..src.len], b"\nfunc ")
+        if nextFn.is_some() {
+            end = start + 16 + nextFn.val
+        }
+    }
+    return countScriptTagsInSlice(src[start..end])
+}
+
+func BenchStaticReading(root: []u8) -> StaticResult uses /fs:ro {
+    var res: StaticResult
+    res.ok = false
+    res.landing_script_tags = 0
+    res.docs_script_tags = 0
+    res.static_js_bytes = 0u64
+    res.boot_js_bytes = 0u64
+    res.css_bytes = 0u64
+    res.content_total_bytes = 0u64
+    res.content_files = 0
+
+    var pbuf: [512]u8
+    var pn = joinPath(root, b"site/dist/public/_shimu/runtime/boot.js", pbuf[..])
+    if !statFileSize(pbuf[0..pn], &mut res.boot_js_bytes) {
+        pn = joinPath(root, b"web/runtime/boot.js", pbuf[..])
+        statFileSize(pbuf[0..pn], &mut res.boot_js_bytes)
+    }
+
+    pn = joinPath(root, b"site/dist/public/shimu.css", pbuf[..])
+    statFileSize(pbuf[0..pn], &mut res.css_bytes)
+
+    pn = joinPath(root, b"site/pages/render.kd", pbuf[..])
+    let opened = fs.open_ro(pbuf[0..pn].as_str())
+    if opened.err == ERR_OK {
+        let fd = opened.val
+        defer fs.close(fd)
+        let sz = fs.fsize(fd)
+        if sz.err == ERR_OK {
+            var fileBuf: [32768]u8
+            var want = sz.val as usize
+            if want > fileBuf.len {
+                want = fileBuf.len
+            }
+            var got: usize = 0
+            while got < want {
+                let rd = fs.pread(fd, got as u64, fileBuf[got..want])
+                if rd.err != ERR_OK || rd.val == 0 {
+                    break
+                }
+                got += rd.val
+            }
+            let src = fileBuf[0..got]
+            res.landing_script_tags = countScriptTagsInFuncBody(src, b"// Landing page")
+            res.docs_script_tags = countScriptTagsInFuncBody(src, b"// Documentation page")
+            if res.landing_script_tags == 0 && res.docs_script_tags == 0 {
+                res.static_js_bytes = 0u64
+            } else {
+                res.static_js_bytes = res.boot_js_bytes
+            }
+            res.ok = true
+        }
+    }
+
+    // Measure actual markdown/content directory bytes under site/pages/content.
+    pn = joinPath(root, b"site/pages/content", pbuf[..])
+    var listBuf: [16384]u8
+    let listed = fs.list(pbuf[0..pn].as_str(), listBuf[..])
+    if listed.err == ERR_OK {
+        var it: stdfs.DirIter
+        stdfs.DirStart(&mut it, listBuf[0..listed.val])
+        while true {
+            let entryOpt = stdfs.DirNext(&mut it)
+            guard entryOpt.is_some() else {
+                break
+            }
+            let entry = entryOpt.val
+            if entry.kind == stdfs.EntryKind.File {
+                var fbuf: [512]u8
+                let fnLen = joinPath(pbuf[0..pn], entry.name, fbuf[..])
+                var fsz: u64 = 0u64
+                if statFileSize(fbuf[0..fnLen], &mut fsz) {
+                    res.content_files += 1
+                    res.content_total_bytes += fsz
+                }
+            }
+        }
+    }
+    return res
+}
+
+// ── 2. Micro-Island & Frontier Runtime Payloads (vs Svelte / Leptos) ─────────
+
+func addPayload(res: &mut PayloadsResult, root: []u8, label: []u8, rel_path: []u8, optional: bool, is_core: bool) uses /fs:ro {
+    guard res.count < MAX_PAYLOAD_ENTRIES else {
+        return
+    }
+    let idx = res.count
+    res.entries[idx].label_len = copySlice(res.entries[idx].label[..], label)
+    res.entries[idx].path_len = copySlice(res.entries[idx].path[..], rel_path)
+    res.entries[idx].optional = optional
+    res.entries[idx].bytes = 0u64
+    var pbuf: [512]u8
+    let pn = joinPath(root, rel_path, pbuf[..])
+    var sz: u64 = 0u64
+    let exists = statFileSize(pbuf[0..pn], &mut sz)
+    res.entries[idx].present = exists
+    if exists {
+        res.entries[idx].bytes = sz
+        res.present_count += 1
+        res.total_present_bytes += sz
+        if is_core {
+            res.core_island_bytes += sz
+        }
+    }
+    res.count += 1
+}
+
+func BenchPayloads(root: []u8) -> PayloadsResult uses /fs:ro {
+    var res: PayloadsResult
+    res.count = 0
+    res.present_count = 0
+    res.core_island_bytes = 0u64
+    res.total_present_bytes = 0u64
+    addPayload(&mut res, root, b"kdb.js", b"web/kdb/kdb.js", false, true)
+    addPayload(&mut res, root, b"live.js", b"web/live/live.js", false, true)
+    addPayload(&mut res, root, b"boot.js", b"web/runtime/boot.js", false, true)
+    addPayload(&mut res, root, b"island.js", b"web/runtime/island.js", false, true)
+    addPayload(&mut res, root, b"stage_runtime.js", b"web/stage/stage_runtime.js", false, false)
+    addPayload(&mut res, root, b"resumable.js", b"web/resumable/resumable.js", true, false)
+    addPayload(&mut res, root, b"speculate.js", b"web/prefetch/speculate.js", true, false)
+    return res
+}
+
+// ── 3. Binary Live Patch Wire Ratio & Reactive Fanout (vs LiveView) ──────────
+
+func formatEquivJSONDiff(rev: u64, val: []u8, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"{\"op\":\"text\",\"target\":\"total-el\",\"rev\":")
+    w.U64(rev)
+    w.Bytes(b",\"val\":")
+    w.JSONString(val)
+    w.Byte(125u8)
+    return w.Finish()
+}
+
+func BenchLiveGraph(mutations: usize) -> LiveGraphResult uses /clock:ro {
+    var res: LiveGraphResult
+    res.ok = false
+    res.mutations = mutations
+    res.elapsed_ns = 0u64
+    res.mutations_per_sec = 0u64
+    res.ops_total = 0u64
+    res.ratio = ComputeWireRatio(0u64, 0u64)
+
+    var g: graph.Graph
+    g.Init()
+    var hub: graph.ScopedHub
+    hub.Init()
+
+    let srcOpt = g.AddSourceKey(b"src_counter", b"metrics:count", false)
+    guard srcOpt.is_some() else { return res }
+    let qOpt = g.AddQueryNode(b"q_counter", srcOpt.val, b"GET metrics:count", 60000u64)
+    guard qOpt.is_some() else { return res }
+    let leftOpt = g.AddDerivedNode(b"left", graph.DERIVE_COPY)
+    let rightOpt = g.AddDerivedNode(b"right", graph.DERIVE_CLAMP_POS)
+    let joinOpt = g.AddDerivedNode(b"join", graph.DERIVE_SUM_I64)
+    let sinkOpt = g.AddViewSink(b"sink_total", b"total-el", kdb.KDB_TEXT, b"", b"acme", b"viewer")
+    guard leftOpt.is_some() && rightOpt.is_some() && joinOpt.is_some() && sinkOpt.is_some() else {
+        return res
+    }
+    guard g.AddEdge(qOpt.val, leftOpt.val) &&
+        g.AddEdge(qOpt.val, rightOpt.val) &&
+        g.AddEdge(leftOpt.val, joinOpt.val) &&
+        g.AddEdge(rightOpt.val, joinOpt.val) &&
+        g.AddEdge(joinOpt.val, sinkOpt.val) &&
+        g.Compile() else {
+        return res
+    }
+    let subOpt = hub.Subscribe(b"metrics:", b"total-el", live.MATCH_PREFIX, b"acme", b"viewer", -1)
+    guard subOpt.is_some() else { return res }
+    let subIdx = subOpt.val
+
+    var valBuf: [32]u8
+    var jsonBuf: [192]u8
+    var kdbBytes: u64 = 0u64
+    var jsonBytes: u64 = 0u64
+    var opsTotal: u64 = 0u64
+
+    let t0 = clock.mono_ns()
+    for i in 1..mutations + 1 {
+        var vw: BufWriter
+        vw.Init(valBuf[..])
+        vw.U64(i as u64)
+        let vn = vw.Finish()
+        let m = graph.NewKvSet(b"metrics:count", valBuf[0..vn])
+        let pr = graph.PropagateCommitted(&mut g, &mut hub, &m, i as u64)
+        if pr.ops_encoded > 0u16 {
+            let frame = hub.LastFrame(subIdx)
+            kdbBytes += frame.len as u64
+            opsTotal += pr.ops_encoded as u64
+            let jVal = g.NodeValue(joinOpt.val)
+            let jn = formatEquivJSONDiff(pr.revision, jVal, jsonBuf[..])
+            jsonBytes += jn as u64
+        }
+    }
+    let t1 = clock.mono_ns()
+
+    res.elapsed_ns = t1 - t0
+    res.mutations_per_sec = ratePerSec(mutations as u64, res.elapsed_ns)
+    res.ops_total = opsTotal
+    res.ratio = ComputeWireRatio(kdbBytes, jsonBytes)
+    res.ok = opsTotal == (mutations as u64) && kdbBytes > 0u64 && jsonBytes > 0u64
+    return res
+}
+
+// ── 4. Native HTTP Loopback Throughput & Tail Latency (vs Axum) ──────────────
+
+func benchServeLoop(listen_fd: i32, max_reqs: usize) uses /net:rw {
+    let ln = http.Listener.{ fd: listen_fd }
+    var served: usize = 0
+    var timeouts: usize = 0
+    var reqBuf: [2048]u8
+    while served < max_reqs && timeouts < 10 {
+        let conn = ln.AcceptClient(1000)
+        guard conn.err == 0 else {
+            timeouts += 1
+            continue
+        }
+        timeouts = 0
+        let fd = conn.val
+        let reqRes = http.Receive(fd, reqBuf[..], 1000)
+        if reqRes.err == 0 {
+            http.SendPlain(fd, 200, b"", b"ok")
+            served += 1
+        }
+        net.close(fd)
+    }
+}
+
+func benchClientLoop(port: u16, count: usize, res: &mut HttpBenchResult) uses /net:rw, /clock:ro {
+    var addrBuf: [64]u8
+    var aw: BufWriter
+    aw.Init(addrBuf[..])
+    aw.Bytes(b"127.0.0.1:")
+    aw.U64(port as u64)
+    let an = aw.Finish()
+    let addr = addrBuf[0..an].as_str()
+
+    var samples: [1024]u64
+    var respBuf: [1024]u8
+    var completed: usize = 0
+    var failed: usize = 0
+
+    let batchStart = clock.mono_ns()
+    for i in 0..count {
+        let t0 = clock.mono_ns()
+        let r = http.Do(addr, b"GET", b"/bench", b"", b"", respBuf[..], 2000)
+        let t1 = clock.mono_ns()
+        if r.err == 0 && r.val.status == 200u16 {
+            samples[completed] = (t1 - t0) / 1000u64
+            completed += 1
+        } else {
+            failed += 1
+        }
+    }
+    let batchEnd = clock.mono_ns()
+
+    res.requested = count
+    res.completed = completed
+    res.failed = failed
+    res.elapsed_ns = batchEnd - batchStart
+    res.req_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
+    res.latency = ComputePercentiles(samples[0..completed])
+    res.ok = completed == count && failed == 0
+}
+
+func BenchLoopbackHTTP(requested: usize) -> HttpBenchResult uses /net:rw, /clock:ro {
+    var res: HttpBenchResult
+    res.ok = false
+    res.requested = requested
+    res.completed = 0
+    res.failed = 0
+    res.elapsed_ns = 0u64
+    res.req_per_sec = 0u64
+    res.latency.count = 0
+    res.latency.min_us = 0u64
+    res.latency.p50_us = 0u64
+    res.latency.p95_us = 0u64
+    res.latency.p99_us = 0u64
+    res.latency.max_us = 0u64
+    res.latency.avg_us = 0u64
+
+    var count = requested
+    if count == 0 {
+        return res
+    }
+    if count > MAX_HTTP_SAMPLES {
+        count = MAX_HTTP_SAMPLES
+    }
+
+    let lnRes = http.Bind("127.0.0.1:0")
+    guard lnRes.err == 0 else {
+        return res
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let portRes = ln.LocalPort()
+    guard portRes.err == 0 else {
+        return res
+    }
+    let port = portRes.val
+    let listenFd = ln.fd
+
+    par {
+        { benchServeLoop(listenFd, count) }
+        { benchClientLoop(port, count, &mut res) }
+    }
+    return res
+}
+
+// ── 5. Desktop & Single-Binary Footprint (vs Tauri) ──────────────────────────
+
+func BenchFootprint(root: []u8, runs: usize) -> FootprintResult uses /fs:ro, /proc:exec, /clock:ro {
+    var res: FootprintResult
+    res.binary_present = false
+    res.binary_bytes = 0u64
+    res.cold_start_runs = 0
+    res.cold_start_min_us = 0u64
+    res.cold_start_p50_us = 0u64
+    res.cold_start_avg_us = 0u64
+
+    var binBuf: [512]u8
+    let bn = joinPath(root, b"dist/shimu", binBuf[..])
+    guard statFileSize(binBuf[0..bn], &mut res.binary_bytes) else {
+        return res
+    }
+    res.binary_present = true
+
+    var count = runs
+    if count > 32 {
+        count = 32
+    }
+    var samples: [32]u64
+    var okRuns: usize = 0
+    var args: [1]str
+    args[0] = "--version"
+    var outBuf: [256]u8
+    var written: usize = 0
+
+    for i in 0..count {
+        written = 0
+        let t0 = clock.mono_ns()
+        let pr = proc.run(binBuf[0..bn].as_str(), args[..], b"", outBuf[..], &mut written, 5000)
+        let t1 = clock.mono_ns()
+        if pr.err == 0 && pr.val == 0 {
+            samples[okRuns] = (t1 - t0) / 1000u64
+            okRuns += 1
+        }
+    }
+    if okRuns > 0 {
+        let p = ComputePercentiles(samples[0..okRuns])
+        res.cold_start_runs = okRuns
+        res.cold_start_min_us = p.min_us
+        res.cold_start_p50_us = p.p50_us
+        res.cold_start_avg_us = p.avg_us
+    }
+    return res
+}
+
+// ── 6. Compile-Time Correctness Scoreboard ───────────────────────────────────
+
+func isSkippedDir(name: []u8) -> bool {
+    return text.Equal(name, b".git") ||
+        text.Equal(name, b".kuda") ||
+        text.Equal(name, b"dist") ||
+        text.Equal(name, b"node_modules") ||
+        text.Equal(name, b".swarm") ||
+        text.Equal(name, b"target")
+}
+
+func scanLineStats(line: []u8, verify_blocks: &mut usize, fsm_count: &mut usize, fact_count: &mut usize, has_verify: &mut bool) {
+    let trimmed = text.TrimAscii(line)
+    if trimmed.len == 0 {
+        return
+    }
+    if trimmed.len >= 2 && trimmed[0] == 47u8 && trimmed[1] == 47u8 {
+        return
+    }
+    if trimmed.len >= 8 &&
+        trimmed[0] == 118u8 && trimmed[1] == 101u8 && trimmed[2] == 114u8 &&
+        trimmed[3] == 105u8 && trimmed[4] == 102u8 && trimmed[5] == 121u8 &&
+        (trimmed[6] == 32u8 || trimmed[6] == 123u8) &&
+        (trimmed[7] == 34u8 || trimmed[7] == 123u8 || trimmed[6] == 123u8) {
+        *verify_blocks += 1
+        *has_verify = true
+    }
+    // Check leading attribute marker (skip string literals inside code like scanner itself).
+    if trimmed.len >= 4 && trimmed[0] == 64u8 &&
+        trimmed[1] == 102u8 && trimmed[2] == 115u8 && trimmed[3] == 109u8 {
+        *fsm_count += 1
+    }
+    if trimmed.len >= 12 && trimmed[0] == 64u8 &&
+        trimmed[1] == 97u8 && trimmed[2] == 115u8 && trimmed[3] == 115u8 &&
+        trimmed[4] == 101u8 && trimmed[5] == 114u8 && trimmed[6] == 116u8 &&
+        trimmed[7] == 95u8 && trimmed[8] == 102u8 && trimmed[9] == 97u8 &&
+        trimmed[10] == 99u8 && trimmed[11] == 116u8 {
+        *fact_count += 1
+    }
+}
+
+func scanKdFile(path: []u8, verify_blocks: &mut usize, fsm_count: &mut usize, fact_count: &mut usize) -> bool uses /fs:ro {
+    let opened = fs.open_ro(path.as_str())
+    guard opened.err == ERR_OK else {
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+
+    var hasVerify = false
+    var buf: [8192]u8
+    var lineBuf: [1024]u8
+    var lineLen: usize = 0
+    var lineOverflow = false
+    var off: u64 = 0u64
+
+    while true {
+        let rd = fs.pread(fd, off, buf[..])
+        if rd.err != ERR_OK || rd.val == 0 {
+            break
+        }
+        let got = rd.val
+        for i in 0..got {
+            let b = buf[i]
+            if b == 10u8 {
+                if !lineOverflow {
+                    scanLineStats(lineBuf[0..lineLen], verify_blocks, fsm_count, fact_count, &mut hasVerify)
+                }
+                lineLen = 0
+                lineOverflow = false
+            } else if !lineOverflow {
+                if lineLen < lineBuf.len {
+                    lineBuf[lineLen] = b
+                    lineLen += 1
+                } else {
+                    lineOverflow = true
+                }
+            }
+        }
+        off += got as u64
+    }
+    if lineLen > 0 && !lineOverflow {
+        scanLineStats(lineBuf[0..lineLen], verify_blocks, fsm_count, fact_count, &mut hasVerify)
+    }
+    return hasVerify
+}
+
+func BenchCorrectness(root: []u8) -> CorrectnessResult uses /fs:ro {
+    var res: CorrectnessResult
+    res.ok = false
+    res.kd_files = 0
+    res.verify_packages = 0
+    res.verify_blocks = 0
+    res.protocol_files = 0
+    res.fsm_annotations = 0
+    res.assert_fact_annotations = 0
+
+    // Iterative DFS over directories using fixed-size stack buffers.
+    var stackPaths: [65536]u8
+    var stackLens: [128]usize
+    var stackDepth: [128]usize
+    var sp: usize = 0
+
+    var rEnd = root.len
+    while rEnd > 1 && root[rEnd - 1] == 47u8 {
+        rEnd -= 1
+    }
+    guard rEnd > 0 && rEnd <= 512 else {
+        return res
+    }
+    stackLens[0] = copySlice(stackPaths[0..512], root[0..rEnd])
+    stackDepth[0] = 0
+    sp = 1
+
+    var listBuf: [16384]u8
+    var childBuf: [512]u8
+
+    while sp > 0 {
+        sp -= 1
+        let curLen = stackLens[sp]
+        let depth = stackDepth[sp]
+        let curOff = sp * 512
+        var curPath: [512]u8
+        let cpLen = copySlice(curPath[..], stackPaths[curOff..curOff + curLen])
+
+        let listed = fs.list(curPath[0..cpLen].as_str(), listBuf[..])
+        if listed.err != ERR_OK {
+            continue
+        }
+
+        var dirHasVerify = false
+        var it: stdfs.DirIter
+        stdfs.DirStart(&mut it, listBuf[0..listed.val])
+        while true {
+            let entryOpt = stdfs.DirNext(&mut it)
+            guard entryOpt.is_some() else {
+                break
+            }
+            let entry = entryOpt.val
+            if entry.kind == stdfs.EntryKind.Dir {
+                if depth < MAX_SCAN_DEPTH && !isSkippedDir(entry.name) && sp < 128 {
+                    let cn = joinPath(curPath[0..cpLen], entry.name, childBuf[..])
+                    if cn > 0 && cn <= 512 {
+                        let dstOff = sp * 512
+                        stackLens[sp] = copySlice(stackPaths[dstOff..dstOff + 512], childBuf[0..cn])
+                        stackDepth[sp] = depth + 1
+                        sp += 1
+                    }
+                }
+            } else if entry.kind == stdfs.EntryKind.File {
+                if hasSuffix(entry.name, b".protocol") {
+                    res.protocol_files += 1
+                } else if hasSuffix(entry.name, b".kd") {
+                    let cn = joinPath(curPath[0..cpLen], entry.name, childBuf[..])
+                    if cn > 0 {
+                        res.kd_files += 1
+                        if scanKdFile(childBuf[0..cn], &mut res.verify_blocks, &mut res.fsm_annotations, &mut res.assert_fact_annotations) {
+                            dirHasVerify = true
+                        }
+                    }
+                }
+            }
+        }
+        if dirHasVerify {
+            res.verify_packages += 1
+        }
+    }
+
+    res.ok = res.kd_files > 0
+    return res
+}
+
+// ── Top-level runner ─────────────────────────────────────────────────────────
+
+func RunAll(opt: &Options) -> Scoreboard uses /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    let root = opt.root[0..opt.root_len]
+    var mutations: usize = 5000
+    var httpReqs: usize = 500
+    var coldRuns: usize = 10
+    if opt.quick {
+        mutations = 500
+        httpReqs = 100
+        coldRuns = 3
+    }
+
+    var sb: Scoreboard
+    sb.quick = opt.quick
+    sb.static_res = BenchStaticReading(root)
+    sb.payloads = BenchPayloads(root)
+    sb.live = BenchLiveGraph(mutations)
+    sb.http_res = BenchLoopbackHTTP(httpReqs)
+    sb.footprint = BenchFootprint(root, coldRuns)
+    sb.correctness = BenchCorrectness(root)
+    return sb
+}
+
+// ── Formatters ───────────────────────────────────────────────────────────────
+
+func FormatScoreboardMarkdown(s: &Scoreboard, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+
+    w.Bytes(b"# Shimu Competitive Benchmark Scoreboard\n\n")
+    w.Bytes(b"Mode: ")
+    if s.quick {
+        w.Bytes(b"`quick`")
+    } else {
+        w.Bytes(b"`full`")
+    }
+    w.Bytes(b" (real host measurements; zero hardcoded numbers)\n\n")
+
+    w.Bytes(b"| Category | Metric | Measured | Notes |\n")
+    w.Bytes(b"| --- | --- | --- | --- |\n")
+
+    // 1. Static/Reading
+    w.Bytes(b"| 1. Static/Reading (vs Astro) | Reading JS bytes | ")
+    w.U64(s.static_res.static_js_bytes)
+    w.Bytes(b" B | landing `<script>`=")
+    w.U64(s.static_res.landing_script_tags as u64)
+    w.Bytes(b", docs `<script>`=")
+    w.U64(s.static_res.docs_script_tags as u64)
+    w.Bytes(b", css=")
+    w.U64(s.static_res.css_bytes)
+    w.Bytes(b" B, boot.js=")
+    w.U64(s.static_res.boot_js_bytes)
+    w.Bytes(b" B |\n")
+
+    // 2. Micro-Island & Frontier Runtime Payloads
+    w.Bytes(b"| 2. Island Payloads (vs Svelte/Leptos) | Core runtime (kdb+live+boot+island) | ")
+    w.U64(s.payloads.core_island_bytes)
+    w.Bytes(b" B | ")
+    w.U64(s.payloads.present_count as u64)
+    w.Bytes(b"/")
+    w.U64(s.payloads.count as u64)
+    w.Bytes(b" artifacts present, total=")
+    w.U64(s.payloads.total_present_bytes)
+    w.Bytes(b" B |\n")
+
+    // 3. Binary Live Patch Wire Ratio & Reactive Fanout
+    w.Bytes(b"| 3. Live Graph + KDB1 (vs LiveView) | Fanout / wire ratio | ")
+    w.U64(s.live.mutations_per_sec)
+    w.Bytes(b" mut/s | KDB1=")
+    w.U64(s.live.ratio.kdb_bytes)
+    w.Bytes(b" B vs JSON=")
+    w.U64(s.live.ratio.json_bytes)
+    w.Bytes(b" B (")
+    w.Fixed2(s.live.ratio.kdb_pct_x100)
+    w.Bytes(b"%, ")
+    w.Fixed2(s.live.ratio.json_over_kdb_x100)
+    w.Bytes(b"x smaller) |\n")
+
+    // 4. Native HTTP Loopback
+    w.Bytes(b"| 4. HTTP Loopback (vs Axum) | Throughput / p50 / p95 / p99 | ")
+    w.U64(s.http_res.req_per_sec)
+    w.Bytes(b" req/s | p50=")
+    w.U64(s.http_res.latency.p50_us)
+    w.Bytes(b"us p95=")
+    w.U64(s.http_res.latency.p95_us)
+    w.Bytes(b"us p99=")
+    w.U64(s.http_res.latency.p99_us)
+    w.Bytes(b"us (n=")
+    w.U64(s.http_res.completed as u64)
+    w.Bytes(b", fail=")
+    w.U64(s.http_res.failed as u64)
+    w.Bytes(b") |\n")
+
+    // 5. Desktop & Single-Binary Footprint
+    w.Bytes(b"| 5. Binary Footprint (vs Tauri) | `dist/shimu` size / cold start | ")
+    if s.footprint.binary_present {
+        w.U64(s.footprint.binary_bytes)
+        w.Bytes(b" B | cold-start p50=")
+        w.Fixed2((s.footprint.cold_start_p50_us) / 10u64)
+        w.Bytes(b" ms, min=")
+        w.Fixed2((s.footprint.cold_start_min_us) / 10u64)
+        w.Bytes(b" ms (runs=")
+        w.U64(s.footprint.cold_start_runs as u64)
+        w.Bytes(b") |\n")
+    } else {
+        w.Bytes(b"skipped | `dist/shimu` not built |\n")
+    }
+
+    // 6. Compile-Time Correctness Scoreboard
+    w.Bytes(b"| 6. Compile-Time Correctness (Shimu) | Proofs / protocols / annotations | ")
+    w.U64(s.correctness.verify_packages as u64)
+    w.Bytes(b" verify pkgs | blocks=")
+    w.U64(s.correctness.verify_blocks as u64)
+    w.Bytes(b", protocols=")
+    w.U64(s.correctness.protocol_files as u64)
+    w.Bytes(b", @fsm=")
+    w.U64(s.correctness.fsm_annotations as u64)
+    w.Bytes(b", @assert_fact=")
+    w.U64(s.correctness.assert_fact_annotations as u64)
+    w.Bytes(b", kd=")
+    w.U64(s.correctness.kd_files as u64)
+    w.Bytes(b" |\n")
+
+    w.Bytes(b"\n## Runtime Payload Breakdown\n\n")
+    w.Bytes(b"| Artifact | Path | Bytes | Status |\n")
+    w.Bytes(b"| --- | --- | --- | --- |\n")
+    for i in 0..s.payloads.count {
+        let e = s.payloads.entries[i]
+        w.Bytes(b"| `")
+        w.Bytes(e.label[0..e.label_len])
+        w.Bytes(b"` | `")
+        w.Bytes(e.path[0..e.path_len])
+        w.Bytes(b"` | ")
+        if e.present {
+            w.U64(e.bytes)
+            w.Bytes(b" | present |\n")
+        } else if e.optional {
+            w.Bytes(b"- | optional (not built) |\n")
+        } else {
+            w.Bytes(b"- | missing |\n")
+        }
+    }
+
+    w.Bytes(b"\nBENCH_COMPETE_OK\n")
+    return w.Finish()
+}
+
+func FormatScoreboardJSON(s: &Scoreboard, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+
+    w.Bytes(b"{\"mode\":")
+    if s.quick {
+        w.JSONString(b"quick")
+    } else {
+        w.JSONString(b"full")
+    }
+
+    w.Bytes(b",\"static_reading\":{\"ok\":")
+    w.Bool(s.static_res.ok)
+    w.Bytes(b",\"landing_script_tags\":")
+    w.U64(s.static_res.landing_script_tags as u64)
+    w.Bytes(b",\"docs_script_tags\":")
+    w.U64(s.static_res.docs_script_tags as u64)
+    w.Bytes(b",\"static_js_bytes\":")
+    w.U64(s.static_res.static_js_bytes)
+    w.Bytes(b",\"boot_js_bytes\":")
+    w.U64(s.static_res.boot_js_bytes)
+    w.Bytes(b",\"css_bytes\":")
+    w.U64(s.static_res.css_bytes)
+    w.Bytes(b",\"content_files\":")
+    w.U64(s.static_res.content_files as u64)
+    w.Bytes(b",\"content_total_bytes\":")
+    w.U64(s.static_res.content_total_bytes)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"payloads\":{\"core_island_bytes\":")
+    w.U64(s.payloads.core_island_bytes)
+    w.Bytes(b",\"total_present_bytes\":")
+    w.U64(s.payloads.total_present_bytes)
+    w.Bytes(b",\"items\":[")
+    for i in 0..s.payloads.count {
+        if i > 0 {
+            w.Byte(44u8)
+        }
+        let e = s.payloads.entries[i]
+        w.Bytes(b"{\"label\":")
+        w.JSONString(e.label[0..e.label_len])
+        w.Bytes(b",\"path\":")
+        w.JSONString(e.path[0..e.path_len])
+        w.Bytes(b",\"present\":")
+        w.Bool(e.present)
+        w.Bytes(b",\"optional\":")
+        w.Bool(e.optional)
+        w.Bytes(b",\"bytes\":")
+        w.U64(e.bytes)
+        w.Byte(125u8)
+    }
+    w.Bytes(b"]}")
+
+    w.Bytes(b",\"live_graph\":{\"ok\":")
+    w.Bool(s.live.ok)
+    w.Bytes(b",\"mutations\":")
+    w.U64(s.live.mutations as u64)
+    w.Bytes(b",\"elapsed_ns\":")
+    w.U64(s.live.elapsed_ns)
+    w.Bytes(b",\"mutations_per_sec\":")
+    w.U64(s.live.mutations_per_sec)
+    w.Bytes(b",\"ops_total\":")
+    w.U64(s.live.ops_total)
+    w.Bytes(b",\"kdb_bytes\":")
+    w.U64(s.live.ratio.kdb_bytes)
+    w.Bytes(b",\"json_bytes\":")
+    w.U64(s.live.ratio.json_bytes)
+    w.Bytes(b",\"kdb_pct_x100\":")
+    w.U64(s.live.ratio.kdb_pct_x100)
+    w.Bytes(b",\"json_over_kdb_x100\":")
+    w.U64(s.live.ratio.json_over_kdb_x100)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"http_loopback\":{\"ok\":")
+    w.Bool(s.http_res.ok)
+    w.Bytes(b",\"requested\":")
+    w.U64(s.http_res.requested as u64)
+    w.Bytes(b",\"completed\":")
+    w.U64(s.http_res.completed as u64)
+    w.Bytes(b",\"failed\":")
+    w.U64(s.http_res.failed as u64)
+    w.Bytes(b",\"elapsed_ns\":")
+    w.U64(s.http_res.elapsed_ns)
+    w.Bytes(b",\"req_per_sec\":")
+    w.U64(s.http_res.req_per_sec)
+    w.Bytes(b",\"min_us\":")
+    w.U64(s.http_res.latency.min_us)
+    w.Bytes(b",\"p50_us\":")
+    w.U64(s.http_res.latency.p50_us)
+    w.Bytes(b",\"p95_us\":")
+    w.U64(s.http_res.latency.p95_us)
+    w.Bytes(b",\"p99_us\":")
+    w.U64(s.http_res.latency.p99_us)
+    w.Bytes(b",\"max_us\":")
+    w.U64(s.http_res.latency.max_us)
+    w.Bytes(b",\"avg_us\":")
+    w.U64(s.http_res.latency.avg_us)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"footprint\":{\"binary_present\":")
+    w.Bool(s.footprint.binary_present)
+    w.Bytes(b",\"binary_bytes\":")
+    w.U64(s.footprint.binary_bytes)
+    w.Bytes(b",\"cold_start_runs\":")
+    w.U64(s.footprint.cold_start_runs as u64)
+    w.Bytes(b",\"cold_start_min_us\":")
+    w.U64(s.footprint.cold_start_min_us)
+    w.Bytes(b",\"cold_start_p50_us\":")
+    w.U64(s.footprint.cold_start_p50_us)
+    w.Bytes(b",\"cold_start_avg_us\":")
+    w.U64(s.footprint.cold_start_avg_us)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"correctness\":{\"ok\":")
+    w.Bool(s.correctness.ok)
+    w.Bytes(b",\"kd_files\":")
+    w.U64(s.correctness.kd_files as u64)
+    w.Bytes(b",\"verify_packages\":")
+    w.U64(s.correctness.verify_packages as u64)
+    w.Bytes(b",\"verify_blocks\":")
+    w.U64(s.correctness.verify_blocks as u64)
+    w.Bytes(b",\"protocol_files\":")
+    w.U64(s.correctness.protocol_files as u64)
+    w.Bytes(b",\"fsm_annotations\":")
+    w.U64(s.correctness.fsm_annotations as u64)
+    w.Bytes(b",\"assert_fact_annotations\":")
+    w.U64(s.correctness.assert_fact_annotations as u64)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"status\":\"BENCH_COMPETE_OK\"}\n")
+    return w.Finish()
+}

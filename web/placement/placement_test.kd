@@ -1,0 +1,361 @@
+pkg shimu.web.placement
+
+import std.text
+
+func findKudaBin(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
+    let env_bin = os.env("KUDA_BIN") ?? ""
+    if env_bin.len > 0 {
+        let p = str.as_bytes(env_bin)
+        let f = fs.open_ro(p.as_str())
+        if f.err == 0 {
+            fs.close(f.val)
+            return text.Put(out, 0, p)
+        }
+    }
+    return 0
+}
+
+test "ResolveTier classifies all five execution tiers accurately" {
+    var e: PlacementEntry
+    // 1. BuildTime: pure static .kdm / @mdpp docs (0 B JS, 0 B Wasm)
+    ScanSourceBuffer(b"pages/about.kdm", SourceKind.Page, true, b"@static\n@mdpp_file(\"about.md\")\n<h1>About</h1>\n", &mut e)
+    assert(e.tier == ExecutionTier.BuildTime)
+    assert(e.estimated_js_bytes == 0u64)
+    assert(e.estimated_wasm_bytes == 0u64)
+    assert(e.dirs.has_static)
+    assert(e.dirs.has_mdpp)
+    // 2. ServerNative: DeltaDB write + /fs + @action
+    ScanSourceBuffer(b"server/notes.kd", SourceKind.Server, false, b"uses /fs:rw\n@action func SaveNote() {\n  deltadb.Insert(\"notes\")\n}\n", &mut e)
+    assert(e.tier == ExecutionTier.ServerNative)
+    assert(e.caps.cap_fs)
+    assert(e.caps.cap_db_write)
+    assert(e.dirs.has_action)
+    assert(e.estimated_js_bytes == 0u64)
+    assert(e.estimated_wasm_bytes == 0u64)
+    // 3. ServerNative: @query / @derive / DeltaDB read
+    ScanSourceBuffer(b"pages/feed.kdm", SourceKind.Page, true, b"@query\n@derive\nSELECT id FROM posts\n", &mut e)
+    assert(e.tier == ExecutionTier.ServerNative)
+    assert(e.dirs.has_query)
+    assert(e.dirs.has_derive)
+    assert(e.caps.cap_db_query)
+    // 4. BrowserCompactJS: @island + @live + DOM glue
+    ScanSourceBuffer(b"browser/counter.kd", SourceKind.Browser, false, b"// shimu:browser\n@island\n@live\nimport x.browser\nfunc run() {}\n", &mut e)
+    assert(e.tier == ExecutionTier.BrowserCompactJS)
+    assert(e.dirs.has_island)
+    assert(e.dirs.has_live)
+    assert(e.dirs.has_dom_glue)
+    assert(e.estimated_js_bytes > 0u64)
+    assert(e.estimated_wasm_bytes == 0u64)
+    // 5. BrowserWasm32: freestanding client compute module
+    ScanSourceBuffer(b"client/sim.kd", SourceKind.Client, false, b"pkg client\nfunc shimu_dispatch(action: u32) -> u32 { return action }\n", &mut e)
+    assert(e.tier == ExecutionTier.BrowserWasm32)
+    assert(e.dirs.has_wasm_compute)
+    assert(e.estimated_js_bytes == 0u64)
+    assert(e.estimated_wasm_bytes > 0u64)
+    // 6. GpuSelena: .sel shader and @stage pipeline
+    ScanSourceBuffer(b"shaders/ocean.sel", SourceKind.Shader, false, b"stage ocean { }\n", &mut e)
+    assert(e.tier == ExecutionTier.GpuSelena)
+    assert(e.dirs.has_sel_shader)
+    assert(e.estimated_js_bytes == 0u64)
+    assert(e.estimated_wasm_bytes == 0u64)
+    ScanSourceBuffer(b"pages/hero.kdm", SourceKind.Page, true, b"@stage\n<Stage name=\"hero\" shader=\"shaders/hero.sel\" />\n", &mut e)
+    assert(e.tier == ExecutionTier.GpuSelena)
+    assert(e.dirs.has_stage)
+    assert(e.dirs.has_sel_shader)
+}
+
+test "Scanner ignores comments and detects all declared capabilities" {
+    var e: PlacementEntry
+    // Commented-out capability must NOT trigger.
+    ScanSourceBuffer(b"pages/clean.kdm", SourceKind.Page, true, b"// uses /fs:ro, /env:ro, /proc:exec\n// deltadb.Insert(\"x\")\n<p>Pure static</p>\n", &mut e)
+    assert(e.tier == ExecutionTier.BuildTime)
+    assert(!e.caps.cap_fs)
+    assert(!e.caps.cap_env)
+    assert(!e.caps.cap_proc)
+    assert(!e.caps.cap_db_write)
+    // Real capability clause with multiple caps.
+    ScanSourceBuffer(b"server/all.kd", SourceKind.Server, false, b"func All() uses /fs:ro, /net:rw, /env:ro, /proc:exec, /clock:ro, /rand:ro, /gpu:rw {}\n", &mut e)
+    assert(e.caps.cap_fs)
+    assert(e.caps.cap_net)
+    assert(e.caps.cap_env)
+    assert(e.caps.cap_proc)
+    assert(e.caps.cap_clock)
+    assert(e.caps.cap_rand)
+    assert(e.caps.cap_gpu)
+}
+
+test "AuditPlacement rejects capability escapes into browser and GPU targets" {
+    var m: PlacementManifest
+    var r: PlacementReport
+    var e: PlacementEntry
+    // /fs inside browser/
+    InitManifest(&mut m)
+    ScanSourceBuffer(b"browser/leak_fs.kd", SourceKind.Browser, false, b"func Leak() uses /fs:ro { let f = fs.open_ro(\"secret\") }\n", &mut e)
+    assert(e.tier == ExecutionTier.ServerNative) // fail-closed placement
+    assert(AddEntry(&mut m, &e))
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    assert(r.findings[0].kind == PlacementFindingKind.CapabilityEscape)
+    assert(r.findings[0].severity == FindingSeverity.Error)
+    // /env inside client/ (wasm)
+    InitManifest(&mut m)
+    ScanSourceBuffer(b"client/leak_env.kd", SourceKind.Client, false, b"func Leak() { let v = os.env(\"TOKEN\") }\n", &mut e)
+    assert(e.tier == ExecutionTier.ServerNative)
+    assert(AddEntry(&mut m, &e))
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    assert(r.findings[0].kind == PlacementFindingKind.CapabilityEscape)
+    // /proc inside shaders/
+    InitManifest(&mut m)
+    ScanSourceBuffer(b"shaders/leak_proc.kd", SourceKind.Shader, false, b"func Leak() uses /proc:exec {}\n", &mut e)
+    assert(e.tier == ExecutionTier.ServerNative)
+    assert(AddEntry(&mut m, &e))
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    // DeltaDB write inside @island
+    InitManifest(&mut m)
+    ScanSourceBuffer(b"pages/bad_island.kdm", SourceKind.Page, true, b"@island\ndeltadb.Exec(\"DELETE FROM users\")\n", &mut e)
+    assert(e.tier == ExecutionTier.ServerNative)
+    assert(AddEntry(&mut m, &e))
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    // DeltaDB secret inside manually-tagged BrowserCompactJS entry
+    InitManifest(&mut m)
+    InitPlacementEntry(&mut e)
+    e.path_len = text.Put(e.path[..], 0, b"browser/secret.kd")
+    e.caps.cap_db_secret = true
+    e.tier = ExecutionTier.BrowserCompactJS
+    assert(AddEntry(&mut m, &e))
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    assert(r.findings[0].kind == PlacementFindingKind.CapabilityEscape)
+    // @wasm / shimu_dispatch inside pages/*.kdm with /fs server-only cap
+    InitManifest(&mut m)
+    ScanSourceBuffer(b"pages/wasm_leak.kdm", SourceKind.Page, true, b"@wasm\nfunc shimu_dispatch() uses /fs:ro {}\n", &mut e)
+    assert(e.dirs.has_wasm_compute)
+    assert(e.tier == ExecutionTier.ServerNative)
+    assert(AddEntry(&mut m, &e))
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    assert(r.findings[0].kind == PlacementFindingKind.CapabilityEscape)
+}
+
+test "AuditPlacement rejects non-zero JS or Wasm bytes on BuildTime tier" {
+    var m: PlacementManifest
+    var r: PlacementReport
+    var e: PlacementEntry
+    // Non-zero JS on BuildTime
+    InitManifest(&mut m)
+    InitPlacementEntry(&mut e)
+    e.path_len = text.Put(e.path[..], 0, b"pages/bad_js.kdm")
+    e.tier = ExecutionTier.BuildTime
+    e.estimated_js_bytes = 512u64
+    assert(AddEntry(&mut m, &e))
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    assert(r.findings[0].kind == PlacementFindingKind.UnexpectedClientPayload)
+    // Non-zero Wasm on BuildTime
+    InitManifest(&mut m)
+    InitPlacementEntry(&mut e)
+    e.path_len = text.Put(e.path[..], 0, b"pages/bad_wasm.kdm")
+    e.tier = ExecutionTier.BuildTime
+    e.estimated_wasm_bytes = 2048u64
+    assert(AddEntry(&mut m, &e))
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    assert(r.findings[0].kind == PlacementFindingKind.UnexpectedClientPayload)
+}
+
+test "AuditPlacement flags static routes pulling eager JS as warning normally and error in strict mode" {
+    var m: PlacementManifest
+    var r: PlacementReport
+    var e: PlacementEntry
+    InitManifest(&mut m)
+    ScanSourceBuffer(b"routes/docs/page.kdm", SourceKind.Route, true, b"@static\n@mdpp_file(\"guide.md\")\n@island\n<p>Docs</p>\n", &mut e)
+    assert(e.tier == ExecutionTier.BrowserCompactJS)
+    assert(e.estimated_js_bytes > 0u64)
+    assert(AddEntry(&mut m, &e))
+    // Non-strict: passes with 1 warning.
+    assert(AuditPlacement(&m, false, &mut r))
+    assert(r.ok)
+    assert(r.warning_count == 1)
+    assert(r.error_count == 0)
+    assert(r.findings[0].kind == PlacementFindingKind.EagerJsOnStaticRoute)
+    assert(r.findings[0].severity == FindingSeverity.Warning)
+    // Strict: fails with 1 error.
+    assert(!AuditPlacement(&m, true, &mut r))
+    assert(!r.ok)
+    assert(r.error_count == 1)
+    assert(r.warning_count == 0)
+    assert(r.findings[0].severity == FindingSeverity.Error)
+}
+
+test "AuditPlacement fails closed on truncated manifest" {
+    var m: PlacementManifest
+    var r: PlacementReport
+    InitManifest(&mut m)
+    m.truncated = true
+    assert(!AuditPlacement(&m, false, &mut r))
+    assert(r.error_count == 1)
+    assert(r.findings[0].kind == PlacementFindingKind.ScanTruncated)
+}
+
+test "FormatPlacementJSON, FormatPlacementTable, and EmitPlacementGen are deterministic and valid" uses /env:ro, /fs:rw, /proc:exec {
+    var m: PlacementManifest
+    var e: PlacementEntry
+    InitManifest(&mut m)
+    // Insert out of sorted order, then SortManifest.
+    ScanSourceBuffer(b"shaders/water.sel", SourceKind.Shader, false, b"stage water {}\n", &mut e)
+    assert(AddEntry(&mut m, &e))
+    ScanSourceBuffer(b"pages/home.kdm", SourceKind.Page, true, b"@static\n<h1>Home</h1>\n", &mut e)
+    assert(AddEntry(&mut m, &e))
+    ScanSourceBuffer(b"client/physics.kd", SourceKind.Client, false, b"func shimu_dispatch() {}\n", &mut e)
+    assert(AddEntry(&mut m, &e))
+    SortManifest(&mut m)
+    RecomputeTotals(&mut m)
+    assert(m.count == 3)
+    assert(m.total_build_time == 1)
+    assert(m.total_browser_wasm == 1)
+    assert(m.total_gpu_selena == 1)
+    assert(m.total_js_bytes == 0u64)
+    assert(m.total_wasm_bytes == 4096u64)
+    // JSON emission
+    var json1: [4096]u8
+    var json2: [4096]u8
+    let jn1 = FormatPlacementJSON(&m, json1[..])
+    let jn2 = FormatPlacementJSON(&m, json2[..])
+    assert(jn1.err == 0 && jn2.err == 0)
+    assert(text.Equal(json1[0..jn1.val], json2[0..jn2.val]))
+    let js = json1[0..jn1.val]
+    assert(text.Find(js, b"\"path\":\"client/physics.kd\"").is_some())
+    assert(text.Find(js, b"\"tier\":\"build_time\"").is_some())
+    assert(text.Find(js, b"\"tier\":\"browser_wasm32\"").is_some())
+    assert(text.Find(js, b"\"tier\":\"gpu_selena\"").is_some())
+    assert(text.Find(js, b"\"truncated\":false").is_some())
+    // Table emission
+    var tbl: [4096]u8
+    let tn = FormatPlacementTable(&m, tbl[..])
+    assert(tn.err == 0)
+    let ts = tbl[0..tn.val]
+    assert(text.Find(ts, b"PATH").is_some())
+    assert(text.Find(ts, b"BuildTime").is_some())
+    assert(text.Find(ts, b"BrowserWasm32").is_some())
+    assert(text.Find(ts, b"GpuSelena").is_some())
+    assert(text.Find(ts, b"Total: 3").is_some())
+    // Generated Kuda constants emission
+    var gen: [4096]u8
+    let gn = EmitPlacementGen(&m, gen[..])
+    assert(gn.err == 0)
+    let gs = gen[0..gn.val]
+    assert(text.Find(gs, b"const PLACEMENT_COUNT: usize = 3").is_some())
+    assert(text.Find(gs, b"const PLACEMENT_BUILD_TIME_COUNT: usize = 1").is_some())
+    assert(text.Find(gs, b"const PLACEMENT_TOTAL_WASM_BYTES: u64 = 4096u64").is_some())
+    assert(text.Find(gs, b"func PlacementTierForPath(path: []u8) -> u8").is_some())
+    // Verify generated file passes `kuda check` and `kuda verify`.
+    var kuda_buf: [4096]u8
+    let kn = findKudaBin(kuda_buf[..])
+    guard kn > 0 && kn <= kuda_buf.len else {
+        return
+    }
+    let kuda_bin = kuda_buf[0..kn].as_str()
+    let tmp_dir = "/tmp/shimu-placement-gen-test"
+    let tmp_pages = "/tmp/shimu-placement-gen-test/pages"
+    fs.unlink("/tmp/shimu-placement-gen-test/pages/placement_gen.kd")
+    fs.unlink("/tmp/shimu-placement-gen-test/kuda.toml")
+    fs.rmdir(tmp_pages)
+    fs.rmdir(tmp_dir)
+    defer fs.rmdir(tmp_dir)
+    defer fs.rmdir(tmp_pages)
+    defer fs.unlink("/tmp/shimu-placement-gen-test/kuda.toml")
+    defer fs.unlink("/tmp/shimu-placement-gen-test/pages/placement_gen.kd")
+    assert(fs.mkdir_all(tmp_pages).err == 0)
+    let manifest_toml = b"[package]\nname = \"placement_gen_check\"\nmodule = \"local/placement_gen_check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+    assert(fs.write_file("/tmp/shimu-placement-gen-test/kuda.toml", manifest_toml).err == 0)
+    assert(fs.write_file("/tmp/shimu-placement-gen-test/pages/placement_gen.kd", gs).err == 0)
+    var out_buf: [4096]u8
+    var written: usize = 0
+    var args_check: [2]str = ["check", tmp_pages]
+    let r1 = proc.run(kuda_bin, args_check[..], b"", out_buf[..], &mut written, 30000)
+    assert(r1.err == 0 && r1.val == 0)
+    var args_verify: [2]str = ["verify", tmp_pages]
+    let r2 = proc.run(kuda_bin, args_verify[..], b"", out_buf[..], &mut written, 30000)
+    assert(r2.err == 0 && r2.val == 0)
+}
+
+test "ScanPlacementRoot scans real site/ fixture deterministically" uses /fs:ro {
+    var m1: PlacementManifest
+    var m2: PlacementManifest
+    ScanPlacementRoot(b"site", &mut m1)
+    ScanPlacementRoot(b"site", &mut m2)
+    // Expect real files discovered across pages/, server/, browser/, client/.
+    assert(m1.count >= 5)
+    assert(!m1.truncated)
+    assert(m1.total_server_native >= 1)
+    assert(m1.total_browser_js >= 1)
+    assert(m1.total_browser_wasm >= 1)
+    // Check determinism across repeated scans.
+    var j1: [16384]u8
+    var j2: [16384]u8
+    let n1 = FormatPlacementJSON(&m1, j1[..])
+    let n2 = FormatPlacementJSON(&m2, j2[..])
+    assert(n1.err == 0 && n2.err == 0)
+    assert(text.Equal(j1[0..n1.val], j2[0..n2.val]))
+    // Verify client/islands.kd classified as BrowserWasm32.
+    var saw_islands = false
+    for i in 0..m1.count {
+        let ep = m1.entries[i].path[0..m1.entries[i].path_len]
+        if text.Equal(ep, b"client/islands.kd") {
+            assert(m1.entries[i].tier == ExecutionTier.BrowserWasm32)
+            saw_islands = true
+        }
+    }
+    assert(saw_islands)
+}
+
+test "ScanPlacementRoot works on a temp fixture root" uses /fs:rw {
+    let root = "/tmp/shimu-placement-fixture"
+    fs.unlink("/tmp/shimu-placement-fixture/routes/page.kdm")
+    fs.unlink("/tmp/shimu-placement-fixture/server/api.kd")
+    fs.unlink("/tmp/shimu-placement-fixture/browser/widget.kd")
+    fs.unlink("/tmp/shimu-placement-fixture/client/calc.kd")
+    fs.unlink("/tmp/shimu-placement-fixture/shaders/fx.sel")
+    fs.rmdir("/tmp/shimu-placement-fixture/routes")
+    fs.rmdir("/tmp/shimu-placement-fixture/server")
+    fs.rmdir("/tmp/shimu-placement-fixture/browser")
+    fs.rmdir("/tmp/shimu-placement-fixture/client")
+    fs.rmdir("/tmp/shimu-placement-fixture/shaders")
+    fs.rmdir(root)
+    defer fs.rmdir(root)
+    defer fs.rmdir("/tmp/shimu-placement-fixture/shaders")
+    defer fs.rmdir("/tmp/shimu-placement-fixture/client")
+    defer fs.rmdir("/tmp/shimu-placement-fixture/browser")
+    defer fs.rmdir("/tmp/shimu-placement-fixture/server")
+    defer fs.rmdir("/tmp/shimu-placement-fixture/routes")
+    defer fs.unlink("/tmp/shimu-placement-fixture/shaders/fx.sel")
+    defer fs.unlink("/tmp/shimu-placement-fixture/client/calc.kd")
+    defer fs.unlink("/tmp/shimu-placement-fixture/browser/widget.kd")
+    defer fs.unlink("/tmp/shimu-placement-fixture/server/api.kd")
+    defer fs.unlink("/tmp/shimu-placement-fixture/routes/page.kdm")
+    assert(fs.mkdir_all("/tmp/shimu-placement-fixture/routes").err == 0)
+    assert(fs.mkdir_all("/tmp/shimu-placement-fixture/server").err == 0)
+    assert(fs.mkdir_all("/tmp/shimu-placement-fixture/browser").err == 0)
+    assert(fs.mkdir_all("/tmp/shimu-placement-fixture/client").err == 0)
+    assert(fs.mkdir_all("/tmp/shimu-placement-fixture/shaders").err == 0)
+    assert(fs.write_file("/tmp/shimu-placement-fixture/routes/page.kdm", b"@static\n@mdpp_file(\"intro.md\")\n").err == 0)
+    assert(fs.write_file("/tmp/shimu-placement-fixture/server/api.kd", b"func GetItems() uses /net:rw { }\n").err == 0)
+    assert(fs.write_file("/tmp/shimu-placement-fixture/browser/widget.kd", b"@island\nfunc mount() {}\n").err == 0)
+    assert(fs.write_file("/tmp/shimu-placement-fixture/client/calc.kd", b"func shimu_dispatch(x: u32) -> u32 { return x }\n").err == 0)
+    assert(fs.write_file("/tmp/shimu-placement-fixture/shaders/fx.sel", b"stage fx {}\n").err == 0)
+    var m: PlacementManifest
+    var r: PlacementReport
+    ScanPlacementRoot(b"/tmp/shimu-placement-fixture", &mut m)
+    assert(m.count == 5)
+    assert(!m.truncated)
+    assert(m.total_build_time == 1)
+    assert(m.total_server_native == 1)
+    assert(m.total_browser_js == 1)
+    assert(m.total_browser_wasm == 1)
+    assert(m.total_gpu_selena == 1)
+    assert(AuditPlacement(&m, true, &mut r))
+    assert(r.ok && r.error_count == 0 && r.warning_count == 0)
+}
