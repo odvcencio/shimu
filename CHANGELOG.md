@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.8.1 (2026-12-30)
+
+### Fixed
+- Added `input/sender/kuda.toml` so the Windows-only `shimu.input.sender` helper is governed by its own subpackage capability allowlist (`["/window:rw", "/net:rw", "/clock:ro"]`), preventing `/window:rw` from leaking into the root `shimu` package and breaking headless server consumers (`kudanetes`, `eusocia`) with `KD4202`.
+
 ## v0.8.0 (2026-12-30)
 
 Kuda `0.21.0` and `deltadb@v0.8.0` alignment release. Zero `.go`, `.sh`, or `Makefile` files.
