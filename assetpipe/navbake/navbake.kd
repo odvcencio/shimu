@@ -1,0 +1,414 @@
+// shimu.assetpipe.navbake — Zero-alloc heightfield walkability rasterizer,
+// convex quad navmesh decomposition, symmetric adjacency builder, and A* path query.
+pkg shimu.assetpipe.navbake
+
+const (
+    MAX_POLY_NEIGHBORS: usize = 8
+    ASTAR_UNVISITED: u8 = 0u8
+    ASTAR_OPEN: u8 = 1u8
+    ASTAR_CLOSED: u8 = 2u8
+)
+
+struct HeightfieldConfig {
+    nx: usize,
+    nz: usize,
+    cell_size: f32,
+    origin_x: f32,
+    origin_z: f32,
+    max_slope_cos: f32,
+    max_step_height: f32,
+}
+
+struct NavPoly {
+    min_x: usize,
+    min_z: usize,
+    max_x: usize,
+    max_z: usize,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    area: f32,
+    neighbor_count: usize,
+    neighbors: [8]u32,
+    portal_x: [8]f32,
+    portal_z: [8]f32,
+}
+
+func nbAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func nbFinite(x: f32) -> bool {
+    return (x == x) && ((x - x) == 0.0f32)
+}
+
+func cellIdx(nx: usize, x: usize, z: usize) -> usize {
+    return z * nx + x
+}
+
+// RasterizeWalkable classifies heightfield cells using surface normal slope
+// against max_slope_cos and optional blocked mask (1 = solid obstacle).
+func RasterizeWalkable(heights: []f32, blocked: []u8, cfg: HeightfieldConfig, mut walkable: []mut u8) -> bool {
+    let total = cfg.nx * cfg.nz
+    if cfg.nx == 0 || cfg.nz == 0 || cfg.cell_size <= 0.0f32 || heights.len < total || walkable.len < total {
+        return false
+    }
+    for z in 0..cfg.nz {
+        for x in 0..cfg.nx {
+            let idx = cellIdx(cfg.nx, x, z)
+            if blocked.len >= total && blocked[idx] != 0u8 {
+                walkable[idx] = 0u8
+                continue
+            }
+            let h = heights[idx]
+            if !nbFinite(h) {
+                walkable[idx] = 0u8
+                continue
+            }
+            var xm = x
+            if xm > 0 { xm = x - 1 }
+            var xp = x
+            if xp + 1 < cfg.nx { xp = x + 1 }
+            var zm = z
+            if zm > 0 { zm = z - 1 }
+            var zp = z
+            if zp + 1 < cfg.nz { zp = z + 1 }
+
+            let hl = heights[cellIdx(cfg.nx, xm, z)]
+            let hr = heights[cellIdx(cfg.nx, xp, z)]
+            let hd = heights[cellIdx(cfg.nx, x, zm)]
+            let hu = heights[cellIdx(cfg.nx, x, zp)]
+            if !nbFinite(hl) || !nbFinite(hr) || !nbFinite(hd) || !nbFinite(hu) {
+                walkable[idx] = 0u8
+                continue
+            }
+            var dx_span = ((xp - xm) as f32) * cfg.cell_size
+            var dz_span = ((zp - zm) as f32) * cfg.cell_size
+            var dhdx: f32 = 0.0f32
+            var dhdz: f32 = 0.0f32
+            if dx_span > 0.00001f32 { dhdx = (hr - hl) / dx_span }
+            if dz_span > 0.00001f32 { dhdz = (hu - hd) / dz_span }
+            // Normal = (-dhdx, 1, -dhdz); cos(slope) = 1 / sqrt(dhdx^2 + dhdz^2 + 1).
+            let cos_slope = 1.0f32 / math.sqrt(dhdx * dhdx + dhdz * dhdz + 1.0f32)
+            if cos_slope >= cfg.max_slope_cos {
+                walkable[idx] = 1u8
+            } else {
+                walkable[idx] = 0u8
+            }
+        }
+    }
+    return true
+}
+
+func edgeConnected(heights: []f32, cfg: HeightfieldConfig, a: NavPoly, b: NavPoly) -> [3]f32 {
+    // Returns [1.0, portal_x, portal_z] when a and b share a walkable edge, else [0,0,0].
+    let nx = cfg.nx
+    var overlap_min: usize = 0
+    var overlap_max: usize = 0
+    var horizontal = false
+    var edge_a: usize = 0
+    var edge_b: usize = 0
+
+    if a.max_x == b.min_x {
+        overlap_min = a.min_z
+        if b.min_z > overlap_min { overlap_min = b.min_z }
+        overlap_max = a.max_z
+        if b.max_z < overlap_max { overlap_max = b.max_z }
+        if overlap_min >= overlap_max {
+            return [0.0f32, 0.0f32, 0.0f32]
+        }
+        horizontal = false
+        edge_a = a.max_x - 1
+        edge_b = b.min_x
+    } else if b.max_x == a.min_x {
+        overlap_min = a.min_z
+        if b.min_z > overlap_min { overlap_min = b.min_z }
+        overlap_max = a.max_z
+        if b.max_z < overlap_max { overlap_max = b.max_z }
+        if overlap_min >= overlap_max {
+            return [0.0f32, 0.0f32, 0.0f32]
+        }
+        horizontal = false
+        edge_a = a.min_x
+        edge_b = b.max_x - 1
+    } else if a.max_z == b.min_z {
+        overlap_min = a.min_x
+        if b.min_x > overlap_min { overlap_min = b.min_x }
+        overlap_max = a.max_x
+        if b.max_x < overlap_max { overlap_max = b.max_x }
+        if overlap_min >= overlap_max {
+            return [0.0f32, 0.0f32, 0.0f32]
+        }
+        horizontal = true
+        edge_a = a.max_z - 1
+        edge_b = b.min_z
+    } else if b.max_z == a.min_z {
+        overlap_min = a.min_x
+        if b.min_x > overlap_min { overlap_min = b.min_x }
+        overlap_max = a.max_x
+        if b.max_x < overlap_max { overlap_max = b.max_x }
+        if overlap_min >= overlap_max {
+            return [0.0f32, 0.0f32, 0.0f32]
+        }
+        horizontal = true
+        edge_a = a.min_z
+        edge_b = b.max_z - 1
+    } else {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+
+    var sum_pos: f32 = 0.0f32
+    var ok_count: usize = 0
+    for k in overlap_min..overlap_max {
+        var ha: f32 = 0.0f32
+        var hb: f32 = 0.0f32
+        if horizontal {
+            ha = heights[cellIdx(nx, k, edge_a)]
+            hb = heights[cellIdx(nx, k, edge_b)]
+        } else {
+            ha = heights[cellIdx(nx, edge_a, k)]
+            hb = heights[cellIdx(nx, edge_b, k)]
+        }
+        if nbAbs(ha - hb) <= cfg.max_step_height {
+            sum_pos += (k as f32) + 0.5f32
+            ok_count += 1
+        }
+    }
+    if ok_count == 0 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let mid_along = sum_pos / (ok_count as f32)
+    if horizontal {
+        var border_z = a.max_z as f32
+        if b.max_z == a.min_z {
+            border_z = a.min_z as f32
+        }
+        return [1.0f32, cfg.origin_x + mid_along * cfg.cell_size, cfg.origin_z + border_z * cfg.cell_size]
+    }
+    var border_x = a.max_x as f32
+    if b.max_x == a.min_x {
+        border_x = a.min_x as f32
+    }
+    return [1.0f32, cfg.origin_x + border_x * cfg.cell_size, cfg.origin_z + mid_along * cfg.cell_size]
+}
+
+// BuildNavMesh partitions walkable cells into maximal disjoint convex quads
+// (axis-aligned rectangles) and builds symmetric neighbor adjacency with portals.
+// Returns the number of polygons written into polys.
+func BuildNavMesh(heights: []f32, walkable: []u8, cfg: HeightfieldConfig, mut used: []mut u8, mut polys: []mut NavPoly) -> usize {
+    let total = cfg.nx * cfg.nz
+    if cfg.nx == 0 || cfg.nz == 0 || heights.len < total || walkable.len < total || used.len < total {
+        return 0
+    }
+    for i in 0..total {
+        used[i] = 0u8
+    }
+    var poly_count: usize = 0
+    for z in 0..cfg.nz {
+        for x in 0..cfg.nx {
+            let start_idx = cellIdx(cfg.nx, x, z)
+            if walkable[start_idx] == 0u8 || used[start_idx] != 0u8 {
+                continue
+            }
+            if poly_count >= polys.len {
+                return poly_count
+            }
+            let base_h = heights[start_idx]
+            // Extend right as far as walkable, unused, and within step height.
+            var max_x = x + 1
+            while max_x < cfg.nx {
+                let ci = cellIdx(cfg.nx, max_x, z)
+                if walkable[ci] == 0u8 || used[ci] != 0u8 || nbAbs(heights[ci] - base_h) > cfg.max_step_height {
+                    break
+                }
+                max_x += 1
+            }
+            // Extend down row-by-row while full width stays walkable and within step height.
+            var max_z = z + 1
+            while max_z < cfg.nz {
+                var row_ok = true
+                for xx in x..max_x {
+                    let ci = cellIdx(cfg.nx, xx, max_z)
+                    if walkable[ci] == 0u8 || used[ci] != 0u8 || nbAbs(heights[ci] - base_h) > cfg.max_step_height {
+                        row_ok = false
+                        break
+                    }
+                }
+                if !row_ok {
+                    break
+                }
+                max_z += 1
+            }
+            var h_sum: f32 = 0.0f32
+            var cells: usize = 0
+            for zz in z..max_z {
+                for xx in x..max_x {
+                    let ci = cellIdx(cfg.nx, xx, zz)
+                    used[ci] = 1u8
+                    h_sum += heights[ci]
+                    cells += 1
+                }
+            }
+            var p: NavPoly
+            p.min_x = x
+            p.min_z = z
+            p.max_x = max_x
+            p.max_z = max_z
+            p.cx = cfg.origin_x + (((x + max_x) as f32) * 0.5f32) * cfg.cell_size
+            p.cz = cfg.origin_z + (((z + max_z) as f32) * 0.5f32) * cfg.cell_size
+            p.cy = h_sum / (cells as f32)
+            p.area = (cells as f32) * cfg.cell_size * cfg.cell_size
+            polys[poly_count] = p
+            poly_count += 1
+        }
+    }
+    // Build symmetric adjacency between every touching pair of convex quads.
+    for i in 0..poly_count {
+        for j in (i + 1)..poly_count {
+            let conn = edgeConnected(heights, cfg, polys[i], polys[j])
+            if conn[0] > 0.5f32 {
+                if polys[i].neighbor_count < MAX_POLY_NEIGHBORS {
+                    let ni = polys[i].neighbor_count
+                    polys[i].neighbors[ni] = j as u32
+                    polys[i].portal_x[ni] = conn[1]
+                    polys[i].portal_z[ni] = conn[2]
+                    polys[i].neighbor_count = ni + 1
+                }
+                if polys[j].neighbor_count < MAX_POLY_NEIGHBORS {
+                    let nj = polys[j].neighbor_count
+                    polys[j].neighbors[nj] = i as u32
+                    polys[j].portal_x[nj] = conn[1]
+                    polys[j].portal_z[nj] = conn[2]
+                    polys[j].neighbor_count = nj + 1
+                }
+            }
+        }
+    }
+    return poly_count
+}
+
+// LocatePoly returns the polygon index containing world (x, z), or poly_count if none.
+func LocatePoly(polys: []NavPoly, poly_count: usize, cfg: HeightfieldConfig, x: f32, z: f32) -> usize {
+    if cfg.cell_size <= 0.0f32 {
+        return poly_count
+    }
+    let fx = (x - cfg.origin_x) / cfg.cell_size
+    let fz = (z - cfg.origin_z) / cfg.cell_size
+    if fx < 0.0f32 || fz < 0.0f32 {
+        return poly_count
+    }
+    let cx = fx as usize
+    let cz = fz as usize
+    for i in 0..poly_count {
+        let p = polys[i]
+        if cx >= p.min_x && cx < p.max_x && cz >= p.min_z && cz < p.max_z {
+            return i
+        }
+    }
+    return poly_count
+}
+
+func distXZ(a: NavPoly, b: NavPoly) -> f32 {
+    let dx = b.cx - a.cx
+    let dz = b.cz - a.cz
+    return math.sqrt(dx * dx + dz * dz)
+}
+
+// FindPathAStar finds the shortest polygon path from start_poly to goal_poly.
+// Writes polygon indices into out_path[0..len] in start->goal order.
+// Returns path length, or 0 if unreachable or buffers are too small.
+func FindPathAStar(
+    polys: []NavPoly,
+    poly_count: usize,
+    start_poly: usize,
+    goal_poly: usize,
+    mut out_path: []mut u32,
+    mut g_score: []mut f32,
+    mut f_score: []mut f32,
+    mut came_from: []mut u32,
+    mut state: []mut u8,
+) -> usize {
+    if start_poly >= poly_count || goal_poly >= poly_count || poly_count > polys.len {
+        return 0
+    }
+    if g_score.len < poly_count || f_score.len < poly_count || came_from.len < poly_count || state.len < poly_count || out_path.len == 0 {
+        return 0
+    }
+    if start_poly == goal_poly {
+        out_path[0] = start_poly as u32
+        return 1
+    }
+    for i in 0..poly_count {
+        g_score[i] = 1000000000.0f32
+        f_score[i] = 1000000000.0f32
+        came_from[i] = poly_count as u32
+        state[i] = ASTAR_UNVISITED
+    }
+    g_score[start_poly] = 0.0f32
+    f_score[start_poly] = distXZ(polys[start_poly], polys[goal_poly])
+    state[start_poly] = ASTAR_OPEN
+
+    var found = false
+    for _ in 0..(poly_count * 2) {
+        var cur = poly_count
+        var best_f: f32 = 1000000000.0f32
+        for i in 0..poly_count {
+            if state[i] == ASTAR_OPEN && f_score[i] < best_f {
+                best_f = f_score[i]
+                cur = i
+            }
+        }
+        if cur == poly_count {
+            break
+        }
+        if cur == goal_poly {
+            found = true
+            break
+        }
+        state[cur] = ASTAR_CLOSED
+        let p_cur = polys[cur]
+        for k in 0..p_cur.neighbor_count {
+            let nb = p_cur.neighbors[k] as usize
+            if nb >= poly_count || state[nb] == ASTAR_CLOSED {
+                continue
+            }
+            let tentative = g_score[cur] + distXZ(p_cur, polys[nb])
+            if tentative < g_score[nb] {
+                came_from[nb] = cur as u32
+                g_score[nb] = tentative
+                f_score[nb] = tentative + distXZ(polys[nb], polys[goal_poly])
+                state[nb] = ASTAR_OPEN
+            }
+        }
+    }
+    if !found {
+        return 0
+    }
+    // Reconstruct backwards then reverse in-place.
+    var path_len: usize = 0
+    var cur = goal_poly
+    while cur != poly_count && path_len < out_path.len {
+        out_path[path_len] = cur as u32
+        path_len += 1
+        if cur == start_poly {
+            break
+        }
+        cur = came_from[cur] as usize
+    }
+    if cur != start_poly {
+        return 0
+    }
+    var lo: usize = 0
+    var hi = path_len - 1
+    while lo < hi {
+        let tmp = out_path[lo]
+        out_path[lo] = out_path[hi]
+        out_path[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+    return path_len
+}

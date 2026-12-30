@@ -1,0 +1,231 @@
+// shimu.sim — Deterministic fixed-timestep simulation clock, clamped frame
+// accumulator, sorted command log, and replay cursor. Zero heap allocation.
+pkg shimu.sim
+
+const (
+    DEFAULT_MAX_FRAME_DT: f64 = 0.25
+    DEFAULT_MAX_SUBSTEPS: u32 = 8u32
+)
+
+// FixedClock tracks fixed-rate simulation ticks with spiral-of-death clamping.
+struct FixedClock {
+    fixed_dt: f64,
+    accumulator: f64,
+    max_frame_dt: f64,
+    max_substeps: u32,
+    time_scale: f64,
+    tick: u64,
+    paused: bool,
+    dropped_time: f64,
+}
+
+func simIsFinite(x: f64) -> bool {
+    return (x == x) && ((x - x) == 0.0)
+}
+
+func NewFixedClock(hz: u32, max_substeps: u32) -> FixedClock {
+    var rate = hz
+    if rate == 0u32 {
+        rate = 60u32
+    }
+    var limit = max_substeps
+    if limit == 0u32 {
+        limit = DEFAULT_MAX_SUBSTEPS
+    }
+    return FixedClock.{
+        fixed_dt: 1.0 / (rate as f64),
+        accumulator: 0.0,
+        max_frame_dt: DEFAULT_MAX_FRAME_DT,
+        max_substeps: limit,
+        time_scale: 1.0,
+        tick: 0u64,
+        paused: false,
+        dropped_time: 0.0,
+    }
+}
+
+func ClockSetPaused(c: &mut FixedClock, paused: bool) {
+    c.paused = paused
+}
+
+func ClockSetTimeScale(c: &mut FixedClock, scale: f64) {
+    if !simIsFinite(scale) || scale < 0.0 {
+        c.time_scale = 0.0
+        return
+    }
+    c.time_scale = scale
+}
+
+func ClockSetMaxFrameDt(c: &mut FixedClock, max_dt: f64) {
+    if !simIsFinite(max_dt) || max_dt <= 0.0 {
+        return
+    }
+    c.max_frame_dt = max_dt
+}
+
+// ClockAdvance adds frame_dt (clamped to max_frame_dt, scaled by time_scale)
+// to the accumulator and returns how many fixed ticks should run this frame.
+// Remaining excess beyond max_substeps ticks is clamped and recorded in dropped_time.
+func ClockAdvance(c: &mut FixedClock, frame_dt: f64) -> u32 {
+    if c.paused || !simIsFinite(frame_dt) || frame_dt <= 0.0 || c.fixed_dt <= 0.0 {
+        return 0u32
+    }
+    var dt = frame_dt
+    if dt > c.max_frame_dt {
+        c.dropped_time += dt - c.max_frame_dt
+        dt = c.max_frame_dt
+    }
+    c.accumulator += dt * c.time_scale
+    var steps: u32 = 0u32
+    while c.accumulator + 0.000000000001 >= c.fixed_dt && steps < c.max_substeps {
+        c.accumulator -= c.fixed_dt
+        if c.accumulator < 0.0 {
+            c.accumulator = 0.0
+        }
+        c.tick += 1u64
+        steps += 1u32
+    }
+    let max_keep = c.fixed_dt
+    if c.accumulator >= max_keep && steps >= c.max_substeps {
+        c.dropped_time += c.accumulator - max_keep * 0.5
+        c.accumulator = max_keep * 0.5
+    }
+    return steps
+}
+
+// ClockAlpha returns the interpolation factor [0, 1) between the previous and next tick.
+func ClockAlpha(c: &FixedClock) -> f64 {
+    if c.fixed_dt <= 0.0 {
+        return 0.0
+    }
+    let a = c.accumulator / c.fixed_dt
+    if a < 0.0 {
+        return 0.0
+    }
+    if a > 1.0 {
+        return 1.0
+    }
+    return a
+}
+
+func ClockSimTime(c: &FixedClock) -> f64 {
+    return (c.tick as f64) * c.fixed_dt
+}
+
+func ClockReset(c: &mut FixedClock, tick: u64) {
+    c.tick = tick
+    c.accumulator = 0.0
+    c.dropped_time = 0.0
+}
+
+// Command is a deterministic fixed-size input command stamped to a tick.
+// Wire size: 32 bytes (little-endian).
+struct Command {
+    tick: u64,
+    entity: u32,
+    kind: u16,
+    flags: u16,
+    arg0: u32,
+    arg1: u32,
+    arg2: u32,
+    arg3: u32,
+}
+
+func cmdLess(a: Command, b: Command) -> bool {
+    if a.tick != b.tick {
+        return a.tick < b.tick
+    }
+    if a.entity != b.entity {
+        return a.entity < b.entity
+    }
+    if a.kind != b.kind {
+        return a.kind < b.kind
+    }
+    return a.flags < b.flags
+}
+
+// LogInsert inserts cmd into buf[0..count] keeping canonical deterministic order
+// by (tick, entity, kind, flags). Returns false when buf is full.
+func LogInsert(mut buf: []mut Command, count: &mut usize, cmd: Command) -> bool {
+    let n = *count
+    if n >= buf.len {
+        return false
+    }
+    var pos = n
+    while pos > 0 && cmdLess(cmd, buf[pos - 1]) {
+        buf[pos] = buf[pos - 1]
+        pos -= 1
+    }
+    buf[pos] = cmd
+    *count = n + 1
+    return true
+}
+
+// LogRangeForTick returns [start, end) indices for all commands targeting tick.
+func LogRangeForTick(buf: []Command, count: usize, tick: u64) -> [2]usize {
+    var lo: usize = 0
+    var hi = count
+    if hi > buf.len {
+        hi = buf.len
+    }
+    var n = hi
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if buf[mid].tick < tick {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let start = lo
+    var end = start
+    while end < n && buf[end].tick == tick {
+        end += 1
+    }
+    return [start, end]
+}
+
+func LogCountForTick(buf: []Command, count: usize, tick: u64) -> usize {
+    let r = LogRangeForTick(buf, count, tick)
+    return r[1] - r[0]
+}
+
+// LogPruneBefore compacts out all commands strictly earlier than min_tick and
+// returns the number of removed entries.
+func LogPruneBefore(mut buf: []mut Command, count: &mut usize, min_tick: u64) -> usize {
+    let n = *count
+    var keep_from: usize = 0
+    while keep_from < n && buf[keep_from].tick < min_tick {
+        keep_from += 1
+    }
+    if keep_from == 0 {
+        return 0
+    }
+    var i: usize = 0
+    let remain = n - keep_from
+    while i < remain {
+        buf[i] = buf[keep_from + i]
+        i += 1
+    }
+    *count = remain
+    return keep_from
+}
+
+// ReplayNext yields the next command for tick from a sorted log, advancing cursor.
+func ReplayNext(buf: []Command, count: usize, cursor: &mut usize, tick: u64, out: &mut Command) -> bool {
+    var n = count
+    if n > buf.len {
+        n = buf.len
+    }
+    var cur = *cursor
+    while cur < n && buf[cur].tick < tick {
+        cur += 1
+    }
+    if cur < n && buf[cur].tick == tick {
+        *out = buf[cur]
+        *cursor = cur + 1
+        return true
+    }
+    *cursor = cur
+    return false
+}

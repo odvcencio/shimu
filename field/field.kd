@@ -1,0 +1,378 @@
+// shimu.field — Zero-alloc 3D vector field with i16/snorm quantization,
+// trilinear sampling, and central-difference gradient, divergence, and curl.
+pkg shimu.field
+
+struct AABB {
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+}
+
+struct FieldDesc {
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    components: usize,
+    bounds: AABB,
+}
+
+struct QuantFieldMeta {
+    desc: FieldDesc,
+    mins: [4]f32,
+    maxs: [4]f32,
+}
+
+func fdClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x == x) {
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func fdRoundI16(x: f32) -> i16 {
+    let c = fdClamp(x, -32767.0f32, 32767.0f32)
+    if c >= 0.0f32 {
+        return (c + 0.5f32) as i16
+    }
+    return (c - 0.5f32) as i16
+}
+
+func ValidDesc(d: FieldDesc) -> bool {
+    return d.nx > 0 && d.ny > 0 && d.nz > 0 && d.components >= 1 && d.components <= 4
+}
+
+func VoxelCount(d: FieldDesc) -> usize {
+    return d.nx * d.ny * d.nz
+}
+
+func SampleCount(d: FieldDesc) -> usize {
+    return d.nx * d.ny * d.nz * d.components
+}
+
+func VoxelIndex(d: FieldDesc, i: usize, j: usize, k: usize) -> usize {
+    return ((k * d.ny + j) * d.nx + i) * d.components
+}
+
+// PackSnorm16 encodes a float in [-1, 1] as signed 16-bit normalized integer.
+func PackSnorm16(v: f32) -> i16 {
+    return fdRoundI16(fdClamp(v, -1.0f32, 1.0f32) * 32767.0f32)
+}
+
+func UnpackSnorm16(q: i16) -> f32 {
+    let v = (q as f32) / 32767.0f32
+    return fdClamp(v, -1.0f32, 1.0f32)
+}
+
+// QuantizeI16 computes per-component min/max bounds and packs float32 samples into i16.
+func QuantizeI16(src: []f32, desc: FieldDesc, mut dst: []mut i16) -> QuantFieldMeta {
+    var meta: QuantFieldMeta
+    meta.desc = desc
+    if !ValidDesc(desc) {
+        return meta
+    }
+    let voxels = VoxelCount(desc)
+    let total = voxels * desc.components
+    if src.len < total || dst.len < total {
+        return meta
+    }
+    for c in 0..desc.components {
+        var mn = src[c]
+        var mx = src[c]
+        for v in 1..voxels {
+            let val = src[v * desc.components + c]
+            if val < mn {
+                mn = val
+            }
+            if val > mx {
+                mx = val
+            }
+        }
+        meta.mins[c] = mn
+        meta.maxs[c] = mx
+        let span = mx - mn
+        var inv_span: f32 = 0.0f32
+        if span > 0.000000000001f32 {
+            inv_span = 2.0f32 / span
+        }
+        for v in 0..voxels {
+            let idx = v * desc.components + c
+            let norm = (src[idx] - mn) * inv_span - 1.0f32
+            dst[idx] = PackSnorm16(norm)
+        }
+    }
+    return meta
+}
+
+func DequantizeI16(src: []i16, meta: QuantFieldMeta, mut dst: []mut f32) -> bool {
+    let d = meta.desc
+    if !ValidDesc(d) {
+        return false
+    }
+    let voxels = VoxelCount(d)
+    let total = voxels * d.components
+    if src.len < total || dst.len < total {
+        return false
+    }
+    for c in 0..d.components {
+        let mn = meta.mins[c]
+        let half_span = (meta.maxs[c] - mn) * 0.5f32
+        let mid = mn + half_span
+        for v in 0..voxels {
+            let idx = v * d.components + c
+            dst[idx] = mid + UnpackSnorm16(src[idx]) * half_span
+        }
+    }
+    return true
+}
+
+func sampleCoords(d: FieldDesc, x: f32, y: f32, z: f32) -> [3]f32 {
+    let sx = d.bounds.max_x - d.bounds.min_x
+    let sy = d.bounds.max_y - d.bounds.min_y
+    let sz = d.bounds.max_z - d.bounds.min_z
+    var u: f32 = 0.0f32
+    var v: f32 = 0.0f32
+    var w: f32 = 0.0f32
+    if sx > 0.000000000001f32 {
+        u = fdClamp((x - d.bounds.min_x) / sx * (d.nx as f32) - 0.5f32, 0.0f32, (d.nx - 1) as f32)
+    }
+    if sy > 0.000000000001f32 {
+        v = fdClamp((y - d.bounds.min_y) / sy * (d.ny as f32) - 0.5f32, 0.0f32, (d.ny - 1) as f32)
+    }
+    if sz > 0.000000000001f32 {
+        w = fdClamp((z - d.bounds.min_z) / sz * (d.nz as f32) - 0.5f32, 0.0f32, (d.nz - 1) as f32)
+    }
+    return [u, v, w]
+}
+
+// SampleComponent performs trilinear interpolation at world position (x, y, z).
+func SampleComponent(data: []f32, desc: FieldDesc, x: f32, y: f32, z: f32, c: usize) -> f32 {
+    if !ValidDesc(desc) || c >= desc.components || data.len < SampleCount(desc) {
+        return 0.0f32
+    }
+    let uvw = sampleCoords(desc, x, y, z)
+    let i0 = uvw[0] as usize
+    let j0 = uvw[1] as usize
+    let k0 = uvw[2] as usize
+    var i1 = i0 + 1
+    if i1 >= desc.nx {
+        i1 = desc.nx - 1
+    }
+    var j1 = j0 + 1
+    if j1 >= desc.ny {
+        j1 = desc.ny - 1
+    }
+    var k1 = k0 + 1
+    if k1 >= desc.nz {
+        k1 = desc.nz - 1
+    }
+    let tx = uvw[0] - (i0 as f32)
+    let ty = uvw[1] - (j0 as f32)
+    let tz = uvw[2] - (k0 as f32)
+    let c000 = data[VoxelIndex(desc, i0, j0, k0) + c]
+    let c100 = data[VoxelIndex(desc, i1, j0, k0) + c]
+    let c010 = data[VoxelIndex(desc, i0, j1, k0) + c]
+    let c110 = data[VoxelIndex(desc, i1, j1, k0) + c]
+    let c001 = data[VoxelIndex(desc, i0, j0, k1) + c]
+    let c101 = data[VoxelIndex(desc, i1, j0, k1) + c]
+    let c011 = data[VoxelIndex(desc, i0, j1, k1) + c]
+    let c111 = data[VoxelIndex(desc, i1, j1, k1) + c]
+    let x00 = c000 + (c100 - c000) * tx
+    let x10 = c010 + (c110 - c010) * tx
+    let x01 = c001 + (c101 - c001) * tx
+    let x11 = c011 + (c111 - c011) * tx
+    let y0 = x00 + (x10 - x00) * ty
+    let y1 = x01 + (x11 - x01) * ty
+    return y0 + (y1 - y0) * tz
+}
+
+func SampleVec3(data: []f32, desc: FieldDesc, x: f32, y: f32, z: f32) -> [3]f32 {
+    return [
+        SampleComponent(data, desc, x, y, z, 0),
+        SampleComponent(data, desc, x, y, z, 1),
+        SampleComponent(data, desc, x, y, z, 2),
+    ]
+}
+
+// SampleQuantVec3 samples directly from packed i16 storage without full decompression.
+func SampleQuantVec3(data: []i16, meta: QuantFieldMeta, x: f32, y: f32, z: f32) -> [3]f32 {
+    let d = meta.desc
+    var out: [3]f32
+    if !ValidDesc(d) || d.components < 3 || data.len < SampleCount(d) {
+        return out
+    }
+    let uvw = sampleCoords(d, x, y, z)
+    let i0 = uvw[0] as usize
+    let j0 = uvw[1] as usize
+    let k0 = uvw[2] as usize
+    var i1 = i0 + 1
+    if i1 >= d.nx {
+        i1 = d.nx - 1
+    }
+    var j1 = j0 + 1
+    if j1 >= d.ny {
+        j1 = d.ny - 1
+    }
+    var k1 = k0 + 1
+    if k1 >= d.nz {
+        k1 = d.nz - 1
+    }
+    let tx = uvw[0] - (i0 as f32)
+    let ty = uvw[1] - (j0 as f32)
+    let tz = uvw[2] - (k0 as f32)
+    for c in 0..3 {
+        let half = (meta.maxs[c] - meta.mins[c]) * 0.5f32
+        let mid = meta.mins[c] + half
+        let c000 = UnpackSnorm16(data[VoxelIndex(d, i0, j0, k0) + c])
+        let c100 = UnpackSnorm16(data[VoxelIndex(d, i1, j0, k0) + c])
+        let c010 = UnpackSnorm16(data[VoxelIndex(d, i0, j1, k0) + c])
+        let c110 = UnpackSnorm16(data[VoxelIndex(d, i1, j1, k0) + c])
+        let c001 = UnpackSnorm16(data[VoxelIndex(d, i0, j0, k1) + c])
+        let c101 = UnpackSnorm16(data[VoxelIndex(d, i1, j0, k1) + c])
+        let c011 = UnpackSnorm16(data[VoxelIndex(d, i0, j1, k1) + c])
+        let c111 = UnpackSnorm16(data[VoxelIndex(d, i1, j1, k1) + c])
+        let x00 = c000 + (c100 - c000) * tx
+        let x10 = c010 + (c110 - c010) * tx
+        let x01 = c001 + (c101 - c001) * tx
+        let x11 = c011 + (c111 - c011) * tx
+        let y0 = x00 + (x10 - x00) * ty
+        let y1 = x01 + (x11 - x01) * ty
+        out[c] = mid + (y0 + (y1 - y0) * tz) * half
+    }
+    return out
+}
+
+func derivX(data: []f32, d: FieldDesc, i: usize, j: usize, k: usize, c: usize, dx: f32) -> f32 {
+    if d.nx < 2 || dx <= 0.000000000001f32 {
+        return 0.0f32
+    }
+    var im = i
+    if im > 0 {
+        im = i - 1
+    }
+    var ip = i
+    if ip + 1 < d.nx {
+        ip = i + 1
+    }
+    let span = ((ip - im) as f32) * dx
+    return (data[VoxelIndex(d, ip, j, k) + c] - data[VoxelIndex(d, im, j, k) + c]) / span
+}
+
+func derivY(data: []f32, d: FieldDesc, i: usize, j: usize, k: usize, c: usize, dy: f32) -> f32 {
+    if d.ny < 2 || dy <= 0.000000000001f32 {
+        return 0.0f32
+    }
+    var jm = j
+    if jm > 0 {
+        jm = j - 1
+    }
+    var jp = j
+    if jp + 1 < d.ny {
+        jp = j + 1
+    }
+    let span = ((jp - jm) as f32) * dy
+    return (data[VoxelIndex(d, i, jp, k) + c] - data[VoxelIndex(d, i, jm, k) + c]) / span
+}
+
+func derivZ(data: []f32, d: FieldDesc, i: usize, j: usize, k: usize, c: usize, dz: f32) -> f32 {
+    if d.nz < 2 || dz <= 0.000000000001f32 {
+        return 0.0f32
+    }
+    var km = k
+    if km > 0 {
+        km = k - 1
+    }
+    var kp = k
+    if kp + 1 < d.nz {
+        kp = k + 1
+    }
+    let span = ((kp - km) as f32) * dz
+    return (data[VoxelIndex(d, i, j, kp) + c] - data[VoxelIndex(d, i, j, km) + c]) / span
+}
+
+// ComputeGradient computes grad(f) of a scalar field into a 3-component dst buffer.
+func ComputeGradient(src: []f32, desc: FieldDesc, mut dst: []mut f32) -> bool {
+    if !ValidDesc(desc) || desc.components != 1 {
+        return false
+    }
+    let voxels = VoxelCount(desc)
+    if src.len < voxels || dst.len < voxels * 3 {
+        return false
+    }
+    let dx = (desc.bounds.max_x - desc.bounds.min_x) / (desc.nx as f32)
+    let dy = (desc.bounds.max_y - desc.bounds.min_y) / (desc.ny as f32)
+    let dz = (desc.bounds.max_z - desc.bounds.min_z) / (desc.nz as f32)
+    for k in 0..desc.nz {
+        for j in 0..desc.ny {
+            for i in 0..desc.nx {
+                let o = ((k * desc.ny + j) * desc.nx + i) * 3
+                dst[o] = derivX(src, desc, i, j, k, 0, dx)
+                dst[o + 1] = derivY(src, desc, i, j, k, 0, dy)
+                dst[o + 2] = derivZ(src, desc, i, j, k, 0, dz)
+            }
+        }
+    }
+    return true
+}
+
+// ComputeDivergence computes div(F) = dFx/dx + dFy/dy + dFz/dz into a scalar dst buffer.
+func ComputeDivergence(src: []f32, desc: FieldDesc, mut dst: []mut f32) -> bool {
+    if !ValidDesc(desc) || desc.components < 3 {
+        return false
+    }
+    let voxels = VoxelCount(desc)
+    if src.len < voxels * desc.components || dst.len < voxels {
+        return false
+    }
+    let dx = (desc.bounds.max_x - desc.bounds.min_x) / (desc.nx as f32)
+    let dy = (desc.bounds.max_y - desc.bounds.min_y) / (desc.ny as f32)
+    let dz = (desc.bounds.max_z - desc.bounds.min_z) / (desc.nz as f32)
+    for k in 0..desc.nz {
+        for j in 0..desc.ny {
+            for i in 0..desc.nx {
+                let o = (k * desc.ny + j) * desc.nx + i
+                dst[o] = derivX(src, desc, i, j, k, 0, dx) + derivY(src, desc, i, j, k, 1, dy) + derivZ(src, desc, i, j, k, 2, dz)
+            }
+        }
+    }
+    return true
+}
+
+// ComputeCurl computes curl(F) = (dFz/dy - dFy/dz, dFx/dz - dFz/dx, dFy/dx - dFx/dy).
+func ComputeCurl(src: []f32, desc: FieldDesc, mut dst: []mut f32) -> bool {
+    if !ValidDesc(desc) || desc.components < 3 {
+        return false
+    }
+    let voxels = VoxelCount(desc)
+    if src.len < voxels * desc.components || dst.len < voxels * 3 {
+        return false
+    }
+    let dx = (desc.bounds.max_x - desc.bounds.min_x) / (desc.nx as f32)
+    let dy = (desc.bounds.max_y - desc.bounds.min_y) / (desc.ny as f32)
+    let dz = (desc.bounds.max_z - desc.bounds.min_z) / (desc.nz as f32)
+    for k in 0..desc.nz {
+        for j in 0..desc.ny {
+            for i in 0..desc.nx {
+                let o = ((k * desc.ny + j) * desc.nx + i) * 3
+                let dfz_dy = derivY(src, desc, i, j, k, 2, dy)
+                let dfy_dz = derivZ(src, desc, i, j, k, 1, dz)
+                let dfx_dz = derivZ(src, desc, i, j, k, 0, dz)
+                let dfz_dx = derivX(src, desc, i, j, k, 2, dx)
+                let dfy_dx = derivX(src, desc, i, j, k, 1, dx)
+                let dfx_dy = derivY(src, desc, i, j, k, 0, dy)
+                dst[o] = dfz_dy - dfy_dz
+                dst[o + 1] = dfx_dz - dfz_dx
+                dst[o + 2] = dfy_dx - dfx_dy
+            }
+        }
+    }
+    return true
+}

@@ -1,0 +1,228 @@
+// shimu.assetpipe.dag — Zero-alloc content-addressed incremental build DAG
+// with SHA-256 cache keys, Kahn topological sort, cycle rejection, and
+// downstream dirty propagation.
+pkg shimu.assetpipe.dag
+
+import std.crypto
+
+struct Node {
+    id: u32,
+    stage_hash: [32]u8,
+    input_hash: [32]u8,
+    cache_key: [32]u8,
+    dirty: bool,
+}
+
+struct Edge {
+    from: usize,
+    to: usize,
+}
+
+func DigestsEqual(a: [32]u8, b: [32]u8) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func HashBytes(data: []u8) -> [32]u8 {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, data)
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut digest)
+    return digest.bytes
+}
+
+func putU32LE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = (v & 0xFFu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 3] = ((v >> 24u32) & 0xFFu32) as u8
+}
+
+// ComputeStageKey hashes a stage identifier, parameter bytes, and raw input bytes
+// with length-prefixed framing to prevent concatenation ambiguity.
+func ComputeStageKey(stage: []u8, params: []u8, input_bytes: []u8) -> [32]u8 {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var len_buf: [4]u8
+    putU32LE(len_buf[..], 0, stage.len as u32)
+    crypto.Sha256Update(&mut st, len_buf[..])
+    crypto.Sha256Update(&mut st, stage)
+    putU32LE(len_buf[..], 0, params.len as u32)
+    crypto.Sha256Update(&mut st, len_buf[..])
+    crypto.Sha256Update(&mut st, params)
+    putU32LE(len_buf[..], 0, input_bytes.len as u32)
+    crypto.Sha256Update(&mut st, len_buf[..])
+    crypto.Sha256Update(&mut st, input_bytes)
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut digest)
+    return digest.bytes
+}
+
+// AddNode appends a node to caller-backed storage and returns its index, or
+// nodes.len if full.
+func AddNode(mut nodes: []mut Node, node_count: &mut usize, id: u32, stage_hash: [32]u8, input_hash: [32]u8) -> usize {
+    let n = *node_count
+    if n >= nodes.len {
+        return nodes.len
+    }
+    var zero: [32]u8
+    nodes[n] = Node.{
+        id: id,
+        stage_hash: stage_hash,
+        input_hash: input_hash,
+        cache_key: zero,
+        dirty: true,
+    }
+    *node_count = n + 1
+    return n
+}
+
+// AddEdge adds dependency edge (from -> to), meaning `from` must build before `to`.
+// Rejects out-of-range indices and self-loops; ignores duplicate edges and returns true.
+func AddEdge(mut edges: []mut Edge, edge_count: &mut usize, node_count: usize, from: usize, to: usize) -> bool {
+    if from >= node_count || to >= node_count || from == to {
+        return false
+    }
+    let ec = *edge_count
+    for i in 0..ec {
+        if edges[i].from == from && edges[i].to == to {
+            return true
+        }
+    }
+    if ec >= edges.len {
+        return false
+    }
+    edges[ec] = Edge.{ from: from, to: to }
+    *edge_count = ec + 1
+    return true
+}
+
+// TopoSort performs Kahn's topological sort into order[0..node_count].
+// Returns false if a cycle is detected or scratch buffers are too small.
+func TopoSort(node_count: usize, edges: []Edge, edge_count: usize, mut order: []mut usize, mut in_deg: []mut usize) -> bool {
+    if order.len < node_count || in_deg.len < node_count || edge_count > edges.len {
+        return false
+    }
+    for i in 0..node_count {
+        in_deg[i] = 0
+    }
+    for e in 0..edge_count {
+        let ed = edges[e]
+        if ed.from >= node_count || ed.to >= node_count || ed.from == ed.to {
+            return false
+        }
+        in_deg[ed.to] += 1
+    }
+    var tail: usize = 0
+    for i in 0..node_count {
+        if in_deg[i] == 0 {
+            order[tail] = i
+            tail += 1
+        }
+    }
+    var head: usize = 0
+    while head < tail {
+        let u = order[head]
+        head += 1
+        for e in 0..edge_count {
+            if edges[e].from == u {
+                let v = edges[e].to
+                if in_deg[v] > 0 {
+                    in_deg[v] -= 1
+                    if in_deg[v] == 0 {
+                        order[tail] = v
+                        tail += 1
+                    }
+                }
+            }
+        }
+    }
+    return tail == node_count
+}
+
+// HasCycle returns true if the graph contains any directed cycle.
+func HasCycle(node_count: usize, edges: []Edge, edge_count: usize, mut order: []mut usize, mut in_deg: []mut usize) -> bool {
+    return !TopoSort(node_count, edges, edge_count, order, in_deg)
+}
+
+// PlanRebuild sorts the DAG, computes each node's content-addressed cache key
+// from (stage_hash, input_hash, sorted-order upstream cache keys), and marks
+// nodes dirty if their key differs from prev_keys (32 bytes/node) or if any
+// upstream dependency is dirty. Returns false on cycle or short buffers.
+func PlanRebuild(mut nodes: []mut Node, node_count: usize, edges: []Edge, edge_count: usize, prev_keys: []u8, mut order: []mut usize, mut in_deg: []mut usize) -> bool {
+    if nodes.len < node_count || prev_keys.len < node_count * 32 {
+        return false
+    }
+    if !TopoSort(node_count, edges, edge_count, order, in_deg) {
+        return false
+    }
+    for step in 0..node_count {
+        let u = order[step]
+        var st: crypto.Sha256State
+        crypto.Sha256Init(&mut st)
+        crypto.Sha256Update(&mut st, nodes[u].stage_hash[..])
+        crypto.Sha256Update(&mut st, nodes[u].input_hash[..])
+        var upstream_dirty = false
+        var dep_count: u32 = 0u32
+        var id_buf: [4]u8
+        for e in 0..edge_count {
+            if edges[e].to == u {
+                let p = edges[e].from
+                putU32LE(id_buf[..], 0, nodes[p].id)
+                crypto.Sha256Update(&mut st, id_buf[..])
+                crypto.Sha256Update(&mut st, nodes[p].cache_key[..])
+                if nodes[p].dirty {
+                    upstream_dirty = true
+                }
+                dep_count += 1u32
+            }
+        }
+        putU32LE(id_buf[..], 0, dep_count)
+        crypto.Sha256Update(&mut st, id_buf[..])
+        var digest: crypto.Sha256Digest
+        crypto.Sha256Final(&mut st, &mut digest)
+        nodes[u].cache_key = digest.bytes
+
+        let prev_off = u * 32
+        var same = true
+        for k in 0..32 {
+            if prev_keys[prev_off + k] != digest.bytes[k] {
+                same = false
+                break
+            }
+        }
+        nodes[u].dirty = upstream_dirty || !same
+    }
+    return true
+}
+
+// CommitCacheKeys writes current node cache keys into prev_keys and clears dirty flags.
+func CommitCacheKeys(mut nodes: []mut Node, node_count: usize, mut prev_keys: []mut u8) -> bool {
+    if nodes.len < node_count || prev_keys.len < node_count * 32 {
+        return false
+    }
+    for i in 0..node_count {
+        let off = i * 32
+        for k in 0..32 {
+            prev_keys[off + k] = nodes[i].cache_key[k]
+        }
+        nodes[i].dirty = false
+    }
+    return true
+}
+
+// CountDirty returns the number of nodes marked dirty after PlanRebuild.
+func CountDirty(nodes: []Node, node_count: usize) -> usize {
+    var total: usize = 0
+    for i in 0..node_count {
+        if nodes[i].dirty {
+            total += 1
+        }
+    }
+    return total
+}
