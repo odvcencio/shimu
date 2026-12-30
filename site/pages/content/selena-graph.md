@@ -33,7 +33,9 @@ On the [Shimu homepage](/), select a view below the rosette. Drag to rotate or f
 | [Refract](/selena-refract.html) | Light bends at the stone surface. The shader models absorption and one internal reflection. |
 | [Composite](/selena.html) | Gold, a thin film and reflected highlights surround each stone. |
 
-Each view runs all three passes. It changes the material selector at byte 152 of `view.bin`. The next four bytes hold the refractive index. Switching views loads a fresh scene with the camera reset.
+Each view runs all three passes. It changes the material selector at byte 152 of `view.bin`. The next four bytes hold the refractive index. With a player that supports live controls you can change both values in the running graph. Choose **Refract**, move the index slider between 1.00 and 2.40, then select **Composite**. The stone keeps your index and the camera stays in place. Older players load a standalone scene for each selection and use the default index of 1.56.
+
+The browser module in `site/browser/orbit.kd` sends a material mode on channel 0 and the refractive index on channel 1. The Kuda motion module validates those inputs and writes them into the same view as the camera. Its `Animate` function only replaces the first 128 bytes.
 
 To build the refraction view alone, add `refract` after the asset directory when running the generator. Use the same build command with a fresh output file. Replace `refract` with `mesh` for the wire view.
 

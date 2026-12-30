@@ -53,7 +53,7 @@ kuda build --target=webgpu --assets dist/selena-assets --motion scene/selena/mot
 
 Drag to rotate the rosette and scroll to zoom. The [Selena guide](pages/content/selena-graph.md) explains the three GPU passes and how to change one motion parameter.
 
-On the homepage, select **Mesh**, **Refract** and **Composite** to explore the material. Each selection opens one of three Kuda-built pages in a same-origin frame. Switching views resets the camera. The player pauses offscreen and starts paused when you request reduced motion. Without a WebGPU adapter the illustration stays visible. **Send signal** uses the same WebAssembly packet writer and KDB decoder as the studio. The trace plots the bytes of the latest packet.
+On the homepage, select **Mesh**, **Refract** and **Composite** to explore the material. When the embedded Selena player supports material controls, switching views preserves the camera and playback position. In **Refract**, adjust the refractive index from 1.00 to 2.40. For older compilers the site has three standalone scenes. In that case switching loads a fresh frame with a reset camera and the index stays at 1.56. The player pauses offscreen and starts paused when you request reduced motion. Without a WebGPU adapter the illustration stays visible. **Send signal** uses the same WebAssembly packet writer and KDB decoder as the studio. The trace plots the bytes of the latest packet.
 
 ## Deploy
 
