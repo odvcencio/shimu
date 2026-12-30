@@ -1,0 +1,497 @@
+pkg main
+
+import (
+    "github.com/odvcencio/shimu/field"
+    "github.com/odvcencio/shimu/scene3d/gpucull"
+    "github.com/odvcencio/shimu/scene3d/ocean"
+    "github.com/odvcencio/shimu/scene3d/splat"
+    "github.com/odvcencio/shimu/scene3d/terrain"
+    "github.com/odvcencio/shimu/sim"
+    "github.com/odvcencio/shimu/sim/fluid"
+    "github.com/odvcencio/shimu/web/imagepipe"
+)
+
+const OW_IMG_W: usize = 160
+
+const OW_IMG_H: usize = 96
+
+const OW_PIXELS: usize = 15360
+
+const OW_RGBA_BYTES: usize = 61440
+
+const OW_OCEAN_BANDS: usize = 8
+
+const OW_TERRAIN_N: usize = 16
+
+const OW_FLUID_N: usize = 8
+
+const OW_SPLATS: usize = 8
+
+const OW_CULL_ITEMS: usize = 12
+
+const OW_OUT_PATH: str = "/tmp/ocean_world_preview.png"
+
+struct OceanWorldReport {
+    patches: usize,
+    visibleDraws: usize,
+    indirectBytes: usize,
+    projectedSplats: usize,
+    splatsSorted: bool,
+    simTicks: u64,
+    fluidDivBefore: f32,
+    fluidDivAfter: f32,
+    kfldBytes: usize,
+    kfldOk: bool,
+    buoyHeight: f32,
+    pngBytes: usize,
+    pngValid: bool,
+}
+
+var gOwRgba: [61440]u8
+
+var gOwScratch: [131072]u8
+
+var gOwPng: [131072]u8
+
+var gOwDepth: [256]f32
+
+var gOwHiz: [512]f32
+
+func owClampU8(v: f32) -> u8 {
+    if !(v == v) {
+        return 0u8
+    }
+    if v <= 0.0f32 {
+        return 0u8
+    }
+    if v >= 255.0f32 {
+        return 255u8
+    }
+    return v as u8
+}
+
+func owClampF(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x == x) {
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func owLerp(a: f32, b: f32, t: f32) -> f32 {
+    return a + (b - a) * t
+}
+
+func owSetPixel(x: usize, y: usize, r: f32, g: f32, b: f32) {
+    if x >= OW_IMG_W || y >= OW_IMG_H {
+        return
+    }
+    let off = (y * OW_IMG_W + x) * 4
+    gOwRgba[off] = owClampU8(r)
+    gOwRgba[off + 1] = owClampU8(g)
+    gOwRgba[off + 2] = owClampU8(b)
+    gOwRgba[off + 3] = 255u8
+}
+
+func owBlendPixel(x: usize, y: usize, r: f32, g: f32, b: f32, alpha: f32) {
+    if x >= OW_IMG_W || y >= OW_IMG_H {
+        return
+    }
+    let a = owClampF(alpha, 0.0f32, 1.0f32)
+    let off = (y * OW_IMG_W + x) * 4
+    gOwRgba[off] = owClampU8((gOwRgba[off] as f32) * (1.0f32 - a) + r * a)
+    gOwRgba[off + 1] = owClampU8((gOwRgba[off + 1] as f32) * (1.0f32 - a) + g * a)
+    gOwRgba[off + 2] = owClampU8((gOwRgba[off + 2] as f32) * (1.0f32 - a) + b * a)
+    gOwRgba[off + 3] = 255u8
+}
+
+func owIdentityVP() -> [16]f32 {
+    return [
+        0.04f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.04f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.01f32, 0.0f32,
+        0.0f32, 0.0f32, 0.5f32, 1.0f32,
+    ]
+}
+
+func owViewMat() -> [16]f32 {
+    return [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, -1.5f32, -7.5f32, 1.0f32,
+    ]
+}
+
+func owProjMat() -> [16]f32 {
+    return [
+        1.2f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.8f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.01f32, -1.0f32,
+        0.0f32, 0.0f32, -1.0f32, 0.0f32,
+    ]
+}
+
+func owBuildHeightfield(mut heights: []mut f32) {
+    for z in 0..OW_TERRAIN_N {
+        for x in 0..OW_TERRAIN_N {
+            let fx = (x as f32) / 15.0f32
+            let fz = (z as f32) / 15.0f32
+            let ridge = 0.55f32 * math.sin(fx * 5.2f32 + 0.4f32) * math.cos(fz * 2.7f32)
+            let peak = 0.45f32 * math.sin(fx * 11.0f32 - fz * 3.1f32) * 0.5f32
+            let island = 1.0f32 - (fx - 0.5f32) * (fx - 0.5f32) * 2.2f32
+            heights[z * OW_TERRAIN_N + x] = owClampF(island * 0.65f32 + ridge * 0.4f32 + peak + 0.15f32, 0.0f32, 1.0f32)
+        }
+    }
+}
+
+func owRunScene(emitPng: bool) -> OceanWorldReport {
+    var report: OceanWorldReport
+
+    // 1. Ocean: Phillips spectrum -> multi-band Gerstner waves + buoy query.
+    var bands: [8]ocean.WaveBand
+    let pp = ocean.PhillipsParams.{
+        wind_speed: 14.0f32,
+        wind_dir_x: 0.85f32,
+        wind_dir_z: 0.52f32,
+        amplitude_scale: 0.45f32,
+        min_wavelength: 2.5f32,
+        max_wavelength: 28.0f32,
+        loop_period: 16.0f32,
+        seed: 0x0C3A2026u32,
+    }
+    let bandCount = ocean.BuildPhillipsBands(pp, bands[..])
+    let buoy = ocean.QueryBuoyHeight(bands[..], bandCount, 2.0f32, 3.0f32, 1.25f32, 4)
+    report.buoyHeight = buoy.dy
+
+    // 2. Terrain: CDLOD quadtree heightfield patch selection.
+    var heights: [256]f32
+    owBuildHeightfield(heights[..])
+    let tCfg = terrain.TerrainConfig.{
+        origin_x: -32.0f32,
+        origin_z: -32.0f32,
+        world_size: 64.0f32,
+        height_scale: 12.0f32,
+        height_offset: 0.0f32,
+        grid_nx: OW_TERRAIN_N,
+        grid_nz: OW_TERRAIN_N,
+        max_lod: 3u32,
+        lod_distances: [10.0f32, 22.0f32, 42.0f32, 80.0f32, 120.0f32, 180.0f32, 240.0f32, 320.0f32],
+        morph_start_ratio: 0.65f32,
+    }
+    let vp = owIdentityVP()
+    var patches: [64]terrain.TerrainPatch
+    let patchCount = terrain.SelectPatchesCDLOD(tCfg, 0.0f32, 6.0f32, 14.0f32, vp, false, patches[..])
+    report.patches = patchCount
+
+    // 3. Sim clock + MAC 2D fluid solver with fixed-timestep command log.
+    var clock = sim.NewFixedClock(60u32, 4u32)
+    var cmdBuf: [8]sim.Command
+    var cmdCount: usize = 0
+    let _ = sim.LogInsert(cmdBuf[..], &mut cmdCount, sim.Command.{
+        tick: 1u64, entity: 1u32, kind: 7u16, flags: 0u16,
+        arg0: 4u32, arg1: 4u32, arg2: 1u32, arg3: 0u32,
+    })
+    let steps = sim.ClockAdvance(&mut clock, 0.05)
+    report.simTicks = clock.tick
+
+    let fg = fluid.Grid2D.{ nx: OW_FLUID_N, ny: OW_FLUID_N, h: 1.0f32 }
+    var u: [72]f32
+    var v: [72]f32
+    var p: [64]f32
+    var div: [64]f32
+    var solid: [64]u8
+    var dye: [64]f32
+    var dyeNext: [64]f32
+    // Inject swirling vortex jet into central fluid cells.
+    u[fluid.UIdx2D(OW_FLUID_N, 3, 4)] = 3.0f32
+    u[fluid.UIdx2D(OW_FLUID_N, 4, 4)] = 4.5f32
+    u[fluid.UIdx2D(OW_FLUID_N, 5, 3)] = -2.5f32
+    v[fluid.VIdx2D(OW_FLUID_N, 4, 5)] = 2.0f32
+    v[fluid.VIdx2D(OW_FLUID_N, 3, 3)] = -1.8f32
+    dye[fluid.CIdx2D(OW_FLUID_N, 3, 4)] = 1.0f32
+    dye[fluid.CIdx2D(OW_FLUID_N, 4, 4)] = 0.9f32
+    dye[fluid.CIdx2D(OW_FLUID_N, 4, 3)] = 0.7f32
+    report.fluidDivBefore = fluid.MaxDivergence2D(fg, u[..], v[..], solid[..])
+
+    var tickIter: u32 = 0u32
+    while tickIter < steps {
+        fluid.ComputeDivergence2D(fg, u[..], v[..], solid[..], div[..])
+        fluid.SolvePressureGS2D(fg, div[..], solid[..], p[..], 0.05f32, 60u32, 1.5f32)
+        fluid.ProjectVelocity2D(fg, p[..], solid[..], u[..], v[..], 0.05f32)
+        fluid.AdvectScalar2D(fg, u[..], v[..], dye[..], dyeNext[..], 0.12f32)
+        for i in 0..64 {
+            dye[i] = dyeNext[i]
+        }
+        tickIter += 1u32
+    }
+    report.fluidDivAfter = fluid.MaxDivergence2D(fg, u[..], v[..], solid[..])
+
+    // 4. Field: Pack ocean+fluid velocity vector field into KFLD wire format & decode.
+    let fDesc = field.FieldDesc.{
+        nx: 4, ny: 4, nz: 4, components: 3,
+        bounds: field.AABB.{ min_x: -8.0f32, min_y: -2.0f32, min_z: -8.0f32, max_x: 8.0f32, max_y: 4.0f32, max_z: 8.0f32 },
+    }
+    var vecField: [192]f32
+    for k in 0..4 {
+        for j in 0..4 {
+            for i in 0..4 {
+                let wx = -6.0f32 + (i as f32) * 4.0f32
+                let wz = -6.0f32 + (k as f32) * 4.0f32
+                let s = ocean.EvaluateOcean(bands[..], bandCount, wx, wz, 1.25f32)
+                let uCell = u[fluid.UIdx2D(OW_FLUID_N, i + 1, k + 1)]
+                let o = ((k * 4 + j) * 4 + i) * 3
+                vecField[o] = s.nx + uCell * 0.1f32
+                vecField[o + 1] = s.vy
+                vecField[o + 2] = s.nz
+            }
+        }
+    }
+    var qSamples: [192]i16
+    let qMeta = field.QuantizeI16(vecField[..], fDesc, qSamples[..])
+    var kfldBuf: [1024]u8
+    var kfldScratch: [512]u8
+    let kfldLen = field.EncodeKFLD(kfldBuf[..], qMeta, qSamples[..], true, kfldScratch[..])
+    var qDecoded: [192]i16
+    let kfldHdr = field.DecodeKFLD(kfldBuf[0..kfldLen], qDecoded[..])
+    let _ = field.BuildGPUUploadLayout(qMeta)
+    report.kfldBytes = kfldLen
+    report.kfldOk = kfldHdr.ok && kfldHdr.sample_count == 192
+
+    // 5. GPU Cull: Build Hi-Z depth pyramid & emit compacted indirect draw commands.
+    let lay = gpucull.ComputeHiZLayout(16, 16)
+    for y in 0..16 {
+        for x in 0..16 {
+            // Near wall occluder in bottom-left quadrant, open sky/horizon elsewhere.
+            if x >= 2 && x <= 5 && y >= 5 && y <= 10 {
+                gOwDepth[y * 16 + x] = 0.25f32
+            } else {
+                gOwDepth[y * 16 + x] = 0.85f32
+            }
+        }
+    }
+    let _ = gpucull.BuildHiZPyramid(gOwDepth[..], lay, false, gOwHiz[..])
+    var items: [12]gpucull.CullItem
+    for i in 0..OW_CULL_ITEMS {
+        let fx = -20.0f32 + (i as f32) * 3.6f32
+        var zNear: f32 = 2.0f32
+        var zFar: f32 = 6.0f32
+        // Push two items far behind the frustum/occluder.
+        if i == 0 || i == 11 {
+            zNear = 120.0f32
+            zFar = 130.0f32
+        } else if i == 3 {
+            // Occluded behind the near wall in Hi-Z pyramid.
+            zNear = 18.0f32
+            zFar = 22.0f32
+        }
+        items[i] = gpucull.CullItem.{
+            min_x: fx, min_y: 0.0f32, min_z: zNear,
+            max_x: fx + 2.5f32, max_y: 4.0f32, max_z: zFar,
+            cmd: gpucull.DrawIndexedIndirect.{
+                index_count: 96u32,
+                instance_count: 1u32,
+                first_index: (i * 96) as u32,
+                base_vertex: 0,
+                first_instance: i as u32,
+            },
+        }
+    }
+    var outCmds: [12]gpucull.DrawIndexedIndirect
+    let visCount = gpucull.CullAndEmitIndirect(items[..], OW_CULL_ITEMS, vp, gOwHiz[..], lay, true, false, outCmds[..])
+    var indirectBuf: [256]u8
+    report.visibleDraws = visCount
+    report.indirectBytes = gpucull.EncodeIndirectCommands(outCmds[..], visCount, indirectBuf[..])
+
+    // 6. 3D Gaussian Splats: Project & LSD radix sort back-to-front.
+    var splats: [8]splat.GaussianSplat
+    var zeroShL1: [9]f32
+    for i in 0..OW_SPLATS {
+        let angle = (i as f32) * 0.8f32
+        let px = -4.2f32 + (i as f32) * 1.2f32
+        let pz = 0.0f32 + math.sin(angle) * 2.5f32
+        let py = 0.8f32 + math.cos(angle * 1.3f32) * 0.55f32
+        splats[i] = splat.GaussianSplat.{
+            px: px, py: py, pz: pz,
+            sx: 0.52f32, sy: 0.40f32, sz: 0.52f32,
+            qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32,
+            opacity: 0.78f32,
+            sh_dc: [
+                0.2f32 + (i as f32) * 0.22f32,
+                0.9f32 + math.sin(angle) * 0.5f32,
+                1.3f32 - (i as f32) * 0.08f32,
+            ],
+            sh_l1: zeroShL1,
+        }
+    }
+    let view = owViewMat()
+    let proj = owProjMat()
+    var projected: [8]splat.ProjectedSplat
+    let projCount = splat.ProjectSplats(splats[..], OW_SPLATS, view, proj, OW_IMG_W as f32, OW_IMG_H as f32, 0.0f32, 1.5f32, 12.0f32, projected[..])
+    var sortKeys: [8]u32
+    var sortOrder: [8]u32
+    var tmpKeys: [8]u32
+    var tmpOrder: [8]u32
+    for i in 0..projCount {
+        sortKeys[i] = splat.DepthToSortKey(projected[i].view_z, true)
+        sortOrder[i] = i as u32
+    }
+    splat.RadixSortByDepth(sortKeys[..], sortOrder[..], tmpKeys[..], tmpOrder[..], projCount)
+    var sortedOk = true
+    for i in 1..projCount {
+        if projected[sortOrder[i - 1] as usize].view_z < projected[sortOrder[i] as usize].view_z {
+            sortedOk = false
+        }
+    }
+    report.projectedSplats = projCount
+    report.splatsSorted = sortedOk
+
+    if !emitPng {
+        return report
+    }
+
+    // Software-rasterize twilight sky, terrain ridge, ocean waves, fluid dye, and sorted splats.
+    let horizonY: usize = 38
+    let sunX: f32 = 112.0f32
+    let sunY: f32 = 20.0f32
+    for y in 0..OW_IMG_H {
+        for x in 0..OW_IMG_W {
+            let uNorm = (x as f32) / ((OW_IMG_W - 1) as f32)
+            let vNorm = (y as f32) / (horizonY as f32)
+            if y < horizonY {
+                let skyT = owClampF(vNorm, 0.0f32, 1.0f32)
+                var sr = owLerp(14.0f32, 62.0f32, skyT * skyT)
+                var sg = owLerp(24.0f32, 92.0f32, skyT)
+                var sb = owLerp(56.0f32, 128.0f32, skyT)
+                let dx = (x as f32) - sunX
+                let dy = (y as f32) - sunY
+                let dist = math.sqrt(dx * dx + dy * dy)
+                let glow = owClampF(1.0f32 - dist / 28.0f32, 0.0f32, 1.0f32)
+                sr += glow * glow * 195.0f32
+                sg += glow * glow * 145.0f32
+                sb += glow * glow * 75.0f32
+                if dist < 5.2f32 {
+                    sr = 255.0f32
+                    sg = 240.0f32
+                    sb = 195.0f32
+                }
+                // Terrain coastal ridge silhouette from scene3d/terrain.
+                let tx = -30.0f32 + uNorm * 60.0f32
+                let tz = -18.0f32
+                let th = terrain.SampleHeight(heights[..], tCfg, tx, tz)
+                let ridgePx = horizonY as f32 - th * 1.9f32
+                if (y as f32) >= ridgePx {
+                    let tn = terrain.SampleNormal(heights[..], tCfg, tx, tz)
+                    let sunDot = owClampF(tn[0] * 0.55f32 + tn[1] * 0.72f32 + tn[2] * 0.4f32, 0.2f32, 1.0f32)
+                    let fog = owClampF(((y as f32) - ridgePx) / 14.0f32, 0.0f32, 0.45f32)
+                    let tr = owLerp(38.0f32 + sunDot * 72.0f32, 58.0f32, fog)
+                    let tg = owLerp(58.0f32 + sunDot * 76.0f32, 86.0f32, fog)
+                    let tb = owLerp(54.0f32 + sunDot * 52.0f32, 108.0f32, fog)
+                    owSetPixel(x, y, tr, tg, tb)
+                } else {
+                    owSetPixel(x, y, sr, sg, sb)
+                }
+            } else {
+                let oceanT = owClampF(((y - horizonY) as f32) / ((OW_IMG_H - horizonY) as f32), 0.0f32, 1.0f32)
+                let depthZ = 4.0f32 + (1.0f32 - oceanT) * 28.0f32
+                let worldX = (uNorm - 0.5f32) * 32.0f32
+                let ws = ocean.EvaluateOcean(bands[..], bandCount, worldX, depthZ, 1.25f32)
+                let ndotl = owClampF(ws.nx * 0.45f32 + ws.ny * 0.82f32 + ws.nz * 0.35f32, 0.0f32, 1.0f32)
+                let fresnel = owClampF(1.0f32 - oceanT * 0.75f32, 0.15f32, 0.9f32)
+                var orCol = owLerp(10.0f32, 42.0f32, fresnel) + ndotl * 24.0f32
+                var ogCol = owLerp(46.0f32, 98.0f32, fresnel) + ndotl * 48.0f32
+                var obCol = owLerp(78.0f32, 134.0f32, fresnel) + ndotl * 56.0f32
+
+                // Sun specular shimmer on displaced ocean wave normals.
+                let specDx = math.abs((x as f32) - sunX)
+                let glint = owClampF(1.0f32 - specDx / (18.0f32 + oceanT * 24.0f32), 0.0f32, 1.0f32)
+                let waveBoost = owClampF((ws.dy + 0.3f32) * 1.4f32, 0.0f32, 1.0f32)
+                orCol += glint * glint * waveBoost * 185.0f32
+                ogCol += glint * glint * waveBoost * 155.0f32
+                obCol += glint * glint * waveBoost * 95.0f32
+
+                // Whitecap foam driven by Gerstner Jacobian compression.
+                if ws.foam > 0.08f32 {
+                    let fMix = owClampF(ws.foam * 1.2f32, 0.0f32, 0.85f32)
+                    orCol = owLerp(orCol, 232.0f32, fMix)
+                    ogCol = owLerp(ogCol, 242.0f32, fMix)
+                    obCol = owLerp(obCol, 248.0f32, fMix)
+                }
+
+                // Overlay bilinearly-interpolated advected MAC fluid dye swirl.
+                let fx = uNorm * ((OW_FLUID_N - 1) as f32)
+                let fy = oceanT * ((OW_FLUID_N - 1) as f32)
+                let fi0 = fx as usize
+                let fj0 = fy as usize
+                var fi1 = fi0 + 1
+                if fi1 >= OW_FLUID_N { fi1 = OW_FLUID_N - 1 }
+                var fj1 = fj0 + 1
+                if fj1 >= OW_FLUID_N { fj1 = OW_FLUID_N - 1 }
+                let tx = fx - (fi0 as f32)
+                let ty = fy - (fj0 as f32)
+                let d00 = dye[fluid.CIdx2D(OW_FLUID_N, fi0, fj0)]
+                let d10 = dye[fluid.CIdx2D(OW_FLUID_N, fi1, fj0)]
+                let d01 = dye[fluid.CIdx2D(OW_FLUID_N, fi0, fj1)]
+                let d11 = dye[fluid.CIdx2D(OW_FLUID_N, fi1, fj1)]
+                let dyeSample = owLerp(owLerp(d00, d10, tx), owLerp(d01, d11, tx), ty)
+                let dyeVal = owClampF(dyeSample * 1.4f32, 0.0f32, 0.65f32)
+                if dyeVal > 0.02f32 {
+                    orCol = owLerp(orCol, 56.0f32, dyeVal)
+                    ogCol = owLerp(ogCol, 224.0f32, dyeVal)
+                    obCol = owLerp(obCol, 198.0f32, dyeVal)
+                }
+                owSetPixel(x, y, orCol, ogCol, obCol)
+            }
+        }
+    }
+
+    // Alpha-blend depth-sorted 3D Gaussian splats back-to-front.
+    for si in 0..projCount {
+        let sp = projected[sortOrder[si] as usize]
+        let cx = (sp.ndc_x * 0.5f32 + 0.5f32) * (OW_IMG_W as f32)
+        let cy = (0.5f32 - sp.ndc_y * 0.5f32) * (OW_IMG_H as f32)
+        var rad = owClampF(sp.radius_px * 0.35f32, 2.5f32, 11.0f32)
+        let ix0 = owClampF(cx - rad, 0.0f32, (OW_IMG_W - 1) as f32) as usize
+        let ix1 = owClampF(cx + rad, 0.0f32, (OW_IMG_W - 1) as f32) as usize
+        let iy0 = owClampF(cy - rad, 0.0f32, (OW_IMG_H - 1) as f32) as usize
+        let iy1 = owClampF(cy + rad, 0.0f32, (OW_IMG_H - 1) as f32) as usize
+        for py in iy0..(iy1 + 1) {
+            for px in ix0..(ix1 + 1) {
+                let dx = (px as f32) - cx
+                let dy = (py as f32) - cy
+                let d2 = (dx * dx + dy * dy) / (rad * rad)
+                if d2 < 1.0f32 {
+                    let w = (1.0f32 - d2) * (1.0f32 - d2) * sp.opacity * 0.72f32
+                    owBlendPixel(px, py, sp.r * 255.0f32, sp.g * 255.0f32, sp.b * 255.0f32, w)
+                }
+            }
+        }
+    }
+
+    let pngLen = imagepipe.EncodePNG(gOwRgba[..], OW_IMG_W as u32, OW_IMG_H as u32, gOwScratch[..], gOwPng[..])
+    report.pngBytes = pngLen
+    if pngLen > 8 {
+        let info = imagepipe.Probe(gOwPng[0..pngLen])
+        report.pngValid = info.is_some() && info.val.format == imagepipe.Format.PNG && info.val.width == (OW_IMG_W as u32) && info.val.height == (OW_IMG_H as u32)
+    }
+    return report
+}
+
+func main() uses /io/stdout:wo, /fs:rw {
+    let rep = owRunScene(true)
+    guard rep.pngValid && rep.pngBytes > 0 && rep.kfldOk && rep.splatsSorted else {
+        println("OCEAN_WORLD_FAIL")
+        return
+    }
+    let wr = fs.write_file(OW_OUT_PATH, gOwPng[0..rep.pngBytes])
+    guard wr.err == 0 && wr.val == rep.pngBytes else {
+        println("OCEAN_WORLD_WRITE_FAIL")
+        return
+    }
+    println("OCEAN_WORLD_OK patches={rep.patches} visible_draws={rep.visibleDraws} indirect_bytes={rep.indirectBytes} splats={rep.projectedSplats} ticks={rep.simTicks} fluid_div_before={rep.fluidDivBefore} fluid_div_after={rep.fluidDivAfter} kfld_bytes={rep.kfldBytes} png_bytes={rep.pngBytes} out={OW_OUT_PATH}")
+}
