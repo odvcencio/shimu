@@ -1,0 +1,95 @@
+pkg shimu.net.server
+
+import (
+    std.http
+    std.text
+)
+
+func decodeTestReq(raw: []u8) -> http.Request {
+    let r = http.Decode(1, raw)
+    assert(r.err == 0)
+    return r.val
+}
+
+test "ShouldKeepAlive enforces HTTP/1.1 defaults, Connection close, HTTP/1.0, and max_requests" {
+    let pol = DefaultConnectionPolicy()
+    let h11 = decodeTestReq(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    assert(ShouldKeepAlive(&h11, 1, &pol))
+    assert(ShouldKeepAlive(&h11, 127, &pol))
+    assert(!ShouldKeepAlive(&h11, 128, &pol))
+
+    let h11Close = decodeTestReq(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
+    assert(!ShouldKeepAlive(&h11Close, 1, &pol))
+
+    // Mixed tokens: close always wins (fail closed).
+    let h11Mixed = decodeTestReq(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive, Close\r\n\r\n")
+    assert(!ShouldKeepAlive(&h11Mixed, 1, &pol))
+
+    let h10Default = decodeTestReq(b"GET / HTTP/1.0\r\nHost: example.test\r\n\r\n")
+    assert(!ShouldKeepAlive(&h10Default, 1, &pol))
+
+    let h10Keep = decodeTestReq(b"GET / HTTP/1.0\r\nHost: example.test\r\nConnection: Keep-Alive\r\n\r\n")
+    assert(ShouldKeepAlive(&h10Keep, 1, &pol))
+
+    let strictPol = ConnectionPolicy.{
+        max_requests: 2,
+        idle_timeout_ms: 1000,
+        allow_http10_keepalive: false,
+    }
+    assert(!ShouldKeepAlive(&h10Keep, 1, &strictPol))
+    assert(ShouldKeepAlive(&h11, 1, &strictPol))
+    assert(!ShouldKeepAlive(&h11, 2, &strictPol))
+
+    // max_requests == 0 means unlimited count (still respects Connection: close and version).
+    let unlim = ConnectionPolicy.{
+        max_requests: 0,
+        idle_timeout_ms: 1000,
+        allow_http10_keepalive: true,
+    }
+    assert(ShouldKeepAlive(&h11, 9999, &unlim))
+    assert(!ShouldKeepAlive(&h11Close, 1, &unlim))
+}
+
+func testCountHandler(req: &http.Request) -> bool {
+    return !text.Equal(req.path, b"/stop")
+}
+
+test "ServeKeepAlive serves multiple HTTP/1.1 requests and stops on Connection close" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    let peer = dialListener(&l)?
+    defer net.close(peer)
+    let fd = l.AcceptClient(1000) ?? -1
+    assert(fd >= 0)
+    defer net.close(fd)
+
+    // Pipeline two requests: first keeps alive, second closes.
+    let req1 = b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let sent1 = net.write_timeout(peer, req1, 1000)
+    assert(sent1.err == 0 && sent1.val == req1.len)
+
+    // Use max_requests = 1 so ServeKeepAlive returns without blocking on peer.
+    let pol1 = ConnectionPolicy.{
+        max_requests: 1,
+        idle_timeout_ms: 1000,
+        allow_http10_keepalive: true,
+    }
+    var buf: [1024]u8
+    assert(ServeKeepAlive(fd, buf[..], &pol1, testCountHandler) == 1)
+
+    let req2 = b"GET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let sent2 = net.write_timeout(peer, req2, 1000)
+    assert(sent2.err == 0 && sent2.val == req2.len)
+    let pol2 = ConnectionPolicy.{
+        max_requests: 4,
+        idle_timeout_ms: 1000,
+        allow_http10_keepalive: true,
+    }
+    assert(ServeKeepAlive(fd, buf[..], &pol2, testCountHandler) == 1)
+
+    // Handler returning false stops loop immediately.
+    let reqStop = b"GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let sent3 = net.write_timeout(peer, reqStop, 1000)
+    assert(sent3.err == 0 && sent3.val == reqStop.len)
+    assert(ServeKeepAlive(fd, buf[..], &pol2, testCountHandler) == 1)
+}
