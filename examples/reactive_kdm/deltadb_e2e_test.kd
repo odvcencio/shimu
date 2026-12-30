@@ -87,7 +87,8 @@ func dbStopPidBounded(pid: i32, grace_ms: u64) -> bool uses /proc:exec, /clock:r
 }
 
 // Polls a child stdout redirect file until a newline arrives, the child exits, or deadline expires.
-func dbReadReadyLine(path: str, pid: i32, timeout_ms: u64, mut out: []mut u8) -> usize uses /fs:ro, /proc:exec, /clock:ro {
+// Returns (line_len, reaped_flag) so callers NEVER re-signal an already-reaped PID.
+func dbReadReadyLine(path: str, pid: i32, timeout_ms: u64, mut out: []mut u8) -> (usize, bool) uses /fs:ro, /proc:exec, /clock:ro {
     let deadline = (clock.mono_ns() as u64) + timeout_ms * 1000000u64
     while (clock.mono_ns() as u64) < deadline {
         let fd = fs.open_ro(path)
@@ -97,7 +98,7 @@ func dbReadReadyLine(path: str, pid: i32, timeout_ms: u64, mut out: []mut u8) ->
             if rd.err == 0 && rd.val > 0 {
                 let nl = text.FindByte(out[0..rd.val], 10u8)
                 if nl.is_some() {
-                    return nl.val
+                    return (nl.val, false)
                 }
             }
         }
@@ -110,14 +111,14 @@ func dbReadReadyLine(path: str, pid: i32, timeout_ms: u64, mut out: []mut u8) ->
                 fs.close(fd2.val)
                 if rd2.err == 0 && rd2.val > 0 {
                     let nl2 = text.FindByte(out[0..rd2.val], 10u8)
-                    return if nl2.is_some() { nl2.val } else { rd2.val }
+                    return (if nl2.is_some() { nl2.val } else { rd2.val }, true)
                 }
             }
-            return 0
+            return (0, true)
         }
         clock.sleep_ms(10)
     }
-    return 0
+    return (0, false)
 }
 
 // Strict per-connection PGWire v3 mock:
@@ -149,7 +150,7 @@ func dbBuildMockPgScript(mut out: []mut u8) -> usize {
     p = text.Put(out, p, b"if(q===\"SELECT '__CTRL_TRANSCRIPT__'\"){rd(s);row(s,tr.join(','));cc(s,'SELECT 1');rfq(s,'I');continue;}")
     p = text.Put(out, p, b"if(q==='BEGIN'){if(inTx){txFailed=true;err(s,'25P02','nested');rfq(s,'E');continue;}b++;inTx=true;txFailed=false;staged=new Map();tr.push('BEG');cc(s,'BEGIN');rfq(s,'T');continue;}")
     p = text.Put(out, p, b"if(q==='COMMIT'){if(!inTx){err(s,'25P02','not in tx');rfq(s,'I');continue;}if(!txFailed){c++;for(const [rk,rv] of staged){rows.set(rk,rv);}inTx=false;staged=new Map();tr.push('COM');cc(s,'COMMIT');rfq(s,'I');}else{inTx=false;txFailed=false;staged=new Map();tr.push('RBK');cc(s,'ROLLBACK');rfq(s,'I');}continue;}")
-    p = text.Put(out, p, b"if(q==='ROLLBACK'){if(!inTx){err(s,'25P02','not in tx');rfq(s,'I');continue;}if(mode==='rb_fail'){err(s,'42601','rb fail');rfq(s,'E');continue;}rb++;inTx=false;txFailed=false;staged=new Map();tr.push('RBK');cc(s,'ROLLBACK');rfq(s,'I');continue;}")
+    p = text.Put(out, p, b"if(q==='ROLLBACK'){if(!inTx){err(s,'25P02','not in tx');rfq(s,'I');continue;}if(mode==='rb_fail'){tr.push('RBK_FAIL');err(s,'42601','rb fail');rfq(s,'E');continue;}rb++;inTx=false;txFailed=false;staged=new Map();tr.push('RBK');cc(s,'ROLLBACK');rfq(s,'I');continue;}")
     p = text.Put(out, p, b"const sm=q.match(/^SELECT v FROM ([A-Za-z_][A-Za-z0-9_]*) WHERE k = /);if(sm){if(txFailed){err(s,'25P02','aborted');rfq(s,'E');continue;}const kl=rdLit(q,sm[0].length);if(!kl||kl[1]!==q.length){err(s,'42601','bad sel');rfq(s,inTx?'E':'I');continue;}sel++;tr.push('SEL');const rk=kof(sm[1],kl[0]);const val=inTx&&staged.has(rk)?staged.get(rk):rows.get(rk);rd(s);if(val!==undefined){row(s,val);cc(s,'SELECT 1');}else{cc(s,'SELECT 0');}rfq(s,inTx?'T':'I');continue;}")
     p = text.Put(out, p, b"const im=q.match(/^INSERT INTO ([A-Za-z_][A-Za-z0-9_]*) \\(k, v\\) VALUES \\(/);if(im){if(!inTx||txFailed){txFailed=inTx;err(s,'25P02','bad tx');rfq(s,inTx?'E':'I');continue;}const kl=rdLit(q,im[0].length);if(!kl||q.slice(kl[1],kl[1]+2)!==', '){txFailed=true;err(s,'42601','bad ins k');rfq(s,'E');continue;}const vl=rdLit(q,kl[1]+2);if(!vl||q.slice(vl[1])!==')'){txFailed=true;err(s,'42601','bad ins v');rfq(s,'E');continue;}ins++;tr.push('INS');if(mode==='dup'||mode==='rb_fail'){txFailed=true;staged=new Map();err(s,'23505','dup');rfq(s,'E');continue;}const rk=kof(im[1],kl[0]);if(rows.has(rk)||staged.has(rk)){txFailed=true;staged=new Map();err(s,'23505','dup');rfq(s,'E');continue;}staged.set(rk,vl[0]);cc(s,'INSERT 0 1');rfq(s,'T');continue;}")
     p = text.Put(out, p, b"const um=q.match(/^UPDATE ([A-Za-z_][A-Za-z0-9_]*) SET v = /);if(um){if(!inTx||txFailed){txFailed=inTx;err(s,'25P02','bad tx');rfq(s,inTx?'E':'I');continue;}const vl=rdLit(q,um[0].length);if(!vl||q.slice(vl[1],vl[1]+11)!==' WHERE k = '){txFailed=true;err(s,'42601','bad upd v');rfq(s,'E');continue;}const kl=rdLit(q,vl[1]+11);if(!kl||q.slice(kl[1],kl[1]+9)!==' AND v = '){txFailed=true;err(s,'42601','missing cas');rfq(s,'E');continue;}const pl=rdLit(q,kl[1]+9);if(!pl||pl[1]!==q.length){txFailed=true;err(s,'42601','bad upd p');rfq(s,'E');continue;}upd++;tr.push('UPD');if(mode==='dup'||mode==='rb_fail'){txFailed=true;staged=new Map();err(s,'23505','conflict');rfq(s,'E');continue;}const rk=kof(um[1],kl[0]);const cur=staged.has(rk)?staged.get(rk):rows.get(rk);if(cur!==pl[0]){cc(s,'UPDATE 0');rfq(s,'T');continue;}staged.set(rk,vl[0]);cc(s,'UPDATE 1');rfq(s,'T');continue;}")
@@ -269,13 +270,17 @@ func runDeltaDbE2e() -> bool uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:r
         guard st.err == 0 else { return false }
         pg_pid = st.val
     }
+    var pg_reaped = false
     defer {
-        let _ = dbStopPidBounded(pg_pid, 500u64)
+        if !pg_reaped {
+            let _ = dbStopPidBounded(pg_pid, 500u64)
+        }
     }
 
     var pg_ready: [256]u8
-    let prlen = dbReadReadyLine(pg_out_p[0..pg_out_len].as_str(), pg_pid, 5000u64, pg_ready[..])
-    guard prlen > 0 else { return false }
+    let (prlen, pg_exited) = dbReadReadyLine(pg_out_p[0..pg_out_len].as_str(), pg_pid, 5000u64, pg_ready[..])
+    if pg_exited { pg_reaped = true }
+    guard prlen > 0 && !pg_reaped else { return false }
     let pg_pos = text.Find(pg_ready[0..prlen], b"127.0.0.1:")
     guard pg_pos.is_some() else { return false }
     let pg_addr = pg_ready[pg_pos.val..prlen]
@@ -302,13 +307,17 @@ func runDeltaDbE2e() -> bool uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:r
     let s1 = proc.start(srv_bin[0..sbin_len].as_str(), run_args[..], srv_env[..], "", "/dev/null", srv1_out_p[0..srv1_out_len].as_str(), "/dev/null")
     guard s1.err == 0 else { return false }
     pid1 = s1.val
+    var pid1_reaped = false
     defer {
-        let _ = dbStopPidBounded(pid1, 500u64)
+        if !pid1_reaped {
+            let _ = dbStopPidBounded(pid1, 500u64)
+        }
     }
 
     var rline: [256]u8
-    let rlen1 = dbReadReadyLine(srv1_out_p[0..srv1_out_len].as_str(), pid1, 5000u64, rline[..])
-    guard rlen1 > 0 else { return false }
+    let (rlen1, p1_exited) = dbReadReadyLine(srv1_out_p[0..srv1_out_len].as_str(), pid1, 5000u64, rline[..])
+    if p1_exited { pid1_reaped = true }
+    guard rlen1 > 0 && !pid1_reaped else { return false }
     let ppos1 = text.Find(rline[0..rlen1], b"127.0.0.1:")
     guard ppos1.is_some() else { return false }
     let port1 = rkParseU16(rline[ppos1.val + 10..rlen1])
@@ -349,19 +358,23 @@ func runDeltaDbE2e() -> bool uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:r
 
     // Stop instance #1 cleanly before restarting.
     guard dbStopPidBounded(pid1, 500u64) else { return false }
-    pid1 = 0
+    pid1_reaped = true
 
     // --- Instance #2: restart re-hydrates persisted value ---
     var pid2: i32 = 0
     let s2 = proc.start(srv_bin[0..sbin_len].as_str(), run_args[..], srv_env[..], "", "/dev/null", srv2_out_p[0..srv2_out_len].as_str(), "/dev/null")
     guard s2.err == 0 else { return false }
     pid2 = s2.val
+    var pid2_reaped = false
     defer {
-        let _ = dbStopPidBounded(pid2, 500u64)
+        if !pid2_reaped {
+            let _ = dbStopPidBounded(pid2, 500u64)
+        }
     }
 
-    let rlen2 = dbReadReadyLine(srv2_out_p[0..srv2_out_len].as_str(), pid2, 5000u64, rline[..])
-    guard rlen2 > 0 else { return false }
+    let (rlen2, p2_exited) = dbReadReadyLine(srv2_out_p[0..srv2_out_len].as_str(), pid2, 5000u64, rline[..])
+    if p2_exited { pid2_reaped = true }
+    guard rlen2 > 0 && !pid2_reaped else { return false }
     let ppos2 = text.Find(rline[0..rlen2], b"127.0.0.1:")
     guard ppos2.is_some() else { return false }
     let port2 = rkParseU16(rline[ppos2.val + 10..rlen2])
@@ -386,22 +399,23 @@ func runDeltaDbE2e() -> bool uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:r
     let (st_rf, bs_rf, te_rf) = dbPostAction(port2, ck2[0..ck2l], cs2[0..cs2l], b"{\"value\":\"777\",\"txId\":\"tx4\"}", resp[..])
     guard st_rf == 503 && text.Find(resp[bs_rf..te_rf], b"\"db_rollback_failed\"").is_some() && text.Find(resp[bs_rf..te_rf], b"\"rolled_back\":false").is_some() else { return false }
 
-    // 6. External concurrent modification -> CAS UPDATE 0 -> HTTP 409 ("db_stale_conflict","rolled_back":false)!
+    // 6. External concurrent modification -> CAS UPDATE 0 -> pre-COMMIT ROLLBACK -> HTTP 409 ("db_stale_conflict","rolled_back":true)!
     let _ = dbCtrlQuery(&pg_cfg, b"SELECT '__CTRL_MODE_ok__'", ctrl_buf[..])
     let _ = dbCtrlQuery(&pg_cfg, b"SELECT '__CTRL_SET_ROW__'", ctrl_buf[..])
     let (st_st, bs_st, te_st) = dbPostAction(port2, ck2[0..ck2l], cs2[0..cs2l], b"{\"value\":\"666\",\"txId\":\"tx5\"}", resp[..])
-    guard st_st == 409 && text.Find(resp[bs_st..te_st], b"\"db_stale_conflict\"").is_some() && text.Find(resp[bs_st..te_st], b"\"rolled_back\":false").is_some() else { return false }
+    guard st_st == 409 && text.Find(resp[bs_st..te_st], b"\"db_stale_conflict\"").is_some() && text.Find(resp[bs_st..te_st], b"\"rolled_back\":true").is_some() else { return false }
 
     // Server graph state MUST still be unmutated ("o'brien<b>")!
     let (st_chk, bs_chk, te_chk) = rkHttpReq(port2, b"GET /api/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
     guard st_chk == 200 && text.Find(resp[bs_chk..te_chk], b"o'brien\\u003cb\\u003e").is_some() else { return false }
     guard text.Find(resp[bs_chk..te_chk], b"999").is_none() && text.Find(resp[bs_chk..te_chk], b"777").is_none() && text.Find(resp[bs_chk..te_chk], b"666").is_none() else { return false }
 
-    // Verify exact ordered PGWire v3 protocol transcript!
-    let tlen = dbCtrlQuery(&pg_cfg, b"SELECT '__CTRL_TRANSCRIPT__'", ctrl_buf[..])
+    // Verify exact ordered PGWire v3 protocol transcript (including RBK_FAIL and pre-COMMIT RBK on CAS UPDATE 0)!
+    var tr_buf: [256]u8
+    let tlen = dbCtrlQuery(&pg_cfg, b"SELECT '__CTRL_TRANSCRIPT__'", tr_buf[..])
     guard tlen > 0 else { return false }
-    let tr = ctrl_buf[0..tlen]
-    guard text.Equal(tr, b"SEL,BEG,INS,COM,BEG,UPD,COM,SEL,BEG,UPD,RBK,BEG,UPD,BEG,UPD,COM") else {
+    let tr = tr_buf[0..tlen]
+    guard text.Equal(tr, b"SEL,BEG,INS,COM,BEG,UPD,COM,SEL,BEG,UPD,RBK,BEG,UPD,RBK_FAIL,BEG,UPD,RBK") else {
         println("TRANSCRIPT_MISMATCH={}", tr.as_str())
         return false
     }
@@ -413,7 +427,7 @@ func runDeltaDbE2e() -> bool uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:r
     // Stop PGWire mock cleanly and confirm exit -> next action MUST return HTTP 503 ("db_unavailable")!
     let _ = dbCtrlQuery(&pg_cfg, b"SELECT '__CTRL_STOP__'", ctrl_buf[..])
     guard dbStopPidBounded(pg_pid, 2000u64) else { return false }
-    pg_pid = 0
+    pg_reaped = true
     let (st_503, bs_503, te_503) = dbPostAction(port2, ck2[0..ck2l], cs2[0..cs2l], b"{\"value\":\"888\",\"txId\":\"tx6\"}", resp[..])
     guard st_503 == 503 && text.Find(resp[bs_503..te_503], b"\"db_unavailable\"").is_some() else { return false }
 
