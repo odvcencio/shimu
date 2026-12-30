@@ -12,13 +12,17 @@ const kd_env=globalThis;
 const kd_doc=kd_env.document;
 kd_ui.initShimuUI(kd_doc);
 const kd_root=kd_doc.documentElement;
+const kd_shell=kd_doc.querySelector(".ui-gallery-shell");
 const kd_themeLabel=kd_doc.getElementById("ui-active-theme");
 const kd_modeLabel=kd_doc.getElementById("ui-active-mode");
 const kd_densityLabel=kd_doc.getElementById("ui-active-density");
 for(const kd_btn of kd_doc.querySelectorAll("[data-ui-theme-pick]")){
 kd_btn.addEventListener("click",((kd_ev)=>{
 const kd_t=(kd_btn.getAttribute("data-ui-theme-pick")||"zinc");
-kd_root.setAttribute("data-theme",kd_t);
+kd_root.setAttribute("data-shimu-theme",kd_t);
+if(kd_shell){
+kd_shell.setAttribute("data-shimu-theme",kd_t);
+}
 kd_setActive(kd_doc,"[data-ui-theme-pick]","data-ui-theme-pick",kd_t);
 if(kd_themeLabel){
 kd_themeLabel.textContent=kd_t;
@@ -29,8 +33,12 @@ kd_themeLabel.textContent=kd_t;
 for(const kd_btn of kd_doc.querySelectorAll("[data-ui-mode-pick]")){
 kd_btn.addEventListener("click",((kd_ev)=>{
 const kd_m=(kd_btn.getAttribute("data-ui-mode-pick")||"dark");
-kd_root.setAttribute("data-mode",kd_m);
+kd_root.setAttribute("data-theme",kd_m);
 kd_root.classList.toggle("dark",(kd_m==="dark"));
+if(kd_shell){
+kd_shell.setAttribute("data-theme",kd_m);
+kd_shell.classList.toggle("dark",(kd_m==="dark"));
+}
 kd_setActive(kd_doc,"[data-ui-mode-pick]","data-ui-mode-pick",kd_m);
 if(kd_modeLabel){
 kd_modeLabel.textContent=kd_m;
@@ -41,7 +49,10 @@ kd_modeLabel.textContent=kd_m;
 for(const kd_btn of kd_doc.querySelectorAll("[data-ui-density-pick]")){
 kd_btn.addEventListener("click",((kd_ev)=>{
 const kd_d=(kd_btn.getAttribute("data-ui-density-pick")||"default");
-kd_root.setAttribute("data-density",kd_d);
+kd_root.setAttribute("data-shimu-density",kd_d);
+if(kd_shell){
+kd_shell.setAttribute("data-shimu-density",kd_d);
+}
 kd_setActive(kd_doc,"[data-ui-density-pick]","data-ui-density-pick",kd_d);
 if(kd_densityLabel){
 kd_densityLabel.textContent=kd_d;
