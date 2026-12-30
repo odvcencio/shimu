@@ -180,6 +180,8 @@ test("parseChord & formatAriaKeyshortcuts handle Mod+K cross-platform", () => {
 
   assert.equal(parseChord("Mod+Ctrl+K", "Linux"), null)
   assert.equal(formatAriaKeyshortcuts(parseChord("Shift+Space", "Linux")), "Shift+Space")
+  assert.equal(formatAriaKeyshortcuts(parseChord("Alt+Shift+K", "Linux")), "Alt+Shift+K")
+  assert.equal(formatAriaKeyshortcuts(parseChord("Ctrl+Alt+K", "Linux")), "Control+Alt+K")
 })
 
 test("toast host creates accessible ARIA live region, alert vs status, max cap, Escape", () => {
