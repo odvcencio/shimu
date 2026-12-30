@@ -11,6 +11,7 @@ pkg main
 
 import (
     std.json
+    std.mldsa
     std.text
     shimu.web.release
 )
@@ -29,11 +30,37 @@ var gReleaseCmdFactsBuf: [1048576]u8
 
 var gReleaseCmdProcBuf: [16384]u8
 
+var gReleaseCmdMldsaPk: [1952]u8
+
+var gReleaseCmdMldsaSk: [4032]u8
+
+var gReleaseCmdMldsaSig: [3309]u8
+
+var gReleaseCmdMldsaHex: [6620]u8
+
+var gReleaseCmdMldsaRaw: [8192]u8
+
 var gReleaseCmdCfg: release.ReleaseConfig
 
 var gReleaseCmdRec: release.ReleaseReceipt
 
 var gReleaseCmdReport: release.VerifyReport
+
+var gReleaseCmdCwdBuf: [4096]u8
+
+var gReleaseCmdNormBufs: [7][4096]u8
+
+var gReleaseCmdEntryBufs: [7][4096]u8
+
+var gReleaseCmdDummyBuf: [4096]u8
+
+var gReleaseCmdJoinBuf: [4096]u8
+
+var gReleaseCmdLinkBuf: [4096]u8
+
+var gReleaseCmdSymWorkA: [4096]u8
+
+var gReleaseCmdSymWorkB: [4096]u8
 
 struct ReleaseCmdOpts {
     hasPlatform: bool,
@@ -51,6 +78,12 @@ struct ReleaseCmdOpts {
     hasSignKey: bool,
     signKey: [256]u8,
     signKeyLen: usize,
+    hasMldsaKey: bool,
+    mldsaKey: [256]u8,
+    mldsaKeyLen: usize,
+    hasMldsaPub: bool,
+    mldsaPub: [256]u8,
+    mldsaPubLen: usize,
     verifyMode: bool,
     verifyPath: [256]u8,
     verifyPathLen: usize,
@@ -84,6 +117,10 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
     opts.sbomPathLen = 0
     opts.hasSignKey = false
     opts.signKeyLen = 0
+    opts.hasMldsaKey = false
+    opts.mldsaKeyLen = 0
+    opts.hasMldsaPub = false
+    opts.mldsaPubLen = 0
     opts.verifyMode = false
     opts.verifyPathLen = 0
     var i: usize = 0
@@ -141,6 +178,34 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
             }
             opts.signKeyLen = text.Put(opts.signKey[..], 0, sk)
             opts.hasSignKey = true
+        } else if text.Equal(a, b"--mldsa-key") {
+            guard i < args.len else {
+                return false
+            }
+            let mk = str.as_bytes(args[i])
+            i += 1
+            guard releaseCmdValidPath(mk, opts.mldsaKey.len) else {
+                return false
+            }
+            if mk[0] == 64u8 && mk.len < 2 {
+                return false
+            }
+            opts.mldsaKeyLen = text.Put(opts.mldsaKey[..], 0, mk)
+            opts.hasMldsaKey = true
+        } else if text.Equal(a, b"--mldsa-pub") {
+            guard i < args.len else {
+                return false
+            }
+            let mp = str.as_bytes(args[i])
+            i += 1
+            guard releaseCmdValidPath(mp, opts.mldsaPub.len) else {
+                return false
+            }
+            if mp[0] == 64u8 && mp.len < 2 {
+                return false
+            }
+            opts.mldsaPubLen = text.Put(opts.mldsaPub[..], 0, mp)
+            opts.hasMldsaPub = true
         } else if text.Equal(a, b"--verify") {
             guard i < args.len else {
                 return false
@@ -157,12 +222,15 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
         }
     }
     if opts.verifyMode {
-        // Fail closed when --verify is mixed with build/seal/sbom flags.
-        // --sign-key is allowed with --verify to enforce HMAC sidecar verification.
-        guard !opts.hasPlatform && !opts.seal && !opts.embedAssets && opts.ioMode == RELEASE_CMD_IO_DEFAULT && !opts.hasOut && !opts.hasSbom else {
+        // Fail closed when --verify is mixed with build/seal/sbom flags or both --mldsa-key and --mldsa-pub.
+        // --sign-key, --mldsa-key, or --mldsa-pub are allowed with --verify to enforce sidecar verification.
+        guard !opts.hasPlatform && !opts.seal && !opts.embedAssets && opts.ioMode == RELEASE_CMD_IO_DEFAULT && !opts.hasOut && !opts.hasSbom && !(opts.hasMldsaKey && opts.hasMldsaPub) else {
             return false
         }
         return true
+    }
+    guard !opts.hasMldsaPub else {
+        return false
     }
     if opts.seal {
         guard release.PlatformSupportsSeal(opts.platform[0..opts.platformLen]) else {
@@ -496,6 +564,796 @@ func releaseCmdVerifySignatureSidecar(receiptPath: []u8, payload: []u8, keySpec:
     return ok
 }
 
+func releaseCmdMldsaCtx() -> []u8 {
+    return b"shimu-release-receipt-v1"
+}
+
+func releaseCmdMldsaSigPath(receiptPath: []u8, mut out: []mut u8) -> usize {
+    guard receiptPath.len > 0 && receiptPath.len + 10 <= out.len else {
+        return 0
+    }
+    let n = text.Put(out, 0, receiptPath)
+    return text.Put(out, n, b".mldsa.sig")
+}
+
+// Resolves a 32-byte ML-DSA-65 seed from either 64 hex chars or 32 raw bytes
+// (directly or via @ENV). Fails closed on any other length or non-hex 64B input.
+func releaseCmdResolveMldsaSeed(spec: []u8, mut seedOut: []mut u8) -> bool uses /env:ro {
+    guard seedOut.len == mldsa.MLDSA65_SEED_BYTES else {
+        return false
+    }
+    var rawBuf: [256]u8
+    let rawLen = releaseCmdResolveSignKey(spec, rawBuf[..])
+    guard rawLen > 0 else {
+        return false
+    }
+    let raw = rawBuf[0..rawLen]
+    var ok = false
+    if raw.len == 64 {
+        ok = releaseCmdDecodeHex32(raw, seedOut)
+    } else if raw.len == mldsa.MLDSA65_SEED_BYTES {
+        for i in 0..mldsa.MLDSA65_SEED_BYTES {
+            seedOut[i] = raw[i]
+        }
+        ok = true
+    }
+    releaseCmdZeroBytes(rawBuf[0..rawLen])
+    if !ok {
+        releaseCmdZeroBytes(seedOut)
+    }
+    return ok
+}
+
+func releaseCmdEncodeHex(src: []u8, mut dst: []mut u8) -> usize {
+    guard src.len * 2 <= dst.len else {
+        return 0
+    }
+    let hex = b"0123456789abcdef"
+    for i in 0..src.len {
+        let b = src[i] as usize
+        dst[i * 2] = hex[b >> 4]
+        dst[i * 2 + 1] = hex[b & 0x0f]
+    }
+    return src.len * 2
+}
+
+func releaseCmdDecodeHexExact(raw: []u8, mut dst: []mut u8) -> bool {
+    guard raw.len == dst.len * 2 else {
+        return false
+    }
+    for i in 0..dst.len {
+        let hi = releaseCmdHexVal(raw[i * 2])
+        let lo = releaseCmdHexVal(raw[i * 2 + 1])
+        guard hi >= 0 && lo >= 0 else {
+            return false
+        }
+        dst[i] = ((hi << 4) | lo) as u8
+    }
+    return true
+}
+
+func releaseCmdWriteMldsaSidecar(receiptPath: []u8, payload: []u8, keySpec: []u8) -> bool uses /env:ro, /fs:rw {
+    var seed: [32]u8
+    guard releaseCmdResolveMldsaSeed(keySpec, seed[..]) else {
+        return false
+    }
+    let kgOk = mldsa.MlDsa65KeyGenInternal(seed[..], gReleaseCmdMldsaPk[..], gReleaseCmdMldsaSk[..])
+    releaseCmdZeroBytes(seed[..])
+    guard kgOk else {
+        releaseCmdZeroBytes(gReleaseCmdMldsaSk[..])
+        return false
+    }
+    let signOk = mldsa.MlDsa65SignDeterministic(gReleaseCmdMldsaSk[..], payload, releaseCmdMldsaCtx(), gReleaseCmdMldsaSig[..])
+    releaseCmdZeroBytes(gReleaseCmdMldsaSk[..])
+    guard signOk else {
+        releaseCmdZeroBytes(gReleaseCmdMldsaSig[..])
+        return false
+    }
+    let hexLen = releaseCmdEncodeHex(gReleaseCmdMldsaSig[..], gReleaseCmdMldsaHex[0..mldsa.MLDSA65_SIG_BYTES * 2])
+    releaseCmdZeroBytes(gReleaseCmdMldsaSig[..])
+    guard hexLen == mldsa.MLDSA65_SIG_BYTES * 2 else {
+        return false
+    }
+    gReleaseCmdMldsaHex[hexLen] = 10u8
+    var sigPath: [272]u8
+    let spl = releaseCmdMldsaSigPath(receiptPath, sigPath[..])
+    guard spl > 0 else {
+        return false
+    }
+    return fs.write_file(sigPath[0..spl].as_str(), gReleaseCmdMldsaHex[0..hexLen + 1]).err == 0
+}
+
+func releaseCmdResolveMldsaPubKey(spec: []u8, mut pkOut: []mut u8) -> bool uses /env:ro, /fs:ro {
+    guard spec.len > 0 && pkOut.len == mldsa.MLDSA65_PK_BYTES else {
+        return false
+    }
+    var rawLen: usize = 0
+    if spec[0] == 64u8 {
+        guard spec.len >= 2 else {
+            return false
+        }
+        let envVal = os.env(spec[1..spec.len].as_str())
+        guard envVal.has_val else {
+            return false
+        }
+        let eb = str.as_bytes(envVal.val)
+        guard eb.len > 0 && eb.len <= gReleaseCmdMldsaRaw.len else {
+            return false
+        }
+        rawLen = text.Put(gReleaseCmdMldsaRaw[..], 0, eb)
+    } else {
+        let rd = releaseCmdReadAll(spec, gReleaseCmdMldsaRaw[..])
+        guard rd.err == 0 && rd.val > 0 else {
+            return false
+        }
+        rawLen = rd.val
+    }
+    var ok = false
+    if rawLen == mldsa.MLDSA65_PK_BYTES {
+        for i in 0..mldsa.MLDSA65_PK_BYTES {
+            pkOut[i] = gReleaseCmdMldsaRaw[i]
+        }
+        ok = true
+    } else {
+        let trimmed = text.TrimAscii(gReleaseCmdMldsaRaw[0..rawLen])
+        if trimmed.len == mldsa.MLDSA65_PK_BYTES * 2 {
+            ok = releaseCmdDecodeHexExact(trimmed, pkOut)
+        }
+    }
+    releaseCmdZeroBytes(gReleaseCmdMldsaRaw[0..rawLen])
+    if !ok {
+        releaseCmdZeroBytes(pkOut)
+    }
+    return ok
+}
+
+func releaseCmdVerifyMldsaSidecarWithPk(receiptPath: []u8, payload: []u8, pk: []u8) -> bool uses /fs:ro {
+    guard pk.len == mldsa.MLDSA65_PK_BYTES else {
+        return false
+    }
+    var sigPath: [272]u8
+    let spl = releaseCmdMldsaSigPath(receiptPath, sigPath[..])
+    guard spl > 0 else {
+        return false
+    }
+    let rd = releaseCmdReadAll(sigPath[0..spl], gReleaseCmdMldsaRaw[..])
+    guard rd.err == 0 else {
+        return false
+    }
+    let sigHex = text.TrimAscii(gReleaseCmdMldsaRaw[0..rd.val])
+    let decOk = releaseCmdDecodeHexExact(sigHex, gReleaseCmdMldsaSig[..])
+    releaseCmdZeroBytes(gReleaseCmdMldsaRaw[0..rd.val])
+    guard decOk else {
+        releaseCmdZeroBytes(gReleaseCmdMldsaSig[..])
+        return false
+    }
+    let ok = mldsa.MlDsa65Verify(pk, payload, releaseCmdMldsaCtx(), gReleaseCmdMldsaSig[..])
+    releaseCmdZeroBytes(gReleaseCmdMldsaSig[..])
+    return ok
+}
+
+func releaseCmdVerifyMldsaSidecar(receiptPath: []u8, payload: []u8, keySpec: []u8) -> bool uses /env:ro, /fs:ro {
+    var seed: [32]u8
+    guard releaseCmdResolveMldsaSeed(keySpec, seed[..]) else {
+        return false
+    }
+    let kgOk = mldsa.MlDsa65KeyGenInternal(seed[..], gReleaseCmdMldsaPk[..], gReleaseCmdMldsaSk[..])
+    releaseCmdZeroBytes(seed[..])
+    releaseCmdZeroBytes(gReleaseCmdMldsaSk[..])
+    guard kgOk else {
+        return false
+    }
+    let ok = releaseCmdVerifyMldsaSidecarWithPk(receiptPath, payload, gReleaseCmdMldsaPk[..])
+    releaseCmdZeroBytes(gReleaseCmdMldsaPk[..])
+    return ok
+}
+
+func releaseCmdVerifyMldsaSidecarWithPubSpec(receiptPath: []u8, payload: []u8, pubSpec: []u8) -> bool uses /env:ro, /fs:ro {
+    guard releaseCmdResolveMldsaPubKey(pubSpec, gReleaseCmdMldsaPk[..]) else {
+        return false
+    }
+    let ok = releaseCmdVerifyMldsaSidecarWithPk(receiptPath, payload, gReleaseCmdMldsaPk[..])
+    releaseCmdZeroBytes(gReleaseCmdMldsaPk[..])
+    return ok
+}
+
+func releaseCmdPrepareMldsaHex(payload: []u8, keySpec: []u8) -> usize uses /env:ro {
+    var seed: [32]u8
+    guard releaseCmdResolveMldsaSeed(keySpec, seed[..]) else {
+        return 0
+    }
+    let kgOk = mldsa.MlDsa65KeyGenInternal(seed[..], gReleaseCmdMldsaPk[..], gReleaseCmdMldsaSk[..])
+    releaseCmdZeroBytes(seed[..])
+    guard kgOk else {
+        releaseCmdZeroBytes(gReleaseCmdMldsaSk[..])
+        return 0
+    }
+    let signOk = mldsa.MlDsa65SignDeterministic(gReleaseCmdMldsaSk[..], payload, releaseCmdMldsaCtx(), gReleaseCmdMldsaSig[..])
+    releaseCmdZeroBytes(gReleaseCmdMldsaSk[..])
+    guard signOk else {
+        releaseCmdZeroBytes(gReleaseCmdMldsaSig[..])
+        return 0
+    }
+    let hexLen = releaseCmdEncodeHex(gReleaseCmdMldsaSig[..], gReleaseCmdMldsaHex[0..mldsa.MLDSA65_SIG_BYTES * 2])
+    releaseCmdZeroBytes(gReleaseCmdMldsaSig[..])
+    guard hexLen == mldsa.MLDSA65_SIG_BYTES * 2 else {
+        return 0
+    }
+    gReleaseCmdMldsaHex[hexLen] = 10u8
+    return hexLen + 1
+}
+
+func releaseCmdNormalizePath(raw: []u8, mut out: []mut u8) -> usize {
+    if raw.len == 0 {
+        return 0
+    }
+    let abs = raw[0] == 47u8
+    var segStart: [64]usize
+    var segLen: [64]usize
+    var depth: usize = 0
+    var i: usize = 0
+    while i < raw.len {
+        while i < raw.len && raw[i] == 47u8 {
+            i += 1
+        }
+        if i >= raw.len {
+            break
+        }
+        let s = i
+        while i < raw.len && raw[i] != 47u8 {
+            i += 1
+        }
+        let slen = i - s
+        if slen == 1 && raw[s] == 46u8 {
+            continue
+        }
+        if slen == 2 && raw[s] == 46u8 && raw[s + 1] == 46u8 {
+            if depth > 0 && !(segLen[depth - 1] == 2 && raw[segStart[depth - 1]] == 46u8 && raw[segStart[depth - 1] + 1] == 46u8) {
+                depth -= 1
+            } else if !abs && depth < 64 {
+                segStart[depth] = s
+                segLen[depth] = slen
+                depth += 1
+            }
+            continue
+        }
+        if depth >= 64 {
+            return 0
+        }
+        segStart[depth] = s
+        segLen[depth] = slen
+        depth += 1
+    }
+    var pos: usize = 0
+    if abs {
+        guard pos < out.len else {
+            return 0
+        }
+        out[pos] = 47u8
+        pos += 1
+    } else if depth == 0 {
+        guard pos < out.len else {
+            return 0
+        }
+        out[pos] = 46u8
+        return 1
+    }
+    for k in 0..depth {
+        if k > 0 {
+            guard pos < out.len else {
+                return 0
+            }
+            out[pos] = 47u8
+            pos += 1
+        }
+        guard pos + segLen[k] <= out.len else {
+            return 0
+        }
+        pos = text.Put(out, pos, raw[segStart[k]..segStart[k] + segLen[k]])
+    }
+    return pos
+}
+
+func releaseCmdGetCwd(mut out: []mut u8) -> usize uses /fs:ro {
+    guard out.len > 1 else {
+        return 0
+    }
+    let rl = fs.readlink("/proc/self/cwd", out)
+    if rl.err == 0 && rl.val > 0 && rl.val < out.len {
+        if out[0] == 47u8 {
+            return rl.val
+        }
+    }
+    return 0
+}
+
+func releaseCmdPopComponent(mut cur: []mut u8, curLen: usize) -> usize {
+    if curLen <= 1 {
+        if cur.len > 0 {
+            cur[0] = 47u8
+        }
+        return 1
+    }
+    var n = curLen
+    while n > 1 && cur[n - 1] == 47u8 {
+        n -= 1
+    }
+    while n > 1 && cur[n - 1] != 47u8 {
+        n -= 1
+    }
+    if n > 1 {
+        n -= 1
+    }
+    if n == 0 {
+        if cur.len > 0 {
+            cur[0] = 47u8
+        }
+        return 1
+    }
+    return n
+}
+
+func releaseCmdIsStrictDirPrefix(pref: []u8, full: []u8) -> bool {
+    if pref.len == 0 || full.len <= pref.len {
+        return false
+    }
+    if pref.len == 1 && pref[0] == 47u8 {
+        return full[0] == 47u8
+    }
+    return full[pref.len] == 47u8 && text.Equal(full[0..pref.len], pref)
+}
+
+// Physical component-by-component path resolver matching POSIX realpath(3) order:
+// expands symlinks BEFORE evaluating subsequent ".." components.
+// When followLeaf is false, resolves all parent components and keeps the final entry name.
+// When checkNeedle is non-empty, sets *needleHit = true if any strict ancestor entry matches checkNeedle.
+func releaseCmdRealpath(raw: []u8, cwd: []u8, followLeaf: bool, checkNeedle: []u8, needleHit: &mut bool, mut out: []mut u8) -> usize uses /fs:ro {
+    *needleHit = false
+    guard raw.len > 0 && out.len > 0 else {
+        return 0
+    }
+    // File output destinations cannot end with '/'.
+    if raw[raw.len - 1] == 47u8 {
+        return 0
+    }
+    var curLen: usize = 0
+    var remLen: usize = 0
+    if raw[0] == 47u8 {
+        gReleaseCmdSymWorkA[0] = 47u8
+        curLen = 1
+        guard raw.len - 1 <= gReleaseCmdSymWorkB.len else {
+            return 0
+        }
+        remLen = text.Put(gReleaseCmdSymWorkB[..], 0, raw[1..raw.len])
+    } else {
+        guard cwd.len > 0 && cwd.len <= gReleaseCmdSymWorkA.len && cwd[0] == 47u8 else {
+            return 0
+        }
+        curLen = text.Put(gReleaseCmdSymWorkA[..], 0, cwd)
+        while curLen > 1 && gReleaseCmdSymWorkA[curLen - 1] == 47u8 {
+            curLen -= 1
+        }
+        if checkNeedle.len > 0 {
+            var p: usize = 1
+            while p < curLen {
+                var ns = p
+                while ns < curLen && gReleaseCmdSymWorkA[ns] != 47u8 {
+                    ns += 1
+                }
+                if text.Equal(gReleaseCmdSymWorkA[0..ns], checkNeedle) {
+                    *needleHit = true
+                }
+                p = ns + 1
+            }
+        }
+        guard raw.len <= gReleaseCmdSymWorkB.len else {
+            return 0
+        }
+        remLen = text.Put(gReleaseCmdSymWorkB[..], 0, raw)
+    }
+
+    var remPos: usize = 0
+    var hops: usize = 0
+    while remPos < remLen {
+        while remPos < remLen && gReleaseCmdSymWorkB[remPos] == 47u8 {
+            remPos += 1
+        }
+        if remPos >= remLen {
+            break
+        }
+        let segStart = remPos
+        while remPos < remLen && gReleaseCmdSymWorkB[remPos] != 47u8 {
+            remPos += 1
+        }
+        let segEnd = remPos
+        let segLen = segEnd - segStart
+        var nextNonSlash = remPos
+        while nextNonSlash < remLen && gReleaseCmdSymWorkB[nextNonSlash] == 47u8 {
+            nextNonSlash += 1
+        }
+        let isLast = nextNonSlash >= remLen
+
+        // "." — validate existing parent is not a regular file (ENOTDIR).
+        if segLen == 1 && gReleaseCmdSymWorkB[segStart] == 46u8 {
+            if curLen > 1 {
+                guard curLen + 2 <= gReleaseCmdJoinBuf.len else {
+                    return 0
+                }
+                var dp = text.Put(gReleaseCmdJoinBuf[..], 0, gReleaseCmdSymWorkA[0..curLen])
+                gReleaseCmdJoinBuf[dp] = 47u8
+                dp += 1
+                gReleaseCmdJoinBuf[dp] = 46u8
+                dp += 1
+                let drl = fs.readlink(gReleaseCmdJoinBuf[0..dp].as_str(), gReleaseCmdLinkBuf[..])
+                if drl.err != 22 && drl.err != 2 {
+                    return 0
+                }
+            }
+            continue
+        }
+        // ".." — validate existing component is a directory before popping (rejects regfile/.. ENOTDIR).
+        if segLen == 2 && gReleaseCmdSymWorkB[segStart] == 46u8 && gReleaseCmdSymWorkB[segStart + 1] == 46u8 {
+            if curLen > 1 {
+                guard curLen + 2 <= gReleaseCmdJoinBuf.len else {
+                    return 0
+                }
+                var dp = text.Put(gReleaseCmdJoinBuf[..], 0, gReleaseCmdSymWorkA[0..curLen])
+                gReleaseCmdJoinBuf[dp] = 47u8
+                dp += 1
+                gReleaseCmdJoinBuf[dp] = 46u8
+                dp += 1
+                let drl = fs.readlink(gReleaseCmdJoinBuf[0..dp].as_str(), gReleaseCmdLinkBuf[..])
+                if drl.err != 22 && drl.err != 2 {
+                    return 0
+                }
+            }
+            curLen = releaseCmdPopComponent(gReleaseCmdSymWorkA[..], curLen)
+            if !isLast && checkNeedle.len > 0 && text.Equal(gReleaseCmdSymWorkA[0..curLen], checkNeedle) {
+                *needleHit = true
+            }
+            continue
+        }
+
+        // Normal component: append '/' (unless at root) + segment.
+        let needSlash: usize = if curLen > 1 { 1 } else { 0 }
+        guard curLen + needSlash + segLen <= gReleaseCmdSymWorkA.len else {
+            return 0
+        }
+        if needSlash == 1 {
+            gReleaseCmdSymWorkA[curLen] = 47u8
+            curLen += 1
+        }
+        curLen = text.Put(gReleaseCmdSymWorkA[..], curLen, gReleaseCmdSymWorkB[segStart..segEnd])
+
+        if !isLast && checkNeedle.len > 0 && text.Equal(gReleaseCmdSymWorkA[0..curLen], checkNeedle) {
+            *needleHit = true
+        }
+
+        if followLeaf || !isLast {
+            let rl = fs.readlink(gReleaseCmdSymWorkA[0..curLen].as_str(), gReleaseCmdLinkBuf[..])
+            if rl.err == 0 {
+                guard rl.val > 0 && rl.val < gReleaseCmdLinkBuf.len else {
+                    return 0
+                }
+                hops += 1
+                guard hops <= 16 else {
+                    return 0
+                }
+                if gReleaseCmdLinkBuf[0] == 47u8 {
+                    gReleaseCmdSymWorkA[0] = 47u8
+                    curLen = 1
+                } else {
+                    curLen = releaseCmdPopComponent(gReleaseCmdSymWorkA[..], curLen)
+                }
+                let tailLen: usize = if isLast { 0usize } else { remLen - nextNonSlash }
+                let sepLen: usize = if tailLen > 0 { 1 } else { 0 }
+                guard rl.val + sepLen + tailLen <= gReleaseCmdJoinBuf.len else {
+                    return 0
+                }
+                var jp = text.Put(gReleaseCmdJoinBuf[..], 0, gReleaseCmdLinkBuf[0..rl.val])
+                if sepLen == 1 {
+                    gReleaseCmdJoinBuf[jp] = 47u8
+                    jp += 1
+                    jp = text.Put(gReleaseCmdJoinBuf[..], jp, gReleaseCmdSymWorkB[nextNonSlash..remLen])
+                }
+                guard jp <= gReleaseCmdSymWorkB.len else {
+                    return 0
+                }
+                remLen = text.Put(gReleaseCmdSymWorkB[..], 0, gReleaseCmdJoinBuf[0..jp])
+                remPos = 0
+                continue
+            } else if rl.err != 22 && rl.err != 2 {
+                // Reject ENOTDIR (20) and any unexpected error during traversal.
+                return 0
+            }
+        }
+    }
+
+    guard curLen > 0 && curLen <= out.len else {
+        return 0
+    }
+    return text.Put(out, 0, gReleaseCmdSymWorkA[0..curLen])
+}
+
+func releaseCmdPathsDistinct(receiptPath: []u8, hmacSigPath: []u8, mldsaSigPath: []u8, binPath: []u8, manifestPath: []u8, apprunPath: []u8, sbomPath: []u8, cwd: []u8) -> bool uses /fs:ro {
+    var raws: [7][]u8 = [receiptPath, hmacSigPath, mldsaSigPath, binPath, manifestPath, apprunPath, sbomPath]
+    var entryLens: [7]usize
+    var normLens: [7]usize
+    var dummy = false
+    for i in 0..7 {
+        if raws[i].len == 0 {
+            entryLens[i] = 0
+            normLens[i] = 0
+            continue
+        }
+        let el = releaseCmdRealpath(raws[i], cwd, false, b"", &mut dummy, gReleaseCmdEntryBufs[i][..])
+        if el == 0 {
+            return false
+        }
+        let nl = releaseCmdRealpath(raws[i], cwd, true, b"", &mut dummy, gReleaseCmdNormBufs[i][..])
+        if nl == 0 {
+            return false
+        }
+        entryLens[i] = el
+        normLens[i] = nl
+    }
+    for i in 0..7 {
+        if normLens[i] == 0 {
+            continue
+        }
+        let ei = gReleaseCmdEntryBufs[i][0..entryLens[i]]
+        let ni = gReleaseCmdNormBufs[i][0..normLens[i]]
+        for j in 0..7 {
+            if i == j || normLens[j] == 0 {
+                continue
+            }
+            let ej = gReleaseCmdEntryBufs[j][0..entryLens[j]]
+            let nj = gReleaseCmdNormBufs[j][0..normLens[j]]
+            if text.Equal(ei, ej) || text.Equal(ni, nj) || text.Equal(ei, nj) {
+                return false
+            }
+            if releaseCmdIsStrictDirPrefix(ni, nj) || releaseCmdIsStrictDirPrefix(ei, ej) || releaseCmdIsStrictDirPrefix(ei, nj) || releaseCmdIsStrictDirPrefix(ni, ej) {
+                return false
+            }
+            // Reject if destination entry i is any ancestor (incl. symlinked dir) traversed by j.
+            var hit = false
+            let chk = releaseCmdRealpath(raws[j], cwd, true, ei, &mut hit, gReleaseCmdDummyBuf[..])
+            if chk == 0 || hit {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func releaseCmdEntryExists(path: []u8) -> bool uses /fs:ro {
+    if fs.exists(path.as_str()) {
+        return true
+    }
+    let rl = fs.readlink(path.as_str(), gReleaseCmdLinkBuf[..])
+    return rl.err == 0
+}
+
+func releaseCmdWriteExclusive(path: []u8, data: []u8) -> (bool, bool) uses /fs:rw {
+    let fdRes = fs.open_new(path.as_str())
+    guard fdRes.err == 0 else {
+        return (false, true)
+    }
+    let fd = fdRes.val
+    var off: usize = 0
+    while off < data.len {
+        let wr = fs.write_fd(fd, data[off..data.len])
+        if wr.err != 0 || wr.val == 0 {
+            fs.close(fd)
+            let clean = fs.unlink_checked(path.as_str()).err == 0
+            return (false, clean)
+        }
+        off += wr.val
+    }
+    fs.close(fd)
+    return (true, true)
+}
+
+func releaseCmdPathMatchesAny(cand: []u8, avoid: [][]u8, avoidCount: usize, cwd: []u8) -> bool uses /fs:ro {
+    var dummy = false
+    let cl = releaseCmdRealpath(cand, cwd, false, b"", &mut dummy, gReleaseCmdNormBufs[0][..])
+    if cl == 0 {
+        return true
+    }
+    let ce = gReleaseCmdNormBufs[0][0..cl]
+    for k in 0..avoidCount {
+        if avoid[k].len == 0 {
+            continue
+        }
+        let al = releaseCmdRealpath(avoid[k], cwd, false, b"", &mut dummy, gReleaseCmdNormBufs[1][..])
+        if al == 0 {
+            return true
+        }
+        if text.Equal(ce, gReleaseCmdNormBufs[1][0..al]) {
+            return true
+        }
+    }
+    return false
+}
+
+func releaseCmdPickUniquePath(dest: []u8, tag: []u8, avoid: [][]u8, avoidCount: usize, cwd: []u8, mut out: []mut u8) -> usize uses /fs:rw {
+    var pbuf: [24]u8
+    var abuf: [16]u8
+    let ps = text.FormatU64(os.pid() as u64, pbuf[..])
+    guard ps.has_val else {
+        return 0
+    }
+    for attempt in 0u64..32u64 {
+        let as_ = text.FormatU64(attempt, abuf[..])
+        if !as_.has_val {
+            return 0
+        }
+        if dest.len + tag.len + ps.val.len + 1 + as_.val.len > out.len {
+            return 0
+        }
+        var p = text.Put(out, 0, dest)
+        p = text.Put(out, p, tag)
+        p = text.Put(out, p, ps.val)
+        out[p] = 46u8
+        p += 1
+        p = text.Put(out, p, as_.val)
+        if releaseCmdPathMatchesAny(out[0..p], avoid, avoidCount, cwd) {
+            continue
+        }
+        // Reserve the unique path exclusively with O_CREAT | O_EXCL.
+        let fdRes = fs.open_new(out[0..p].as_str())
+        if fdRes.err == 0 {
+            fs.close(fdRes.val)
+            return p
+        }
+    }
+    return 0
+}
+
+func releaseCmdStageTemp(dest: []u8, data: []u8, avoid: [][]u8, avoidCount: usize, cwd: []u8, mut tmpOut: []mut u8) -> (usize, bool) uses /fs:rw {
+    var pbuf: [24]u8
+    var abuf: [16]u8
+    let ps = text.FormatU64(os.pid() as u64, pbuf[..])
+    guard ps.has_val else {
+        return (0, true)
+    }
+    for attempt in 0u64..32u64 {
+        let as_ = text.FormatU64(attempt, abuf[..])
+        if !as_.has_val {
+            return (0, true)
+        }
+        if dest.len + 5 + ps.val.len + 1 + as_.val.len > tmpOut.len {
+            return (0, true)
+        }
+        var p = text.Put(tmpOut, 0, dest)
+        p = text.Put(tmpOut, p, b".tmp.")
+        p = text.Put(tmpOut, p, ps.val)
+        tmpOut[p] = 46u8
+        p += 1
+        p = text.Put(tmpOut, p, as_.val)
+        if releaseCmdPathMatchesAny(tmpOut[0..p], avoid, avoidCount, cwd) {
+            continue
+        }
+        let (wOk, wClean) = releaseCmdWriteExclusive(tmpOut[0..p], data)
+        if wOk {
+            return (p, true)
+        }
+        if !wClean {
+            return (0, false)
+        }
+        if releaseCmdEntryExists(tmpOut[0..p]) {
+            continue
+        }
+        return (0, true)
+    }
+    return (0, true)
+}
+
+func releaseCmdPublishStaged(dests: [][]u8, tmps: [][]u8, count: usize) -> (bool, bool) uses /fs:rw {
+    guard count <= 4 && dests.len >= count && tmps.len >= count else {
+        return (false, true)
+    }
+    let cwdLen = releaseCmdGetCwd(gReleaseCmdCwdBuf[..])
+    if cwdLen == 0 {
+        var clean = true
+        for j in 0..count {
+            if fs.unlink_checked(tmps[j].as_str()).err != 0 {
+                clean = false
+            }
+        }
+        return (false, clean)
+    }
+    let cwd = gReleaseCmdCwdBuf[0..cwdLen]
+    var avoid: [8][]u8
+    var avoidCount: usize = 0
+    for k in 0..count {
+        avoid[avoidCount] = dests[k]
+        avoidCount += 1
+    }
+    for k in 0..count {
+        avoid[avoidCount] = tmps[k]
+        avoidCount += 1
+    }
+    var bakBufs: [4][320]u8
+    var bakLens: [4]usize
+    var hasBak: [4]bool
+    for i in 0..count {
+        bakLens[i] = 0
+        hasBak[i] = false
+    }
+    var rollbackClean = true
+    // 1. Back up every pre-existing directory entry (including dangling symlinks).
+    for i in 0..count {
+        if releaseCmdEntryExists(dests[i]) {
+            let bl = releaseCmdPickUniquePath(dests[i], b".bak.", avoid[..], avoidCount, cwd, bakBufs[i][..])
+            if bl == 0 {
+                for j in 0..i {
+                    if hasBak[j] && fs.rename(bakBufs[j][0..bakLens[j]].as_str(), dests[j].as_str()).err != 0 {
+                        rollbackClean = false
+                    }
+                }
+                for j in 0..count {
+                    if fs.unlink_checked(tmps[j].as_str()).err != 0 {
+                        rollbackClean = false
+                    }
+                }
+                return (false, rollbackClean)
+            }
+            if fs.rename(dests[i].as_str(), bakBufs[i][0..bl].as_str()).err != 0 {
+                if fs.unlink_checked(bakBufs[i][0..bl].as_str()).err != 0 {
+                    rollbackClean = false
+                }
+                for j in 0..i {
+                    if hasBak[j] && fs.rename(bakBufs[j][0..bakLens[j]].as_str(), dests[j].as_str()).err != 0 {
+                        rollbackClean = false
+                    }
+                }
+                for j in 0..count {
+                    if fs.unlink_checked(tmps[j].as_str()).err != 0 {
+                        rollbackClean = false
+                    }
+                }
+                return (false, rollbackClean)
+            }
+            bakLens[i] = bl
+            hasBak[i] = true
+        }
+    }
+    // 2. Rename all staged temp files into place; on any failure, restore every prior destination.
+    for i in 0..count {
+        if fs.rename(tmps[i].as_str(), dests[i].as_str()).err != 0 {
+            for j in 0..i {
+                if hasBak[j] {
+                    if fs.rename(bakBufs[j][0..bakLens[j]].as_str(), dests[j].as_str()).err != 0 {
+                        rollbackClean = false
+                    }
+                } else {
+                    if fs.unlink_checked(dests[j].as_str()).err != 0 {
+                        rollbackClean = false
+                    }
+                }
+            }
+            for j in i..count {
+                if hasBak[j] && fs.rename(bakBufs[j][0..bakLens[j]].as_str(), dests[j].as_str()).err != 0 {
+                    rollbackClean = false
+                }
+                if fs.unlink_checked(tmps[j].as_str()).err != 0 {
+                    rollbackClean = false
+                }
+            }
+            return (false, rollbackClean)
+        }
+    }
+    // 3. All renames succeeded; remove backups.
+    var cleanupClean = true
+    for i in 0..count {
+        if hasBak[i] && fs.unlink_checked(bakBufs[i][0..bakLens[i]].as_str()).err != 0 {
+            cleanupClean = false
+        }
+    }
+    return (true, cleanupClean)
+}
+
 func releaseCmdEmitSBOMFile(rec: &release.ReleaseReceipt, kudaVersion: []u8, shimuVersion: []u8, sbomPath: []u8) -> bool uses /fs:rw {
     let slen = release.EmitSBOMJSON(rec, kudaVersion, shimuVersion, gReleaseCmdSbomBuf[..])
     guard slen > 0 else {
@@ -517,7 +1375,7 @@ func releaseCmdReadKudaVersion(kudaBin: []u8, mut out: []mut u8) -> usize uses /
     return text.Put(out, 0, b"unknown")
 }
 
-func releaseCmdVerifyFile(receiptPath: []u8, hasSignKey: bool, signKeySpec: []u8) -> i32 uses /env:ro, /fs:ro, /io/stdout:wo {
+func releaseCmdVerifyFile(receiptPath: []u8, hasSignKey: bool, signKeySpec: []u8, hasMldsaKey: bool, mldsaKeySpec: []u8, hasMldsaPub: bool, mldsaPubSpec: []u8) -> i32 uses /env:ro, /fs:ro, /io/stdout:wo {
     let rd = releaseCmdReadAll(receiptPath, gReleaseCmdBuf[..])
     if rd.err != 0 {
         println("[FAIL] shimu release --verify: cannot read {} (error {})", receiptPath.as_str(), rd.err)
@@ -527,6 +1385,18 @@ func releaseCmdVerifyFile(receiptPath: []u8, hasSignKey: bool, signKeySpec: []u8
     if hasSignKey {
         guard releaseCmdVerifySignatureSidecar(receiptPath, payload, signKeySpec) else {
             println("[FAIL] shimu release --verify: invalid or missing HMAC-SHA256 signature sidecar for {}", receiptPath.as_str())
+            return 1
+        }
+    }
+    if hasMldsaKey {
+        guard releaseCmdVerifyMldsaSidecar(receiptPath, payload, mldsaKeySpec) else {
+            println("[FAIL] shimu release --verify: invalid or missing ML-DSA-65 signature sidecar for {}", receiptPath.as_str())
+            return 1
+        }
+    }
+    if hasMldsaPub {
+        guard releaseCmdVerifyMldsaSidecarWithPubSpec(receiptPath, payload, mldsaPubSpec) else {
+            println("[FAIL] shimu release --verify: invalid or missing ML-DSA-65 signature sidecar for {}", receiptPath.as_str())
             return 1
         }
     }
@@ -541,7 +1411,7 @@ func releaseCmdVerifyFile(receiptPath: []u8, hasSignKey: bool, signKeySpec: []u8
         return 1
     }
     println("[PASS] shimu release --verify: {}", receiptPath.as_str())
-    println("  platform={} built_at={} assets={} sealed={} sig_verified={}", gReleaseCmdRec.platform[0..gReleaseCmdRec.platform_len].as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, hasSignKey)
+    println("  platform={} built_at={} assets={} sealed={} sig_verified={} mldsa_verified={}", gReleaseCmdRec.platform[0..gReleaseCmdRec.platform_len].as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, hasSignKey, hasMldsaKey || hasMldsaPub)
     return 0
 }
 
@@ -641,6 +1511,35 @@ func releaseCmdBuild(opts: &ReleaseCmdOpts) -> i32 uses /env:ro, /fs:rw, /io/std
         return 2
     }
     let spec = specOpt.val
+    var receiptPath: [256]u8
+    let rpl = releaseCmdJoin(receiptPath[..], outDir, b"release-receipt.json")
+    guard rpl <= receiptPath.len else {
+        println("[FAIL] shimu release: receipt path too long")
+        return 1
+    }
+    var hmacSigPath: [264]u8
+    let hspl = releaseCmdSigPath(receiptPath[0..rpl], hmacSigPath[..])
+    var mldsaSigPath: [272]u8
+    let mspl = releaseCmdMldsaSigPath(receiptPath[0..rpl], mldsaSigPath[..])
+    var apprunPathBuf: [256]u8
+    var apprunPathLen: usize = 0
+    if target == DesktopBuildTarget.LinuxAmd64 || target == DesktopBuildTarget.LinuxArm64 {
+        apprunPathLen = text.Put(apprunPathBuf[..], text.Put(apprunPathBuf[..], 0, spec.BundleDir()), b"/AppRun")
+        guard apprunPathLen <= apprunPathBuf.len else {
+            println("[FAIL] shimu release: AppRun path too long")
+            return 1
+        }
+    }
+    let cwdLen = releaseCmdGetCwd(gReleaseCmdCwdBuf[..])
+    guard cwdLen > 0 else {
+        println("[FAIL] shimu release: cannot determine complete working directory")
+        return 1
+    }
+    let sbomPath = if opts.hasSbom { opts.sbomPath[0..opts.sbomPathLen] } else { b"" }
+    guard releaseCmdPathsDistinct(receiptPath[0..rpl], hmacSigPath[0..hspl], mldsaSigPath[0..mspl], spec.BinPath(), spec.ManifestPath(), apprunPathBuf[0..apprunPathLen], sbomPath, gReleaseCmdCwdBuf[0..cwdLen]) else {
+        println("[FAIL] shimu release: release output paths must be distinct (normalized)")
+        return 1
+    }
     guard fs.mkdir_all(spec.BundleDir().as_str()).err == 0 else {
         println("[FAIL] shimu release: cannot create {}", spec.BundleDir().as_str())
         return 1
@@ -718,48 +1617,188 @@ func releaseCmdBuild(opts: &ReleaseCmdOpts) -> i32 uses /env:ro, /fs:rw, /io/std
         println("[FAIL] shimu release: receipt JSON buffer overflow")
         return 1
     }
-    var receiptPath: [256]u8
-    let rpl = releaseCmdJoin(receiptPath[..], outDir, b"release-receipt.json")
-    guard rpl <= receiptPath.len && fs.write_file(receiptPath[0..rpl].as_str(), gReleaseCmdBuf[0..jsonLen]).err == 0 else {
-        println("[FAIL] shimu release: cannot write receipt {}", receiptPath[0..rpl].as_str())
-        return 1
-    }
     if !release.VerifyReceipt(&gReleaseCmdRec, &mut gReleaseCmdReport) {
         println("[FAIL] shimu release: receipt failed verification: {}", gReleaseCmdReport.reason[0..gReleaseCmdReport.reason_len].as_str())
         return 1
     }
+    // Stage all optional sidecars and SBOM in memory before writing temp files.
+    var hmacHex: [65]u8
+    var hmacReady = false
     if opts.hasSignKey {
-        guard releaseCmdWriteSignatureSidecar(receiptPath[0..rpl], gReleaseCmdBuf[0..jsonLen], opts.signKey[0..opts.signKeyLen]) else {
-            println("[FAIL] shimu release: failed to sign receipt (missing/empty key or write error)")
+        guard hspl > 0 else {
+            println("[FAIL] shimu release: signature path too long")
+            return 1
+        }
+        var keyBuf: [256]u8
+        let keyLen = releaseCmdResolveSignKey(opts.signKey[0..opts.signKeyLen], keyBuf[..])
+        guard keyLen > 0 else {
+            println("[FAIL] shimu release: failed to sign receipt (missing/empty key)")
+            return 1
+        }
+        let hexLen = release.SignReceiptHMACHex(keyBuf[0..keyLen], gReleaseCmdBuf[0..jsonLen], hmacHex[0..64])
+        releaseCmdZeroBytes(keyBuf[0..keyLen])
+        guard hexLen == release.HMAC_SHA256_HEX_LEN else {
+            println("[FAIL] shimu release: failed to compute HMAC-SHA256 sidecar")
+            return 1
+        }
+        hmacHex[64] = 10u8
+        hmacReady = true
+    }
+    var mldsaHexLen: usize = 0
+    if opts.hasMldsaKey {
+        guard mspl > 0 else {
+            println("[FAIL] shimu release: ML-DSA-65 signature path too long")
+            return 1
+        }
+        mldsaHexLen = releaseCmdPrepareMldsaHex(gReleaseCmdBuf[0..jsonLen], opts.mldsaKey[0..opts.mldsaKeyLen])
+        guard mldsaHexLen > 0 else {
+            println("[FAIL] shimu release: failed to ML-DSA-65 sign receipt (expected 32-byte raw or 64-hex seed)")
             return 1
         }
     }
+    var sbomLen: usize = 0
     if opts.hasSbom {
         var kudaVerBuf: [128]u8
         let kvLen = releaseCmdReadKudaVersion(kudaBin, kudaVerBuf[..])
-        let sbomPath = opts.sbomPath[0..opts.sbomPathLen]
-        guard releaseCmdEmitSBOMFile(&gReleaseCmdRec, kudaVerBuf[0..kvLen], b"0.8.1", sbomPath) else {
-            println("[FAIL] shimu release: failed to write SBOM {}", sbomPath.as_str())
+        sbomLen = release.EmitSBOMJSON(&gReleaseCmdRec, kudaVerBuf[0..kvLen], b"0.8.1", gReleaseCmdSbomBuf[..])
+        guard sbomLen > 0 else {
+            releaseCmdZeroBytes(gReleaseCmdMldsaHex[0..mldsaHexLen])
+            releaseCmdZeroBytes(hmacHex[..])
+            println("[FAIL] shimu release: failed to format SBOM {}", sbomPath.as_str())
             return 1
         }
     }
-    println("[PASS] shimu release: {} ({})", receiptPath[0..rpl].as_str(), plat.as_str())
-    println("  binary={} built_at={} assets={} sealed={} signed={}", spec.BinPath().as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, opts.hasSignKey)
+
+    // Stage every output exclusively to a unique sibling temp file, then publish transactionally.
+    var recTmp: [320]u8
+    var hmacTmp: [320]u8
+    var mldsaTmp: [320]u8
+    var sbomTmp: [320]u8
+    var dests: [4][]u8
+    var tmps: [4][]u8
+    var pubCount: usize = 0
+
+    var allDests: [7][]u8 = [
+        receiptPath[0..rpl],
+        hmacSigPath[0..hspl],
+        mldsaSigPath[0..mspl],
+        spec.BinPath(),
+        spec.ManifestPath(),
+        apprunPathBuf[0..apprunPathLen],
+        sbomPath,
+    ]
+    let cwdSlice = gReleaseCmdCwdBuf[0..cwdLen]
+
+    let (recTmpLen, recClean) = releaseCmdStageTemp(receiptPath[0..rpl], gReleaseCmdBuf[0..jsonLen], allDests[..], 7, cwdSlice, recTmp[..])
+    guard recTmpLen > 0 else {
+        releaseCmdZeroBytes(gReleaseCmdMldsaHex[0..mldsaHexLen])
+        releaseCmdZeroBytes(hmacHex[..])
+        if recClean {
+            println("[FAIL] shimu release: cannot stage receipt temp file for {}", receiptPath[0..rpl].as_str())
+        } else {
+            println("[FAIL] shimu release: cannot stage receipt temp file for {} (cleanup incomplete: temp file may remain)", receiptPath[0..rpl].as_str())
+        }
+        return 1
+    }
+    dests[pubCount] = receiptPath[0..rpl]
+    tmps[pubCount] = recTmp[0..recTmpLen]
+    pubCount += 1
+
+    if hmacReady {
+        let (hmacTmpLen, hmacClean) = releaseCmdStageTemp(hmacSigPath[0..hspl], hmacHex[0..65], allDests[..], 7, cwdSlice, hmacTmp[..])
+        releaseCmdZeroBytes(hmacHex[..])
+        if hmacTmpLen == 0 {
+            var stageClean = hmacClean
+            for j in 0..pubCount {
+                if fs.unlink_checked(tmps[j].as_str()).err != 0 {
+                    stageClean = false
+                }
+            }
+            releaseCmdZeroBytes(gReleaseCmdMldsaHex[0..mldsaHexLen])
+            if stageClean {
+                println("[FAIL] shimu release: failed to stage HMAC-SHA256 sidecar")
+            } else {
+                println("[FAIL] shimu release: failed to stage HMAC-SHA256 sidecar (cleanup incomplete: temp file(s) may remain)")
+            }
+            return 1
+        }
+        dests[pubCount] = hmacSigPath[0..hspl]
+        tmps[pubCount] = hmacTmp[0..hmacTmpLen]
+        pubCount += 1
+    }
+    if mldsaHexLen > 0 {
+        let (mldsaTmpLen, mldsaClean) = releaseCmdStageTemp(mldsaSigPath[0..mspl], gReleaseCmdMldsaHex[0..mldsaHexLen], allDests[..], 7, cwdSlice, mldsaTmp[..])
+        releaseCmdZeroBytes(gReleaseCmdMldsaHex[0..mldsaHexLen])
+        if mldsaTmpLen == 0 {
+            var stageClean = mldsaClean
+            for j in 0..pubCount {
+                if fs.unlink_checked(tmps[j].as_str()).err != 0 {
+                    stageClean = false
+                }
+            }
+            if stageClean {
+                println("[FAIL] shimu release: failed to stage ML-DSA-65 sidecar")
+            } else {
+                println("[FAIL] shimu release: failed to stage ML-DSA-65 sidecar (cleanup incomplete: temp file(s) may remain)")
+            }
+            return 1
+        }
+        dests[pubCount] = mldsaSigPath[0..mspl]
+        tmps[pubCount] = mldsaTmp[0..mldsaTmpLen]
+        pubCount += 1
+    }
     if opts.hasSbom {
-        println("  sbom={}", opts.sbomPath[0..opts.sbomPathLen].as_str())
+        let (sbomTmpLen, sbomClean) = releaseCmdStageTemp(sbomPath, gReleaseCmdSbomBuf[0..sbomLen], allDests[..], 7, cwdSlice, sbomTmp[..])
+        if sbomTmpLen == 0 {
+            var stageClean = sbomClean
+            for j in 0..pubCount {
+                if fs.unlink_checked(tmps[j].as_str()).err != 0 {
+                    stageClean = false
+                }
+            }
+            if stageClean {
+                println("[FAIL] shimu release: failed to stage SBOM {}", sbomPath.as_str())
+            } else {
+                println("[FAIL] shimu release: failed to stage SBOM {} (cleanup incomplete: temp file(s) may remain)", sbomPath.as_str())
+            }
+            return 1
+        }
+        dests[pubCount] = sbomPath
+        tmps[pubCount] = sbomTmp[0..sbomTmpLen]
+        pubCount += 1
+    }
+    let (pubOk, pubClean) = releaseCmdPublishStaged(dests[0..pubCount], tmps[0..pubCount], pubCount)
+    guard pubOk else {
+        if pubClean {
+            println("[FAIL] shimu release: failed to publish release artifacts (existing outputs restored)")
+        } else {
+            println("[FAIL] shimu release: failed to publish release artifacts (incomplete recovery: manual inspection required)")
+        }
+        return 1
+    }
+    if !pubClean {
+        println("[WARN] shimu release: published artifacts, but one or more backup files could not be removed")
+    }
+    println("[PASS] shimu release: {} ({})", receiptPath[0..rpl].as_str(), plat.as_str())
+    println("  binary={} built_at={} assets={} sealed={} signed={} mldsa_signed={}", spec.BinPath().as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, opts.hasSignKey, opts.hasMldsaKey)
+    if opts.hasSbom {
+        println("  sbom={}", sbomPath.as_str())
     }
     return 0
 }
 
-// releaseCmdRun implements `shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--verify <receipt.json>]`.
+// releaseCmdRun implements `shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--mldsa-key <seed|@env>] [--mldsa-pub <path|@env>] [--verify <receipt.json>]`.
 func releaseCmdRun(args: []str) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec {
     var opts: ReleaseCmdOpts
+    defer releaseCmdZeroBytes(opts.signKey[..])
+    defer releaseCmdZeroBytes(opts.mldsaKey[..])
+    defer releaseCmdZeroBytes(opts.mldsaPub[..])
     guard releaseCmdParseArgs(args, &mut opts) else {
-        println("usage: shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--verify <receipt.json>]")
+        println("usage: shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--mldsa-key <seed|@env>] [--mldsa-pub <path|@env>] [--verify <receipt.json>]")
         return 2
     }
     if opts.verifyMode {
-        return releaseCmdVerifyFile(opts.verifyPath[0..opts.verifyPathLen], opts.hasSignKey, opts.signKey[0..opts.signKeyLen])
+        return releaseCmdVerifyFile(opts.verifyPath[0..opts.verifyPathLen], opts.hasSignKey, opts.signKey[0..opts.signKeyLen], opts.hasMldsaKey, opts.mldsaKey[0..opts.mldsaKeyLen], opts.hasMldsaPub, opts.mldsaPub[0..opts.mldsaPubLen])
     }
     return releaseCmdBuild(&opts)
 }
