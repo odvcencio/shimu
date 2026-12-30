@@ -1,0 +1,142 @@
+pkg shimu.web.release
+
+import std.text
+
+func makeTestReceipt() -> ReleaseReceipt {
+    var r: ReleaseReceipt
+    r.schema_version = SCHEMA_VERSION
+    r.app_name_len = copySlice(r.app_name[..], b"demo-app")
+    r.app_version_len = copySlice(r.app_version[..], b"1.2.3")
+    r.platform_len = copySlice(r.platform[..], b"linux/amd64")
+    r.binary_path_len = copySlice(r.binary_path[..], b"dist/demo-app")
+    r.binary_size = 4096u64
+    for i in 0..32 {
+        r.binary_sha256[i] = i as u8
+    }
+    r.source_date_epoch = 1735689600u64
+    r.built_at_len = FormatUnixRFC3339(r.source_date_epoch, r.built_at[..])
+    r.verify_passed = true
+    r.facts_passed = true
+    r.zero_alloc_main = true
+    r.seal_requested = true
+    r.seal_supported = true
+    r.sealed = true
+    r.asset_count = 2
+
+    // Intentionally unsorted order to verify EmitSBOMJSON sorts deterministically.
+    r.assets[0].path_len = copySlice(r.assets[0].path[..], b"assets/z.css")
+    r.assets[0].size = 256u64
+    for i in 0..32 {
+        r.assets[0].sha256[i] = (0xb0 + i) as u8
+    }
+    r.assets[1].path_len = copySlice(r.assets[1].path[..], b"assets/a.js")
+    r.assets[1].size = 1024u64
+    for i in 0..32 {
+        r.assets[1].sha256[i] = (0xa0 + i) as u8
+    }
+    return r
+}
+
+test "deterministic CycloneDX-1.5 SBOM emission and required fields" {
+    var r1 = makeTestReceipt()
+    var r2 = makeTestReceipt()
+    // Swap asset ordering in r2.
+    let tmp = r2.assets[0]
+    r2.assets[0] = r2.assets[1]
+    r2.assets[1] = tmp
+
+    var out1: [8192]u8
+    var out2: [8192]u8
+    let n1 = EmitSBOMJSON(&r1, b"0.20.0", b"0.7.0", out1[..])
+    let n2 = EmitSBOMJSON(&r2, b"0.20.0", b"0.7.0", out2[..])
+    assert(n1 > 0 && n1 == n2)
+    let sbom = out1[0..n1]
+    assert(text.Equal(sbom, out2[0..n2]))
+
+    assert(text.Find(sbom, b"\"bomFormat\":\"CycloneDX\"").is_some())
+    assert(text.Find(sbom, b"\"specVersion\":\"1.5\"").is_some())
+    assert(text.Find(sbom, b"\"timestamp\":\"2025-01-01T00:00:00Z\"").is_some())
+    assert(text.Find(sbom, b"{\"vendor\":\"shimu\",\"name\":\"shimu\",\"version\":\"0.7.0\"}").is_some())
+    assert(text.Find(sbom, b"{\"vendor\":\"kuda\",\"name\":\"kuda\",\"version\":\"0.20.0\"}").is_some())
+    assert(text.Find(sbom, b"\"name\":\"shimu:platform\",\"value\":\"linux/amd64\"").is_some())
+    assert(text.Find(sbom, b"\"name\":\"shimu:gate:verify_passed\",\"value\":\"true\"").is_some())
+    assert(text.Find(sbom, b"\"name\":\"shimu:gate:facts_passed\",\"value\":\"true\"").is_some())
+    assert(text.Find(sbom, b"\"name\":\"shimu:gate:zero_alloc_main\",\"value\":\"true\"").is_some())
+    assert(text.Find(sbom, b"\"content\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"").is_some())
+    assert(text.Find(sbom, b"\"content\":\"a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\"").is_some())
+    assert(text.Find(sbom, b"\"content\":\"b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf\"").is_some())
+
+    // Ensure asset a.js appears before z.css.
+    let pos_a = text.Find(sbom, b"\"assets/a.js\"")
+    let pos_z = text.Find(sbom, b"\"assets/z.css\"")
+    assert(pos_a.is_some() && pos_z.is_some() && pos_a.val < pos_z.val)
+
+    // Reject missing version strings or tiny output buffer.
+    assert(EmitSBOMJSON(&r1, b"", b"0.7.0", out1[..]) == 0)
+    assert(EmitSBOMJSON(&r1, b"0.20.0", b"", out1[..]) == 0)
+    var tiny: [64]u8
+    assert(EmitSBOMJSON(&r1, b"0.20.0", b"0.7.0", tiny[..]) == 0)
+}
+
+test "HMAC-SHA256 sign/verify round-trip, tamper rejection, and empty-key rejection" {
+    let key = b"shimu-release-signing-key-v1-secret"
+    var payload: [32]u8
+    for i in 0..32 {
+        payload[i] = (65 + (i % 26)) as u8
+    }
+
+    var mac: [32]u8
+    assert(SignReceiptHMAC(key, payload[..], mac[..]))
+    assert(VerifyReceiptHMAC(key, payload[..], mac[..], true))
+    assert(VerifyReceiptHMAC(key, payload[..], mac[..], false))
+
+    // Hex round-trip.
+    var mac_hex: [64]u8
+    assert(SignReceiptHMACHex(key, payload[..], mac_hex[..]) == 64)
+    assert(VerifyReceiptHMACHex(key, payload[..], mac_hex[..], true))
+    assert(VerifyReceiptHMACHex(key, payload[..], mac_hex[..], false))
+
+    // 1-byte payload tamper rejected.
+    var bad_payload = payload
+    bad_payload[15] = bad_payload[15] ^ 0x01u8
+    assert(!VerifyReceiptHMAC(key, bad_payload[..], mac[..], true))
+    assert(!VerifyReceiptHMAC(key, bad_payload[..], mac[..], false))
+    assert(!VerifyReceiptHMACHex(key, bad_payload[..], mac_hex[..], true))
+
+    // 1-byte key tamper rejected.
+    var bad_key: [35]u8
+    let klen = copySlice(bad_key[..], key)
+    assert(klen == key.len)
+    bad_key[0] = bad_key[0] ^ 0x01u8
+    assert(!VerifyReceiptHMAC(bad_key[0..klen], payload[..], mac[..], true))
+    assert(!VerifyReceiptHMACHex(bad_key[0..klen], payload[..], mac_hex[..], true))
+
+    // 1-byte signature tamper rejected.
+    var bad_mac = mac
+    bad_mac[31] = bad_mac[31] ^ 0x80u8
+    assert(!VerifyReceiptHMAC(key, payload[..], bad_mac[..], true))
+    assert(!VerifyReceiptHMAC(key, payload[..], bad_mac[..], false))
+
+    // Wrong signature length rejected.
+    assert(!VerifyReceiptHMAC(key, payload[..], mac[0..31], true))
+    assert(!VerifyReceiptHMACHex(key, payload[..], mac_hex[0..63], true))
+
+    // Empty key rejected for signing and verification with signature present.
+    assert(!SignReceiptHMAC(b"", payload[..], mac[..]))
+    assert(SignReceiptHMACHex(b"", payload[..], mac_hex[..]) == 0)
+    assert(!VerifyReceiptHMAC(b"", payload[..], mac[..], true))
+    assert(!VerifyReceiptHMAC(b"", payload[..], mac[..], false))
+    assert(!VerifyReceiptHMACHex(b"", payload[..], mac_hex[..], true))
+
+    // Unsigned fails closed when signature_required == true, passes when false.
+    assert(!VerifyReceiptHMAC(key, payload[..], b"", true))
+    assert(!VerifyReceiptHMAC(b"", payload[..], b"", true))
+    assert(VerifyReceiptHMAC(key, payload[..], b"", false))
+    assert(VerifyReceiptHMAC(b"", payload[..], b"", false))
+    assert(!VerifyReceiptHMACHex(key, payload[..], b"", true))
+    assert(VerifyReceiptHMACHex(key, payload[..], b"", false))
+
+    // Short output mac buffer rejected.
+    var short_mac: [16]u8
+    assert(!SignReceiptHMAC(key, payload[..], short_mac[..]))
+}
