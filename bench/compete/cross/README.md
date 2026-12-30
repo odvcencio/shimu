@@ -58,11 +58,11 @@ The driver validates every response strictly:
 - Runs a separate `Connection: close` correctness probe asserting the peer closes the TCP socket (`io.EOF`) immediately after sending the response.
 - Measures and prints exact raw header byte counts per framework (`hdr` column).
 
-Observed default response header sizes (including status line and terminating CRLF):
-- **Shimu (`shimu.net.server`)**: `205 B` on `/`, `197 B` on `/api/json` (emits 3 extra security headers totaling ~106 B compared to minimal frameworks).
-- **Rust Axum (`axum 0.8` + `tokio`)**: `136 B` on `/`, `128 B` on `/api/json`.
-- **Go `net/http`**: `136 B` on `/`, `128 B` on `/api/json`.
-- **Node (`node:http`)**: `136 B` on `/`, `128 B` on `/api/json`.
+Observed default response header sizes (including status line and terminating CRLF; keep-alive responses measured separately from the final `Connection: close` request):
+- **Shimu (`shimu.net.server`)**: `210 B` keep-alive / `205 B` close on `/`, `202 B` keep-alive / `197 B` close on `/api/json` (emits 3 extra security headers totaling ~106 B compared to minimal frameworks).
+- **Rust Axum (`axum 0.8` + `tokio`)**: `117 B` keep-alive / `136 B` close on `/`, `109 B` keep-alive / `128 B` close on `/api/json`.
+- **Go `net/http`**: `117 B` keep-alive / `136 B` close on `/`, `109 B` keep-alive / `128 B` close on `/api/json`.
+- **Node (`node:http`)**: `164 B` keep-alive / `136 B` close on `/`, `156 B` keep-alive / `128 B` close on `/api/json` (emits `Keep-Alive: timeout=5` on persistent responses).
 
 ## Workload
 
@@ -86,10 +86,10 @@ Workload: 5 cold starts (READY handshake + 1 /health, median) | keep-alive 8w x 
 
 | Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold 128 req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Shimu (`shimu.net.server` + `std.http`) | 50.4 KiB | 703 µs | 98022 (75/144/232, 205B) | 90554 (81/155/222, 197B) | 3678 (34748, 3140) | 32128 / 0 / 0 | yes |
-| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 2460 µs | 83318 (94/150/226, 136B) | 81175 (97/152/203, 128B) | 3941 (32420, 3803) | 32128 / 0 / 0 | yes |
-| Go `net/http` | 7.74 MiB | 5885 µs | 69031 (111/186/321, 136B) | 67843 (112/189/337, 128B) | 49157 (2585, 2498) | 32128 / 0 / 0 | yes |
-| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 59213 µs | 48404 (122/411/627, 136B) | 62437 (101/308/453, 128B) | 17512 (7273, 1732) | 32128 / 0 / 0 | yes |
+| Shimu (`shimu.net.server` + `std.http`) | 50.4 KiB | 384 µs | 147021 (51/95/152, 210B) | 148358 (49/92/166, 202B) | 1467 (87229, 59112) | 32128 / 0 / 0 | yes |
+| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 1816 µs | 107189 (72/117/169, 117B) | 115088 (67/105/139, 109B) | 68142 (1861, 1738) | 32128 / 0 / 0 | yes |
+| Go `net/http` | 7.74 MiB | 3642 µs | 88230 (84/147/260, 117B) | 86723 (85/165/258, 109B) | 4488 (28493, 1015) | 32128 / 0 / 0 | yes |
+| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 47024 µs | 59326 (100/328/553, 164B) | 74003 (85/257/400, 156B) | 19976 (6381, 1553) | 32128 / 0 / 0 | yes |
 | Phoenix LiveView | — | — | unmeasured (no harness implementation in repo; elixir/mix not on PATH) | — | — | — | — |
 
 Exact artifact byte counts from this build:

@@ -91,6 +91,30 @@ func TestReadHTTPResponseRejectsMalformed(t *testing.T) {
 			wantCT: "text/plain; charset=utf-8",
 			body:   []byte("ok\n"),
 		},
+		{
+			name:   "plus sign in Content-Length",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: +3\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "whitespace before header colon",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length : 3\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "unterminated quote in charset",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=\"utf-8\r\nContent-Length: 2\r\n\r\nhi",
+			wantCT: "text/html; charset=utf-8",
+			body:   []byte("hi"),
+		},
+		{
+			name:   "empty quoted charset",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=\"\"\r\nContent-Length: 2\r\n\r\nhi",
+			wantCT: "text/html; charset=utf-8",
+			body:   []byte("hi"),
+		},
 	}
 
 	for _, tc := range cases {

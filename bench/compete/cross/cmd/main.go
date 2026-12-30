@@ -68,12 +68,14 @@ type EndpointResult struct {
 	Failed        int          `json:"failed"`
 	Skipped       int          `json:"skipped"`
 	HeaderBytes   int          `json:"header_bytes"`
+	CloseHdrBytes int          `json:"close_header_bytes,omitempty"`
 	PayloadMatch  bool         `json:"payload_match"`
 	Complete      bool         `json:"complete"`
 	ElapsedMS     float64      `json:"elapsed_ms"`
 	ReqPerSec     float64      `json:"req_per_sec"`
 	Latency       LatencyStats `json:"latency"`
 	FirstError    string       `json:"first_error,omitempty"`
+	ChildError    string       `json:"child_error,omitempty"`
 }
 
 type ColdBurstResult struct {
@@ -91,6 +93,7 @@ type ColdBurstResult struct {
 	ReqPerSec       float64      `json:"req_per_sec"`
 	Latency         LatencyStats `json:"latency"`
 	FirstError      string       `json:"first_error,omitempty"`
+	ChildError      string       `json:"child_error,omitempty"`
 }
 
 type ColdStartResult struct {
@@ -118,6 +121,7 @@ type ServerResult struct {
 	TotalCompleted  int             `json:"total_completed"`
 	TotalFailed     int             `json:"total_failed"`
 	TotalSkipped    int             `json:"total_skipped"`
+	ChildError      string          `json:"child_error,omitempty"`
 	MeasurementsOK  bool            `json:"measurements_ok"`
 }
 
@@ -183,6 +187,8 @@ type runningServer struct {
 	addr     string
 	stderr   *limitedBuffer
 	exitCh   chan error
+	exitMu   sync.Mutex
+	exitErr  error
 	exited   atomic.Bool
 	stopOnce sync.Once
 }
@@ -200,7 +206,16 @@ func (rs *runningServer) CheckAlive() error {
 	if !rs.exited.Load() {
 		return nil
 	}
+	rs.exitMu.Lock()
+	cause := rs.exitErr
+	rs.exitMu.Unlock()
 	msg := rs.stderr.String()
+	if cause != nil && msg != "" {
+		return fmt.Errorf("server exited unexpectedly (%v; stderr: %s)", cause, msg)
+	}
+	if cause != nil {
+		return fmt.Errorf("server exited unexpectedly (%v)", cause)
+	}
 	if msg != "" {
 		return fmt.Errorf("server exited unexpectedly (stderr: %s)", msg)
 	}
@@ -299,7 +314,16 @@ func parseMediaType(raw string) (string, map[string]string, error) {
 			return "", nil, fmt.Errorf("invalid media parameter %q in %q", p, raw)
 		}
 		k := strings.ToLower(strings.TrimSpace(p[:eq]))
-		v := strings.ToLower(strings.Trim(strings.TrimSpace(p[eq+1:]), `"`))
+		vRaw := strings.TrimSpace(p[eq+1:])
+		if strings.HasPrefix(vRaw, `"`) {
+			if len(vRaw) < 2 || !strings.HasSuffix(vRaw, `"`) {
+				return "", nil, fmt.Errorf("unterminated quoted media parameter %q in %q", p, raw)
+			}
+			vRaw = vRaw[1 : len(vRaw)-1]
+		} else if strings.Contains(vRaw, `"`) {
+			return "", nil, fmt.Errorf("invalid quote in media parameter %q in %q", p, raw)
+		}
+		v := strings.ToLower(vRaw)
 		if _, dup := params[k]; dup {
 			return "", nil, fmt.Errorf("duplicate media parameter %q in %q", k, raw)
 		}
@@ -377,7 +401,11 @@ func readHTTPResponse(br *bufio.Reader, expectedCT string, expectedBody []byte) 
 		if colon <= 0 {
 			return 0, fmt.Errorf("malformed header line: %q", trimmed)
 		}
-		k := strings.ToLower(strings.TrimSpace(trimmed[:colon]))
+		rawName := trimmed[:colon]
+		if strings.ContainsAny(rawName, " \t") {
+			return 0, fmt.Errorf("whitespace in header name: %q", rawName)
+		}
+		k := strings.ToLower(rawName)
 		v := strings.TrimSpace(trimmed[colon+1:])
 		switch k {
 		case "transfer-encoding":
@@ -387,6 +415,14 @@ func readHTTPResponse(br *bufio.Reader, expectedCT string, expectedBody []byte) 
 				return 0, fmt.Errorf("duplicate Content-Length header")
 			}
 			seenCL = true
+			if v == "" {
+				return 0, fmt.Errorf("empty Content-Length")
+			}
+			for i := 0; i < len(v); i++ {
+				if v[i] < '0' || v[i] > '9' {
+					return 0, fmt.Errorf("bad Content-Length: %q", v)
+				}
+			}
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 0 {
 				return 0, fmt.Errorf("bad Content-Length: %q", v)
@@ -473,6 +509,9 @@ func startServer(ctx context.Context, spec ServerSpec, root, nodeBin string, dea
 	}
 	go func() {
 		err := cmd.Wait()
+		rs.exitMu.Lock()
+		rs.exitErr = err
+		rs.exitMu.Unlock()
 		rs.exited.Store(true)
 		rs.exitCh <- err
 	}()
@@ -632,12 +671,13 @@ func runKeepAliveBench(rs *runningServer, path, expectedCT string, expectedBody 
 	reqClose := []byte(fmt.Sprintf("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path))
 
 	type workerOut struct {
-		samples   []float64
-		attempted int
-		failed    int
-		skipped   int
-		mismatch  bool
-		hdrBytes  int
+		samples       []float64
+		attempted     int
+		failed        int
+		skipped       int
+		mismatch      bool
+		keepHdrBytes  int
+		closeHdrBytes int
 	}
 	outs := make([]workerOut, workers)
 
@@ -692,7 +732,7 @@ func runKeepAliveBench(rs *runningServer, path, expectedCT string, expectedBody 
 					<-startGate
 					return
 				}
-				o.hdrBytes = hb
+				o.keepHdrBytes = hb
 			}
 
 			readyWG.Done()
@@ -700,8 +740,9 @@ func runKeepAliveBench(rs *runningServer, path, expectedCT string, expectedBody 
 
 			o.samples = make([]float64, 0, reqsPerWorker)
 			for i := 0; i < reqsPerWorker; i++ {
+				isClose := i+1 == reqsPerWorker
 				req := reqKeep
-				if i+1 == reqsPerWorker {
+				if isClose {
 					req = reqClose
 				}
 				o.attempted++
@@ -723,7 +764,11 @@ func runKeepAliveBench(rs *runningServer, path, expectedCT string, expectedBody 
 					setErr(fmt.Sprintf("worker %d read req %d: %v", id, i, err))
 					break
 				}
-				o.hdrBytes = hb
+				if isClose {
+					o.closeHdrBytes = hb
+				} else {
+					o.keepHdrBytes = hb
+				}
 				o.samples = append(o.samples, float64(time.Since(t0).Nanoseconds())/1000.0)
 			}
 		}(w)
@@ -744,21 +789,22 @@ func runKeepAliveBench(rs *runningServer, path, expectedCT string, expectedBody 
 		if o.mismatch {
 			res.PayloadMatch = false
 		}
-		if o.hdrBytes > 0 && res.HeaderBytes == 0 {
-			res.HeaderBytes = o.hdrBytes
+		if o.keepHdrBytes > 0 && res.HeaderBytes == 0 {
+			res.HeaderBytes = o.keepHdrBytes
+		}
+		if o.closeHdrBytes > 0 && res.CloseHdrBytes == 0 {
+			res.CloseHdrBytes = o.closeHdrBytes
 		}
 	}
 	res.Completed = len(allSamples)
 	if err := rs.CheckAlive(); err != nil {
+		res.ChildError = err.Error()
 		setErr(err.Error())
-		if res.Failed == 0 {
-			res.Failed = 1
-		}
 	}
 	if v := firstErr.Load(); v != nil {
 		res.FirstError = v.(string)
 	}
-	res.Complete = res.Completed == res.Requested && res.Failed == 0 && res.Skipped == 0 && res.PayloadMatch && res.FirstError == ""
+	res.Complete = res.Completed == res.Requested && res.Failed == 0 && res.Skipped == 0 && res.PayloadMatch && res.ChildError == "" && res.FirstError == ""
 	if res.Complete {
 		res.ElapsedMS = float64(elapsed.Nanoseconds()) / 1e6
 		if elapsed > 0 {
@@ -861,15 +907,13 @@ func runColdBurst(rs *runningServer, healthBody []byte, conns int) ColdBurstResu
 	res.Completed = len(okSamples)
 	res.LaunchSkewMaxUS = float64(maxSkew) / 1000.0
 	if err := rs.CheckAlive(); err != nil {
+		res.ChildError = err.Error()
 		setErr(err.Error())
-		if res.Failed == 0 {
-			res.Failed = 1
-		}
 	}
 	if v := firstErr.Load(); v != nil {
 		res.FirstError = v.(string)
 	}
-	res.Complete = res.Completed == res.Connections && res.Failed == 0 && res.PayloadMatch && res.FirstError == ""
+	res.Complete = res.Completed == res.Connections && res.Failed == 0 && res.PayloadMatch && res.ChildError == "" && res.FirstError == ""
 	if res.Complete {
 		res.ElapsedMS = float64(elapsed.Nanoseconds()) / 1e6
 		if elapsed > 0 {
@@ -947,14 +991,38 @@ func runServerBench(ctx context.Context, spec ServerSpec, root, nodeBin string, 
 	sr.TotalCompleted = sr.RootKeepAlive.Completed + sr.JSONKeepAlive.Completed + sr.ColdBurst.Completed
 	sr.TotalFailed = sr.RootKeepAlive.Failed + sr.JSONKeepAlive.Failed + sr.ColdBurst.Failed
 	sr.TotalSkipped = sr.RootKeepAlive.Skipped + sr.JSONKeepAlive.Skipped + sr.ColdBurst.Skipped
+	for _, ce := range []string{sr.RootKeepAlive.ChildError, sr.JSONKeepAlive.ChildError, sr.ColdBurst.ChildError} {
+		if ce != "" {
+			sr.ChildError = ce
+			break
+		}
+	}
 	sr.ByteExactAll = sr.RootKeepAlive.PayloadMatch && sr.JSONKeepAlive.PayloadMatch && sr.ColdBurst.PayloadMatch && sr.RootKeepAlive.Complete && sr.JSONKeepAlive.Complete && sr.ColdBurst.Complete
-	sr.MeasurementsOK = sr.CloseProbeOK && sr.RootKeepAlive.Complete && sr.JSONKeepAlive.Complete && sr.ColdBurst.Complete && sr.TotalFailed == 0 && sr.TotalSkipped == 0
+	sr.MeasurementsOK = sr.CloseProbeOK && sr.RootKeepAlive.Complete && sr.JSONKeepAlive.Complete && sr.ColdBurst.Complete && sr.TotalFailed == 0 && sr.TotalSkipped == 0 && sr.ChildError == ""
 
 	if sr.MeasurementsOK {
 		sr.Status = "ok"
 	} else {
 		sr.Status = "failed"
-		sr.Error = fmt.Sprintf("attempted=%d ok=%d failed=%d skipped=%d exact=%v", sr.TotalAttempted, sr.TotalCompleted, sr.TotalFailed, sr.TotalSkipped, sr.ByteExactAll)
+		detail := ""
+		for _, msg := range []string{sr.RootKeepAlive.FirstError, sr.JSONKeepAlive.FirstError, sr.ColdBurst.FirstError} {
+			if msg != "" {
+				detail = msg
+				break
+			}
+		}
+		if sr.ChildError != "" {
+			if detail != "" && detail != sr.ChildError {
+				detail = detail + "; " + sr.ChildError
+			} else {
+				detail = sr.ChildError
+			}
+		}
+		if detail != "" {
+			sr.Error = fmt.Sprintf("attempted=%d ok=%d failed=%d skipped=%d exact=%v (%s)", sr.TotalAttempted, sr.TotalCompleted, sr.TotalFailed, sr.TotalSkipped, sr.ByteExactAll, detail)
+		} else {
+			sr.Error = fmt.Sprintf("attempted=%d ok=%d failed=%d skipped=%d exact=%v", sr.TotalAttempted, sr.TotalCompleted, sr.TotalFailed, sr.TotalSkipped, sr.ByteExactAll)
+		}
 	}
 	return sr
 }
@@ -969,6 +1037,9 @@ func cmdOutput(name string, args ...string) string {
 
 func resolveNodeBin() string {
 	if env := os.Getenv("NODE_BIN"); env != "" {
+		if p, err := exec.LookPath(env); err == nil {
+			return p
+		}
 		return env
 	}
 	p, _ := exec.LookPath("node")
