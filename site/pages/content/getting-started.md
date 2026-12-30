@@ -108,5 +108,6 @@ Change the route in `client/route.kd` and the drawing in `public/flight.js`. The
 - `shimu build` writes the server to `bin/app`. Run it from the project folder, because it serves `public/`.
 - `shimu export` writes the pages that need no server to `dist/`.
 - `shimu deploy check` builds the app and checks the files that a container needs.
+- Author typed HTML components in `.kdm` files (`stream component`), browse 68 components in the [UI design system](/docs/ui-design-system) ([live gallery](/ui)), and build Markdown++ decks with native `x.mdpp.RenderMath` TeX-to-MathML in the [Slides framework](/docs/slides-framework) ([playground](/slides)).
 
 [Commands and templates](/docs/cli-templates) lists every option.

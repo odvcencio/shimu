@@ -39,8 +39,9 @@ The new app builds against your checkout: its `kuda.toml` has a `[replace]` entr
 | `shimu routes` | Lists the pages, with the size of their HTML and CSS |
 | `shimu export` | Writes the static pages and their CSS to `dist/` |
 | `shimu export --check` | Fails when a file in `dist/` is missing, changed or left over |
-| `shimu ui add notice` | Copies a fragment into the app. The other one is `observation`. |
-| `shimu ui diff notice` | Compares your copy with the original |
+| `shimu ui add <name>` | Copies any of the 68 components (and dependencies) from `shimu.ui.registry` into the app. Browse them at [/ui](/ui). |
+| `shimu ui diff <name>` | Compares your copy with the original |
+| `shimu slides` | Builds, serves, or exports Markdown++ decks (`x.mdpp` + MathML, SVG charts, 22 directives, 16-tool WebMCP studio) |
 | `shimu deploy check` | Builds the app and checks the files for a container |
 | `shimu version`, `shimu help` | Print the version and the options |
 
@@ -61,6 +62,18 @@ Local build and deployment inputs checked. No cluster changes.
 ```
 
 Each limit applies to the sum of all files of that type.
+
+## Kuda vNext build and runtime flags
+
+When compiling or running Shimu servers with native Kuda, pass these flags as needed:
+
+| Flag | What it does |
+| --- | --- |
+| `--seal` | Builds a capability-sealed binary whose declared `uses /...` permissions are enforced at compile and cell-run time |
+| `--tape` | Records and replays deterministic execution tapes for reproducible debugging and proof verification |
+| `--io=uring` | Selects the Linux `io_uring` backend for high-throughput non-blocking server I/O |
+
+Shimu also ships `shimu.web.perf` (wire-byte and `kuda facts --json` budgets), `shimu.web.islandtest` (browserless KDB1 DOM testing), `shimu.web.browsertest` (raw CDP client), and `shimu.web.visual` (PNG visual regression diffs).
 
 ## Set the environment
 
