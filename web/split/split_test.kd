@@ -873,11 +873,99 @@ test "DeltaDB persistence metadata, escaping codegen, zero client leaks, and fai
     let non_reactive_db = b"@store deltadb table(\"tasks\")\n@query func Load() -> u32 { return 1u32 }\n"
     assert(!SplitSource(b"pages/nonreact.kdm", non_reactive_db, &mut plan) && plan.syntax_error)
 
-    // 5. Client-side credential / deltadb import leaks fail closed with capability escape.
+    // 5. Client-side credential / deltadb import leaks fail closed across ALL client tiers (@island, @wasm, <Stage>).
     let leak_env = b"@island Bad {\n  func f() -> str { return os.env(\"DELTADB_PASSWORD\") ?? \"\" }\n}\n"
     assert(!SplitSource(b"pages/leake.kdm", leak_env, &mut plan) && plan.has_cap_escape)
     let leak_client = b"@island Bad {\n  func f() { let _ = deltadb.WriteSQLEsc }\n}\n"
     assert(!SplitSource(b"pages/leakc.kdm", leak_client, &mut plan) && plan.has_cap_escape)
+    let leak_iter = b"@island Bad {\n  func f() { let _ = PgIterRows }\n}\n"
+    assert(!SplitSource(b"pages/leaki.kdm", leak_iter, &mut plan) && plan.has_cap_escape)
+    let leak_open = b"@island Bad {\n  func f() { let _ = PgOpen }\n}\n"
+    assert(!SplitSource(b"pages/leako.kdm", leak_open, &mut plan) && plan.has_cap_escape)
     let leak_wasm = b"@wasm func f() -> u32 {\n  let _ = GroupCommitBatch\n  return 1u32\n}\n"
     assert(!SplitSource(b"pages/leakw.kdm", leak_wasm, &mut plan) && plan.has_cap_escape)
+    let leak_stage = b"<Stage name=\"s\" shader=\"s.sel\" sim=\"s.kd\">\n  uniform DELTADB_PASSWORD: f32\n</Stage>\n"
+    assert(!SplitSource(b"pages/leaks.kdm", leak_stage, &mut plan) && plan.has_cap_escape)
+
+    // 6. Token-aware leak scan does NOT false-positive on unrelated identifier PgQueryPlan.
+    let benign_pg = b"@island Safe {\n  func PgQueryPlan() -> u32 { return 1u32 }\n}\n"
+    assert(SplitSource(b"pages/benign_pg.kdm", benign_pg, &mut plan) && plan.safe && !plan.has_cap_escape)
+
+    // 7. Astra PR #133 regressions: authoritative table binding, action-only propagation,
+    //    empty persisted action, duplicate root dedup, DeltaDB 32B/reserved-kv, inline component dir,
+    //    per-block manifest metadata, and complete ClassifyDbTxOutcome matrix.
+    // File-level default table("defaults") with query table("counters") -> action uses "counters"!
+    let override_kdm = b"@store deltadb table(\"defaults\")\n@query count table(\"counters\") { initial: \"0\" }\n@action save invalidates(count) {}\n"
+    assert(SplitSource(b"pages/override.kdm", override_kdm, &mut plan) && plan.safe)
+    let og = EmitSplitArtifact(&plan, override_kdm, 6, buf[..])
+    assert(og.err == 0)
+    assert(text.Find(buf[0..og.val], b"buildUpdateSQL(b\"counters\"").is_some())
+    assert(text.Find(buf[0..og.val], b"buildInsertSQL(b\"counters\"").is_some())
+    assert(text.Find(buf[0..og.val], b"b\"defaults\"").is_none())
+
+    // Conflicting explicit action table("defaults") vs query table("counters") rejected!
+    let conflict_tbl = b"@query count store(deltadb) table(\"counters\") { initial: \"0\" }\n@action save invalidates(count) store(deltadb) table(\"defaults\") {}\n"
+    assert(!SplitSource(b"pages/ctbl.kdm", conflict_tbl, &mut plan) && plan.syntax_error)
+
+    // Action-only store(deltadb) propagates binding to target root query so startup hydrates!
+    let act_only = b"@query count { initial: \"0\" }\n@action save invalidates(count) store(deltadb) table(\"tasks\") {}\n"
+    assert(SplitSource(b"pages/actonly.kdm", act_only, &mut plan) && plan.safe)
+    let aog = EmitSplitArtifact(&plan, act_only, 6, buf[..])
+    assert(aog.err == 0)
+    assert(text.Find(buf[0..aog.val], b"hydrateQueryFromDb(cfg, b\"tasks\", b\"count\"").is_some())
+
+    // Persisted action with 0 invalidations rejected!
+    let empty_act = b"@store deltadb table(\"tasks\")\n@query q { initial: \"0\" }\n@action noop {}\n"
+    assert(!SplitSource(b"pages/emptyact.kdm", empty_act, &mut plan) && plan.syntax_error)
+
+    // Duplicate resolved root-query invalidations deduplicated to 1 SQL op!
+    let dup_root = b"@store deltadb table(\"tasks\")\n@query count { initial: \"0\" }\n@derive parity reads(count) { mod2 }\n@action bump invalidates(count, parity) {}\n"
+    assert(SplitSource(b"pages/duproot.kdm", dup_root, &mut plan) && plan.safe)
+    let drg = EmitSplitArtifact(&plan, dup_root, 6, buf[..])
+    assert(drg.err == 0)
+    assert(text.Find(buf[0..drg.val], b"var sql_ops: [1]graph.Mutation").is_some())
+    assert(text.Find(buf[0..drg.val], b"var ops: [1]graph.Mutation").is_some())
+
+    // DeltaDB v0.8.0 identifier restrictions: 33B rejected, 32B accepted, "kv"/"KV" rejected!
+    let tbl_33 = b"@query q store(deltadb) table(\"abcdefghijklmnopqrstuvwxyz0123456\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/t33.kdm", tbl_33, &mut plan) && plan.syntax_error)
+    let tbl_32 = b"@query q store(deltadb) table(\"abcdefghijklmnopqrstuvwxyz012345\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(SplitSource(b"pages/t32.kdm", tbl_32, &mut plan) && plan.safe)
+    let tbl_kv = b"@query q store(deltadb) table(\"kv\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/tkv.kdm", tbl_kv, &mut plan) && plan.syntax_error)
+    let tbl_KV = b"@query q store(deltadb) table(\"KV\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/tKV.kdm", tbl_KV, &mut plan) && plan.syntax_error)
+
+    // Inline directive after component '{' rejected!
+    let inline_dir = b"component Foo() { @store deltadb table(\"tasks\")\n  @query q { initial: \"0\" }\n  @action a invalidates(q) {}\n}\n"
+    assert(!SplitSource(b"pages/inline.kdm", inline_dir, &mut plan) && plan.syntax_error)
+
+    // Per-block manifest metadata includes "store":"deltadb","table":"..." and db caps!
+    assert(SplitSource(b"pages/blk2.kdm", blk_kdm, &mut plan) && plan.safe)
+    let bm = FormatSplitManifestJSON(&plan, buf[..])
+    assert(bm.err == 0)
+    assert(text.Find(buf[0..bm.val], b"\"store\":\"deltadb\",\"table\":\"tasks\"").is_some())
+    assert(text.Find(buf[0..bm.val], b"\"db:query\"").is_some())
+    assert(text.Find(buf[0..bm.val], b"\"db:write\"").is_some())
+
+    // Codegen invariants: pre-COMMIT dry-run, CAS WHERE predicate, strict hydration, NUL reject, checked i64.
+    assert(text.Find(gsrc, b"gScratchGraph = st.g").is_some())
+    assert(text.Find(gsrc, b"renderSnapshotJSONFromGraph(&gScratchGraph").is_some())
+    assert(text.Find(gsrc, b"' AND v = '").is_some())
+    assert(text.Find(gsrc, b"row.count == 1 && row.next == qr.val").is_some())
+    assert(text.Find(gsrc, b"!row.isNull[0]").is_some())
+    assert(text.Find(gsrc, b"text.FindByte(payload, 0u8).is_none()").is_some())
+    assert(text.Find(gsrc, b"9223372036854775808u64").is_some())
+    assert(text.Find(gsrc, b"classifyDbOutcome(").is_some())
+
+    // Complete ClassifyDbTxOutcome matrix!
+    assert(ClassifyDbTxOutcome(true, 0u8, false, false, 1, 1) == 0)
+    assert(ClassifyDbTxOutcome(true, 0u8, false, false, 0, 1) == ERR_DB_STALE)
+    assert(ClassifyDbTxOutcome(true, 0u8, false, false, 2, 1) == ERR_DB_STALE)
+    assert(ClassifyDbTxOutcome(false, 1u8, true, true, 0, 1) == ERR_DB_CONFLICT)
+    assert(ClassifyDbTxOutcome(false, 1u8, true, false, 0, 1) == ERR_DB_UNAVAIL_RB)
+    assert(ClassifyDbTxOutcome(false, 2u8, false, true, 0, 1) == ERR_DB_ROLLBACK_FAIL)
+    assert(ClassifyDbTxOutcome(false, 3u8, false, false, 0, 1) == ERR_DB_UNKNOWN)
+    assert(ClassifyDbTxOutcome(false, 4u8, false, false, 0, 1) == ERR_DB_PROTO_ERR)
+    assert(ClassifyDbTxOutcome(false, 5u8, false, false, 0, 1) == ERR_DB_UNAVAIL)
 }
