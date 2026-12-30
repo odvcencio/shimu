@@ -1,0 +1,245 @@
+// Zero-alloc deterministic SHRP trace verifier and scrubber CLI handler for:
+//   shimu replay <verify|scrub> <trace.shrp> [--seq N]
+//
+// Delegates trace loading (`/fs:ro`), SHA-256 chain/CRC verification, and
+// sequence seeking/stepping to `shimu.web.replay`. Uses module-level static
+// state and fixed stack buffers so `cmd/shimu/main.kd:main()` preserves
+// `@assert_fact(allocates == none)`.
+pkg main
+
+import (
+    std.text
+    shimu.web.replay
+)
+
+const REPLAY_CMD_SUB_VERIFY: u8 = 1u8
+
+const REPLAY_CMD_SUB_SCRUB: u8 = 2u8
+
+const REPLAY_CMD_MAX_PATH: usize = 512
+
+var gReplayCmdSession: replay.ReplaySession
+
+struct ReplayCmdOpts {
+    sub: u8,
+    file: [REPLAY_CMD_MAX_PATH]u8,
+    fileLen: usize,
+    hasSeq: bool,
+    seq: u64,
+}
+
+func replayCmdValidPath(p: []u8) -> bool {
+    guard p.len > 0 && p.len <= REPLAY_CMD_MAX_PATH else {
+        return false
+    }
+    for b in p {
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func replayCmdParseU64(s: []u8) -> (u64, bool) {
+    guard s.len > 0 else {
+        return (0u64, false)
+    }
+    var acc: u64 = 0u64
+    for b in s {
+        guard b >= BYTE_DIGIT_0 && b <= BYTE_DIGIT_9 else {
+            return (0u64, false)
+        }
+        let d = (b - BYTE_DIGIT_0) as u64
+        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else {
+            return (0u64, false)
+        }
+        acc = acc * 10u64 + d
+    }
+    return (acc, true)
+}
+
+func replayCmdParseArgs(args: []str, opts: &mut ReplayCmdOpts) -> bool {
+    opts.sub = 0u8
+    opts.fileLen = 0
+    opts.hasSeq = false
+    opts.seq = 0u64
+    guard args.len >= 2 else {
+        return false
+    }
+    let subBytes = str.as_bytes(args[0])
+    if text.Equal(subBytes, b"verify") {
+        opts.sub = REPLAY_CMD_SUB_VERIFY
+    } else if text.Equal(subBytes, b"scrub") {
+        opts.sub = REPLAY_CMD_SUB_SCRUB
+    } else {
+        return false
+    }
+    var hasFile = false
+    var i: usize = 1
+    while i < args.len {
+        let a = str.as_bytes(args[i])
+        i += 1
+        if text.Equal(a, b"--seq") {
+            guard i < args.len else {
+                return false
+            }
+            let (seqVal, ok) = replayCmdParseU64(str.as_bytes(args[i]))
+            i += 1
+            guard ok else {
+                return false
+            }
+            opts.hasSeq = true
+            opts.seq = seqVal
+        } else if a.len > 0 && a[0] == BYTE_DASH {
+            return false
+        } else {
+            guard !hasFile && replayCmdValidPath(a) else {
+                return false
+            }
+            opts.fileLen = text.Put(opts.file[..], 0, a)
+            hasFile = true
+        }
+    }
+    return hasFile
+}
+
+func replayCmdKindName(kind: replay.EventKind) -> str {
+    return match kind {
+        replay.EventKind.HttpRequest => "http",
+        replay.EventKind.DeltaDbMutation => "deltadb",
+        replay.EventKind.GraphKdbFrame => "kdb1",
+        replay.EventKind.StageKstgFrame => "kstg",
+        replay.EventKind.TapeMarker => "tape",
+        replay.EventKind.StageInput => "stage_input",
+        replay.EventKind.StageKdbFrame => "stage_kdb",
+    }
+}
+
+func replayCmdErrorName(err: replay.ReplayError) -> str {
+    return match err {
+        replay.ReplayError.Ok => "ok",
+        replay.ReplayError.InvalidState => "invalid_state",
+        replay.ReplayError.CapacityExceeded => "capacity_exceeded",
+        replay.ReplayError.PayloadTooLarge => "payload_too_large",
+        replay.ReplayError.BufferTooSmall => "buffer_too_small",
+        replay.ReplayError.BadMagic => "bad_magic",
+        replay.ReplayError.BadVersion => "bad_version",
+        replay.ReplayError.BadRecordCount => "bad_record_count",
+        replay.ReplayError.BadEventKind => "bad_event_kind",
+        replay.ReplayError.HeaderCrcMismatch => "header_crc_mismatch",
+        replay.ReplayError.RecordCrcMismatch => "record_crc_mismatch",
+        replay.ReplayError.ChainHashMismatch => "chain_hash_mismatch",
+        replay.ReplayError.NonMonotonicSeq => "non_monotonic_seq",
+        replay.ReplayError.TruncatedRecord => "truncated_record",
+        replay.ReplayError.EmptyTrace => "empty_trace",
+        replay.ReplayError.NotFound => "not_found",
+        replay.ReplayError.GraphDiverged => "graph_diverged",
+        replay.ReplayError.StageDiverged => "stage_diverged",
+        replay.ReplayError.IoError => "io_error",
+        replay.ReplayError.TapeError => "tape_error",
+        replay.ReplayError.InvalidArg => "invalid_arg",
+        replay.ReplayError.UnsupportedFlags => "unsupported_flags",
+        replay.ReplayError.TrailingBytes => "trailing_bytes",
+    }
+}
+
+func replayCmdFormatHexPrefix(hash: []u8, bytesCount: usize, mut out: []mut u8) -> usize {
+    let hex = b"0123456789abcdef"
+    var n: usize = 0
+    var limit = bytesCount
+    if limit > hash.len {
+        limit = hash.len
+    }
+    for i in 0..limit {
+        let b = hash[i] as usize
+        guard n + 2 <= out.len else {
+            break
+        }
+        out[n] = hex[(b >> 4) & 0x0f]
+        out[n + 1] = hex[b & 0x0f]
+        n += 2
+    }
+    return n
+}
+
+func replayCmdPrintRecord(rec: &replay.ReplayRecord) uses /io/stdout:wo {
+    var hexBuf: [16]u8
+    let hn = replayCmdFormatHexPrefix(rec.chain_hash[..], 8, hexBuf[..])
+    println(
+        "  seq={} kind={} payload_len={} crc32={} hash={}",
+        rec.seq,
+        replayCmdKindName(rec.kind),
+        rec.payload_len,
+        rec.crc32,
+        hexBuf[0..hn].as_str(),
+    )
+}
+
+// replayCmdRun implements `shimu replay <verify|scrub> <trace.shrp> [--seq N]`.
+func replayCmdRun(args: []str) -> i32 uses /fs:ro, /io/stdout:wo {
+    var opts: ReplayCmdOpts
+    guard replayCmdParseArgs(args, &mut opts) else {
+        println("usage: shimu replay <verify|scrub> <trace.shrp> [--seq N]")
+        return 2
+    }
+    let path = opts.file[0..opts.fileLen]
+    gReplayCmdSession.Init()
+    let loadErr = gReplayCmdSession.LoadFile(path.as_str())
+    if loadErr != replay.ReplayError.Ok {
+        println(
+            "[FAIL] shimu replay: {} (seq={})",
+            replayCmdErrorName(loadErr),
+            gReplayCmdSession.last_diverged_seq,
+        )
+        return 1
+    }
+    let verifyErr = gReplayCmdSession.VerifyChain()
+    if verifyErr != replay.ReplayError.Ok {
+        println(
+            "[FAIL] shimu replay: {} (seq={})",
+            replayCmdErrorName(verifyErr),
+            gReplayCmdSession.last_diverged_seq,
+        )
+        return 1
+    }
+
+    if opts.sub == REPLAY_CMD_SUB_VERIFY {
+        var hexBuf: [16]u8
+        let hn = replayCmdFormatHexPrefix(gReplayCmdSession.final_hash[..], 8, hexBuf[..])
+        println(
+            "[OK] shimu replay verify: records={} hash={}",
+            gReplayCmdSession.count,
+            hexBuf[0..hn].as_str(),
+        )
+        if opts.hasSeq {
+            let found = gReplayCmdSession.SeekSeq(opts.seq)
+            if !found.is_some() {
+                println("[FAIL] shimu replay: seq {} not found", opts.seq)
+                return 1
+            }
+            replayCmdPrintRecord(&found.val)
+        }
+        return 0
+    }
+
+    if opts.hasSeq {
+        let found = gReplayCmdSession.SeekSeq(opts.seq)
+        if !found.is_some() {
+            println("[FAIL] shimu replay scrub: seq {} not found", opts.seq)
+            return 1
+        }
+        println("[OK] shimu replay scrub: seek seq={}", opts.seq)
+        replayCmdPrintRecord(&found.val)
+        return 0
+    }
+
+    println("[OK] shimu replay scrub: records={}", gReplayCmdSession.count)
+    while true {
+        let step = gReplayCmdSession.StepForward()
+        if !step.is_some() {
+            break
+        }
+        replayCmdPrintRecord(&step.val)
+    }
+    return 0
+}

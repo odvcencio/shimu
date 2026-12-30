@@ -1,0 +1,875 @@
+// shimu.web.mesh_hub — Post-quantum encrypted multi-node ScopedHub fanout.
+//
+// Bridges shimu.web.graph (DAG mutations + KDB1 binary frames + tenant/role
+// ScopedHub) over Kuda std.mesh (ML-DSA-65 identity, X25519 + ML-KEM-768
+// hybrid PQ handshake, ChaCha20-Poly1305 AEAD, sliding replay window, UDP).
+pkg shimu.web.mesh_hub
+
+import (
+    std.mesh as mesh
+    std.text
+    shimu.net.ws
+    shimu.web.graph
+    shimu.web.kdb
+    shimu.web.live
+)
+
+const (
+    MESH_HUB_MAGIC: u32 = 0x4d484231u32
+    MESH_HUB_VERSION: u8 = 1u8
+    MESH_HUB_HDR_LEN: usize = 18
+    MESH_HUB_MAX_SCOPE: usize = 32
+    MESH_HUB_MAX_KEY: usize = 96
+    MESH_HUB_MAX_KDB: usize = 1024
+    MESH_HUB_MAX_ENVELOPE: usize = 18 + 32 + 32 + 96 + 1024
+    MESH_HUB_MAX_WIRE: usize = MESH_HUB_MAX_ENVELOPE + mesh.MESH_HDR_LEN + mesh.MESH_TAG_LEN
+    MESH_RETRY_QUEUE_CAP: usize = 8
+)
+
+// Formal guard helpers reused by runtime logic and SMT verify blocks.
+func IsAuthenticatedPeer(established: bool, fp_match: bool) -> bool {
+    return established && fp_match
+}
+
+func ScopeMatches(required_len: u64, sub_len: u64, exact_match: bool) -> bool {
+    return required_len == 0u64 || (sub_len > 0u64 && exact_match)
+}
+
+func CanDeliverCrossNode(peer_authenticated: bool, frame_valid: bool, tenant_match: bool, role_match: bool) -> bool {
+    return peer_authenticated && frame_valid && tenant_match && role_match
+}
+
+func IsValidEnvelopeLen(hdr_len: u64, tenant_len: u64, role_len: u64, key_len: u64, kdb_len: u64, max_len: u64) -> bool {
+    return tenant_len <= 32u64 && role_len <= 32u64 && key_len <= 96u64 && kdb_len <= 1024u64 && hdr_len <= max_len && tenant_len <= max_len - hdr_len && role_len <= max_len - hdr_len - tenant_len && key_len <= max_len - hdr_len - tenant_len - role_len && kdb_len <= max_len - hdr_len - tenant_len - role_len - key_len
+}
+
+func putU16LE(mut dst: []mut u8, off: usize, v: u16) {
+    guard off <= dst.len && dst.len - off >= 2 else {
+        return
+    }
+    dst[off] = (v & 0xffu16) as u8
+    dst[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func getU16LE(src: []u8, off: usize) -> u16 {
+    guard off <= src.len && src.len - off >= 2 else {
+        return 0u16
+    }
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func putU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    guard off <= dst.len && dst.len - off >= 4 else {
+        return
+    }
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func getU32LE(src: []u8, off: usize) -> u32 {
+    guard off <= src.len && src.len - off >= 4 else {
+        return 0u32
+    }
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func putU64LE(mut dst: []mut u8, off: usize, v: u64) {
+    guard off <= dst.len && dst.len - off >= 8 else {
+        return
+    }
+    putU32LE(dst, off, (v & 0xffffffffu64) as u32)
+    putU32LE(dst, off + 4, ((v >> 32u64) & 0xffffffffu64) as u32)
+}
+
+func getU64LE(src: []u8, off: usize) -> u64 {
+    guard off <= src.len && src.len - off >= 8 else {
+        return 0u64
+    }
+    return (getU32LE(src, off) as u64) | ((getU32LE(src, off + 4) as u64) << 32u64)
+}
+
+func copyBytes(mut dst: []mut u8, off: usize, src: []u8) {
+    guard off <= dst.len && src.len <= dst.len - off else {
+        return
+    }
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
+}
+
+// MeshEnvelope frames tenant + role + source key + revision + KDB1 payload.
+struct MeshEnvelope {
+    tenant: [32]u8,
+    tenant_len: usize,
+    role: [32]u8,
+    role_len: usize,
+    src_key: [96]u8,
+    src_key_len: usize,
+    revision: u64,
+    kdb_frame: [1024]u8,
+    kdb_len: usize,
+    op_count: u16,
+}
+
+func (e: &MeshEnvelope) Tenant() -> []u8 {
+    return e.tenant[0..e.tenant_len]
+}
+
+func (e: &MeshEnvelope) Role() -> []u8 {
+    return e.role[0..e.role_len]
+}
+
+func (e: &MeshEnvelope) SrcKey() -> []u8 {
+    return e.src_key[0..e.src_key_len]
+}
+
+func (e: &MeshEnvelope) KdbFrame() -> []u8 {
+    return e.kdb_frame[0..e.kdb_len]
+}
+
+func EncodeMeshEnvelope(tenant: []u8, role: []u8, src_key: []u8, revision: u64, kdb_frame: []u8, mut out: []mut u8) -> usize {
+    guard tenant.len <= MESH_HUB_MAX_SCOPE && role.len <= MESH_HUB_MAX_SCOPE && src_key.len <= MESH_HUB_MAX_KEY && kdb_frame.len >= kdb.KDB_HEADER_SIZE && kdb_frame.len <= MESH_HUB_MAX_KDB else {
+        return 0
+    }
+    let total = MESH_HUB_HDR_LEN + tenant.len + role.len + src_key.len + kdb_frame.len
+    guard IsValidEnvelopeLen(MESH_HUB_HDR_LEN as u64, tenant.len as u64, role.len as u64, src_key.len as u64, kdb_frame.len as u64, out.len as u64) else {
+        return 0
+    }
+    putU32LE(out, 0, MESH_HUB_MAGIC)
+    out[4] = MESH_HUB_VERSION
+    out[5] = tenant.len as u8
+    out[6] = role.len as u8
+    out[7] = src_key.len as u8
+    putU64LE(out, 8, revision)
+    putU16LE(out, 16, kdb_frame.len as u16)
+    var p = MESH_HUB_HDR_LEN
+    copyBytes(out, p, tenant)
+    p += tenant.len
+    copyBytes(out, p, role)
+    p += role.len
+    copyBytes(out, p, src_key)
+    p += src_key.len
+    copyBytes(out, p, kdb_frame)
+    p += kdb_frame.len
+    guard p == total else {
+        return 0
+    }
+    return total
+}
+
+func DecodeMeshEnvelope(raw: []u8, env_out: &mut MeshEnvelope) -> bool {
+    guard raw.len >= MESH_HUB_HDR_LEN else {
+        return false
+    }
+    guard getU32LE(raw, 0) == MESH_HUB_MAGIC && raw[4] == MESH_HUB_VERSION else {
+        return false
+    }
+    let t_len = raw[5] as usize
+    let r_len = raw[6] as usize
+    let k_len = raw[7] as usize
+    let rev = getU64LE(raw, 8)
+    let kdb_len = getU16LE(raw, 16) as usize
+    guard IsValidEnvelopeLen(MESH_HUB_HDR_LEN as u64, t_len as u64, r_len as u64, k_len as u64, kdb_len as u64, raw.len as u64) else {
+        return false
+    }
+    let expected = MESH_HUB_HDR_LEN + t_len + r_len + k_len + kdb_len
+    guard raw.len == expected && kdb_len >= kdb.KDB_HEADER_SIZE else {
+        return false
+    }
+    var p = MESH_HUB_HDR_LEN
+    copyBytes(env_out.tenant[..], 0, raw[p..p + t_len])
+    env_out.tenant_len = t_len
+    p += t_len
+    copyBytes(env_out.role[..], 0, raw[p..p + r_len])
+    env_out.role_len = r_len
+    p += r_len
+    copyBytes(env_out.src_key[..], 0, raw[p..p + k_len])
+    env_out.src_key_len = k_len
+    p += k_len
+    copyBytes(env_out.kdb_frame[..], 0, raw[p..p + kdb_len])
+    env_out.kdb_len = kdb_len
+    env_out.revision = rev
+    var kr: kdb.Reader
+    guard kr.ParseHeader(env_out.kdb_frame[0..kdb_len]) else {
+        return false
+    }
+    env_out.op_count = kr.op_count
+    return true
+}
+
+struct PendingDelivery {
+    active: bool,
+    sub_slot: usize,
+    sub_gen: u64,
+    revision: u64,
+    op_count: u16,
+    kdb_len: usize,
+    kdb_frame: [1024]u8,
+}
+
+struct SubRetryQueue {
+    head: usize,
+    tail: usize,
+    count: usize,
+    sub_gen: u64,
+    needs_resync: bool,
+    has_dropped_rev: bool,
+    max_dropped_rev: u64,
+    dropped_count: u64,
+    entries: [8]PendingDelivery,
+}
+
+// MeshClusterHub owns a node's ML-DSA-65 PQ identity, live UDP socket,
+// active std.mesh encrypted session, and tenant/role-scoped ScopedHub.
+struct MeshClusterHub {
+    id: mesh.Identity,
+    fp_hex: [64]u8,
+    expected_peer_fp: [64]u8,
+    has_expected_peer: bool,
+    hs: mesh.Handshake,
+    session: mesh.Session,
+    hub: graph.ScopedHub,
+    udp_fd: i32,
+    port: u16,
+    sent_count: u64,
+    delivered_count: u64,
+    failed_delivery_count: u64,
+    pending_retry_count: usize,
+    overflow_drop_count: u64,
+    retry_queues: [16]SubRetryQueue,
+    rejected_tenant_count: u64,
+    rejected_auth_count: u64,
+    rejected_replay_count: u64,
+    failed_encode_count: u64,
+}
+
+func (n: &mut MeshClusterHub) Init(bind_addr: str) -> !void uses /net:rw, /net/udp:rw, /rand:ro {
+    n.hub.Init()
+    n.has_expected_peer = false
+    n.sent_count = 0u64
+    n.delivered_count = 0u64
+    n.failed_delivery_count = 0u64
+    n.pending_retry_count = 0
+    n.overflow_drop_count = 0u64
+    for i in 0..graph.MAX_SCOPED_SUBS {
+        n.retry_queues[i].head = 0
+        n.retry_queues[i].tail = 0
+        n.retry_queues[i].count = 0
+        n.retry_queues[i].sub_gen = 0u64
+        n.retry_queues[i].needs_resync = false
+        n.retry_queues[i].has_dropped_rev = false
+        n.retry_queues[i].max_dropped_rev = 0u64
+        n.retry_queues[i].dropped_count = 0u64
+        for j in 0..MESH_RETRY_QUEUE_CAP {
+            n.retry_queues[i].entries[j].active = false
+            n.retry_queues[i].entries[j].sub_slot = i
+            n.retry_queues[i].entries[j].sub_gen = 0u64
+            n.retry_queues[i].entries[j].revision = 0u64
+            n.retry_queues[i].entries[j].op_count = 0u16
+            n.retry_queues[i].entries[j].kdb_len = 0
+        }
+    }
+    n.rejected_tenant_count = 0u64
+    n.rejected_auth_count = 0u64
+    n.rejected_replay_count = 0u64
+    n.failed_encode_count = 0u64
+    n.udp_fd = -1
+    n.port = 0u16
+    guard mesh.GenerateIdentity(&mut n.id) else {
+        fail mesh.MESH_EINVAL
+    }
+    let fp_len = mesh.IdentityFingerprint(n.id.Pk[..], n.fp_hex[..])
+    guard fp_len == 64 else {
+        fail mesh.MESH_EINVAL
+    }
+    let fd = mesh.UdpBind(bind_addr)?
+    n.udp_fd = fd
+    let p = net.local_port(fd)?
+    n.port = p
+}
+
+func (n: &mut MeshClusterHub) Close() uses /net:rw {
+    mesh.CloseSession(&mut n.session)
+    mesh.WipeHandshake(&mut n.hs)
+    if n.udp_fd >= 0 {
+        net.close(n.udp_fd)
+        n.udp_fd = -1
+    }
+}
+
+func (n: &mut MeshClusterHub) SetExpectedPeer(peer_pk: []u8) -> bool {
+    guard mesh.IdentityFingerprint(peer_pk, n.expected_peer_fp[..]) == 64 else {
+        return false
+    }
+    n.has_expected_peer = true
+    return true
+}
+
+func (n: &MeshClusterHub) LocalAddr(mut out: []mut u8) -> str {
+    var p: usize = 0
+    let prefix = b"127.0.0.1:"
+    for i in 0..prefix.len {
+        out[i] = prefix[i]
+    }
+    p = prefix.len
+    var tmp: [8]u8
+    var k: usize = 8
+    var x = n.port as usize
+    while true {
+        k -= 1
+        tmp[k] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    for i in k..8 {
+        out[p] = tmp[i]
+        p += 1
+    }
+    return out[0..p].as_str()
+}
+
+// InitiateHandshake sends a hybrid PQ Init packet (X25519 + ML-KEM-768 + ML-DSA-65)
+// over UDP, awaits Resp, and establishes the encrypted session on the initiator.
+func (n: &mut MeshClusterHub) InitiateHandshake(peer_pk: []u8, peer_addr: str, sender_id: u32, timeout_ms: u32) -> !void uses /net/udp:rw, /rand:ro {
+    guard n.SetExpectedPeer(peer_pk) else {
+        fail mesh.MESH_EINVAL
+    }
+    var init_pkt: [mesh.MESH_INIT_LEN]u8
+    let init_len = mesh.BuildHandshakeInit(&n.id, peer_pk, sender_id, &mut n.hs, init_pkt[..])?
+    let _ = mesh.UdpSendPacket(n.udp_fd, peer_addr, init_pkt[0..init_len])?
+    var resp_buf: [8192]u8
+    var peer_buf: [64]u8
+    let rlen = mesh.UdpRecvPacket(n.udp_fd, resp_buf[..], peer_buf[..], timeout_ms)?
+    mesh.CompleteHandshake(&mut n.hs, resp_buf[0..rlen], &mut n.session)?
+}
+
+// RespondHandshake receives a hybrid PQ Init packet over UDP, verifies the expected
+// ML-DSA-65 peer identity, and sends Resp. Session becomes Established once the
+// initiator's first encrypted PKT_DATA packet is authenticated via OpenPacket.
+func (n: &mut MeshClusterHub) RespondHandshake(expected_peer_pk: []u8, resp_id: u32, timeout_ms: u32) -> !void uses /net/udp:rw, /rand:ro {
+    guard n.SetExpectedPeer(expected_peer_pk) else {
+        fail mesh.MESH_EINVAL
+    }
+    var init_buf: [8192]u8
+    var peer_buf: [64]u8
+    let ilen = mesh.UdpRecvPacket(n.udp_fd, init_buf[..], peer_buf[..], timeout_ms)?
+    var resp_pkt: [mesh.MESH_RESP_LEN]u8
+    let rres = mesh.RespondHandshake(&n.id, expected_peer_pk, init_buf[0..ilen], resp_id, &mut n.session, resp_pkt[..])
+    if rres.err != 0 {
+        if rres.err == mesh.MESH_EACCES {
+            n.rejected_auth_count += 1u64
+        }
+        fail rres.err
+    }
+    let peer_addr = peer_buf[0..findNullOrEnd(peer_buf[..])].as_str()
+    let _ = mesh.UdpSendPacket(n.udp_fd, peer_addr, resp_pkt[0..rres.val])?
+}
+
+func findNullOrEnd(buf: []u8) -> usize {
+    for i in 0..buf.len {
+        if buf[i] == 0u8 {
+            return i
+        }
+    }
+    return buf.len
+}
+
+// SealEnvelope frames tenant/role/key/revision/KDB1 and encrypts it via std.mesh SealPacket.
+func (n: &mut MeshClusterHub) SealEnvelope(tenant: []u8, role: []u8, src_key: []u8, revision: u64, kdb_frame: []u8, mut wire_out: []mut u8) -> !usize {
+    guard kdb_frame.len <= MESH_HUB_MAX_KDB else {
+        n.failed_encode_count += 1u64
+        fail mesh.MESH_ENOSPC
+    }
+    var env_buf: [MESH_HUB_MAX_ENVELOPE]u8
+    let env_len = EncodeMeshEnvelope(tenant, role, src_key, revision, kdb_frame, env_buf[..])
+    guard env_len > 0 else {
+        n.failed_encode_count += 1u64
+        fail mesh.MESH_ENOSPC
+    }
+    return mesh.SealPacket(&mut n.session, env_buf[0..env_len], wire_out)?
+}
+
+// ReplicateFrame seals and transmits an already-encoded KDB1 frame without
+// recomputing the graph, allowing callers to retry failed replication work.
+func (n: &mut MeshClusterHub) ReplicateFrame(tenant: []u8, role: []u8, src_key: []u8, revision: u64, kdb_frame: []u8, peer_addr: str) -> !usize uses /net/udp:rw {
+    guard kdb_frame.len >= kdb.KDB_HEADER_SIZE && kdb_frame.len <= MESH_HUB_MAX_KDB else {
+        n.failed_encode_count += 1u64
+        fail mesh.MESH_ENOSPC
+    }
+    var wire_buf: [MESH_HUB_MAX_WIRE]u8
+    let wlen = n.SealEnvelope(tenant, role, src_key, revision, kdb_frame, wire_buf[..])?
+    let sent = mesh.UdpSendPacket(n.udp_fd, peer_addr, wire_buf[0..wlen])?
+    n.sent_count += 1u64
+    return sent
+}
+
+// CommitAndReplicate commits/propagates a web/graph mutation locally, frames the
+// resulting KDB1 payload with tenant & role scope, seals via hybrid PQ std.mesh,
+// and transmits the encrypted UDP datagram to peer_addr.
+func (n: &mut MeshClusterHub) CommitAndReplicate(g: &mut graph.Graph, m: &graph.Mutation, tenant: []u8, role: []u8, peer_addr: str, now_ms: u64) -> !usize uses /net/udp:rw {
+    for s in 0..graph.MAX_SCOPED_SUBS {
+        n.syncSubscriberRetryState(s)
+    }
+    let res = graph.PropagateCommitted(g, &mut n.hub, m, now_ms)
+    if res.overflow {
+        n.failed_encode_count += 1u64
+        fail mesh.MESH_ENOSPC
+    }
+    if res.dirty_sinks > 0 && (res.frame_bytes == 0 || res.ops_encoded == 0u16) {
+        n.failed_encode_count += 1u64
+        fail mesh.MESH_ENOSPC
+    }
+    guard res.frame_bytes > 0 else {
+        return 0
+    }
+    let src_key = g.last_mut_key[0..g.last_mut_key_len as usize]
+    for s in 0..graph.MAX_SCOPED_SUBS {
+        if !n.hub.subs[s].active || !n.retry_queues[s].needs_resync {
+            continue
+        }
+        var missed_local = false
+        for ti in 0..g.topo_count {
+            let u = g.topo_order[ti]
+            if g.dirty[u] && g.nodes[u].kind == graph.NodeKind.ViewSink {
+                let st = g.nodes[u].tenant[0..g.nodes[u].tenant_len as usize]
+                let sr = g.nodes[u].role[0..g.nodes[u].role_len as usize]
+                let sname = g.nodes[u].name[0..g.nodes[u].name_len as usize]
+                let starget = g.nodes[u].target[0..g.nodes[u].target_len as usize]
+                if n.hub.AllowsSink(s, st, sr) && n.hub.MatchesSink(s, sname, starget, src_key) {
+                    missed_local = true
+                    break
+                }
+            }
+        }
+        if missed_local {
+            n.recordDroppedRev(s, res.revision)
+        }
+    }
+    guard res.frame_bytes <= MESH_HUB_MAX_KDB && g.last_frame_len == res.frame_bytes else {
+        n.failed_encode_count += 1u64
+        fail mesh.MESH_ENOSPC
+    }
+    let kdb_frame = g.last_frame[0..res.frame_bytes]
+    return n.ReplicateFrame(tenant, role, src_key, res.revision, kdb_frame, peer_addr)?
+}
+
+func (n: &MeshClusterHub) RetryQueueLen(sub_slot: usize) -> usize {
+    guard sub_slot < graph.MAX_SCOPED_SUBS && n.hub.subs[sub_slot].active else {
+        return 0
+    }
+    if n.retry_queues[sub_slot].sub_gen != 0u64 && n.retry_queues[sub_slot].sub_gen != n.hub.subs[sub_slot].sub_gen {
+        return 0
+    }
+    return n.retry_queues[sub_slot].count
+}
+
+func (n: &MeshClusterHub) NeedsResync(sub_slot: usize) -> bool {
+    guard sub_slot < graph.MAX_SCOPED_SUBS && n.hub.subs[sub_slot].active else {
+        return false
+    }
+    if n.retry_queues[sub_slot].sub_gen != 0u64 && n.retry_queues[sub_slot].sub_gen != n.hub.subs[sub_slot].sub_gen {
+        return false
+    }
+    return n.retry_queues[sub_slot].needs_resync
+}
+
+func (n: &mut MeshClusterHub) recordDroppedRev(sub_slot: usize, revision: u64) {
+    guard sub_slot < graph.MAX_SCOPED_SUBS else {
+        return
+    }
+    if !n.retry_queues[sub_slot].has_dropped_rev || revision > n.retry_queues[sub_slot].max_dropped_rev {
+        n.retry_queues[sub_slot].max_dropped_rev = revision
+        n.retry_queues[sub_slot].has_dropped_rev = true
+    }
+    if n.hub.subs[sub_slot].active {
+        n.hub.RecordDroppedRev(sub_slot, revision)
+    }
+}
+
+func (n: &mut MeshClusterHub) clearRetryQueue(sub_slot: usize, reset_drops: bool) {
+    guard sub_slot < graph.MAX_SCOPED_SUBS else {
+        return
+    }
+    let cleared = n.retry_queues[sub_slot].count
+    for j in 0..MESH_RETRY_QUEUE_CAP {
+        n.retry_queues[sub_slot].entries[j].active = false
+        n.retry_queues[sub_slot].entries[j].sub_gen = 0u64
+    }
+    n.retry_queues[sub_slot].head = 0
+    n.retry_queues[sub_slot].tail = 0
+    n.retry_queues[sub_slot].count = 0
+    n.retry_queues[sub_slot].sub_gen = 0u64
+    n.retry_queues[sub_slot].needs_resync = false
+    n.retry_queues[sub_slot].has_dropped_rev = false
+    n.retry_queues[sub_slot].max_dropped_rev = 0u64
+    n.hub.subs[sub_slot].needs_resync = false
+    n.hub.subs[sub_slot].has_dropped_rev = false
+    n.hub.subs[sub_slot].max_dropped_rev = 0u64
+    if reset_drops {
+        n.retry_queues[sub_slot].dropped_count = 0u64
+    }
+    if n.pending_retry_count >= cleared {
+        n.pending_retry_count -= cleared
+    } else {
+        n.pending_retry_count = 0
+    }
+}
+
+func (n: &mut MeshClusterHub) syncSubscriberRetryState(sub_slot: usize) {
+    guard sub_slot < graph.MAX_SCOPED_SUBS else {
+        return
+    }
+    let q_gen = n.retry_queues[sub_slot].sub_gen
+    let has_state = n.retry_queues[sub_slot].count > 0 || n.retry_queues[sub_slot].needs_resync || q_gen != 0u64
+    if !has_state {
+        if n.hub.subs[sub_slot].needs_resync {
+            n.hub.subs[sub_slot].needs_resync = false
+        }
+        return
+    }
+    if !n.hub.subs[sub_slot].active || q_gen != n.hub.subs[sub_slot].sub_gen {
+        n.clearRetryQueue(sub_slot, true)
+        return
+    }
+    n.hub.subs[sub_slot].needs_resync = n.retry_queues[sub_slot].needs_resync
+    if n.hub.subs[sub_slot].has_dropped_rev {
+        if !n.retry_queues[sub_slot].has_dropped_rev || n.hub.subs[sub_slot].max_dropped_rev > n.retry_queues[sub_slot].max_dropped_rev {
+            n.retry_queues[sub_slot].max_dropped_rev = n.hub.subs[sub_slot].max_dropped_rev
+            n.retry_queues[sub_slot].has_dropped_rev = true
+        }
+    }
+}
+
+func (n: &mut MeshClusterHub) enqueueRetry(sub_slot: usize, kdb_frame: []u8, op_count: u16, revision: u64) -> bool {
+    guard sub_slot < graph.MAX_SCOPED_SUBS && n.hub.subs[sub_slot].active && n.hub.subs[sub_slot].sub_gen != 0u64 && kdb_frame.len <= MESH_HUB_MAX_KDB else {
+        return false
+    }
+    n.syncSubscriberRetryState(sub_slot)
+    let gen = n.hub.subs[sub_slot].sub_gen
+    if n.retry_queues[sub_slot].count >= MESH_RETRY_QUEUE_CAP {
+        n.retry_queues[sub_slot].sub_gen = gen
+        n.retry_queues[sub_slot].needs_resync = true
+        n.hub.subs[sub_slot].needs_resync = true
+        for j in 0..MESH_RETRY_QUEUE_CAP {
+            if n.retry_queues[sub_slot].entries[j].active {
+                n.recordDroppedRev(sub_slot, n.retry_queues[sub_slot].entries[j].revision)
+            }
+        }
+        n.recordDroppedRev(sub_slot, revision)
+        n.retry_queues[sub_slot].dropped_count += 1u64
+        n.overflow_drop_count += 1u64
+        return false
+    }
+    let slot = n.retry_queues[sub_slot].tail
+    n.retry_queues[sub_slot].sub_gen = gen
+    n.retry_queues[sub_slot].entries[slot].active = true
+    n.retry_queues[sub_slot].entries[slot].sub_slot = sub_slot
+    n.retry_queues[sub_slot].entries[slot].sub_gen = gen
+    n.retry_queues[sub_slot].entries[slot].revision = revision
+    n.retry_queues[sub_slot].entries[slot].op_count = op_count
+    n.retry_queues[sub_slot].entries[slot].kdb_len = kdb_frame.len
+    copyBytes(n.retry_queues[sub_slot].entries[slot].kdb_frame[..], 0, kdb_frame)
+    n.retry_queues[sub_slot].tail = (slot + 1) % MESH_RETRY_QUEUE_CAP
+    n.retry_queues[sub_slot].count += 1
+    n.pending_retry_count += 1
+    return true
+}
+
+func (n: &mut MeshClusterHub) sendSubscriberFrame(s: usize, kdb_frame: []u8, op_count: u16, revision: u64) -> bool uses /net:rw {
+    guard s < graph.MAX_SCOPED_SUBS && n.hub.subs[s].active else {
+        return false
+    }
+    guard kdb_frame.len <= n.hub.subs[s].last_frame.len else {
+        n.failed_encode_count += 1u64
+        return false
+    }
+    var ws_buf: [1296]u8
+    if n.hub.subs[s].fd >= 0 {
+        let wn = live.EncodeWSPatch(ws_buf[..], kdb_frame)
+        if wn == text.Bad() || wn == 0 || wn > ws_buf.len {
+            n.failed_encode_count += 1u64
+            n.failed_delivery_count += 1u64
+            return false
+        }
+        if !ws.Send(n.hub.subs[s].fd, ws_buf[0..wn]) {
+            n.failed_delivery_count += 1u64
+            return false
+        }
+    }
+    let rev32 = (revision & 0xffffffffu64) as u32
+    copyBytes(n.hub.subs[s].last_frame[..], 0, kdb_frame)
+    n.hub.subs[s].last_frame_len = kdb_frame.len
+    n.hub.subs[s].last_op_count = op_count
+    n.hub.subs[s].last_rev = rev32
+    let lslot = n.hub.subs[s].live_slot
+    if lslot < live.MAX_SUBSCRIPTIONS {
+        let _ = n.hub.hub.MarkStreaming(lslot)
+    }
+    n.delivered_count += 1u64
+    return true
+}
+
+func (n: &mut MeshClusterHub) deliverToSubscriber(s: usize, kdb_frame: []u8, op_count: u16, revision: u64) -> bool uses /net:rw {
+    guard s < graph.MAX_SCOPED_SUBS && n.hub.subs[s].active else {
+        return false
+    }
+    n.syncSubscriberRetryState(s)
+    guard kdb_frame.len <= n.hub.subs[s].last_frame.len else {
+        n.failed_encode_count += 1u64
+        return false
+    }
+    // Once a retry queue overflows, block all incremental deltas until an
+    // authoritative baseline resynchronization succeeds via ResyncSubscriber.
+    if n.retry_queues[s].needs_resync {
+        n.recordDroppedRev(s, revision)
+        n.retry_queues[s].dropped_count += 1u64
+        n.overflow_drop_count += 1u64
+        n.failed_delivery_count += 1u64
+        return false
+    }
+    // Preserve strict FIFO per-subscriber ordering: if earlier deliveries are
+    // waiting for retry, enqueue this newer frame behind them and never jump
+    // ahead or clear earlier retries.
+    if n.retry_queues[s].count > 0 {
+        if !n.enqueueRetry(s, kdb_frame, op_count, revision) {
+            n.failed_delivery_count += 1u64
+        }
+        return false
+    }
+    if n.sendSubscriberFrame(s, kdb_frame, op_count, revision) {
+        return true
+    }
+    let _ = n.enqueueRetry(s, kdb_frame, op_count, revision)
+    return false
+}
+
+// validateBaselineFrame checks full KDB1 framing (magic, version, header length,
+// revision field bounds, body op bounds, exact payload consumption, op_count > 0
+// matching caller op_count, and header revision consistency).
+func validateBaselineFrame(baseline_frame: []u8, op_count: u16, revision: u64, has_dropped_rev: bool, max_dropped_rev: u64) -> (bool, bool) {
+    guard baseline_frame.len >= kdb.KDB_HEADER_SIZE else {
+        return (false, false)
+    }
+    var kr: kdb.Reader
+    guard kr.ParseHeader(baseline_frame) else {
+        return (false, false)
+    }
+    guard kr.op_count > 0u16 && kr.op_count == op_count else {
+        return (false, false)
+    }
+    var parsed_ops: u16 = 0u16
+    while true {
+        let opt = kr.NextOp()
+        if opt.is_none() {
+            break
+        }
+        parsed_ops += 1u16
+    }
+    guard !kr.failed && kr.remaining == 0u16 && parsed_ops == kr.op_count && kr.pos == baseline_frame.len else {
+        return (false, false)
+    }
+    if kr.has_revision {
+        if (revision & 0xffffffffu64) != (kr.revision as u64) {
+            return (false, true)
+        }
+    }
+    if has_dropped_rev && revision < max_dropped_rev {
+        return (false, true)
+    }
+    return (true, false)
+}
+
+// ResyncSubscriber sends a full authoritative baseline frame to subscriber s
+// and clears needs_resync plus any stale pending retries ONLY after KDB1 and
+// revision validation plus ws.Send succeed.
+func (n: &mut MeshClusterHub) ResyncSubscriber(s: usize, baseline_frame: []u8, op_count: u16, revision: u64) -> bool uses /net:rw {
+    guard s < graph.MAX_SCOPED_SUBS && n.hub.subs[s].active else {
+        return false
+    }
+    n.syncSubscriberRetryState(s)
+    guard baseline_frame.len >= kdb.KDB_HEADER_SIZE && baseline_frame.len <= n.hub.subs[s].last_frame.len else {
+        n.failed_encode_count += 1u64
+        return false
+    }
+    var has_floor = n.retry_queues[s].has_dropped_rev
+    var req_floor = n.retry_queues[s].max_dropped_rev
+    if n.hub.subs[s].has_dropped_rev {
+        if !has_floor || n.hub.subs[s].max_dropped_rev > req_floor {
+            req_floor = n.hub.subs[s].max_dropped_rev
+            has_floor = true
+        }
+    }
+    if n.retry_queues[s].count > 0 {
+        let gen = n.hub.subs[s].sub_gen
+        for j in 0..MESH_RETRY_QUEUE_CAP {
+            if n.retry_queues[s].entries[j].active && n.retry_queues[s].entries[j].sub_gen == gen {
+                let er = n.retry_queues[s].entries[j].revision
+                if !has_floor || er > req_floor {
+                    req_floor = er
+                    has_floor = true
+                }
+            }
+        }
+    }
+    let (valid, stale) = validateBaselineFrame(baseline_frame, op_count, revision, has_floor, req_floor)
+    if !valid {
+        if stale {
+            n.rejected_replay_count += 1u64
+        } else {
+            n.failed_encode_count += 1u64
+        }
+        return false
+    }
+    if !n.sendSubscriberFrame(s, baseline_frame, op_count, revision) {
+        return false
+    }
+    n.clearRetryQueue(s, false)
+    return true
+}
+
+// RetryPendingDeliveries attempts to deliver queued failed subscriber frames
+// in strict per-subscriber FIFO order. Stops at the first failure for a given
+// subscriber so later frames never overtake earlier failed frames. Discards
+// retry queues whose subscriber ended or was replaced, and blocks incremental
+// delivery while needs_resync is true.
+func (n: &mut MeshClusterHub) RetryPendingDeliveries() -> usize uses /net:rw {
+    var retried: usize = 0
+    for s in 0..graph.MAX_SCOPED_SUBS {
+        n.syncSubscriberRetryState(s)
+        if !n.hub.subs[s].active || n.retry_queues[s].count == 0 {
+            continue
+        }
+        if n.retry_queues[s].needs_resync {
+            continue
+        }
+        while n.retry_queues[s].count > 0 {
+            let head = n.retry_queues[s].head
+            if !n.retry_queues[s].entries[head].active || n.retry_queues[s].entries[head].sub_gen != n.hub.subs[s].sub_gen {
+                n.clearRetryQueue(s, true)
+                break
+            }
+            var frame_copy: [MESH_HUB_MAX_KDB]u8
+            let flen = n.retry_queues[s].entries[head].kdb_len
+            let op_count = n.retry_queues[s].entries[head].op_count
+            let rev = n.retry_queues[s].entries[head].revision
+            copyBytes(frame_copy[..], 0, n.retry_queues[s].entries[head].kdb_frame[0..flen])
+            if !n.sendSubscriberFrame(s, frame_copy[0..flen], op_count, rev) {
+                break
+            }
+            n.retry_queues[s].entries[head].active = false
+            n.retry_queues[s].entries[head].sub_gen = 0u64
+            n.retry_queues[s].head = (head + 1) % MESH_RETRY_QUEUE_CAP
+            n.retry_queues[s].count -= 1
+            if n.pending_retry_count > 0 {
+                n.pending_retry_count -= 1
+            }
+            if n.retry_queues[s].count == 0 && !n.retry_queues[s].needs_resync {
+                n.retry_queues[s].sub_gen = 0u64
+            }
+            retried += 1
+        }
+    }
+    return retried
+}
+
+// OpenAndDeliver decrypts a sealed std.mesh packet, checks replay & peer identity,
+// decodes the MHB1 envelope + KDB1 header, and delivers strictly to tenant/role
+// authorized subscribers in n.hub. Only advances delivery state when both
+// WebSocket encoding and transmission succeed; failed deliveries are preserved
+// for retry via RetryPendingDeliveries.
+func (n: &mut MeshClusterHub) OpenAndDeliver(wire_pkt: []u8) -> !usize uses /net:rw {
+    var pt_buf: [MESH_HUB_MAX_ENVELOPE]u8
+    let ores = mesh.OpenPacket(&mut n.session, wire_pkt, pt_buf[..])
+    if ores.err != 0 {
+        if ores.err == mesh.MESH_EREPLAY {
+            n.rejected_replay_count += 1u64
+        } else if ores.err == mesh.MESH_EACCES {
+            n.rejected_auth_count += 1u64
+        }
+        fail ores.err
+    }
+    let fp_match = !n.has_expected_peer || text.Equal(n.session.PeerFp[..], n.expected_peer_fp[..])
+    guard IsAuthenticatedPeer(n.session.Established, fp_match) else {
+        n.rejected_auth_count += 1u64
+        fail mesh.MESH_EACCES
+    }
+    var env: MeshEnvelope
+    guard DecodeMeshEnvelope(pt_buf[0..ores.val], &mut env) else {
+        fail mesh.MESH_EBADMSG
+    }
+    let tenant = env.Tenant()
+    let role = env.Role()
+    let src_key = env.SrcKey()
+    let kdb_frame = env.KdbFrame()
+    var delivered: usize = 0
+    for s in 0..graph.MAX_SCOPED_SUBS {
+        if !n.hub.subs[s].active {
+            continue
+        }
+        let sub_tenant = n.hub.subs[s].tenant[0..n.hub.subs[s].tenant_len as usize]
+        let sub_role = n.hub.subs[s].role[0..n.hub.subs[s].role_len as usize]
+        let tenant_ok = ScopeMatches(tenant.len as u64, sub_tenant.len as u64, text.Equal(tenant, sub_tenant))
+        let role_ok = ScopeMatches(role.len as u64, sub_role.len as u64, text.Equal(role, sub_role))
+        let allows = n.hub.AllowsSink(s, tenant, role)
+        if !CanDeliverCrossNode(true, true, tenant_ok && allows, role_ok) {
+            n.rejected_tenant_count += 1u64
+            continue
+        }
+        if !n.hub.MatchesSink(s, b"", b"", src_key) {
+            continue
+        }
+        guard kdb_frame.len <= n.hub.subs[s].last_frame.len else {
+            n.failed_encode_count += 1u64
+            fail mesh.MESH_ENOSPC
+        }
+        if n.deliverToSubscriber(s, kdb_frame, env.op_count, env.revision) {
+            delivered += 1
+        }
+    }
+    return delivered
+}
+
+// RecvAndDeliver reads one encrypted UDP packet from n.udp_fd and delivers it.
+func (n: &mut MeshClusterHub) RecvAndDeliver(timeout_ms: u32) -> !usize uses /net:rw, /net/udp:rw {
+    var wire_buf: [2048]u8
+    var peer_buf: [64]u8
+    let rlen = mesh.UdpRecvPacket(n.udp_fd, wire_buf[..], peer_buf[..], timeout_ms)?
+    return n.OpenAndDeliver(wire_buf[0..rlen])?
+}
+
+verify "cross-node delivery requires authenticated peer, valid frame, and matching tenant+role"(peer_auth: bool, frame_ok: bool, tenant_ok: bool, role_ok: bool) {
+    verify.invariant(!CanDeliverCrossNode(peer_auth, frame_ok, tenant_ok, role_ok) || (peer_auth && frame_ok && tenant_ok && role_ok), "delivery requires all four guards")
+    verify.invariant(!CanDeliverCrossNode(false, frame_ok, tenant_ok, role_ok), "unauthenticated peer denied")
+    verify.invariant(!CanDeliverCrossNode(peer_auth, frame_ok, false, role_ok), "cross-tenant delivery denied")
+    verify.invariant(!CanDeliverCrossNode(peer_auth, frame_ok, tenant_ok, false), "wrong-role delivery denied")
+}
+
+verify "authenticated peer check requires established session and matching fingerprint"(established: bool, fp_match: bool) {
+    verify.invariant(!IsAuthenticatedPeer(established, fp_match) || (established && fp_match), "peer must be established and fingerprint-matched")
+    verify.invariant(!IsAuthenticatedPeer(false, true), "pending session not authenticated")
+    verify.invariant(!IsAuthenticatedPeer(true, false), "mismatched fingerprint denied")
+}
+
+verify "mesh hub envelope length strictly bounded"(max_len: u64, hdr_len: u64, payload_len: u64) {
+    var hdr = hdr_len
+    if hdr > max_len {
+        hdr = max_len
+    }
+    var avail = max_len - hdr
+    if avail > payload_len {
+        avail = payload_len
+    }
+    verify.invariant(hdr + avail <= max_len, "envelope header plus payload never exceeds buffer")
+    verify.invariant(avail <= payload_len, "encoded payload never exceeds input length")
+    verify.invariant(!IsValidEnvelopeLen(18u64, 32u64, 32u64, 96u64, 1025u64, max_len), "KDB payload above 1024 rejected")
+}
+
+verify "mesh hub scope guard enforces exact tenant and role match"(req_len: u64, sub_len: u64, exact_match: bool) {
+    verify.invariant(!ScopeMatches(req_len, sub_len, exact_match) || req_len == 0u64 || (sub_len > 0u64 && exact_match), "scoped frame requires non-empty exact subscriber match")
+    verify.invariant(req_len == 0u64 || !ScopeMatches(req_len, 0u64, exact_match), "empty subscriber denied for scoped frame")
+    verify.invariant(req_len == 0u64 || !ScopeMatches(req_len, sub_len, false), "mismatched scope denied")
+}

@@ -1,0 +1,665 @@
+// shimu.web.optimistic — Local-first optimistic KDB1 + CRDT reconciliation engine.
+//
+// Composes:
+//   - OptimisticState (@fsm): Synced -> PendingOptimistic -> Reconciling ->
+//     Synced | RolledBack | OfflineQueued
+//   - shimu.web.crdt (LamportClock, Stamp, LWWReg): causal ordering and
+//     authoritative server-override conflict resolution
+//   - shimu.web.kdb (Writer): zero-alloc optimistic and rollback KDB1 patch encoding
+pkg shimu.web.optimistic
+
+import (
+    shimu.web.crdt
+    shimu.web.kdb
+)
+
+const MAX_PENDING: usize = 32
+
+const MAX_OFFLINE: usize = 32
+
+const MAX_CONFIRMED: usize = 32
+
+const MAX_VAL_LEN: usize = 128
+
+const MAX_KEY_LEN: usize = 48
+
+const KDB_OPT_FLAG_OPTIMISTIC: u8 = 0x02u8
+
+const KDB_OPT_FLAG_ROLLBACK: u8 = 0x04u8
+
+// OptimisticState models the local-first mutation reconciliation lifecycle.
+@fsm(initial = Synced)
+@transition("Synced -> PendingOptimistic | OfflineQueued", "PendingOptimistic -> Reconciling | OfflineQueued | RolledBack", "OfflineQueued -> Reconciling | RolledBack", "Reconciling -> Synced | PendingOptimistic | RolledBack | OfflineQueued", "RolledBack -> Synced | PendingOptimistic | OfflineQueued")
+enum OptimisticState : u8 {
+    Synced = 0,
+    PendingOptimistic = 1,
+    Reconciling = 2,
+    RolledBack = 3,
+    OfflineQueued = 4,
+}
+
+func CanOptimisticTransition(from: OptimisticState, to: OptimisticState) -> bool {
+    return OptimisticState_can_transition(from, to)
+}
+
+func AdvanceOptimisticState(from: OptimisticState, to: OptimisticState) -> !OptimisticState {
+    return OptimisticState_transition(from, to)
+}
+
+// Formal guard helpers reused by runtime logic and SMT verify blocks.
+func CanEnqueuePending(count: u64, max_pending: u64) -> bool {
+    return max_pending > 0u64 && max_pending <= 32u64 && count < max_pending
+}
+
+func CanEnqueueOffline(count: u64, max_offline: u64) -> bool {
+    return max_offline > 0u64 && max_offline <= 32u64 && count < max_offline
+}
+
+// Confirmed server revisions strictly override stale optimistic guesses.
+// When neither side is confirmed, causal (ts, actor) order resolves conflicts.
+func ServerOverridesOptimistic(server_confirmed: bool, server_rev: u64, local_base_rev: u64, server_ts: u64, local_ts: u64, server_actor: u32, local_actor: u32) -> bool {
+    return (server_confirmed && server_rev >= local_base_rev) || (server_rev > local_base_rev) || (server_rev == local_base_rev && (server_ts > local_ts || (server_ts == local_ts && server_actor > local_actor)))
+}
+
+func ShouldRollbackMutation(rejected: bool, has_prev_snapshot: bool) -> bool {
+    return rejected && has_prev_snapshot
+}
+
+func CanAdvanceRev(current_rev: u64, incoming_rev: u64) -> bool {
+    return incoming_rev > current_rev
+}
+
+func CanTickLamport(base_ts: u64) -> bool {
+    return base_ts < 0xffffffffffffffffu64
+}
+
+func NextRev(current: u64, incoming: u64) -> u64 {
+    if incoming > current {
+        return incoming
+    }
+    return current
+}
+
+func NextLamport(local_ts: u64, remote_ts: u64) -> u64 {
+    let base = if remote_ts > local_ts { remote_ts } else { local_ts }
+    if base == 0xffffffffffffffffu64 {
+        return base
+    }
+    return base + 1u64
+}
+
+func copyBytes(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+const KDB_MIN_PATCH_OVERHEAD: usize = 24
+
+func validKdbOpcode(op: u8) -> bool {
+    return op >= kdb.KDB_TEXT && op <= kdb.KDB_MORPH_LIST
+}
+
+func isToggleClass(op: u8, val: []u8) -> bool {
+    guard op == kdb.KDB_CLASS && val.len == 6 else {
+        return false
+    }
+    return val[0] == 116u8 && val[1] == 111u8 && val[2] == 103u8 && val[3] == 103u8 && val[4] == 108u8 && val[5] == 101u8
+}
+
+// Only deterministic, reversible state operations may enter optimistic apply/replay.
+func validOptimisticOp(op: u8, val: []u8) -> bool {
+    return op >= kdb.KDB_TEXT && op <= kdb.KDB_STYLE && !isToggleClass(op, val)
+}
+
+func canEncodePatch(out_len: usize, op: u8, key_len: usize, val_len: usize) -> bool {
+    guard validKdbOpcode(op) && key_len <= 65535 && (val_len as u64) <= 0xffffffffu64 else {
+        return false
+    }
+    guard out_len >= KDB_MIN_PATCH_OVERHEAD else {
+        return false
+    }
+    let avail = out_len - KDB_MIN_PATCH_OVERHEAD
+    return key_len <= avail && val_len <= avail - key_len
+}
+
+func encodeOpPatch(mut out: []mut u8, rev: u64, op: u8, op_flags: u8, target_id: u32, key: []u8, val: []u8) -> usize {
+    guard canEncodePatch(out.len, op, key.len, val.len) else {
+        return 0
+    }
+    var w: kdb.Writer
+    guard w.Init(out) && w.SetRevision((rev & 0xffffffffu64) as u32) else {
+        return 0
+    }
+    guard w.PutOp(op, op_flags, target_id, key, val) else {
+        return 0
+    }
+    return w.Finish()
+}
+
+struct PendingOp {
+    op_id: u32,
+    base_rev: u64,
+    stamp: crdt.Stamp,
+    target_id: u32,
+    opcode: u8,
+    key_len: u16,
+    val_len: u16,
+    prev_len: u16,
+    key: [48]u8,
+    val: [128]u8,
+    prev_val: [128]u8,
+    has_prev: bool,
+    offline: bool,
+    active: bool,
+}
+
+func NewPendingOp(target_id: u32, opcode: u8, key: []u8, val: []u8, prev_val: []u8, has_prev: bool, offline: bool) -> PendingOp {
+    var op: PendingOp
+    op.op_id = 0u32
+    op.base_rev = 0u64
+    op.stamp = crdt.RootStamp()
+    op.target_id = target_id
+    op.opcode = opcode
+    op.key_len = copyBytes(op.key[..], key) as u16
+    op.val_len = copyBytes(op.val[..], val) as u16
+    op.prev_len = copyBytes(op.prev_val[..], prev_val) as u16
+    op.has_prev = has_prev
+    op.offline = offline
+    op.active = false
+    return op
+}
+
+struct ConfirmedEntry {
+    target_id: u32,
+    opcode: u8,
+    key_len: u8,
+    val_len: u8,
+    active: bool,
+    key: [48]u8,
+    val: [128]u8,
+}
+
+func bytesEqual(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+struct OptimisticStore {
+    state: OptimisticState,
+    clock: crdt.LamportClock,
+    confirmed_rev: u64,
+    next_op_id: u32,
+    confirmed_reg: crdt.LWWReg,
+    view_reg: crdt.LWWReg,
+    confirmed: [32]ConfirmedEntry,
+    confirmed_next: usize,
+    pending: [32]PendingOp,
+    pending_count: usize,
+    offline_count: usize,
+    last_rollback_id: u32,
+    last_op_id: u32,
+    has_confirmed: bool,
+}
+
+func (mut s: &mut OptimisticStore) Init(actor: u32) {
+    s.state = OptimisticState.Synced
+    s.clock = crdt.LamportClock.{ ts: 0u64, actor: actor }
+    s.confirmed_rev = 0u64
+    s.next_op_id = 1u32
+    var zreg: crdt.LWWReg
+    zreg.stamp = crdt.RootStamp()
+    zreg.len = 0u16
+    s.confirmed_reg = zreg
+    s.view_reg = zreg
+    s.confirmed_next = 0
+    s.pending_count = 0
+    s.offline_count = 0
+    s.last_rollback_id = 0u32
+    s.last_op_id = 0u32
+    s.has_confirmed = false
+    for i in 0..MAX_CONFIRMED {
+        s.confirmed[i].active = false
+        s.confirmed[i].target_id = 0u32
+        s.confirmed[i].opcode = 0u8
+        s.confirmed[i].key_len = 0u8
+        s.confirmed[i].val_len = 0u8
+    }
+    for i in 0..MAX_PENDING {
+        s.pending[i].active = false
+        s.pending[i].offline = false
+        s.pending[i].has_prev = false
+        s.pending[i].op_id = 0u32
+        s.pending[i].key_len = 0u16
+        s.pending[i].val_len = 0u16
+        s.pending[i].prev_len = 0u16
+    }
+}
+
+func (s: &OptimisticStore) findConfirmed(target_id: u32, opcode: u8, key: []u8) -> ?usize {
+    for i in 0..MAX_CONFIRMED {
+        if s.confirmed[i].active && s.confirmed[i].target_id == target_id && s.confirmed[i].opcode == opcode && bytesEqual(s.confirmed[i].key[0..s.confirmed[i].key_len as usize], key) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (mut s: &mut OptimisticStore) setConfirmed(target_id: u32, opcode: u8, key: []u8, val: []u8) {
+    guard key.len <= MAX_KEY_LEN && val.len <= MAX_VAL_LEN else {
+        return
+    }
+    let existing = s.findConfirmed(target_id, opcode, key)
+    var slot: usize = MAX_CONFIRMED
+    if existing.is_some() {
+        slot = existing.val
+    } else {
+        for i in 0..MAX_CONFIRMED {
+            if !s.confirmed[i].active {
+                slot = i
+                break
+            }
+        }
+        if slot == MAX_CONFIRMED {
+            slot = s.confirmed_next % MAX_CONFIRMED
+            s.confirmed_next = (s.confirmed_next + 1) % MAX_CONFIRMED
+        }
+    }
+    s.confirmed[slot].target_id = target_id
+    s.confirmed[slot].opcode = opcode
+    s.confirmed[slot].key_len = copyBytes(s.confirmed[slot].key[..], key) as u8
+    s.confirmed[slot].val_len = copyBytes(s.confirmed[slot].val[..], val) as u8
+    s.confirmed[slot].active = true
+}
+
+func (mut s: &mut OptimisticStore) transitionTo(to: OptimisticState) -> bool {
+    if s.state == to {
+        return true
+    }
+    let res = AdvanceOptimisticState(s.state, to)
+    guard res.err == 0 else {
+        return false
+    }
+    s.state = res.val
+    return true
+}
+
+func (s: &OptimisticStore) findOp(op_id: u32) -> ?usize {
+    for i in 0..MAX_PENDING {
+        if s.pending[i].active && s.pending[i].op_id == op_id {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (mut s: &mut OptimisticStore) removeSlot(idx: usize) {
+    guard idx < MAX_PENDING && s.pending[idx].active else {
+        return
+    }
+    if s.pending[idx].offline && s.offline_count > 0 {
+        s.offline_count -= 1
+    }
+    s.pending[idx].active = false
+    s.pending[idx].offline = false
+    if s.pending_count > 0 {
+        s.pending_count -= 1
+    }
+}
+
+func (s: &OptimisticStore) ViewValue() -> []u8 {
+    return s.view_reg.Value()
+}
+
+func (s: &OptimisticStore) ConfirmedValue() -> []u8 {
+    return s.confirmed_reg.Value()
+}
+
+// Protocol-checked pipeline stages:
+//   applyLocal -> beginReconcile -> (confirmServer | rollbackLocal)
+
+enum OptErr {
+    BadArg,
+    PendingFull,
+    OfflineFull,
+    BadState,
+    ShortOutput,
+}
+
+func opPrecedes(a: &PendingOp, b: &PendingOp) -> bool {
+    if a.stamp.ts != b.stamp.ts {
+        return a.stamp.ts < b.stamp.ts
+    }
+    if a.stamp.actor != b.stamp.actor {
+        return a.stamp.actor < b.stamp.actor
+    }
+    return a.op_id < b.op_id
+}
+
+func (mut s: &mut OptimisticStore) reapplyPendingCausal() {
+    var order: [32]usize
+    var count: usize = 0
+    for i in 0..MAX_PENDING {
+        if s.pending[i].active {
+            var pos = count
+            while pos > 0 && opPrecedes(&s.pending[i], &s.pending[order[pos - 1]]) {
+                order[pos] = order[pos - 1]
+                pos -= 1
+            }
+            order[pos] = i
+            count += 1
+        }
+    }
+    for k in 0..count {
+        let idx = order[k]
+        let vlen = s.pending[idx].val_len as usize
+        if vlen <= crdt.LWW_MAX_VALUE {
+            var re_reg: crdt.LWWReg
+            re_reg.stamp = s.pending[idx].stamp
+            re_reg.len = vlen as u16
+            let _ = copyBytes(re_reg.data[..], s.pending[idx].val[0..vlen])
+            s.view_reg = re_reg
+        }
+    }
+}
+
+func (mut s: &mut OptimisticStore) syncStateAfterPending() {
+    if s.offline_count > 0 {
+        let _ = s.transitionTo(OptimisticState.OfflineQueued)
+    } else if s.pending_count > 0 {
+        let _ = s.transitionTo(OptimisticState.PendingOptimistic)
+    } else {
+        if s.state == OptimisticState.PendingOptimistic || s.state == OptimisticState.OfflineQueued {
+            let _ = s.transitionTo(OptimisticState.Reconciling)
+        }
+        let _ = s.transitionTo(OptimisticState.Synced)
+    }
+}
+
+func applyLocal(mut store: &mut OptimisticStore, op: &PendingOp, mut out_kdb: []mut u8) -> usize ! OptErr {
+    guard op.key_len as usize <= MAX_KEY_LEN && op.val_len as usize <= MAX_VAL_LEN && op.prev_len as usize <= MAX_VAL_LEN && validOptimisticOp(op.opcode, op.val[0..op.val_len as usize]) else {
+        fail OptErr.BadArg
+    }
+    guard canEncodePatch(out_kdb.len, op.opcode, op.key_len as usize, op.val_len as usize) else {
+        fail OptErr.ShortOutput
+    }
+    guard CanEnqueuePending(store.pending_count as u64, MAX_PENDING as u64) else {
+        fail OptErr.PendingFull
+    }
+    if op.offline {
+        guard CanEnqueueOffline(store.offline_count as u64, MAX_OFFLINE as u64) else {
+            fail OptErr.OfflineFull
+        }
+    }
+    var slot: usize = MAX_PENDING
+    for i in 0..MAX_PENDING {
+        if !store.pending[i].active {
+            slot = i
+            break
+        }
+    }
+    guard slot < MAX_PENDING else {
+        fail OptErr.PendingFull
+    }
+    let next_state = if op.offline { OptimisticState.OfflineQueued } else { OptimisticState.PendingOptimistic }
+    guard store.state == next_state || CanOptimisticTransition(store.state, next_state) else {
+        fail OptErr.BadState
+    }
+    let key = op.key[0..op.key_len as usize]
+    let val = op.val[0..op.val_len as usize]
+    let encoded = encodeOpPatch(out_kdb, store.confirmed_rev, op.opcode, KDB_OPT_FLAG_OPTIMISTIC, op.target_id, key, val)
+    guard encoded > 0 else {
+        fail OptErr.ShortOutput
+    }
+    let _ = store.transitionTo(next_state)
+    let stamp = store.clock.Tick()
+    let id = store.next_op_id
+    store.next_op_id += 1u32
+    var entry = *op
+    entry.op_id = id
+    entry.base_rev = store.confirmed_rev
+    entry.stamp = stamp
+    entry.active = true
+    store.pending[slot] = entry
+    store.pending_count += 1
+    if entry.offline {
+        store.offline_count += 1
+    }
+    store.last_op_id = id
+    let _ = store.view_reg.Set(stamp, val)
+    return encoded
+}
+
+func beginReconcile(mut store: &mut OptimisticStore) -> bool {
+    return store.transitionTo(OptimisticState.Reconciling)
+}
+
+func confirmServer(mut store: &mut OptimisticStore, op_id: u32, server_rev: u64, server_stamp: crdt.Stamp, server_val: []u8, mut out_kdb: []mut u8) -> usize ! OptErr {
+    var target_id: u32 = 0u32
+    var opcode: u8 = kdb.KDB_TEXT
+    var key_buf: [48]u8
+    var key_len: usize = 0
+    var local_base_rev = store.confirmed_rev
+    let found = store.findOp(op_id)
+    if found.is_some() {
+        let idx = found.val
+        target_id = store.pending[idx].target_id
+        opcode = store.pending[idx].opcode
+        local_base_rev = store.pending[idx].base_rev
+        key_len = copyBytes(key_buf[..], store.pending[idx].key[0..store.pending[idx].key_len as usize])
+    }
+    let override_ok = ServerOverridesOptimistic(true, server_rev, local_base_rev, server_stamp.ts, store.view_reg.stamp.ts, server_stamp.actor, store.view_reg.stamp.actor)
+    if !override_ok {
+        store.clock.Observe(&server_stamp)
+        if found.is_some() {
+            store.removeSlot(found.val)
+            if store.has_confirmed {
+                store.view_reg = store.confirmed_reg
+            }
+            store.reapplyPendingCausal()
+        }
+        store.syncStateAfterPending()
+        return 0
+    }
+    let next_rev = NextRev(store.confirmed_rev, server_rev)
+    var encoded: usize = 0
+    if target_id != 0u32 {
+        guard validKdbOpcode(opcode) else {
+            fail OptErr.BadArg
+        }
+        guard canEncodePatch(out_kdb.len, opcode, key_len, server_val.len) else {
+            fail OptErr.ShortOutput
+        }
+        encoded = encodeOpPatch(out_kdb, next_rev, opcode, 0u8, target_id, key_buf[0..key_len], server_val)
+        guard encoded > 0 else {
+            fail OptErr.ShortOutput
+        }
+    }
+    // Pre-validation and encoding succeeded: now mutate store state atomically.
+    store.clock.Observe(&server_stamp)
+    store.confirmed_rev = next_rev
+    if server_val.len <= crdt.LWW_MAX_VALUE {
+        var srv_reg: crdt.LWWReg
+        srv_reg.stamp = server_stamp
+        srv_reg.len = server_val.len as u16
+        let _ = copyBytes(srv_reg.data[..], server_val)
+        store.confirmed_reg = srv_reg
+        store.view_reg = srv_reg
+        store.has_confirmed = true
+    }
+    if target_id != 0u32 && key_len <= MAX_KEY_LEN {
+        if server_val.len <= MAX_VAL_LEN {
+            store.setConfirmed(target_id, opcode, key_buf[0..key_len], server_val)
+        } else {
+            let old_c = store.findConfirmed(target_id, opcode, key_buf[0..key_len])
+            if old_c.is_some() {
+                store.confirmed[old_c.val].active = false
+            }
+        }
+    }
+    // Remove ONLY the explicitly acknowledged op_id.
+    if found.is_some() {
+        store.removeSlot(found.val)
+    }
+    // Rebase remaining unacked pending/offline ops against confirmed_rev and reapply in causal order.
+    for i in 0..MAX_PENDING {
+        if store.pending[i].active && store.pending[i].base_rev < store.confirmed_rev {
+            store.pending[i].base_rev = store.confirmed_rev
+        }
+    }
+    store.reapplyPendingCausal()
+    store.syncStateAfterPending()
+    return encoded
+}
+
+func rollbackLocal(mut store: &mut OptimisticStore, op_id: u32, mut out_kdb: []mut u8) -> usize ! OptErr {
+    let found = store.findOp(op_id)
+    guard found.is_some() else {
+        return 0
+    }
+    let idx = found.val
+    let target_id = store.pending[idx].target_id
+    let opcode = store.pending[idx].opcode
+    var key_buf: [48]u8
+    let key_len = copyBytes(key_buf[..], store.pending[idx].key[0..store.pending[idx].key_len as usize])
+    var restore_buf: [128]u8
+    var restore_len: usize = 0
+    let has_prev = store.pending[idx].has_prev
+    if ShouldRollbackMutation(true, has_prev) {
+        restore_len = copyBytes(restore_buf[..], store.pending[idx].prev_val[0..store.pending[idx].prev_len as usize])
+    } else {
+        let cidx = store.findConfirmed(target_id, opcode, key_buf[0..key_len])
+        guard cidx.is_some() else {
+            fail OptErr.BadState
+        }
+        let ci = cidx.val
+        restore_len = copyBytes(restore_buf[..], store.confirmed[ci].val[0..store.confirmed[ci].val_len as usize])
+    }
+    guard validKdbOpcode(opcode) else {
+        fail OptErr.BadArg
+    }
+    guard canEncodePatch(out_kdb.len, opcode, key_len, restore_len) else {
+        fail OptErr.ShortOutput
+    }
+    let encoded = encodeOpPatch(out_kdb, store.confirmed_rev, opcode, KDB_OPT_FLAG_ROLLBACK, target_id, key_buf[0..key_len], restore_buf[0..restore_len])
+    guard encoded > 0 else {
+        fail OptErr.ShortOutput
+    }
+    // Pre-validation and encoding succeeded: now mutate store state.
+    store.removeSlot(idx)
+    store.last_rollback_id = op_id
+    let _ = store.transitionTo(OptimisticState.RolledBack)
+    let stamp = store.clock.Tick()
+    var rb_reg: crdt.LWWReg
+    rb_reg.stamp = stamp
+    rb_reg.len = restore_len as u16
+    let _ = copyBytes(rb_reg.data[..], restore_buf[0..restore_len])
+    store.view_reg = rb_reg
+    store.reapplyPendingCausal()
+    return encoded
+}
+
+// CommitOptimistic executes the protocol-checked apply -> reconcile -> confirm/rollback flow.
+// Pre-validates both the initial optimistic patch and the final confirm/rollback patch
+// so an undersized output buffer leaves the store completely unchanged.
+func CommitOptimistic(mut store: &mut OptimisticStore, op: &PendingOp, accept: bool, server_rev: u64, server_stamp: crdt.Stamp, server_val: []u8, mut out_kdb: []mut u8) -> usize ! OptErr {
+    guard op.key_len as usize <= MAX_KEY_LEN && op.val_len as usize <= MAX_VAL_LEN && op.prev_len as usize <= MAX_VAL_LEN && validOptimisticOp(op.opcode, op.val[0..op.val_len as usize]) else {
+        fail OptErr.BadArg
+    }
+    guard canEncodePatch(out_kdb.len, op.opcode, op.key_len as usize, op.val_len as usize) else {
+        fail OptErr.ShortOutput
+    }
+    if accept {
+        if op.target_id != 0u32 && ServerOverridesOptimistic(true, server_rev, store.confirmed_rev, server_stamp.ts, store.view_reg.stamp.ts, server_stamp.actor, store.view_reg.stamp.actor) {
+            guard canEncodePatch(out_kdb.len, op.opcode, op.key_len as usize, server_val.len) else {
+                fail OptErr.ShortOutput
+            }
+        }
+    } else {
+        var restore_len: usize = 0
+        if ShouldRollbackMutation(true, op.has_prev) {
+            restore_len = op.prev_len as usize
+        } else {
+            let cidx = store.findConfirmed(op.target_id, op.opcode, op.key[0..op.key_len as usize])
+            guard cidx.is_some() else {
+                fail OptErr.BadState
+            }
+            restore_len = store.confirmed[cidx.val].val_len as usize
+        }
+        guard canEncodePatch(out_kdb.len, op.opcode, op.key_len as usize, restore_len) else {
+            fail OptErr.ShortOutput
+        }
+    }
+    let opt_len = applyLocal(store, op, out_kdb)?
+    guard opt_len > 0 else {
+        fail OptErr.ShortOutput
+    }
+    let _ = beginReconcile(store)
+    let op_id = store.last_op_id
+    if accept {
+        return confirmServer(store, op_id, server_rev, server_stamp, server_val, out_kdb)?
+    }
+    return rollbackLocal(store, op_id, out_kdb)?
+}
+
+// FlushOffline promotes up to out_ids.len queued offline mutations to online
+// pending state and returns the op IDs ready to transmit. Stops before
+// clearing offline flags when out_ids is full or empty.
+func (mut s: &mut OptimisticStore) FlushOffline(mut out_ids: []mut u32) -> usize {
+    var n: usize = 0
+    for i in 0..MAX_PENDING {
+        if n == out_ids.len {
+            break
+        }
+        if s.pending[i].active && s.pending[i].offline {
+            out_ids[n] = s.pending[i].op_id
+            n += 1
+            s.pending[i].offline = false
+            if s.offline_count > 0 {
+                s.offline_count -= 1
+            }
+        }
+    }
+    if n > 0 && s.offline_count == 0 && s.state == OptimisticState.OfflineQueued {
+        let _ = s.transitionTo(OptimisticState.Reconciling)
+    }
+    return n
+}
+
+verify "confirmed server revision strictly overrides stale optimistic guess"(server_rev: u64, local_base_rev: u64, server_ts: u64, local_ts: u64, server_actor: u32, local_actor: u32) {
+    verify.invariant(server_rev < local_base_rev || ServerOverridesOptimistic(true, server_rev, local_base_rev, server_ts, local_ts, server_actor, local_actor), "confirmed server rev >= base always overrides optimistic guess")
+    verify.invariant(server_rev <= local_base_rev || ServerOverridesOptimistic(false, server_rev, local_base_rev, server_ts, local_ts, server_actor, local_actor), "strictly newer rev always wins")
+}
+
+verify "rejected mutation deterministically rolls back when snapshot present"(rejected: bool, has_prev: bool) {
+    let rb = ShouldRollbackMutation(rejected, has_prev)
+    verify.invariant(!(rejected && has_prev) || rb, "rejected mutation with snapshot must roll back")
+    verify.invariant(rejected || !rb, "accepted mutation never rolls back")
+    verify.invariant(has_prev || !rb, "missing snapshot falls back safely instead of blind rollback")
+}
+
+verify "pending and offline queue capacities stay strictly bounded"(count: u64, max_cap: u64) {
+    verify.invariant(!CanEnqueuePending(count, max_cap) || count < 32u64, "pending count stays below MAX_PENDING")
+    verify.invariant(!CanEnqueueOffline(count, max_cap) || count < 32u64, "offline count stays below MAX_OFFLINE")
+    verify.invariant(!CanEnqueuePending(32u64, 32u64), "full pending queue denies enqueue")
+    verify.invariant(!CanEnqueueOffline(32u64, 32u64), "full offline queue denies enqueue")
+}
+
+verify "revision and Lamport clock monotonicity hold"(current_rev: u64, incoming_rev: u64, local_ts: u64, remote_ts: u64) {
+    verify.invariant(!CanAdvanceRev(current_rev, incoming_rev) || incoming_rev > current_rev, "rev advance is strictly monotonic")
+    verify.invariant(!CanAdvanceRev(current_rev, current_rev), "duplicate rev never advances")
+    verify.invariant(CanTickLamport(local_ts) || local_ts == 0xffffffffffffffffu64, "Lamport saturation holds at u64 max")
+    verify.invariant(CanTickLamport(remote_ts) || remote_ts == 0xffffffffffffffffu64, "remote Lamport saturation holds at u64 max")
+}

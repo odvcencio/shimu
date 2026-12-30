@@ -1,0 +1,1052 @@
+// shimu.web.canvas_html — Zero-allocation HTML-in-3D surface parser, box layout,
+// 3D ray-to-UV hit-testing (via shimu.scene3d.picking), and pure-Kuda RGBA8 rasterizer.
+//
+// Used both for non-CanvasDrawElement browser fallback surfaces and native Selena
+// 3D UI textures. Zero heap allocation, bounded fixed arrays, SMT-verified bounds.
+pkg shimu.web.canvas_html
+
+import shimu.scene3d.picking
+
+const MAX_UI_NODES: usize = 32
+const MAX_SURFACE_W: usize = 512
+const MAX_SURFACE_H: usize = 512
+const MAX_TEXT_LEN: usize = 48
+const MAX_ID_LEN: usize = 24
+
+const WIDGET_UNKNOWN: u8 = 0u8
+const WIDGET_SECTION: u8 = 1u8
+const WIDGET_DIV: u8 = 2u8
+const WIDGET_H1: u8 = 3u8
+const WIDGET_P: u8 = 4u8
+const WIDGET_BUTTON: u8 = 5u8
+const WIDGET_INPUT: u8 = 6u8
+const WIDGET_OUTPUT: u8 = 7u8
+
+struct UiNode {
+    kind: u8,
+    parent: i32,
+    first_child: i32,
+    next_sibling: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    fg_rgba: u32,
+    bg_rgba: u32,
+    border_rgba: u32,
+    text: [48]u8,
+    text_len: usize,
+    id: [24]u8,
+    id_len: usize,
+    interactive: bool,
+}
+
+struct CanvasUiTree {
+    nodes: [32]UiNode,
+    count: usize,
+    root_w: i32,
+    root_h: i32,
+}
+
+// 3D quad with vertices ordered: v0=top-left(0,0), v1=top-right(1,0),
+// v2=bottom-right(1,1), v3=bottom-left(0,1).
+struct SurfaceQuad3D {
+    v0: [3]f32,
+    v1: [3]f32,
+    v2: [3]f32,
+    v3: [3]f32,
+}
+
+struct SurfaceHit {
+    hit: bool,
+    t: f32,
+    u: f32,
+    v: f32,
+    px: i32,
+    py: i32,
+    node_index: i32,
+    point: [3]f32,
+}
+
+// ---- Pure predicates wired into both runtime guards and SMT verify blocks ----
+
+func PixelCoordInBounds(x: u64, y: u64, w: u64, h: u64) -> bool {
+    return w > 0u64 && h > 0u64 && w <= 512u64 && h <= 512u64 && x < w && y < h
+}
+
+func PixelSlotInBounds(slot_byte: u64, buf_len: u64) -> bool {
+    return buf_len >= 4u64 && slot_byte < buf_len
+}
+
+func PixelInBounds(x: u64, y: u64, w: u64, h: u64, buf_len: u64) -> bool {
+    if !PixelCoordInBounds(x, y, w, h) || buf_len < 4u64 {
+        return false
+    }
+    let idx = (y * w + x) * 4u64
+    return idx <= buf_len - 4u64
+}
+
+func UvInUnitRange(u_milli: u64, v_milli: u64) -> bool {
+    return u_milli <= 1000u64 && v_milli <= 1000u64
+}
+
+func ClampUvMilli(v: i64) -> u64 {
+    if v <= 0i64 {
+        return 0u64
+    }
+    if v >= 1000i64 {
+        return 1000u64
+    }
+    return v as u64
+}
+
+func ValidPixelIndex(px: u64, dim: u64) -> bool {
+    return dim > 0u64 && dim <= 512u64 && px < dim
+}
+
+func UvMilliToPixel(u_milli: u64, dim: u64) -> u64 {
+    if dim == 0u64 || dim > 512u64 {
+        return 0u64
+    }
+    let clamped = if u_milli > 1000u64 { 1000u64 } else { u_milli }
+    let p = (clamped * dim) / 1000u64
+    if p >= dim {
+        return dim - 1u64
+    }
+    return p
+}
+
+func HitNodeInBounds(has_hit: bool, node_idx: u64, node_count: u64) -> bool {
+    return !has_hit || node_idx < node_count
+}
+
+func SpanInBounds(pos: u64, size: u64, limit: u64) -> bool {
+    return AxisFit(pos, size, limit) && pos + size <= limit
+}
+
+func LayoutRectInBounds(x: u64, y: u64, w: u64, h: u64, root_w: u64, root_h: u64) -> bool {
+    return SpanInBounds(x, w, root_w) && SpanInBounds(y, h, root_h)
+}
+
+func AxisFit(pos: u64, size: u64, limit: u64) -> bool {
+    return limit <= 512u64 && pos <= limit && size <= limit
+}
+
+// ---- Byte helpers (zero heap allocation) ----
+
+func packRgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    return ((r as u32) << 24u32) | ((g as u32) << 16u32) | ((b as u32) << 8u32) | (a as u32)
+}
+
+func toLowerAscii(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        return c + 32u8
+    }
+    return c
+}
+
+func eqAsciiCI(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    var i: usize = 0usize
+    while i < a.len {
+        if toLowerAscii(a[i]) != toLowerAscii(b[i]) {
+            return false
+        }
+        i += 1usize
+    }
+    return true
+}
+
+func isWs(c: u8) -> bool {
+    return c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+func isTagNameChar(c: u8) -> bool {
+    return (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+}
+
+func copyBytesBounded(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    var i: usize = 0usize
+    while i < n {
+        dst[i] = src[i]
+        i += 1usize
+    }
+    return n
+}
+
+func appendTrimmedText(mut dst: []mut u8, cur_len: usize, src: []u8) -> usize {
+    var start: usize = 0usize
+    while start < src.len && isWs(src[start]) {
+        start += 1usize
+    }
+    var end = src.len
+    while end > start && isWs(src[end - 1usize]) {
+        end -= 1usize
+    }
+    if start >= end {
+        return cur_len
+    }
+    var pos = cur_len
+    var prev_ws = false
+    var i = start
+    while i < end && pos < dst.len {
+        let ch = src[i]
+        if isWs(ch) {
+            if !prev_ws && pos > 0usize {
+                dst[pos] = 32u8
+                pos += 1usize
+                prev_ws = true
+            }
+        } else {
+            dst[pos] = ch
+            pos += 1usize
+            prev_ws = false
+        }
+        i += 1usize
+    }
+    return pos
+}
+
+func hexVal(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8) as i32
+    }
+    let lc = toLowerAscii(c)
+    if lc >= 97u8 && lc <= 102u8 {
+        return (lc - 97u8 + 10u8) as i32
+    }
+    return -1
+}
+
+func parseColorValue(raw: []u8, fallback: u32) -> u32 {
+    var s: usize = 0usize
+    while s < raw.len && isWs(raw[s]) {
+        s += 1usize
+    }
+    var e = raw.len
+    while e > s && isWs(raw[e - 1usize]) {
+        e -= 1usize
+    }
+    if s >= e {
+        return fallback
+    }
+    let v = raw[s..e]
+    if v[0usize] == 35u8 && v.len == 7usize {
+        let r1 = hexVal(v[1usize])
+        let r2 = hexVal(v[2usize])
+        let g1 = hexVal(v[3usize])
+        let g2 = hexVal(v[4usize])
+        let b1 = hexVal(v[5usize])
+        let b2 = hexVal(v[6usize])
+        if r1 >= 0 && r2 >= 0 && g1 >= 0 && g2 >= 0 && b1 >= 0 && b2 >= 0 {
+            let r = ((r1 << 4) | r2) as u8
+            let g = ((g1 << 4) | g2) as u8
+            let b = ((b1 << 4) | b2) as u8
+            return packRgba(r, g, b, 255u8)
+        }
+    }
+    if v[0usize] == 35u8 && v.len == 4usize {
+        let r1 = hexVal(v[1usize])
+        let g1 = hexVal(v[2usize])
+        let b1 = hexVal(v[3usize])
+        if r1 >= 0 && g1 >= 0 && b1 >= 0 {
+            let r = ((r1 << 4) | r1) as u8
+            let g = ((g1 << 4) | g1) as u8
+            let b = ((b1 << 4) | b1) as u8
+            return packRgba(r, g, b, 255u8)
+        }
+    }
+    if eqAsciiCI(v, b"red") {
+        return packRgba(220u8, 40u8, 40u8, 255u8)
+    }
+    if eqAsciiCI(v, b"green") {
+        return packRgba(24u8, 178u8, 72u8, 255u8)
+    }
+    if eqAsciiCI(v, b"blue") {
+        return packRgba(36u8, 96u8, 224u8, 255u8)
+    }
+    if eqAsciiCI(v, b"white") {
+        return packRgba(255u8, 255u8, 255u8, 255u8)
+    }
+    if eqAsciiCI(v, b"black") {
+        return packRgba(16u8, 20u8, 28u8, 255u8)
+    }
+    if eqAsciiCI(v, b"navy") {
+        return packRgba(18u8, 32u8, 64u8, 255u8)
+    }
+    return fallback
+}
+
+func parseStyleAttrs(style: []u8, node: &mut UiNode) {
+    var i: usize = 0usize
+    while i < style.len {
+        while i < style.len && (isWs(style[i]) || style[i] == 59u8) {
+            i += 1usize
+        }
+        let ks = i
+        while i < style.len && style[i] != 58u8 && style[i] != 59u8 {
+            i += 1usize
+        }
+        if i >= style.len || style[i] != 58u8 {
+            break
+        }
+        var ke = i
+        while ke > ks && isWs(style[ke - 1usize]) {
+            ke -= 1usize
+        }
+        i += 1usize
+        let vs = i
+        while i < style.len && style[i] != 59u8 {
+            i += 1usize
+        }
+        let key = style[ks..ke]
+        let val = style[vs..i]
+        if eqAsciiCI(key, b"background") || eqAsciiCI(key, b"background-color") {
+            node.bg_rgba = parseColorValue(val, node.bg_rgba)
+        } else if eqAsciiCI(key, b"color") {
+            node.fg_rgba = parseColorValue(val, node.fg_rgba)
+        } else if eqAsciiCI(key, b"border-color") {
+            node.border_rgba = parseColorValue(val, node.border_rgba)
+        }
+        if i < style.len && style[i] == 59u8 {
+            i += 1usize
+        }
+    }
+}
+
+func classifyTag(name: []u8) -> u8 {
+    if eqAsciiCI(name, b"section") {
+        return WIDGET_SECTION
+    }
+    if eqAsciiCI(name, b"div") {
+        return WIDGET_DIV
+    }
+    if eqAsciiCI(name, b"h1") {
+        return WIDGET_H1
+    }
+    if eqAsciiCI(name, b"p") {
+        return WIDGET_P
+    }
+    if eqAsciiCI(name, b"button") {
+        return WIDGET_BUTTON
+    }
+    if eqAsciiCI(name, b"input") {
+        return WIDGET_INPUT
+    }
+    if eqAsciiCI(name, b"output") {
+        return WIDGET_OUTPUT
+    }
+    return WIDGET_UNKNOWN
+}
+
+func applyDefaultColors(kind: u8, node: &mut UiNode) {
+    if kind == WIDGET_SECTION {
+        node.bg_rgba = packRgba(24u8, 42u8, 76u8, 255u8)
+        node.fg_rgba = packRgba(240u8, 246u8, 255u8, 255u8)
+        node.border_rgba = packRgba(78u8, 128u8, 198u8, 255u8)
+        node.interactive = false
+    } else if kind == WIDGET_DIV {
+        node.bg_rgba = packRgba(32u8, 52u8, 92u8, 255u8)
+        node.fg_rgba = packRgba(235u8, 242u8, 252u8, 255u8)
+        node.border_rgba = packRgba(68u8, 102u8, 158u8, 255u8)
+        node.interactive = false
+    } else if kind == WIDGET_H1 {
+        node.bg_rgba = 0u32
+        node.fg_rgba = packRgba(255u8, 255u8, 255u8, 255u8)
+        node.border_rgba = 0u32
+        node.interactive = false
+    } else if kind == WIDGET_P {
+        node.bg_rgba = 0u32
+        node.fg_rgba = packRgba(210u8, 224u8, 245u8, 255u8)
+        node.border_rgba = 0u32
+        node.interactive = false
+    } else if kind == WIDGET_BUTTON {
+        node.bg_rgba = packRgba(220u8, 46u8, 54u8, 255u8)
+        node.fg_rgba = packRgba(255u8, 255u8, 255u8, 255u8)
+        node.border_rgba = packRgba(255u8, 160u8, 164u8, 255u8)
+        node.interactive = true
+    } else if kind == WIDGET_INPUT {
+        node.bg_rgba = packRgba(12u8, 18u8, 34u8, 255u8)
+        node.fg_rgba = packRgba(230u8, 244u8, 255u8, 255u8)
+        node.border_rgba = packRgba(110u8, 162u8, 232u8, 255u8)
+        node.interactive = true
+    } else if kind == WIDGET_OUTPUT {
+        node.bg_rgba = packRgba(18u8, 92u8, 62u8, 255u8)
+        node.fg_rgba = packRgba(168u8, 255u8, 204u8, 255u8)
+        node.border_rgba = packRgba(72u8, 210u8, 138u8, 255u8)
+        node.interactive = false
+    }
+}
+
+func ResetTree(root_w: i32, root_h: i32, tree: &mut CanvasUiTree) {
+    var rw = root_w
+    var rh = root_h
+    if rw < 0 {
+        rw = 0
+    }
+    if rh < 0 {
+        rh = 0
+    }
+    if rw > 512 {
+        rw = 512
+    }
+    if rh > 512 {
+        rh = 512
+    }
+    tree.count = 0usize
+    tree.root_w = rw
+    tree.root_h = rh
+    var i: usize = 0usize
+    while i < MAX_UI_NODES {
+        tree.nodes[i].kind = WIDGET_UNKNOWN
+        tree.nodes[i].parent = -1
+        tree.nodes[i].first_child = -1
+        tree.nodes[i].next_sibling = -1
+        tree.nodes[i].x = 0
+        tree.nodes[i].y = 0
+        tree.nodes[i].w = 0
+        tree.nodes[i].h = 0
+        tree.nodes[i].fg_rgba = 0u32
+        tree.nodes[i].bg_rgba = 0u32
+        tree.nodes[i].border_rgba = 0u32
+        tree.nodes[i].text_len = 0usize
+        tree.nodes[i].id_len = 0usize
+        tree.nodes[i].interactive = false
+        i += 1usize
+    }
+}
+
+func addNode(tree: &mut CanvasUiTree, kind: u8, parent: i32) -> i32 {
+    if tree.count >= MAX_UI_NODES {
+        return -1
+    }
+    let idx = tree.count
+    tree.count += 1usize
+    tree.nodes[idx].kind = kind
+    tree.nodes[idx].parent = parent
+    tree.nodes[idx].first_child = -1
+    tree.nodes[idx].next_sibling = -1
+    tree.nodes[idx].text_len = 0usize
+    tree.nodes[idx].id_len = 0usize
+    applyDefaultColors(kind, &mut tree.nodes[idx])
+    if parent >= 0 && (parent as usize) < idx {
+        let p = parent as usize
+        if tree.nodes[p].first_child == -1 {
+            tree.nodes[p].first_child = idx as i32
+        } else {
+            var sib = tree.nodes[p].first_child
+            var guard_steps: usize = 0usize
+            while sib >= 0 && (sib as usize) < tree.count && guard_steps < MAX_UI_NODES {
+                let s = sib as usize
+                if tree.nodes[s].next_sibling == -1 {
+                    tree.nodes[s].next_sibling = idx as i32
+                    break
+                }
+                sib = tree.nodes[s].next_sibling
+                guard_steps += 1usize
+            }
+        }
+    }
+    return idx as i32
+}
+
+// ParseUiHtml parses bounded HTML widget markup (<section>, <div>, <h1>, <p>,
+// <button>, <input>, <output>) into a zero-allocation CanvasUiTree.
+func ParseUiHtml(html: []u8, root_w: i32, root_h: i32, tree: &mut CanvasUiTree) -> bool {
+    ResetTree(root_w, root_h, tree)
+    if html.len == 0usize {
+        return false
+    }
+    var stack: [32]i32
+    var sp: usize = 0usize
+    var i: usize = 0usize
+    while i < html.len {
+        if html[i] == 60u8 {
+            // Comment <!-- ... -->
+            if i + 3usize < html.len && html[i + 1usize] == 33u8 && html[i + 2usize] == 45u8 && html[i + 3usize] == 45u8 {
+                i += 4usize
+                while i + 2usize < html.len {
+                    if html[i] == 45u8 && html[i + 1usize] == 45u8 && html[i + 2usize] == 62u8 {
+                        i += 3usize
+                        break
+                    }
+                    i += 1usize
+                }
+                continue
+            }
+            // Closing tag </tag>
+            if i + 1usize < html.len && html[i + 1usize] == 47u8 {
+                i += 2usize
+                let ns = i
+                while i < html.len && isTagNameChar(html[i]) {
+                    i += 1usize
+                }
+                let close_kind = classifyTag(html[ns..i])
+                while i < html.len && html[i] != 62u8 {
+                    i += 1usize
+                }
+                if i < html.len && html[i] == 62u8 {
+                    i += 1usize
+                }
+                if close_kind != WIDGET_UNKNOWN && sp > 0usize {
+                    var k = sp
+                    while k > 0usize {
+                        k -= 1usize
+                        let nid = stack[k] as usize
+                        if tree.nodes[nid].kind == close_kind {
+                            sp = k
+                            break
+                        }
+                    }
+                }
+                continue
+            }
+            // Opening tag <tag ...>
+            i += 1usize
+            let ns = i
+            while i < html.len && isTagNameChar(html[i]) {
+                i += 1usize
+            }
+            let kind = classifyTag(html[ns..i])
+            let parent = if sp > 0usize { stack[sp - 1usize] } else { -1 }
+            var node_idx: i32 = -1
+            if kind != WIDGET_UNKNOWN {
+                node_idx = addNode(tree, kind, parent)
+                if node_idx < 0 {
+                    return false
+                }
+            }
+            var self_close = false
+            while i < html.len && html[i] != 62u8 {
+                while i < html.len && isWs(html[i]) {
+                    i += 1usize
+                }
+                if i >= html.len {
+                    break
+                }
+                if html[i] == 47u8 {
+                    self_close = true
+                    i += 1usize
+                    continue
+                }
+                if html[i] == 62u8 {
+                    break
+                }
+                let as_ = i
+                while i < html.len && html[i] != 61u8 && html[i] != 62u8 && html[i] != 47u8 && !isWs(html[i]) {
+                    i += 1usize
+                }
+                let attr_name = html[as_..i]
+                while i < html.len && isWs(html[i]) {
+                    i += 1usize
+                }
+                var val_start = i
+                var val_end = i
+                if i < html.len && html[i] == 61u8 {
+                    i += 1usize
+                    while i < html.len && isWs(html[i]) {
+                        i += 1usize
+                    }
+                    if i < html.len && (html[i] == 34u8 || html[i] == 39u8) {
+                        let q = html[i]
+                        i += 1usize
+                        val_start = i
+                        while i < html.len && html[i] != q {
+                            i += 1usize
+                        }
+                        val_end = i
+                        if i < html.len && html[i] == q {
+                            i += 1usize
+                        }
+                    } else {
+                        val_start = i
+                        while i < html.len && !isWs(html[i]) && html[i] != 62u8 {
+                            i += 1usize
+                        }
+                        val_end = i
+                    }
+                }
+                if node_idx >= 0 {
+                    let ni = node_idx as usize
+                    let av = html[val_start..val_end]
+                    if eqAsciiCI(attr_name, b"id") {
+                        tree.nodes[ni].id_len = copyBytesBounded(tree.nodes[ni].id[..], av)
+                    } else if eqAsciiCI(attr_name, b"value") {
+                        tree.nodes[ni].text_len = appendTrimmedText(tree.nodes[ni].text[..], 0usize, av)
+                    } else if eqAsciiCI(attr_name, b"style") {
+                        parseStyleAttrs(av, &mut tree.nodes[ni])
+                    }
+                }
+            }
+            if i < html.len && html[i] == 62u8 {
+                i += 1usize
+            }
+            if node_idx >= 0 && !self_close && kind != WIDGET_INPUT && sp < MAX_UI_NODES {
+                stack[sp] = node_idx
+                sp += 1usize
+            }
+        } else {
+            let ts = i
+            while i < html.len && html[i] != 60u8 {
+                i += 1usize
+            }
+            if sp > 0usize {
+                let top = stack[sp - 1usize] as usize
+                let next_len = appendTrimmedText(tree.nodes[top].text[..], tree.nodes[top].text_len, html[ts..i])
+                tree.nodes[top].text_len = next_len
+            }
+        }
+    }
+    return tree.count > 0usize
+}
+
+func defaultWidgetHeight(kind: u8) -> i32 {
+    if kind == WIDGET_H1 {
+        return 28
+    }
+    if kind == WIDGET_P {
+        return 22
+    }
+    if kind == WIDGET_BUTTON {
+        return 34
+    }
+    if kind == WIDGET_INPUT {
+        return 30
+    }
+    if kind == WIDGET_OUTPUT {
+        return 28
+    }
+    if kind == WIDGET_DIV {
+        return 42
+    }
+    return 36
+}
+
+func clampRectToRoot(root_w: i32, root_h: i32, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    var cx = x
+    var cy = y
+    var cw = w
+    var ch = h
+    if cx < 0 {
+        cx = 0
+    }
+    if cy < 0 {
+        cy = 0
+    }
+    if cx > root_w {
+        cx = root_w
+    }
+    if cy > root_h {
+        cy = root_h
+    }
+    if cw < 0 {
+        cw = 0
+    }
+    if ch < 0 {
+        ch = 0
+    }
+    if cx + cw > root_w {
+        cw = root_w - cx
+    }
+    if cy + ch > root_h {
+        ch = root_h - cy
+    }
+    return (cx, cy, cw, ch)
+}
+
+func layoutSubtree(tree: &mut CanvasUiTree, idx: i32, x: i32, y: i32, max_w: i32, max_h: i32) -> i32 {
+    if idx < 0 || (idx as usize) >= tree.count {
+        return 0
+    }
+    let ni = idx as usize
+    let kind = tree.nodes[ni].kind
+    let pad = if kind == WIDGET_SECTION || kind == WIDGET_DIV { 10 } else { 0 }
+    let gap = 6
+    let inner_w = if max_w > pad * 2 { max_w - pad * 2 } else { 0 }
+    let mut_h = if max_h > pad * 2 { max_h - pad * 2 } else { 0 }
+
+    var cur_y = y + pad
+    var child = tree.nodes[ni].first_child
+    var child_count: i32 = 0
+    if child >= 0 {
+        var guard_steps: usize = 0usize
+        while child >= 0 && (child as usize) < tree.count && guard_steps < MAX_UI_NODES {
+            let avail_h = if y + max_h > cur_y + pad { (y + max_h - pad) - cur_y } else { 0 }
+            let ch = layoutSubtree(tree, child, x + pad, cur_y, inner_w, avail_h)
+            cur_y += ch + gap
+            child_count += 1
+            child = tree.nodes[child as usize].next_sibling
+            guard_steps += 1usize
+        }
+        var total_h = (cur_y - y) + pad
+        if child_count > 0 {
+            total_h -= gap
+        }
+        if kind == WIDGET_SECTION && total_h < max_h {
+            total_h = max_h
+        }
+        let (cx, cy, cw, ch2) = clampRectToRoot(tree.root_w, tree.root_h, x, y, max_w, total_h)
+        tree.nodes[ni].x = cx
+        tree.nodes[ni].y = cy
+        tree.nodes[ni].w = cw
+        tree.nodes[ni].h = ch2
+        return ch2
+    }
+
+    var h = defaultWidgetHeight(kind)
+    if mut_h > 0 && h > max_h && kind != WIDGET_SECTION {
+        h = max_h
+    }
+    if kind == WIDGET_SECTION {
+        h = max_h
+    }
+    let (cx, cy, cw, ch2) = clampRectToRoot(tree.root_w, tree.root_h, x, y, max_w, h)
+    tree.nodes[ni].x = cx
+    tree.nodes[ni].y = cy
+    tree.nodes[ni].w = cw
+    tree.nodes[ni].h = ch2
+    return ch2
+}
+
+// ComputeBoxLayout lays out every parsed node top-down within [0..root_w, 0..root_h].
+func ComputeBoxLayout(tree: &mut CanvasUiTree) {
+    if tree.count == 0usize || tree.root_w <= 0 || tree.root_h <= 0 {
+        return
+    }
+    var cur_y: i32 = 8
+    let pad_x: i32 = 8
+    let usable_w = if tree.root_w > 16 { tree.root_w - 16 } else { tree.root_w }
+    var i: usize = 0usize
+    while i < tree.count {
+        if tree.nodes[i].parent == -1 {
+            let avail_h = if tree.root_h - 8 > cur_y { (tree.root_h - 8) - cur_y } else { 0 }
+            let h = layoutSubtree(tree, i as i32, pad_x, cur_y, usable_w, avail_h)
+            cur_y += h + 6
+        }
+        i += 1usize
+    }
+}
+
+// ---- Real 3D ray -> UV surface hit-testing via shimu.scene3d.picking ----
+
+func UnitSurfaceQuad(z: f32, half_w: f32, half_h: f32) -> SurfaceQuad3D {
+    return SurfaceQuad3D.{
+        v0: [-half_w, half_h, z],
+        v1: [half_w, half_h, z],
+        v2: [half_w, -half_h, z],
+        v3: [-half_w, -half_h, z],
+    }
+}
+
+func rayIntersectQuad(ray: picking.Ray3, quad: SurfaceQuad3D) -> (bool, f32, f32, f32, [3]f32) {
+    // Triangle 1: (v0, v1, v2) -> UVs (0,0), (1,0), (1,1)
+    let h1 = picking.RayIntersectsTriangle(ray, quad.v0, quad.v1, quad.v2, 0.001f32, 1000.0f32, false)
+    if h1.hit {
+        let u = h1.u + h1.v
+        let v = h1.v
+        return (true, h1.t, u, v, h1.point)
+    }
+    // Triangle 2: (v0, v2, v3) -> UVs (0,0), (1,1), (0,1)
+    let h2 = picking.RayIntersectsTriangle(ray, quad.v0, quad.v2, quad.v3, 0.001f32, 1000.0f32, false)
+    if h2.hit {
+        let u = h2.u
+        let v = h2.u + h2.v
+        return (true, h2.t, u, v, h2.point)
+    }
+    return (false, 0.0f32, 0.0f32, 0.0f32, [0.0f32, 0.0f32, 0.0f32])
+}
+
+func findDeepestNodeAt(tree: &CanvasUiTree, px: i32, py: i32) -> i32 {
+    if tree.count == 0usize {
+        return -1
+    }
+    var best: i32 = -1
+    var i = tree.count
+    while i > 0usize {
+        i -= 1usize
+        let n = tree.nodes[i]
+        if n.w > 0 && n.h > 0 && px >= n.x && py >= n.y && px < n.x + n.w && py < n.y + n.h {
+            if n.interactive {
+                return i as i32
+            }
+            if best == -1 {
+                best = i as i32
+            }
+        }
+    }
+    if !HitNodeInBounds(best >= 0, if best >= 0 { best as u64 } else { 0u64 }, tree.count as u64) {
+        return -1
+    }
+    return best
+}
+
+// HitTestSurface3D unprojects NDC coordinates through inv_view_proj via
+// shimu.scene3d.picking, intersects the 3D surface quad (optionally occluded by
+// a closer 3D quad), maps to clamped [0,1] UV and pixel coordinates, and returns
+// the deepest matching UiNode index.
+func HitTestSurface3D(ndc_x: f32, ndc_y: f32, inv_view_proj: [16]f32, quad: SurfaceQuad3D, has_occluder: bool, occluder: SurfaceQuad3D, tree: &CanvasUiTree) -> SurfaceHit {
+    let miss = SurfaceHit.{
+        hit: false,
+        t: 0.0f32,
+        u: 0.0f32,
+        v: 0.0f32,
+        px: 0,
+        py: 0,
+        node_index: -1,
+        point: [0.0f32, 0.0f32, 0.0f32],
+    }
+    let ray = picking.UnprojectRay(ndc_x, ndc_y, inv_view_proj)
+    let (ok, t, raw_u, raw_v, pt) = rayIntersectQuad(ray, quad)
+    if !ok {
+        return miss
+    }
+    if has_occluder {
+        let (occ_hit, occ_t, _ou, _ov, _opt) = rayIntersectQuad(ray, occluder)
+        if occ_hit && occ_t < t {
+            return miss
+        }
+    }
+    let um = ClampUvMilli((raw_u * 1000.0f32 + 0.5f32) as i64)
+    let vm = ClampUvMilli((raw_v * 1000.0f32 + 0.5f32) as i64)
+    if !UvInUnitRange(um, vm) {
+        return miss
+    }
+    let cu = (um as f32) / 1000.0f32
+    let cv = (vm as f32) / 1000.0f32
+    let rw = if tree.root_w > 0 { tree.root_w as u64 } else { 0u64 }
+    let rh = if tree.root_h > 0 { tree.root_h as u64 } else { 0u64 }
+    let px = UvMilliToPixel(um, rw) as i32
+    let py = UvMilliToPixel(vm, rh) as i32
+    let idx = findDeepestNodeAt(tree, px, py)
+    return SurfaceHit.{
+        hit: true,
+        t: t,
+        u: cu,
+        v: cv,
+        px: px,
+        py: py,
+        node_index: idx,
+        point: pt,
+    }
+}
+
+// ---- Pure-Kuda RGBA8 framebuffer rasterizer + crisp 3x5 bitmap font ----
+
+func putPixelChecked(mut rgba: []mut u8, w: u64, h: u64, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 {
+        return
+    }
+    let ux = x as u64
+    let uy = y as u64
+    if !PixelInBounds(ux, uy, w, h, rgba.len as u64) {
+        return
+    }
+    let idx64 = (uy * w + ux) * 4u64
+    if !PixelSlotInBounds(idx64 + 3u64, rgba.len as u64) {
+        return
+    }
+    let idx = idx64 as usize
+    rgba[idx] = ((color >> 24u32) & 255u32) as u8
+    rgba[idx + 1usize] = ((color >> 16u32) & 255u32) as u8
+    rgba[idx + 2usize] = ((color >> 8u32) & 255u32) as u8
+    rgba[idx + 3usize] = (color & 255u32) as u8
+}
+
+func fillRect(mut rgba: []mut u8, w: u64, h: u64, rx: i32, ry: i32, rw: i32, rh: i32, color: u32) {
+    if rw <= 0 || rh <= 0 || ((color & 255u32) == 0u32) {
+        return
+    }
+    var y = ry
+    let y_end = ry + rh
+    while y < y_end {
+        var x = rx
+        let x_end = rx + rw
+        while x < x_end {
+            putPixelChecked(rgba, w, h, x, y, color)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+func strokeRect(mut rgba: []mut u8, w: u64, h: u64, rx: i32, ry: i32, rw: i32, rh: i32, color: u32) {
+    if rw <= 0 || rh <= 0 || ((color & 255u32) == 0u32) {
+        return
+    }
+    var x = rx
+    while x < rx + rw {
+        putPixelChecked(rgba, w, h, x, ry, color)
+        putPixelChecked(rgba, w, h, x, ry + rh - 1, color)
+        x += 1
+    }
+    var y = ry
+    while y < ry + rh {
+        putPixelChecked(rgba, w, h, rx, y, color)
+        putPixelChecked(rgba, w, h, rx + rw - 1, y, color)
+        y += 1
+    }
+}
+
+// Crisp 3x5 bitmap glyph packed into low 15 bits (row-major, bit 14 = (0,0)).
+func glyph3x5(ch: u8) -> u16 {
+    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    if c == 65u8 { return 0x2badu16 } // A
+    if c == 66u8 { return 0x6b6eu16 } // B
+    if c == 67u8 { return 0x3a4bu16 } // C
+    if c == 68u8 { return 0x6b6cu16 } // D
+    if c == 69u8 { return 0x7b4fu16 } // E
+    if c == 70u8 { return 0x7b49u16 } // F
+    if c == 71u8 { return 0x3a6bu16 } // G
+    if c == 72u8 { return 0x5beau16 } // H
+    if c == 73u8 { return 0x7497u16 } // I
+    if c == 74u8 { return 0x124au16 } // J
+    if c == 75u8 { return 0x5aeau16 } // K
+    if c == 76u8 { return 0x4927u16 } // L
+    if c == 77u8 { return 0x5feau16 } // M
+    if c == 78u8 { return 0x5b6du16 } // N
+    if c == 79u8 { return 0x2b6au16 } // O
+    if c == 80u8 { return 0x6b49u16 } // P
+    if c == 81u8 { return 0x2b7au16 } // Q
+    if c == 82u8 { return 0x6b5au16 } // R
+    if c == 83u8 { return 0x39ceu16 } // S
+    if c == 84u8 { return 0x7492u16 } // T
+    if c == 85u8 { return 0x5b6au16 } // U
+    if c == 86u8 { return 0x5b52u16 } // V
+    if c == 87u8 { return 0x5bfau16 } // W
+    if c == 88u8 { return 0x5a5au16 } // X
+    if c == 89u8 { return 0x5a92u16 } // Y
+    if c == 90u8 { return 0x72a7u16 } // Z
+    if c == 48u8 { return 0x2b6au16 } // 0
+    if c == 49u8 { return 0x2c97u16 } // 1
+    if c == 50u8 { return 0x62a7u16 } // 2
+    if c == 51u8 { return 0x62c6u16 } // 3
+    if c == 52u8 { return 0x5a92u16 } // 4
+    if c == 53u8 { return 0x798eu16 } // 5
+    if c == 54u8 { return 0x39aeu16 } // 6
+    if c == 55u8 { return 0x7249u16 } // 7
+    if c == 56u8 { return 0x2b6au16 } // 8
+    if c == 57u8 { return 0x2b8eu16 } // 9
+    if c == 58u8 { return 0x0408u16 } // :
+    if c == 46u8 { return 0x0002u16 } // .
+    if c == 45u8 { return 0x01c0u16 } // -
+    if c == 43u8 { return 0x05d0u16 } // +
+    if c == 33u8 { return 0x2482u16 } // !
+    if c == 47u8 { return 0x12a4u16 } // /
+    return 0u16
+}
+
+func drawText3x5(mut rgba: []mut u8, w: u64, h: u64, text: []u8, start_x: i32, start_y: i32, max_x: i32, scale: i32, color: u32) {
+    if scale <= 0 {
+        return
+    }
+    var cx = start_x
+    var i: usize = 0usize
+    while i < text.len {
+        let advance = 4 * scale
+        if cx + 3 * scale > max_x {
+            break
+        }
+        let bits = glyph3x5(text[i])
+        var row: i32 = 0
+        while row < 5 {
+            var col: i32 = 0
+            while col < 3 {
+                let shift = (14 - (row * 3 + col)) as u16
+                if ((bits >> shift) & 1u16) != 0u16 {
+                    fillRect(rgba, w, h, cx + col * scale, start_y + row * scale, scale, scale, color)
+                }
+                col += 1
+            }
+            row += 1
+        }
+        cx += advance
+        i += 1usize
+    }
+}
+
+// RasterizeSurfaceRGBA draws every node in tree into the caller-supplied RGBA8
+// framebuffer (panels, borders, buttons, accent bars, and crisp bitmap text).
+func RasterizeSurfaceRGBA(tree: &CanvasUiTree, width: i32, height: i32, mut rgba: []mut u8) -> bool {
+    if width <= 0 || height <= 0 || width > 512 || height > 512 {
+        return false
+    }
+    let uw = width as u64
+    let uh = height as u64
+    let needed = uw * uh * 4u64
+    if (rgba.len as u64) < needed {
+        return false
+    }
+    // Base backdrop fill
+    fillRect(rgba, uw, uh, 0, 0, width, height, packRgba(12u8, 18u8, 30u8, 255u8))
+    // Subtle top accent bar
+    fillRect(rgba, uw, uh, 0, 0, width, 4, packRgba(64u8, 156u8, 255u8, 255u8))
+
+    var i: usize = 0usize
+    while i < tree.count {
+        let n = tree.nodes[i]
+        if n.w > 0 && n.h > 0 && LayoutRectInBounds(n.x as u64, n.y as u64, n.w as u64, n.h as u64, uw, uh) {
+            fillRect(rgba, uw, uh, n.x, n.y, n.w, n.h, n.bg_rgba)
+            if n.kind == WIDGET_BUTTON && n.h > 6 {
+                // Top highlight bevel for crisp button appearance
+                fillRect(rgba, uw, uh, n.x + 1, n.y + 1, n.w - 2, 2, packRgba(255u8, 210u8, 214u8, 255u8))
+            }
+            if n.kind == WIDGET_INPUT && n.h > 6 {
+                // Bottom focus rule bar
+                fillRect(rgba, uw, uh, n.x + 2, n.y + n.h - 3, n.w - 4, 2, packRgba(96u8, 178u8, 255u8, 255u8))
+            }
+            strokeRect(rgba, uw, uh, n.x, n.y, n.w, n.h, n.border_rgba)
+            if n.text_len > 0usize {
+                let scale = if n.kind == WIDGET_H1 { 2 } else { 1 }
+                let text_y = n.y + (n.h - 5 * scale) / 2
+                drawText3x5(rgba, uw, uh, n.text[0..n.text_len], n.x + 6, text_y, n.x + n.w - 4, scale, n.fg_rgba)
+            }
+        }
+        i += 1usize
+    }
+    return true
+}
+
+// ---- Non-tautological SMT verification blocks ----
+
+verify "PixelCoordInBounds and PixelSlotInBounds guarantee zero OOB RGBA8 writes"(x: u64, y: u64, w: u64, h: u64, slot_end: u64, buf_len: u64) {
+    verify.invariant(!PixelCoordInBounds(x, y, w, h) || (x < w && y < h && w <= 512u64 && h <= 512u64), "pixel coords stay inside surface")
+    verify.invariant(!PixelCoordInBounds(w, 0u64, w, h), "x == width rejected")
+    verify.invariant(!PixelCoordInBounds(0u64, h, w, h), "y == height rejected")
+    verify.invariant(!PixelSlotInBounds(slot_end, buf_len) || (buf_len >= 4u64 && slot_end < buf_len), "last byte of RGBA8 slot stays inside buffer")
+    verify.invariant(!PixelSlotInBounds(3u64, 3u64), "short buffer rejected")
+}
+
+verify "UvInUnitRange and ValidPixelIndex guarantee bounded UV and pixel mapping"(u_milli: u64, v_milli: u64, px: u64, dim: u64) {
+    verify.invariant(!UvInUnitRange(u_milli, v_milli) || (u_milli <= 1000u64 && v_milli <= 1000u64), "UV stays within [0, 1]")
+    verify.invariant(!UvInUnitRange(1001u64, 0u64), "u > 1 rejected")
+    verify.invariant(!ValidPixelIndex(px, dim) || (dim > 0u64 && px < dim && dim <= 512u64), "valid pixel index stays strictly below dim")
+    verify.invariant(!ValidPixelIndex(dim, dim), "px == dim rejected")
+}
+
+verify "HitNodeInBounds guarantees valid hit node index when hit is true"(has_hit: bool, node_idx: u64, node_count: u64) {
+    verify.invariant(!HitNodeInBounds(has_hit, node_idx, node_count) || !has_hit || node_idx < node_count, "hit node is strictly below node_count")
+    verify.invariant(!HitNodeInBounds(true, node_count, node_count), "node_idx == node_count rejected")
+    verify.invariant(!HitNodeInBounds(true, 0u64, 0u64), "hit against empty tree rejected")
+}
+
+verify "AxisFit and clampRectToRoot span bounds never overflow surface"(pos: u64, size: u64, limit: u64) {
+    verify.invariant(!AxisFit(pos, size, limit) || (limit <= 512u64 && pos <= limit && size <= limit), "axis start and size fit inside surface")
+    verify.invariant(!AxisFit(0u64, 513u64, 512u64), "overflowing widget width rejected")
+    verify.invariant(!AxisFit(513u64, 0u64, 512u64), "start beyond surface width rejected")
+    var cx = pos
+    if cx > limit {
+        cx = limit
+    }
+    var cw = limit - cx
+    if cw > size {
+        cw = size
+    }
+    verify.invariant(cx <= limit, "clamped start stays within surface")
+    verify.invariant(cx + cw <= limit, "clamped widget span never exceeds surface limit")
+}

@@ -1,0 +1,110 @@
+pkg main
+
+import (
+    std.text
+    std.wire
+    shimu.web.replay
+)
+
+func replayCmdTestPutU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xffu32) as u8
+    buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func replayCmdTestBuildTrace(mut out: []mut u8) -> usize {
+    var rec: replay.ReplayRecorder
+    rec.Init()
+    assert(rec.Start() == replay.ReplayError.Ok)
+    assert(rec.Record(10u64, replay.EventKind.HttpRequest, b"GET /") == replay.ReplayError.Ok)
+    assert(rec.Record(20u64, replay.EventKind.TapeMarker, b"checkpoint") == replay.ReplayError.Ok)
+    assert(rec.Record(30u64, replay.EventKind.HttpRequest, b"POST /inc") == replay.ReplayError.Ok)
+    assert(rec.Seal() == replay.ReplayError.Ok)
+    let (err, n) = replay.EncodeTrace(&rec, out)
+    assert(err == replay.ReplayError.Ok && n > replay.SHRP_HEADER_SIZE)
+    return n
+}
+
+test "replayCmdParseArgs parses verify, scrub, --seq and rejects invalid inputs" {
+    var opts: ReplayCmdOpts
+    let v: [2]str = ["verify", "trace.shrp"]
+    assert(replayCmdParseArgs(v[..], &mut opts))
+    assert(opts.sub == REPLAY_CMD_SUB_VERIFY)
+    assert(text.Equal(opts.file[0..opts.fileLen], b"trace.shrp"))
+    assert(!opts.hasSeq)
+
+    let s: [4]str = ["scrub", "trace.shrp", "--seq", "20"]
+    assert(replayCmdParseArgs(s[..], &mut opts))
+    assert(opts.sub == REPLAY_CMD_SUB_SCRUB)
+    assert(opts.hasSeq && opts.seq == 20u64)
+
+    let badSub: [2]str = ["dump", "trace.shrp"]
+    assert(!replayCmdParseArgs(badSub[..], &mut opts))
+
+    let missingFile: [1]str = ["verify"]
+    assert(!replayCmdParseArgs(missingFile[..], &mut opts))
+
+    let badSeq: [4]str = ["scrub", "trace.shrp", "--seq", "abc"]
+    assert(!replayCmdParseArgs(badSeq[..], &mut opts))
+
+    let unknown: [3]str = ["verify", "trace.shrp", "--wat"]
+    assert(!replayCmdParseArgs(unknown[..], &mut opts))
+}
+
+test "replayCmdRun verifies valid trace, seeks --seq, and rejects tampered CRC/chain" {
+    var pathBuf: [256]u8
+    var pos = text.Put(pathBuf[..], 0, b"/tmp/shimu-replay-cmd-test-")
+    var pidBuf: [24]u8
+    let pidSlice = text.FormatU64(os.pid() as u64, pidBuf[..]) ?? b"1"
+    pos = text.Put(pathBuf[..], pos, pidSlice)
+    pos = text.Put(pathBuf[..], pos, b".shrp")
+    let tracePath = pathBuf[0..pos].as_str()
+    defer { let _ = fs.unlink_checked(tracePath) }
+
+    var buf: [9776]u8
+    let n = replayCmdTestBuildTrace(buf[..])
+    assert(fs.write_file(tracePath, buf[0..n]).err == 0)
+
+    // Valid verify & full scrub.
+    let verifyArgs: [2]str = ["verify", tracePath]
+    assert(replayCmdRun(verifyArgs[..]) == 0)
+
+    let scrubArgs: [2]str = ["scrub", tracePath]
+    assert(replayCmdRun(scrubArgs[..]) == 0)
+
+    // --seq seek: hit and miss.
+    let seekOk: [4]str = ["scrub", tracePath, "--seq", "20"]
+    assert(replayCmdRun(seekOk[..]) == 0)
+
+    let seekMiss: [4]str = ["scrub", tracePath, "--seq", "999"]
+    assert(replayCmdRun(seekMiss[..]) == 1)
+
+    // Tampered payload byte -> CRC mismatch, fail closed.
+    var badCrc: [9776]u8
+    for i in 0..n {
+        badCrc[i] = buf[i]
+    }
+    badCrc[replay.SHRP_HEADER_SIZE + replay.SHRP_REC_HEADER_SIZE] ^= 0x01u8
+    assert(fs.write_file(tracePath, badCrc[0..n]).err == 0)
+    assert(replayCmdRun(verifyArgs[..]) == 1)
+
+    // Tampered chain hash with recomputed record CRC -> chain mismatch, fail closed.
+    var badChain: [9776]u8
+    for i in 0..n {
+        badChain[i] = buf[i]
+    }
+    let recStart = replay.SHRP_HEADER_SIZE
+    let recPayloadLen = 5usize // "GET /"
+    let recCrcOff = recStart + replay.SHRP_REC_HEADER_SIZE + recPayloadLen
+    // Flip a byte inside record 0's 32-byte chain_hash (offset 12..44 inside record).
+    badChain[recStart + 12] ^= 0x80u8
+    let recomputedCrc = wire.Crc32Ieee(badChain[recStart..recCrcOff])
+    replayCmdTestPutU32LE(badChain[..], recCrcOff, recomputedCrc)
+    assert(fs.write_file(tracePath, badChain[0..n]).err == 0)
+    assert(replayCmdRun(verifyArgs[..]) == 1)
+
+    // Bad arguments exit 2.
+    let badArgs: [1]str = ["bad"]
+    assert(replayCmdRun(badArgs[..]) == 2)
+}

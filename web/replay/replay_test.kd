@@ -1,0 +1,610 @@
+pkg shimu.web.replay
+
+import (
+    std.crypto
+    std.text
+    std.wire
+    shimu.web.graph
+    shimu.web.kdb
+    shimu.web.live
+    shimu.web.stage
+)
+
+func buildTestGraph(mut g: &mut graph.Graph, mut hub: &mut graph.ScopedHub) -> bool {
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceKey(b"counter", b"metrics:c", false)
+    guard src.is_some() else {
+        return false
+    }
+    let q = g.AddQueryNode(b"q_counter", src.val, b"GET metrics:c", 5000u64)
+    guard q.is_some() else {
+        return false
+    }
+    let dbl = g.AddDerivedNode(b"clamped", graph.DERIVE_CLAMP_POS)
+    guard dbl.is_some() else {
+        return false
+    }
+    let sink = g.AddViewSink(b"counter_sink", b"counter-el", kdb.KDB_TEXT, b"", b"acme", b"viewer")
+    guard sink.is_some() else {
+        return false
+    }
+    guard g.AddEdge(q.val, dbl.val) && g.AddEdge(dbl.val, sink.val) else {
+        return false
+    }
+    guard g.Compile() else {
+        return false
+    }
+    guard hub.Subscribe(b"metrics:", b"counter-el", live.MATCH_PREFIX, b"acme", b"viewer", -1).is_some() else {
+        return false
+    }
+    return true
+}
+
+func saveTraceFile(r: &ReplayRecorder, path: str) -> ReplayError uses /fs:rw {
+    var buf: [9776]u8
+    let (err, n) = EncodeTrace(r, buf[..])
+    if err != ReplayError.Ok {
+        return err
+    }
+    let wr = fs.write_file(path, buf[0..n])
+    if wr.err != 0 || wr.val != n {
+        return ReplayError.IoError
+    }
+    return ReplayError.Ok
+}
+
+func makeTempDir(mut out: []mut u8) -> usize uses /fs:rw, /rand:ro {
+    var rnd: [4]u8
+    let _ = os.random(rnd[..])
+    let v = (rnd[0] as u64) | ((rnd[1] as u64) << 8u64) | ((rnd[2] as u64) << 16u64) | ((rnd[3] as u64) << 24u64)
+    var num: [24]u8
+    let ns = text.FormatU64(v, num[..]) ?? b"1"
+    var pos = text.Put(out, 0, b"/tmp/shimu-replay-test-")
+    pos = text.Put(out, pos, ns)
+    guard fs.mkdir_all(out[0..pos].as_str()).err == 0 else {
+        return 0
+    }
+    return pos
+}
+
+func joinPath(base: []u8, name: []u8, mut out: []mut u8) -> usize {
+    var n = text.Put(out, 0, base)
+    n = text.Byte(out, n, 47u8)
+    n = text.Put(out, n, name)
+    return n
+}
+
+func removeTapeTestDir(dir: []u8) uses /fs:rw {
+    var p: [512]u8
+    var n = joinPath(dir, b"prog.kd", p[..])
+    fs.unlink(p[0..n].as_str())
+    n = joinPath(dir, b"prog", p[..])
+    fs.unlink(p[0..n].as_str())
+    n = joinPath(dir, b"run.tape", p[..])
+    fs.unlink(p[0..n].as_str())
+    n = joinPath(dir, b"trace.shrp", p[..])
+    fs.unlink(p[0..n].as_str())
+    fs.rmdir(dir.as_str())
+}
+
+test "ReplayState @fsm enforces Idle -> Recording -> Sealed -> Replaying -> Verified | Diverged" {
+    assert(CanReplayTransition(ReplayState.Idle, ReplayState.Recording))
+    assert(CanReplayTransition(ReplayState.Recording, ReplayState.Sealed))
+    assert(CanReplayTransition(ReplayState.Sealed, ReplayState.Replaying))
+    assert(CanReplayTransition(ReplayState.Replaying, ReplayState.Verified))
+    assert(CanReplayTransition(ReplayState.Replaying, ReplayState.Diverged))
+    assert(CanReplayTransition(ReplayState.Verified, ReplayState.Replaying))
+    assert(CanReplayTransition(ReplayState.Verified, ReplayState.Idle))
+    assert(CanReplayTransition(ReplayState.Diverged, ReplayState.Idle))
+    // Illegal shortcuts rejected
+    assert(!CanReplayTransition(ReplayState.Idle, ReplayState.Sealed))
+    assert(!CanReplayTransition(ReplayState.Idle, ReplayState.Replaying))
+    assert(!CanReplayTransition(ReplayState.Idle, ReplayState.Verified))
+    assert(!CanReplayTransition(ReplayState.Recording, ReplayState.Replaying))
+    assert(!CanReplayTransition(ReplayState.Recording, ReplayState.Verified))
+    assert(!CanReplayTransition(ReplayState.Sealed, ReplayState.Verified))
+    assert(!CanReplayTransition(ReplayState.Diverged, ReplayState.Verified))
+    assert(!CanReplayTransition(ReplayState.Diverged, ReplayState.Replaying))
+}
+
+test "SHRP encode, SaveFile, LoadFile round-trip and forward/backward/seek scrub" {
+    var tmp: [256]u8
+    let tlen = makeTempDir(tmp[..])
+    assert(tlen > 0)
+    defer removeTapeTestDir(tmp[0..tlen])
+    var shrp_path: [512]u8
+    let spn = joinPath(tmp[0..tlen], b"trace.shrp", shrp_path[..])
+
+    var rec: ReplayRecorder
+    rec.Init()
+    assert(rec.state == ReplayState.Idle)
+    assert(rec.Start() == ReplayError.Ok)
+    assert(rec.state == ReplayState.Recording)
+    assert(rec.Record(10u64, EventKind.HttpRequest, b"GET /dashboard") == ReplayError.Ok)
+    assert(rec.Record(20u64, EventKind.TapeMarker, b"checkpoint-1") == ReplayError.Ok)
+    assert(rec.Record(30u64, EventKind.HttpRequest, b"POST /api/inc") == ReplayError.Ok)
+    // Duplicate and regressed seq rejected on record
+    assert(rec.Record(30u64, EventKind.TapeMarker, b"dup") == ReplayError.NonMonotonicSeq)
+    assert(rec.Record(5u64, EventKind.TapeMarker, b"old") == ReplayError.NonMonotonicSeq)
+    assert(rec.Seal() == ReplayError.Ok)
+    assert(rec.state == ReplayState.Sealed)
+    assert(saveTraceFile(&rec, shrp_path[0..spn].as_str()) == ReplayError.Ok)
+
+    // Load back into a fresh ReplayRecorder
+    var loaded_rec: ReplayRecorder
+    loaded_rec.Init()
+    assert(loaded_rec.LoadFile(shrp_path[0..spn].as_str()) == ReplayError.Ok)
+    assert(loaded_rec.state == ReplayState.Sealed)
+    assert(loaded_rec.count == 3)
+    assert(crypto.ConstantTimeEq(loaded_rec.FinalHash(), rec.FinalHash()))
+
+    // Load into ReplaySession and scrub forward, backward, and seek
+    var s: ReplaySession
+    s.Init()
+    assert(s.LoadFile(shrp_path[0..spn].as_str()) == ReplayError.Ok)
+    assert(s.state == ReplayState.Verified)
+    assert(s.count == 3)
+
+    let r0 = s.StepForward()
+    assert(r0.is_some() && r0.val.seq == 10u64 && text.Equal(r0.val.Payload(), b"GET /dashboard"))
+    let r1 = s.StepForward()
+    assert(r1.is_some() && r1.val.seq == 20u64 && r1.val.kind == EventKind.TapeMarker)
+    let r2 = s.StepForward()
+    assert(r2.is_some() && r2.val.seq == 30u64)
+    assert(s.StepForward().is_none())
+
+    let back1 = s.StepBackward()
+    assert(back1.is_some() && back1.val.seq == 20u64)
+    let back0 = s.StepBackward()
+    assert(back0.is_some() && back0.val.seq == 10u64)
+    assert(s.StepBackward().is_none())
+
+    let sought = s.SeekSeq(30u64)
+    assert(sought.is_some() && text.Equal(sought.val.Payload(), b"POST /api/inc"))
+    assert(s.SeekSeq(999u64).is_none())
+}
+
+test "tampered CRC, broken SHA-256 chain hash, and out-of-order seq fail closed to Diverged" {
+    var rec: ReplayRecorder
+    rec.Init()
+    assert(rec.Start() == ReplayError.Ok)
+    assert(rec.Record(1u64, EventKind.HttpRequest, b"GET /a") == ReplayError.Ok)
+    assert(rec.Record(2u64, EventKind.TapeMarker, b"marker") == ReplayError.Ok)
+    assert(rec.Seal() == ReplayError.Ok)
+
+    var wire_buf: [9776]u8
+    let (enc_err, enc_len) = rec.Encode(wire_buf[..])
+    assert(enc_err == ReplayError.Ok && enc_len > SHRP_HEADER_SIZE)
+
+    var s: ReplaySession
+
+    // 1. 1-byte payload tamper -> RecordCrcMismatch & Diverged
+    var bad_crc: [9776]u8
+    for i in 0..enc_len {
+        bad_crc[i] = wire_buf[i]
+    }
+    bad_crc[SHRP_HEADER_SIZE + SHRP_REC_HEADER_SIZE] ^= 0x01u8
+    assert(s.LoadBytes(bad_crc[0..enc_len]) == ReplayError.RecordCrcMismatch)
+    assert(s.state == ReplayState.Diverged)
+
+    // 2. Chain-hash tamper (with recomputed valid record CRC) -> ChainHashMismatch & Diverged
+    var bad_chain: [9776]u8
+    for i in 0..enc_len {
+        bad_chain[i] = wire_buf[i]
+    }
+    let rec0_plen = getU16LE(bad_chain[..], SHRP_HEADER_SIZE + 10) as usize
+    let rec0_body_end = SHRP_HEADER_SIZE + SHRP_REC_HEADER_SIZE + rec0_plen
+    bad_chain[SHRP_HEADER_SIZE + 12] ^= 0xffu8
+    let fixed_crc = wire.Crc32Ieee(bad_chain[SHRP_HEADER_SIZE..rec0_body_end])
+    putU32LE(bad_chain[..], rec0_body_end, fixed_crc)
+    assert(s.LoadBytes(bad_chain[0..enc_len]) == ReplayError.ChainHashMismatch)
+    assert(s.state == ReplayState.Diverged)
+
+    // 3. Out-of-order seq in second record (with recomputed valid CRC) -> NonMonotonicSeq & Diverged
+    var bad_seq: [9776]u8
+    for i in 0..enc_len {
+        bad_seq[i] = wire_buf[i]
+    }
+    let rec1_off = rec0_body_end + SHRP_REC_TRAILER_SIZE
+    let rec1_plen = getU16LE(bad_seq[..], rec1_off + 10) as usize
+    let rec1_body_end = rec1_off + SHRP_REC_HEADER_SIZE + rec1_plen
+    putU64LE(bad_seq[..], rec1_off, 1u64)
+    let fixed_seq_crc = wire.Crc32Ieee(bad_seq[rec1_off..rec1_body_end])
+    putU32LE(bad_seq[..], rec1_body_end, fixed_seq_crc)
+    assert(s.LoadBytes(bad_seq[0..enc_len]) == ReplayError.NonMonotonicSeq)
+    assert(s.state == ReplayState.Diverged)
+}
+
+test "VerifyDeterminism replays real web/graph and web/stage bit-for-bit identically" {
+    var g1: graph.Graph
+    var h1: graph.ScopedHub
+    assert(buildTestGraph(&mut g1, &mut h1))
+
+    var sh1 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+    assert(sh1.Mount() && sh1.Activate())
+    sh1.time_s = 1.5f32
+    sh1.SetInput(stage.InputFrame.{ pointer_x: 100.0f32, pointer_y: 200.0f32, pointer_buttons: 1u8, key_mask: 0x05u32, gamepad_x: 0.0f32, gamepad_y: 0.5f32, viewport_w: 1280.0f32, viewport_h: 720.0f32, dpr: 2.0f32 })
+
+    var rec: ReplayRecorder
+    rec.Init()
+    assert(rec.Start() == ReplayError.Ok)
+
+    var m_buf: [256]u8
+    var kstg1: [128]u8
+    var skdb1: [1024]u8
+
+    // Step 1: DeltaDB mutation -> KDB1 frame
+    let m1 = graph.NewKvSet(b"metrics:c", b"42")
+    let m1_len = EncodeMutationPayload(&m1, 100u64, m_buf[..])
+    assert(m1_len > 0)
+    let r1 = graph.PropagateCommitted(&mut g1, &mut h1, &m1, 100u64)
+    assert(r1.frame_bytes > 0)
+    assert(rec.Record(1u64, EventKind.DeltaDbMutation, m_buf[0..m1_len]) == ReplayError.Ok)
+    assert(rec.Record(2u64, EventKind.GraphKdbFrame, g1.last_frame[0..g1.last_frame_len]) == ReplayError.Ok)
+
+    // Step 2: Second mutation -> KDB1 frame
+    let m2 = graph.NewKvSet(b"metrics:c", b"-5")
+    let m2_len = EncodeMutationPayload(&m2, 200u64, m_buf[..])
+    assert(m2_len > 0)
+    let r2 = graph.PropagateCommitted(&mut g1, &mut h1, &m2, 200u64)
+    assert(r2.frame_bytes > 0)
+    assert(rec.Record(3u64, EventKind.DeltaDbMutation, m_buf[0..m2_len]) == ReplayError.Ok)
+    assert(rec.Record(4u64, EventKind.GraphKdbFrame, g1.last_frame[0..g1.last_frame_len]) == ReplayError.Ok)
+
+    // Step 3: StageInput + SyncFrame -> 128-byte KSTG frame + KDB1 frame
+    let stage_in_frame = stage.InputFrame.{ pointer_x: 100.0f32, pointer_y: 200.0f32, pointer_buttons: 1u8, key_mask: 0x05u32, gamepad_x: 0.0f32, gamepad_y: 0.5f32, viewport_w: 1280.0f32, viewport_h: 720.0f32, dpr: 2.0f32 }
+    let (stage_inp, stage_inp_ok) = NewStageInput(1.5f32, stage_in_frame, b"amp", 2.25f32, b"wave_svg", b"M0,10 L100,20")
+    assert(stage_inp_ok)
+    var si_buf: [256]u8
+    let si_len = EncodeStageInputPayload(&stage_inp, si_buf[..])
+    assert(si_len > STAGE_INPUT_HDR_LEN && si_len <= MAX_PAYLOAD_LEN)
+    var decoded_si: StageInput
+    assert(DecodeStageInputPayload(si_buf[0..si_len], &mut decoded_si))
+
+    let (kstg_len1, skdb_len1) = stage.SyncFrame(&mut sh1, b"amp", 2.25f32, b"wave_svg", b"M0,10 L100,20", kstg1[..], skdb1[..])
+    assert(kstg_len1 == stage.KSTG_PACKET_SIZE && skdb_len1 > 0 && skdb_len1 <= MAX_PAYLOAD_LEN)
+    assert(rec.Record(5u64, EventKind.StageInput, si_buf[0..si_len]) == ReplayError.Ok)
+    assert(rec.Record(6u64, EventKind.StageKstgFrame, kstg1[0..kstg_len1]) == ReplayError.Ok)
+    assert(rec.Record(7u64, EventKind.StageKdbFrame, skdb1[0..skdb_len1]) == ReplayError.Ok)
+    assert(rec.Seal() == ReplayError.Ok)
+
+    // Replay into completely fresh Graph + ScopedHub + SurfaceHub
+    var g2: graph.Graph
+    var h2: graph.ScopedHub
+    assert(buildTestGraph(&mut g2, &mut h2))
+    var sh2 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+
+    var s: ReplaySession
+    assert(s.InitFromRecorder(&rec) == ReplayError.Ok)
+    assert(s.VerifyDeterminism(&mut g2, &mut h2, &mut sh2) == ReplayError.Ok)
+    assert(s.state == ReplayState.Verified)
+
+    // Also confirm fresh Stage SyncFrame reproduces bit-for-bit identical KSTG & KDB1 frames
+    var sh3 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+    assert(sh3.Mount() && sh3.Activate())
+    sh3.time_s = 1.5f32
+    sh3.SetInput(stage_in_frame)
+    var kstg3: [128]u8
+    var skdb3: [1024]u8
+    let (kstg_len3, skdb_len3) = stage.SyncFrame(&mut sh3, b"amp", 2.25f32, b"wave_svg", b"M0,10 L100,20", kstg3[..], skdb3[..])
+    assert(kstg_len3 == kstg_len1 && text.Equal(kstg3[0..kstg_len3], kstg1[0..kstg_len1]))
+    assert(skdb_len3 == skdb_len1 && text.Equal(skdb3[0..skdb_len3], skdb1[0..skdb_len1]))
+
+    // Tampered expected GraphKdbFrame in a trace fails closed to Diverged (GraphDiverged)
+    var bad_rec: ReplayRecorder
+    bad_rec.Init()
+    assert(bad_rec.Start() == ReplayError.Ok)
+    assert(bad_rec.Record(1u64, EventKind.DeltaDbMutation, m_buf[0..m1_len]) == ReplayError.Ok)
+    var fake_kdb: [1024]u8
+    for i in 0..g1.last_frame_len {
+        fake_kdb[i] = g1.last_frame[i]
+    }
+    fake_kdb[0] ^= 0x01u8
+    assert(bad_rec.Record(2u64, EventKind.GraphKdbFrame, fake_kdb[0..g1.last_frame_len]) == ReplayError.Ok)
+    assert(bad_rec.Seal() == ReplayError.Ok)
+    var g3: graph.Graph
+    var h3: graph.ScopedHub
+    assert(buildTestGraph(&mut g3, &mut h3))
+    var sh4 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_ALL)
+    var bad_s: ReplaySession
+    assert(bad_s.InitFromRecorder(&bad_rec) == ReplayError.Ok)
+    assert(bad_s.VerifyDeterminism(&mut g3, &mut h3, &mut sh4) == ReplayError.GraphDiverged)
+    assert(bad_s.state == ReplayState.Diverged)
+}
+
+test "VerifyDeterminism fails closed with StageDiverged when stage computation or outputs differ" {
+    let stage_in_frame = stage.InputFrame.{ pointer_x: 12.0f32, pointer_y: 34.0f32, pointer_buttons: 2u8, key_mask: 0x03u32, gamepad_x: -0.25f32, gamepad_y: 0.75f32, viewport_w: 800.0f32, viewport_h: 600.0f32, dpr: 1.0f32 }
+    let (inp1, ok1) = NewStageInput(2.0f32, stage_in_frame, b"amp", 1.5f32, b"wave_svg", b"M0,0 L50,50")
+    assert(ok1)
+    var si_buf1: [256]u8
+    let si_len1 = EncodeStageInputPayload(&inp1, si_buf1[..])
+    assert(si_len1 > 0)
+
+    var sh1 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+    assert(sh1.Mount() && sh1.Activate())
+    sh1.time_s = 2.0f32
+    sh1.SetInput(stage_in_frame)
+    var kstg1: [128]u8
+    var skdb1: [1024]u8
+    let (kstg_len1, skdb_len1) = stage.SyncFrame(&mut sh1, b"amp", 1.5f32, b"wave_svg", b"M0,0 L50,50", kstg1[..], skdb1[..])
+    assert(kstg_len1 == stage.KSTG_PACKET_SIZE && skdb_len1 > 0)
+
+    var g: graph.Graph
+    var h: graph.ScopedHub
+    assert(buildTestGraph(&mut g, &mut h))
+
+    // 1. Changed stage input computation (different signal_val) -> StageDiverged
+    let (inp_changed, ok2) = NewStageInput(2.0f32, stage_in_frame, b"amp", 9.75f32, b"wave_svg", b"M0,0 L50,50")
+    assert(ok2)
+    var si_buf_changed: [256]u8
+    let si_len_changed = EncodeStageInputPayload(&inp_changed, si_buf_changed[..])
+    assert(si_len_changed > 0)
+    var r_changed: ReplayRecorder
+    r_changed.Init()
+    assert(r_changed.Start() == ReplayError.Ok)
+    assert(r_changed.Record(1u64, EventKind.StageInput, si_buf_changed[0..si_len_changed]) == ReplayError.Ok)
+    assert(r_changed.Record(2u64, EventKind.StageKstgFrame, kstg1[0..kstg_len1]) == ReplayError.Ok)
+    assert(r_changed.Record(3u64, EventKind.StageKdbFrame, skdb1[0..skdb_len1]) == ReplayError.Ok)
+    assert(r_changed.Seal() == ReplayError.Ok)
+    var s1: ReplaySession
+    var sh_r1 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+    assert(s1.InitFromRecorder(&r_changed) == ReplayError.Ok)
+    assert(s1.VerifyDeterminism(&mut g, &mut h, &mut sh_r1) == ReplayError.StageDiverged)
+    assert(s1.state == ReplayState.Diverged)
+
+    // 2. Tampered expected revision/frame_meta inside a valid-CRC KSTG packet -> StageDiverged
+    var pkt: stage.UniformPacket
+    assert(stage.DecodeUniformPacket(kstg1[0..kstg_len1], &mut pkt) == stage.PacketError.Ok)
+    pkt.revision = pkt.revision + 1u32
+    var fake_kstg: [128]u8
+    assert(stage.EncodeUniformPacket(&pkt, fake_kstg[..]) == stage.KSTG_PACKET_SIZE)
+    var r_fake_kstg: ReplayRecorder
+    r_fake_kstg.Init()
+    assert(r_fake_kstg.Start() == ReplayError.Ok)
+    assert(r_fake_kstg.Record(1u64, EventKind.StageInput, si_buf1[0..si_len1]) == ReplayError.Ok)
+    assert(r_fake_kstg.Record(2u64, EventKind.StageKstgFrame, fake_kstg[..]) == ReplayError.Ok)
+    assert(r_fake_kstg.Record(3u64, EventKind.StageKdbFrame, skdb1[0..skdb_len1]) == ReplayError.Ok)
+    assert(r_fake_kstg.Seal() == ReplayError.Ok)
+    var s2: ReplaySession
+    var sh_r2 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+    assert(s2.InitFromRecorder(&r_fake_kstg) == ReplayError.Ok)
+    assert(s2.VerifyDeterminism(&mut g, &mut h, &mut sh_r2) == ReplayError.StageDiverged)
+    assert(s2.state == ReplayState.Diverged)
+
+    // 3. Tampered expected StageKdbFrame -> StageDiverged
+    var fake_skdb: [1024]u8
+    for i in 0..skdb_len1 {
+        fake_skdb[i] = skdb1[i]
+    }
+    fake_skdb[skdb_len1 - 1] ^= 0x01u8
+    var r_fake_skdb: ReplayRecorder
+    r_fake_skdb.Init()
+    assert(r_fake_skdb.Start() == ReplayError.Ok)
+    assert(r_fake_skdb.Record(1u64, EventKind.StageInput, si_buf1[0..si_len1]) == ReplayError.Ok)
+    assert(r_fake_skdb.Record(2u64, EventKind.StageKstgFrame, kstg1[0..kstg_len1]) == ReplayError.Ok)
+    assert(r_fake_skdb.Record(3u64, EventKind.StageKdbFrame, fake_skdb[0..skdb_len1]) == ReplayError.Ok)
+    assert(r_fake_skdb.Seal() == ReplayError.Ok)
+    var s3: ReplaySession
+    var sh_r3 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+    assert(s3.InitFromRecorder(&r_fake_skdb) == ReplayError.Ok)
+    assert(s3.VerifyDeterminism(&mut g, &mut h, &mut sh_r3) == ReplayError.StageDiverged)
+    assert(s3.state == ReplayState.Diverged)
+
+    // 4. Orphan StageKstgFrame without preceding StageInput -> StageDiverged
+    var r_orphan_kstg: ReplayRecorder
+    r_orphan_kstg.Init()
+    assert(r_orphan_kstg.Start() == ReplayError.Ok)
+    assert(r_orphan_kstg.Record(1u64, EventKind.StageKstgFrame, kstg1[0..kstg_len1]) == ReplayError.Ok)
+    assert(r_orphan_kstg.Seal() == ReplayError.Ok)
+    var s4: ReplaySession
+    var sh_r4 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+    assert(s4.InitFromRecorder(&r_orphan_kstg) == ReplayError.Ok)
+    assert(s4.VerifyDeterminism(&mut g, &mut h, &mut sh_r4) == ReplayError.StageDiverged)
+    assert(s4.state == ReplayState.Diverged)
+
+    // 5. Missing StageKdbFrame after StageInput -> StageDiverged
+    var r_missing_kdb: ReplayRecorder
+    r_missing_kdb.Init()
+    assert(r_missing_kdb.Start() == ReplayError.Ok)
+    assert(r_missing_kdb.Record(1u64, EventKind.StageInput, si_buf1[0..si_len1]) == ReplayError.Ok)
+    assert(r_missing_kdb.Record(2u64, EventKind.StageKstgFrame, kstg1[0..kstg_len1]) == ReplayError.Ok)
+    assert(r_missing_kdb.Seal() == ReplayError.Ok)
+    var s5: ReplaySession
+    var sh_r5 = stage.NewSurfaceHub(b"replay_stage", stage.SURFACE_HTML | stage.SURFACE_SVG | stage.SURFACE_WEBGPU)
+    assert(s5.InitFromRecorder(&r_missing_kdb) == ReplayError.Ok)
+    assert(s5.VerifyDeterminism(&mut g, &mut h, &mut sh_r5) == ReplayError.StageDiverged)
+    assert(s5.state == ReplayState.Diverged)
+}
+
+test "SHRP rejects trailing bytes, concatenated traces, and unsupported header or record flags" {
+    var rec: ReplayRecorder
+    rec.Init()
+    assert(rec.Start() == ReplayError.Ok)
+    assert(rec.Record(1u64, EventKind.HttpRequest, b"GET /ok") == ReplayError.Ok)
+    assert(rec.Seal() == ReplayError.Ok)
+
+    var wire_buf: [9776]u8
+    let (enc_err, enc_len) = rec.Encode(wire_buf[..])
+    assert(enc_err == ReplayError.Ok && enc_len > SHRP_HEADER_SIZE)
+
+    var s: ReplaySession
+
+    // 1. Trailing garbage byte after valid trace -> TrailingBytes & Diverged
+    var trailing: [9776]u8
+    for i in 0..enc_len {
+        trailing[i] = wire_buf[i]
+    }
+    trailing[enc_len] = 0xaau8
+    assert(s.LoadBytes(trailing[0..enc_len + 1]) == ReplayError.TrailingBytes)
+    assert(s.state == ReplayState.Diverged)
+
+    // 2. Concatenated second valid trace -> TrailingBytes & Diverged
+    var concat: [9776]u8
+    for i in 0..enc_len {
+        concat[i] = wire_buf[i]
+        concat[enc_len + i] = wire_buf[i]
+    }
+    assert(s.LoadBytes(concat[0..enc_len * 2]) == ReplayError.TrailingBytes)
+    assert(s.state == ReplayState.Diverged)
+
+    // 3. Header missing SHRP_FLAG_SEALED (flags=0 with recomputed valid header CRC) -> UnsupportedFlags & Diverged
+    var unsealed: [9776]u8
+    for i in 0..enc_len {
+        unsealed[i] = wire_buf[i]
+    }
+    putU16LE(unsealed[..], 6, 0u16)
+    putU32LE(unsealed[..], SHRP_HEADER_CRC_OFF, wire.Crc32Ieee(unsealed[0..SHRP_HEADER_CRC_OFF]))
+    assert(s.LoadBytes(unsealed[0..enc_len]) == ReplayError.UnsupportedFlags)
+    assert(s.state == ReplayState.Diverged)
+
+    // 4. Header with unknown/reserved flag bit (flags=0x03 with recomputed valid header CRC) -> UnsupportedFlags & Diverged
+    var unknown_hdr: [9776]u8
+    for i in 0..enc_len {
+        unknown_hdr[i] = wire_buf[i]
+    }
+    putU16LE(unknown_hdr[..], 6, SHRP_FLAG_SEALED | 0x02u16)
+    putU32LE(unknown_hdr[..], SHRP_HEADER_CRC_OFF, wire.Crc32Ieee(unknown_hdr[0..SHRP_HEADER_CRC_OFF]))
+    assert(s.LoadBytes(unknown_hdr[0..enc_len]) == ReplayError.UnsupportedFlags)
+    assert(s.state == ReplayState.Diverged)
+
+    // 5. Record with non-zero reserved flag byte (with recomputed chain hash, header CRC, and record CRC) -> UnsupportedFlags & Diverged
+    var bad_rec_flag: [9776]u8
+    for i in 0..enc_len {
+        bad_rec_flag[i] = wire_buf[i]
+    }
+    let rec0 = SHRP_HEADER_SIZE
+    let plen = getU16LE(bad_rec_flag[..], rec0 + 10) as usize
+    bad_rec_flag[rec0 + 9] = 0x01u8
+    var zero_prev: [32]u8
+    zeroHash(zero_prev[..])
+    var new_hash: [32]u8
+    assert(ComputeChainHash(zero_prev[..], 1u64, EventKind.HttpRequest as u8, 0x01u8, bad_rec_flag[rec0 + SHRP_REC_HEADER_SIZE..rec0 + SHRP_REC_HEADER_SIZE + plen], new_hash[..]))
+    for h in 0..SHA256_LEN {
+        bad_rec_flag[rec0 + 12 + h] = new_hash[h]
+        bad_rec_flag[12 + h] = new_hash[h]
+    }
+    putU32LE(bad_rec_flag[..], SHRP_HEADER_CRC_OFF, wire.Crc32Ieee(bad_rec_flag[0..SHRP_HEADER_CRC_OFF]))
+    let body_end = rec0 + SHRP_REC_HEADER_SIZE + plen
+    putU32LE(bad_rec_flag[..], body_end, wire.Crc32Ieee(bad_rec_flag[rec0..body_end]))
+    assert(s.LoadBytes(bad_rec_flag[0..enc_len]) == ReplayError.UnsupportedFlags)
+    assert(s.state == ReplayState.Diverged)
+}
+
+test "live Kuda --tape record and replay produces identical stdout and SHRP chain digest" {
+    let kuda_bin = os.env("KUDA_BIN") ?? "/home/draco/work/kuda-vnext/dist/kuda"
+    var tmp: [256]u8
+    let tlen = makeTempDir(tmp[..])
+    assert(tlen > 0)
+    defer removeTapeTestDir(tmp[0..tlen])
+
+    var src_path: [512]u8
+    let src_n = joinPath(tmp[0..tlen], b"prog.kd", src_path[..])
+    var bin_path: [512]u8
+    let bin_n = joinPath(tmp[0..tlen], b"prog", bin_path[..])
+    var tape_path: [512]u8
+    let tape_n = joinPath(tmp[0..tlen], b"run.tape", tape_path[..])
+
+    let prog_src = b"pkg main\nfunc main() uses /io/stdout:wo, /rand:ro {\n    var b: [8]u8\n    let _ = os.random(b[..])\n    var hex: [16]u8\n    let digits = b\"0123456789abcdef\"\n    for i in 0..8 {\n        hex[i * 2] = digits[((b[i] >> 4u8) & 0x0fu8) as usize]\n        hex[i * 2 + 1] = digits[(b[i] & 0x0fu8) as usize]\n    }\n    println(hex[..].as_str())\n}\n"
+    assert(fs.write_file(src_path[0..src_n].as_str(), prog_src).err == 0)
+
+    // Compile tiny temp program with --tape
+    var build_args: [5]str = ["build", "--tape", "-o", bin_path[0..bin_n].as_str(), src_path[0..src_n].as_str()]
+    var build_out: [4096]u8
+    var build_out_len: usize = 0
+    let bres = proc.run(kuda_bin, build_args[..], b"", build_out[..], &mut build_out_len, 60000)
+    assert(bres.err == 0 && bres.val == 0)
+
+    // Record run via KUDA_RECORD
+    var empty_args: [0]str
+    var out_rec: [256]u8
+    var out_rec_len: usize = 0
+    let (r_err, r_code) = RecordWithTape(bin_path[0..bin_n].as_str(), tape_path[0..tape_n].as_str(), empty_args[..], b"", out_rec[..], &mut out_rec_len, 30000)
+    assert(r_err == ReplayError.Ok && r_code == 0 && out_rec_len > 0)
+
+    // Replay run via KUDA_REPLAY
+    var out_rep: [256]u8
+    var out_rep_len: usize = 0
+    let (p_err, p_code) = ReplayWithTape(bin_path[0..bin_n].as_str(), tape_path[0..tape_n].as_str(), empty_args[..], b"", out_rep[..], &mut out_rep_len, 30000)
+    assert(p_err == ReplayError.Ok && p_code == 0)
+    assert(out_rec_len == out_rep_len && text.Equal(out_rec[0..out_rec_len], out_rep[0..out_rep_len]))
+
+    // Bind record & replay outputs into SHRP traces and verify identical final SHA-256 chain digest
+    var trace_rec: ReplayRecorder
+    trace_rec.Init()
+    assert(trace_rec.Start() == ReplayError.Ok)
+    assert(trace_rec.Record(1u64, EventKind.TapeMarker, out_rec[0..out_rec_len]) == ReplayError.Ok)
+    assert(trace_rec.Seal() == ReplayError.Ok)
+
+    var trace_rep: ReplayRecorder
+    trace_rep.Init()
+    assert(trace_rep.Start() == ReplayError.Ok)
+    assert(trace_rep.Record(1u64, EventKind.TapeMarker, out_rep[0..out_rep_len]) == ReplayError.Ok)
+    assert(trace_rep.Seal() == ReplayError.Ok)
+
+    assert(crypto.ConstantTimeEq(trace_rec.FinalHash(), trace_rep.FinalHash()))
+}
+
+test "SHRP records and replays a 572-byte graph frame and enforces 1024-byte payload cap" {
+    var big: [128]u8
+    for i in 0..128 {
+        big[i] = (65 + (i % 26)) as u8
+    }
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    let s0 = g.AddSourceKey(b"s0", b"big:0", false).val
+    let s1 = g.AddSourceKey(b"s1", b"big:1", false).val
+    let s2 = g.AddSourceKey(b"s2", b"big:2", false).val
+    let s3 = g.AddSourceKey(b"s3", b"big:3", false).val
+    let sink0 = g.AddViewSink(b"k0", b"b0", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink1 = g.AddViewSink(b"k1", b"b1", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink2 = g.AddViewSink(b"k2", b"b2", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink3 = g.AddViewSink(b"k3", b"b3", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(s0, sink0))
+    assert(g.AddEdge(s1, sink1))
+    assert(g.AddEdge(s2, sink2))
+    assert(g.AddEdge(s3, sink3))
+    assert(g.Compile())
+
+    let sub = hub.Subscribe(b"big:", b"b0", live.MATCH_PREFIX, b"", b"", -1).val
+    var ops: [4]graph.Mutation
+    ops[0] = graph.NewKvSet(b"big:0", big[..])
+    ops[1] = graph.NewKvSet(b"big:1", big[..])
+    ops[2] = graph.NewKvSet(b"big:2", big[..])
+    ops[3] = graph.NewKvSet(b"big:3", big[..])
+    let res = graph.PropagateBatchCommitted(&mut g, &mut hub, ops[..], 1u64)
+    assert(res.ops_encoded == 4u16)
+    assert(res.frame_bytes == 572)
+    let frame = hub.LastFrame(sub)
+    assert(frame.len == 572)
+
+    var rec: ReplayRecorder
+    rec.Init()
+    assert(rec.Start() == ReplayError.Ok)
+    assert(rec.Record(1u64, EventKind.GraphKdbFrame, frame) == ReplayError.Ok)
+    var max_ok: [1024]u8
+    for i in 0..1024 {
+        max_ok[i] = (i & 0xff) as u8
+    }
+    assert(rec.Record(2u64, EventKind.TapeMarker, max_ok[..]) == ReplayError.Ok)
+    var too_big: [1025]u8
+    assert(rec.Record(3u64, EventKind.TapeMarker, too_big[..]) == ReplayError.PayloadTooLarge)
+    assert(rec.Seal() == ReplayError.Ok)
+
+    var wire_buf: [34352]u8
+    let (enc_err, enc_len) = EncodeTrace(&rec, wire_buf[..])
+    assert(enc_err == ReplayError.Ok && enc_len > 1596)
+
+    var s: ReplaySession
+    assert(DecodeTrace(&mut s, wire_buf[0..enc_len]) == ReplayError.Ok)
+    assert(s.state == ReplayState.Verified)
+    assert(s.count == 2)
+    let r0 = s.StepForward()
+    assert(r0.is_some() && r0.val.seq == 1u64 && r0.val.kind == EventKind.GraphKdbFrame)
+    assert(r0.val.Payload().len == 572 && text.Equal(r0.val.Payload(), frame))
+    let r1 = s.StepForward()
+    assert(r1.is_some() && r1.val.seq == 2u64 && r1.val.Payload().len == 1024)
+    assert(text.Equal(r1.val.Payload(), max_ok[..]))
+}

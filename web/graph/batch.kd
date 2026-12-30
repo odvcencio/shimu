@@ -1,0 +1,1176 @@
+// shimu.web.graph — Persistent TCP group-commit and pipelined batch drivers for DeltaDB.
+//
+// Provides:
+//   - GroupCommitBatch / GroupCommitBatchDetailed: single PGWire v3 connection
+//     executing BEGIN -> 'T', N SQL statements inside 'T', and COMMIT -> 'I',
+//     preserving CommandComplete tags, ReadyForQuery tx state, original DB
+//     error, and explicit BatchTxOutcome (Committed, RolledBack,
+//     RollbackFailed, OutcomeUnknown, OutcomeProtocolErr, NotStarted).
+//   - RespPipelineBatch: single persistent TCP socket sending N pipelined RESP
+//     SET/DEL frames and returning explicit PipelineResult with
+//     confirmed_count, total_count, and indeterminate flags on partial failure.
+//   - PropagateBatchValues: feeds caller-materialized post-commit values (never
+//     SQL statement text) into Graph + ScopedHub with per-sink contributing
+//     source key tracking.
+//   - CommitBatchAndPropagate: accepts atomic PGWire SQL batches only (rejects
+//     non-atomic KV batches fail-closed) and invalidates reachable QueryNodes
+//     without publishing SQL text as query results.
+pkg shimu.web.graph
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+    shimu.web.kdb
+)
+
+const MAX_GROUP_BATCH: usize = 64
+
+const MAX_RESP_PIPELINE_BYTES: usize = 16384
+
+const MAX_RESP_REPLY_BYTES: usize = 4096
+
+const MAX_RESP_KEY_LEN: usize = 64
+
+const MAX_RESP_VAL_LEN: usize = 256
+
+const BATCH_MODE_NONE: u8 = 0u8
+
+const BATCH_MODE_SQL: u8 = 1u8
+
+const BATCH_MODE_KV: u8 = 2u8
+
+const BATCH_MODE_MIXED: u8 = 3u8
+
+const RESP_BYTE_LF: u8 = 10u8
+
+const RESP_BYTE_CR: u8 = 13u8
+
+const RESP_BYTE_DOLLAR: u8 = 36u8
+
+const RESP_BYTE_PLUS: u8 = 43u8
+
+const RESP_BYTE_MINUS: u8 = 45u8
+
+const RESP_BYTE_COLON: u8 = 58u8
+
+const RESP_BYTE_UNDER: u8 = 95u8
+
+const PG_TX_IDLE: u8 = 73u8 // 'I'
+
+const PG_TX_IN_TX: u8 = 84u8 // 'T'
+
+const PG_TX_FAILED: u8 = 69u8 // 'E'
+
+enum BatchTxOutcome : u8 {
+    Committed = 0,
+    RolledBack = 1,
+    RollbackFailed = 2,
+    OutcomeUnknown = 3,
+    OutcomeProtocolErr = 4,
+    NotStarted = 5,
+}
+
+struct BatchResult {
+    ops: usize,
+    affected: usize,
+    ok: bool,
+    rolled_back: bool,
+    outcome: BatchTxOutcome,
+    tx_state: u8,
+    has_err: bool,
+    db_err: deltadb.ClientErr,
+    elapsed_ns: u64,
+}
+
+struct BatchCommitResult {
+    ok: bool,
+    commit: BatchResult,
+    propagate: PropagateResult,
+}
+
+struct PipelineResult {
+    ops: usize,
+    confirmed_count: usize,
+    total_count: usize,
+    affected: usize,
+    indeterminate: bool,
+    elapsed_ns: u64,
+}
+
+struct MaterializedValue {
+    query_id: u32,
+    has_query_id: bool,
+    len: u16,
+    overflow: bool,
+    data: [128]u8,
+}
+
+func NewMaterializedValue(query_id: u32, val: []u8) -> MaterializedValue ! deltadb.ClientErr {
+    guard val.len <= MAX_VAL_LEN else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    var mv: MaterializedValue
+    mv.query_id = query_id
+    mv.has_query_id = true
+    mv.len = val.len as u16
+    mv.overflow = false
+    for i in 0..val.len {
+        mv.data[i] = val[i]
+    }
+    return mv
+}
+
+struct RespStep {
+    kind: u8,
+    number: i64,
+    size: usize,
+    consumed: usize,
+}
+
+// Formal guard helpers reused by runtime logic and SMT verify blocks.
+func CanAcceptBatchLen(n: u64, max_batch: u64) -> bool {
+    return max_batch > 0u64 && max_batch <= 64u64 && n > 0u64 && n <= max_batch
+}
+
+func ShouldRollbackBatch(op_failed: bool, tx_open: bool) -> bool {
+    return op_failed && tx_open
+}
+
+func CanPropagateBatch(commit_ok: bool, ops: u64, max_batch: u64) -> bool {
+    return commit_ok && CanAcceptBatchLen(ops, max_batch)
+}
+
+func CanWriteRespFrame(room: u64, need: u64, cap: u64) -> bool {
+    return cap > 0u64 && room <= cap && need <= room
+}
+
+func classifyBatch(ops: []Mutation) -> u8 {
+    var saw_sql = false
+    var saw_kv = false
+    for i in 0..ops.len {
+        let k = ops[i].kind
+        if k == MUT_SQL_EXEC {
+            saw_sql = true
+        } else if k == MUT_KV_SET || k == MUT_KV_DEL {
+            saw_kv = true
+        } else {
+            return BATCH_MODE_MIXED
+        }
+    }
+    if saw_sql && saw_kv {
+        return BATCH_MODE_MIXED
+    }
+    if saw_sql {
+        return BATCH_MODE_SQL
+    }
+    if saw_kv {
+        return BATCH_MODE_KV
+    }
+    return BATCH_MODE_NONE
+}
+
+func batchRemainingMs(deadline_ns: u64) -> i32 ! (deltadb.ClientErr | Errno) uses /clock:ro {
+    let now = clock.mono_ns() as u64
+    guard now < deadline_ns else {
+        fail deltadb.ClientErr.Timeout
+    }
+    let rem_ms = (deadline_ns - now) / 1000000u64 + 1u64
+    if rem_ms > 30000u64 {
+        return 30000
+    }
+    return rem_ms as i32
+}
+
+func batchSendAll(fd: i32, data: []u8, deadline_ns: u64) -> void ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var pos: usize = 0
+    while pos < data.len {
+        let ms = batchRemainingMs(deadline_ns)?
+        let n = net.write_timeout(fd, data[pos..data.len], ms)?
+        guard n > 0 else {
+            fail deltadb.ClientErr.Closed
+        }
+        pos += n
+    }
+}
+
+// EncodeRespPipeline packs up to MAX_GROUP_BATCH KV SET/DEL mutations into a
+// single bounded caller-owned RESP command buffer.
+func EncodeRespPipeline(ops: []Mutation, mut out: []mut u8) -> usize ! deltadb.ClientErr {
+    guard ops.len <= MAX_GROUP_BATCH else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    var pos: usize = 0
+    for i in 0..ops.len {
+        let k = ops[i].kind
+        let key = ops[i].key[0..ops[i].key_len as usize]
+        let val = ops[i].val[0..ops[i].val_len as usize]
+        guard key.len <= MAX_RESP_KEY_LEN && val.len <= MAX_RESP_VAL_LEN else {
+            fail deltadb.ClientErr.BadArgument
+        }
+        var n: usize = text.Bad()
+        if k == MUT_KV_SET {
+            n = deltadb.RespFrame(out[pos..out.len], b"SET", key, val, 0u64)
+        } else if k == MUT_KV_DEL {
+            n = deltadb.RespFrame(out[pos..out.len], b"DEL", key, b"", 0u64)
+        } else {
+            fail deltadb.ClientErr.BadArgument
+        }
+        guard n != text.Bad() && CanWriteRespFrame((out.len - pos) as u64, n as u64, out.len as u64) else {
+            fail deltadb.ClientErr.ShortOutput
+        }
+        pos += n
+    }
+    return pos
+}
+
+// RespParseNext parses exactly one leading RESP reply from a pipelined stream
+// buffer and delegates wire validation to deltadb.RespParse.
+func RespParseNext(buf: []u8, mut out: []mut u8) -> RespStep ! deltadb.ClientErr {
+    let end_opt = text.Find(buf, b"\r\n")
+    guard end_opt.has_val else {
+        fail deltadb.ClientErr.Incomplete
+    }
+    let end = end_opt.val
+    guard end >= 1 else {
+        fail deltadb.ClientErr.Malformed
+    }
+    let kind = buf[0]
+    let line = buf[1..end]
+    let start = end + 2
+    var frame_len = start
+    if kind == RESP_BYTE_DOLLAR && !text.Equal(line, b"-1") {
+        let size_res = text.ParseUint(line)
+        guard size_res.err == 0 else {
+            fail deltadb.ClientErr.Malformed
+        }
+        guard size_res.val <= (out.len as u64) else {
+            fail deltadb.ClientErr.ShortOutput
+        }
+        let blen = size_res.val as usize
+        guard buf.len >= start && buf.len - start >= blen + 2 else {
+            fail deltadb.ClientErr.Incomplete
+        }
+        guard buf[start + blen] == RESP_BYTE_CR && buf[start + blen + 1] == RESP_BYTE_LF else {
+            fail deltadb.ClientErr.Malformed
+        }
+        frame_len = start + blen + 2
+    }
+    let r = deltadb.RespParse(buf[0..frame_len], out)?
+    return RespStep.{ kind: r.kind, number: r.number, size: r.size, consumed: frame_len }
+}
+
+func respReadNext(fd: i32, mut rx: []mut u8, have: &mut usize, mut payload: []mut u8, deadline_ns: u64) -> RespStep ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    while true {
+        if *have > 0 {
+            let parsed = RespParseNext(rx[0..*have], payload)
+            match parsed {
+                deltadb.ClientErr.Incomplete => {},
+                _ => {
+                    let step = parsed?
+                    let rem = *have - step.consumed
+                    for j in 0..rem {
+                        rx[j] = rx[step.consumed + j]
+                    }
+                    *have = rem
+                    return step
+                },
+            }
+        }
+        guard *have < rx.len else {
+            fail deltadb.ClientErr.ShortOutput
+        }
+        let ms = batchRemainingMs(deadline_ns)?
+        let got = net.read_timeout(fd, rx[*have..rx.len], ms)?
+        guard got > 0 else {
+            fail deltadb.ClientErr.Closed
+        }
+        *have += got
+    }
+}
+
+func respAuthPersistent(fd: i32, password: []u8, mut tx: []mut u8, mut rx: []mut u8, have: &mut usize, deadline_ns: u64) -> void ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    let n = deltadb.RespFrame(tx, b"AUTH", password, b"", 0u64)
+    guard n != text.Bad() && n <= tx.len else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    batchSendAll(fd, tx[0..n], deadline_ns)?
+    var payload: [16]u8
+    let step = respReadNext(fd, rx, have, payload[..], deadline_ns)?
+    guard step.kind == RESP_BYTE_PLUS && text.Equal(payload[0..step.size], b"OK") else {
+        fail deltadb.ClientErr.Malformed
+    }
+}
+
+const PG_WIRE_CMDCOMPLETE: u8 = 67u8
+
+const PG_WIRE_ROW: u8 = 68u8
+
+const PG_WIRE_ERR: u8 = 69u8
+
+const PG_WIRE_KEY: u8 = 75u8
+
+const PG_WIRE_NOTICE: u8 = 78u8
+
+const PG_WIRE_QUERY: u8 = 81u8
+
+const PG_WIRE_AUTH: u8 = 82u8
+
+const PG_WIRE_PARAM: u8 = 83u8
+
+const PG_WIRE_ROWDESC: u8 = 84u8
+
+const PG_WIRE_READY: u8 = 90u8
+
+const PG_WIRE_PASS: u8 = 112u8
+
+func pgReadBE(data: []u8, off: usize) -> usize ! deltadb.ClientErr {
+    guard off <= data.len && data.len - off >= 4 else {
+        fail deltadb.ClientErr.Malformed
+    }
+    return (data[off] as usize) * 16777216 + (data[off + 1] as usize) * 65536 + (data[off + 2] as usize) * 256 + (data[off + 3] as usize)
+}
+
+func pgRecvExact(fd: i32, mut out: []mut u8, deadline_ns: u64) -> void ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var pos: usize = 0
+    while pos < out.len {
+        let ms = batchRemainingMs(deadline_ns)?
+        let got = net.read_timeout(fd, out[pos..out.len], ms)?
+        guard got > 0 else {
+            fail deltadb.ClientErr.Closed
+        }
+        pos += got
+    }
+}
+
+func pgReadMsg(fd: i32, mut frame: []mut u8, deadline_ns: u64) -> usize ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    guard frame.len >= 5 else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    pgRecvExact(fd, frame[0..5], deadline_ns)?
+    let body_len = pgReadBE(frame, 1)?
+    guard body_len >= 4 && body_len < frame.len else {
+        fail deltadb.ClientErr.Malformed
+    }
+    pgRecvExact(fd, frame[5..body_len + 1], deadline_ns)?
+    if frame[0] == PG_WIRE_READY && (body_len != 5 || (frame[5] != PG_TX_IDLE && frame[5] != PG_TX_IN_TX && frame[5] != PG_TX_FAILED)) {
+        fail deltadb.ClientErr.Malformed
+    }
+    return body_len + 1
+}
+
+func pgErrCode(payload: []u8) -> deltadb.ClientErr {
+    if text.Find(payload, b"C28P01\x00").has_val {
+        return deltadb.ClientErr.WrongPassword
+    }
+    if text.Find(payload, b"C23505\x00").has_val {
+        return deltadb.ClientErr.Duplicate
+    }
+    if text.Find(payload, b"C42601\x00").has_val {
+        return deltadb.ClientErr.BadSQL
+    }
+    return deltadb.ClientErr.Refused
+}
+
+func pgSessionLogin(fd: i32, cfg: &deltadb.Config, mut frame: []mut u8, deadline_ns: u64) -> void ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    let n = deltadb.PgStartup(frame, cfg.user, cfg.database)
+    guard n != text.Bad() && n <= frame.len else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    batchSendAll(fd, frame[0..n], deadline_ns)?
+    var sent_pw = false
+    var auth_ok = false
+    while true {
+        let size = pgReadMsg(fd, frame, deadline_ns)?
+        let kind = frame[0]
+        if kind == PG_WIRE_ERR {
+            fail pgErrCode(frame[5..size])
+        }
+        if kind == PG_WIRE_READY && auth_ok {
+            return
+        }
+        if kind == PG_WIRE_PARAM || kind == PG_WIRE_KEY || kind == PG_WIRE_NOTICE {
+            continue
+        }
+        guard kind == PG_WIRE_AUTH && size == 9 && !auth_ok else {
+            fail deltadb.ClientErr.Malformed
+        }
+        let code = pgReadBE(frame, 5)?
+        if code == 0 {
+            auth_ok = true
+            continue
+        }
+        guard code == 3 && !sent_pw && cfg.password.len > 0 else {
+            fail deltadb.ClientErr.WrongPassword
+        }
+        let pn = deltadb.PgMessage(frame, PG_WIRE_PASS, cfg.password)
+        guard pn != text.Bad() && pn <= frame.len else {
+            fail deltadb.ClientErr.BadArgument
+        }
+        batchSendAll(fd, frame[0..pn], deadline_ns)?
+        sent_pw = true
+    }
+}
+
+struct PgExecReply {
+    ok: bool,
+    affected: usize,
+    tag_len: u8,
+    tag: [32]u8,
+    tx_state: u8,
+    err_kind: deltadb.ClientErr,
+    transport_err: bool,
+}
+
+func copyCommandTag(payload: []u8, mut dst: []mut u8) -> u8 {
+    var n: usize = 0
+    while n < payload.len && n < dst.len {
+        let b = payload[n]
+        if b == 0u8 || b == 32u8 {
+            break
+        }
+        dst[n] = b
+        n += 1
+    }
+    return n as u8
+}
+
+func pgTagIs(r: &PgExecReply, expected: []u8) -> bool {
+    return bytesEq(r.tag[0..r.tag_len as usize], expected)
+}
+
+func isAllowedMutationTag(r: &PgExecReply) -> bool {
+    return pgTagIs(r, b"INSERT") || pgTagIs(r, b"UPDATE") || pgTagIs(r, b"DELETE")
+}
+
+func extractPgErr(r: PgExecReply ! (deltadb.ClientErr | Errno)) -> (deltadb.ClientErr, bool) {
+    match r {
+        deltadb.ClientErr.Disabled => { return (deltadb.ClientErr.Disabled, true) },
+        deltadb.ClientErr.BadAddress => { return (deltadb.ClientErr.BadAddress, true) },
+        deltadb.ClientErr.BadArgument => { return (deltadb.ClientErr.BadArgument, true) },
+        deltadb.ClientErr.Timeout => { return (deltadb.ClientErr.Timeout, true) },
+        deltadb.ClientErr.Closed => { return (deltadb.ClientErr.Closed, true) },
+        deltadb.ClientErr.Incomplete => { return (deltadb.ClientErr.Incomplete, true) },
+        deltadb.ClientErr.Malformed => { return (deltadb.ClientErr.Malformed, true) },
+        deltadb.ClientErr.ShortOutput => { return (deltadb.ClientErr.ShortOutput, true) },
+        deltadb.ClientErr.WrongPassword => { return (deltadb.ClientErr.WrongPassword, false) },
+        deltadb.ClientErr.Duplicate => { return (deltadb.ClientErr.Duplicate, false) },
+        deltadb.ClientErr.BadSQL => { return (deltadb.ClientErr.BadSQL, false) },
+        deltadb.ClientErr.Refused => { return (deltadb.ClientErr.Refused, false) },
+        _ => { return (deltadb.ClientErr.Closed, true) },
+    }
+}
+
+func pgSessionExecRaw(fd: i32, sql: []u8, mut frame: []mut u8, deadline_ns: u64) -> PgExecReply ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    let n = deltadb.PgMessage(frame, PG_WIRE_QUERY, sql)
+    guard n != text.Bad() && n <= frame.len else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    batchSendAll(fd, frame[0..n], deadline_ns)?
+    var reply: PgExecReply
+    reply.ok = false
+    reply.affected = 0
+    reply.tag_len = 0u8
+    reply.tx_state = 0u8
+    reply.err_kind = deltadb.ClientErr.Refused
+    reply.transport_err = false
+    var complete = false
+    var saw_err = false
+    var err_code: deltadb.ClientErr = deltadb.ClientErr.Refused
+    while true {
+        let size = pgReadMsg(fd, frame, deadline_ns)?
+        let kind = frame[0]
+        if kind == PG_WIRE_NOTICE || kind == PG_WIRE_PARAM || kind == PG_WIRE_KEY {
+            continue
+        }
+        if kind == PG_WIRE_ERR {
+            err_code = pgErrCode(frame[5..size])
+            saw_err = true
+            continue
+        }
+        if kind == PG_WIRE_READY {
+            reply.tx_state = frame[5]
+            if saw_err {
+                reply.err_kind = err_code
+                reply.transport_err = false
+                return reply
+            }
+            guard complete else {
+                fail deltadb.ClientErr.Malformed
+            }
+            reply.ok = true
+            return reply
+        }
+        if saw_err {
+            continue
+        }
+        guard !complete else {
+            fail deltadb.ClientErr.Malformed
+        }
+        if kind == PG_WIRE_ROWDESC || kind == PG_WIRE_ROW {
+            continue
+        }
+        if kind == PG_WIRE_CMDCOMPLETE {
+            reply.tag_len = copyCommandTag(frame[5..size], reply.tag[..])
+            let aff = deltadb.PgAffected(frame[5..size])
+            if aff.err != 0 {
+                saw_err = true
+                err_code = deltadb.ClientErr.Malformed
+                continue
+            }
+            reply.affected = aff.val
+            complete = true
+        } else {
+            fail deltadb.ClientErr.Malformed
+        }
+    }
+}
+
+func pgSessionExec(fd: i32, sql: []u8, mut frame: []mut u8, deadline_ns: u64) -> PgExecReply uses /net:rw, /clock:ro {
+    let raw = pgSessionExecRaw(fd, sql, frame, deadline_ns)
+    if raw.err != 0 {
+        let (ek, is_tr) = extractPgErr(raw)
+        var fail_rep: PgExecReply
+        fail_rep.ok = false
+        fail_rep.affected = 0
+        fail_rep.tag_len = 0u8
+        fail_rep.tx_state = 0u8
+        fail_rep.err_kind = ek
+        fail_rep.transport_err = is_tr
+        return fail_rep
+    }
+    return raw.val
+}
+
+struct TxOutcome {
+    affected: usize,
+    ok: bool,
+    rolled_back: bool,
+    outcome: BatchTxOutcome,
+    tx_state: u8,
+    err_kind: deltadb.ClientErr,
+}
+
+func tryRollback(fd: i32, mut frame: []mut u8, deadline_ns: u64) -> (BatchTxOutcome, bool, u8) uses /net:rw, /clock:ro {
+    let rb = pgSessionExec(fd, b"ROLLBACK", frame, deadline_ns)
+    if rb.ok && pgTagIs(&rb, b"ROLLBACK") && rb.tx_state == PG_TX_IDLE {
+        return (BatchTxOutcome.RolledBack, true, rb.tx_state)
+    }
+    return (BatchTxOutcome.RollbackFailed, false, rb.tx_state)
+}
+
+func execTxWithRollback(fd: i32, ops: []Mutation, mut frame: []mut u8, deadline_ns: u64) -> TxOutcome uses /net:rw, /clock:ro {
+    let begin_r = pgSessionExec(fd, b"BEGIN", frame, deadline_ns)
+    if !begin_r.ok {
+        let begin_outcome = if !begin_r.transport_err && begin_r.tx_state == PG_TX_IDLE {
+            BatchTxOutcome.NotStarted
+        } else {
+            BatchTxOutcome.OutcomeUnknown
+        }
+        return TxOutcome.{ affected: 0, ok: false, rolled_back: false, outcome: begin_outcome, tx_state: begin_r.tx_state, err_kind: begin_r.err_kind }
+    }
+    if !pgTagIs(&begin_r, b"BEGIN") || begin_r.tx_state != PG_TX_IN_TX {
+        if begin_r.tx_state == PG_TX_IDLE {
+            return TxOutcome.{ affected: 0, ok: false, rolled_back: false, outcome: BatchTxOutcome.NotStarted, tx_state: begin_r.tx_state, err_kind: deltadb.ClientErr.Malformed }
+        }
+        let (oc, rb_ok, ts) = tryRollback(fd, frame, deadline_ns)
+        return TxOutcome.{ affected: 0, ok: false, rolled_back: rb_ok, outcome: oc, tx_state: ts, err_kind: deltadb.ClientErr.Malformed }
+    }
+
+    var affected: usize = 0
+    for i in 0..ops.len {
+        let sql = ops[i].val[0..ops[i].val_len as usize]
+        let r = pgSessionExec(fd, sql, frame, deadline_ns)
+        if !r.ok {
+            if r.transport_err {
+                return TxOutcome.{ affected: affected, ok: false, rolled_back: false, outcome: BatchTxOutcome.OutcomeUnknown, tx_state: r.tx_state, err_kind: r.err_kind }
+            }
+            if ShouldRollbackBatch(true, true) {
+                let (oc, rb_ok, ts) = tryRollback(fd, frame, deadline_ns)
+                if oc == BatchTxOutcome.RollbackFailed && r.err_kind == deltadb.ClientErr.Malformed {
+                    return TxOutcome.{ affected: affected, ok: false, rolled_back: false, outcome: BatchTxOutcome.OutcomeProtocolErr, tx_state: ts, err_kind: r.err_kind }
+                }
+                return TxOutcome.{ affected: affected, ok: false, rolled_back: rb_ok, outcome: oc, tx_state: ts, err_kind: r.err_kind }
+            }
+            return TxOutcome.{ affected: affected, ok: false, rolled_back: false, outcome: BatchTxOutcome.RollbackFailed, tx_state: r.tx_state, err_kind: r.err_kind }
+        }
+        if r.tx_state != PG_TX_IN_TX {
+            let (oc, rb_ok, ts) = if r.tx_state == PG_TX_IDLE {
+                (BatchTxOutcome.OutcomeUnknown, false, r.tx_state)
+            } else {
+                tryRollback(fd, frame, deadline_ns)
+            }
+            return TxOutcome.{ affected: affected, ok: false, rolled_back: rb_ok, outcome: oc, tx_state: ts, err_kind: deltadb.ClientErr.Malformed }
+        }
+        if !isAllowedMutationTag(&r) {
+            let (oc, rb_ok, ts) = tryRollback(fd, frame, deadline_ns)
+            if oc == BatchTxOutcome.RollbackFailed {
+                return TxOutcome.{ affected: affected, ok: false, rolled_back: false, outcome: BatchTxOutcome.OutcomeProtocolErr, tx_state: ts, err_kind: deltadb.ClientErr.Malformed }
+            }
+            return TxOutcome.{ affected: affected, ok: false, rolled_back: rb_ok, outcome: oc, tx_state: ts, err_kind: deltadb.ClientErr.Malformed }
+        }
+        affected += r.affected
+    }
+
+    let cr = pgSessionExec(fd, b"COMMIT", frame, deadline_ns)
+    if !cr.ok {
+        if cr.transport_err || cr.err_kind == deltadb.ClientErr.Malformed {
+            return TxOutcome.{ affected: affected, ok: false, rolled_back: false, outcome: BatchTxOutcome.OutcomeUnknown, tx_state: cr.tx_state, err_kind: cr.err_kind }
+        }
+        // Server explicitly rejected COMMIT with an ErrorResponse; confirm rollback.
+        let (oc, rb_ok, ts) = tryRollback(fd, frame, deadline_ns)
+        return TxOutcome.{ affected: affected, ok: false, rolled_back: rb_ok, outcome: oc, tx_state: ts, err_kind: cr.err_kind }
+    }
+    if pgTagIs(&cr, b"ROLLBACK") && cr.tx_state == PG_TX_IDLE {
+        return TxOutcome.{ affected: affected, ok: false, rolled_back: true, outcome: BatchTxOutcome.RolledBack, tx_state: cr.tx_state, err_kind: deltadb.ClientErr.Refused }
+    }
+    if !pgTagIs(&cr, b"COMMIT") || cr.tx_state != PG_TX_IDLE {
+        return TxOutcome.{ affected: affected, ok: false, rolled_back: false, outcome: BatchTxOutcome.OutcomeUnknown, tx_state: cr.tx_state, err_kind: deltadb.ClientErr.Malformed }
+    }
+    return TxOutcome.{ affected: affected, ok: true, rolled_back: false, outcome: BatchTxOutcome.Committed, tx_state: cr.tx_state, err_kind: deltadb.ClientErr.Refused }
+}
+
+func pgTerminate(fd: i32, deadline_ns: u64) uses /net:rw, /clock:ro {
+    let _ = batchSendAll(fd, b"X\x00\x00\x00\x04", deadline_ns)
+}
+
+func failBatchResult(err_kind: deltadb.ClientErr, outcome: BatchTxOutcome, elapsed_ns: u64) -> BatchResult {
+    return BatchResult.{ ops: 0, affected: 0, ok: false, rolled_back: outcome == BatchTxOutcome.RolledBack, outcome: outcome, tx_state: 0u8, has_err: true, db_err: err_kind, elapsed_ns: elapsed_ns }
+}
+
+// GroupCommitBatchDetailed executes BEGIN -> 'T', N SQL statements inside 'T',
+// and COMMIT -> 'I' on a single PGWire v3 connection and returns the explicit
+// BatchTxOutcome and preserved DB error even on failure.
+func GroupCommitBatchDetailed(cfg: &deltadb.Config, ops: []Mutation) -> BatchResult uses /net:rw, /clock:ro {
+    if ops.len == 0 {
+        return BatchResult.{ ops: 0, affected: 0, ok: true, rolled_back: false, outcome: BatchTxOutcome.Committed, tx_state: PG_TX_IDLE, has_err: false, db_err: deltadb.ClientErr.Refused, elapsed_ns: 0u64 }
+    }
+    if !CanAcceptBatchLen(ops.len as u64, MAX_GROUP_BATCH as u64) {
+        return failBatchResult(deltadb.ClientErr.BadArgument, BatchTxOutcome.NotStarted, 0u64)
+    }
+    if cfg.addr.len == 0 {
+        return failBatchResult(deltadb.ClientErr.Disabled, BatchTxOutcome.NotStarted, 0u64)
+    }
+    if deltadb.Port(cfg.addr) == 0 {
+        return failBatchResult(deltadb.ClientErr.BadAddress, BatchTxOutcome.NotStarted, 0u64)
+    }
+    for i in 0..ops.len {
+        if ops[i].kind != MUT_SQL_EXEC || ops[i].val_len == 0u16 {
+            return failBatchResult(deltadb.ClientErr.BadSQL, BatchTxOutcome.NotStarted, 0u64)
+        }
+    }
+    let t0 = clock.mono_ns() as u64
+    let fd_res = net.dial_timeout(cfg.addr.as_str(), 1000)
+    if fd_res.err != 0 {
+        let t1 = clock.mono_ns() as u64
+        return failBatchResult(deltadb.ClientErr.Closed, BatchTxOutcome.NotStarted, if t1 >= t0 { t1 - t0 } else { 0u64 })
+    }
+    let fd = fd_res.val
+    defer net.close(fd)
+    let deadline_ns = (clock.mono_ns() as u64) + 15000000000u64
+    var frame: [32768]u8
+    let login = pgSessionLogin(fd, cfg, frame[..], deadline_ns)
+    if login.err != 0 {
+        let t1 = clock.mono_ns() as u64
+        var ek = deltadb.ClientErr.WrongPassword
+        match login {
+            deltadb.ClientErr.WrongPassword => { ek = deltadb.ClientErr.WrongPassword },
+            deltadb.ClientErr.Timeout => { ek = deltadb.ClientErr.Timeout },
+            deltadb.ClientErr.Closed => { ek = deltadb.ClientErr.Closed },
+            deltadb.ClientErr.Malformed => { ek = deltadb.ClientErr.Malformed },
+            deltadb.ClientErr.BadArgument => { ek = deltadb.ClientErr.BadArgument },
+            _ => { ek = deltadb.ClientErr.Refused },
+        }
+        return failBatchResult(ek, BatchTxOutcome.NotStarted, if t1 >= t0 { t1 - t0 } else { 0u64 })
+    }
+    defer pgTerminate(fd, deadline_ns)
+    let out = execTxWithRollback(fd, ops, frame[..], deadline_ns)
+    let t1 = clock.mono_ns() as u64
+    let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    return BatchResult.{ ops: ops.len, affected: out.affected, ok: out.ok, rolled_back: out.rolled_back, outcome: out.outcome, tx_state: out.tx_state, has_err: !out.ok, db_err: out.err_kind, elapsed_ns: elapsed }
+}
+
+// GroupCommitBatch opens one persistent PGWire v3 connection, runs BEGIN -> 'T',
+// executes up to MAX_GROUP_BATCH SQL statements in one ACID transaction, and
+// executes COMMIT -> 'I', preserving the full BatchTxOutcome and DB error.
+func GroupCommitBatch(cfg: &deltadb.Config, ops: []Mutation) -> BatchResult uses /net:rw, /clock:ro {
+    return GroupCommitBatchDetailed(cfg, ops)
+}
+
+// RespPipelineBatch sends up to MAX_GROUP_BATCH non-atomic pipelined RESP
+// SET/DEL commands on ONE persistent TCP socket and reports explicit partial
+// confirmation counts and indeterminate status when the connection drops or
+// errors mid-pipeline. Callers must reconcile unconfirmed keys when
+// indeterminate is true.
+func RespPipelineBatch(cfg: &deltadb.Config, ops: []Mutation) -> PipelineResult ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    if ops.len == 0 {
+        return PipelineResult.{ ops: 0, confirmed_count: 0, total_count: 0, affected: 0, indeterminate: false, elapsed_ns: 0u64 }
+    }
+    guard CanAcceptBatchLen(ops.len as u64, MAX_GROUP_BATCH as u64) else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    guard cfg.addr.len != 0 else {
+        fail deltadb.ClientErr.Disabled
+    }
+    guard deltadb.Port(cfg.addr) != 0 else {
+        fail deltadb.ClientErr.BadAddress
+    }
+    var tx_buf: [16384]u8
+    var rx_buf: [4096]u8
+    var payload: [64]u8
+    let tx_len = EncodeRespPipeline(ops, tx_buf[..])?
+
+    let t0 = clock.mono_ns() as u64
+    let fd = net.dial_timeout(cfg.addr.as_str(), 1000)?
+    defer net.close(fd)
+    let deadline_ns = (clock.mono_ns() as u64) + 10000000000u64
+    var have: usize = 0
+    if cfg.password.len > 0 {
+        var auth_buf: [1024]u8
+        respAuthPersistent(fd, cfg.password, auth_buf[..], rx_buf[..], &mut have, deadline_ns)?
+    }
+    let send_res = batchSendAll(fd, tx_buf[0..tx_len], deadline_ns)
+    if send_res.err != 0 {
+        let t1 = clock.mono_ns() as u64
+        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        return PipelineResult.{ ops: ops.len, confirmed_count: 0, total_count: ops.len, affected: 0, indeterminate: true, elapsed_ns: elapsed }
+    }
+
+    var confirmed: usize = 0
+    var affected: usize = 0
+    for i in 0..ops.len {
+        let step_res = respReadNext(fd, rx_buf[..], &mut have, payload[..], deadline_ns)
+        if step_res.err != 0 {
+            let t1 = clock.mono_ns() as u64
+            let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+            return PipelineResult.{ ops: ops.len, confirmed_count: confirmed, total_count: ops.len, affected: affected, indeterminate: true, elapsed_ns: elapsed }
+        }
+        let step = step_res.val
+        if ops[i].kind == MUT_KV_SET {
+            if step.kind != RESP_BYTE_PLUS || !text.Equal(payload[0..step.size], b"OK") {
+                let t1 = clock.mono_ns() as u64
+                let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+                return PipelineResult.{ ops: ops.len, confirmed_count: confirmed, total_count: ops.len, affected: affected, indeterminate: true, elapsed_ns: elapsed }
+            }
+            confirmed += 1
+            affected += 1
+        } else if ops[i].kind == MUT_KV_DEL {
+            if step.kind != RESP_BYTE_COLON {
+                let t1 = clock.mono_ns() as u64
+                let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+                return PipelineResult.{ ops: ops.len, confirmed_count: confirmed, total_count: ops.len, affected: affected, indeterminate: true, elapsed_ns: elapsed }
+            }
+            confirmed += 1
+            if step.number > 0i64 {
+                affected += step.number as usize
+            }
+        } else {
+            fail deltadb.ClientErr.BadArgument
+        }
+    }
+    let t1 = clock.mono_ns() as u64
+    let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    return PipelineResult.{ ops: ops.len, confirmed_count: confirmed, total_count: ops.len, affected: affected, indeterminate: false, elapsed_ns: elapsed }
+}
+
+func emptyPropagateResult(rev: u64, overflow: bool) -> PropagateResult {
+    return PropagateResult.{ revision: rev, invalidated: 0, recomputed: 0, short_circuited: 0, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: overflow }
+}
+
+func propagateBatchCore(mut g: &mut Graph, mut hub: &mut ScopedHub, ops: []Mutation, values: []MaterializedValue, use_values: bool, now_ms: u64) -> PropagateResult ! deltadb.ClientErr {
+    if use_values {
+        guard values.len == ops.len else {
+            fail deltadb.ClientErr.BadArgument
+        }
+        for i in 0..values.len {
+            if values[i].overflow || (values[i].len as usize) > MAX_VAL_LEN {
+                g.last_overflow = true
+                fail deltadb.ClientErr.ShortOutput
+            }
+        }
+    }
+    g.last_overflow = false
+    guard g.compiled && !g.has_cycle && ops.len > 0 && ops.len <= MAX_GROUP_BATCH else {
+        return emptyPropagateResult(g.revision, false)
+    }
+    let _ = g.transitionTo(PropState.Persisting)
+    let _ = g.transitionTo(PropState.Invalidating)
+    g.last_invalidated = 0
+    g.last_recomputed = 0
+    g.last_short_circuited = 0
+    g.last_dirty_sinks = 0
+    g.last_op_count = 0u16
+    g.last_frame_len = 0
+
+    for i in 0..g.node_count {
+        g.was_valid[i] = g.nodes[i].query_valid
+        g.dirty[i] = false
+        g.source_hit[i] = false
+        g.node_op_mask[i] = 0u64
+    }
+
+    var reachable: [32]bool
+    var source_op_idx: [32]usize
+    for i in 0..g.node_count {
+        reachable[i] = false
+        source_op_idx[i] = ops.len
+    }
+
+    // Track per-source final mutation AND bitmask of all contributing ops in
+    // the batch so every dirty sink retains every source key that reached it.
+    var last_key_idx: usize = ops.len
+    for oi in 0..ops.len {
+        let bit = 1u64 << (oi as u64)
+        for ni in 0..g.node_count {
+            if g.sourceMatches(ni, &ops[oi]) {
+                reachable[ni] = true
+                g.source_hit[ni] = true
+                g.node_op_mask[ni] |= bit
+                source_op_idx[ni] = oi
+                last_key_idx = oi
+                // Never copy SQL statement text OR shared table values into
+                // SourceTable nodes; only SourceKey stores a single value
+                // directly (and only when not targeting an explicit query_id).
+                if g.nodes[ni].kind == NodeKind.SourceKey {
+                    if !use_values || !values[oi].has_query_id {
+                        g.dirty[ni] = true
+                    }
+                }
+            }
+        }
+    }
+    if last_key_idx < ops.len {
+        let lk = ops[last_key_idx].key[0..ops[last_key_idx].key_len as usize]
+        g.last_mut_key_len = copyBytes(g.last_mut_key[..], lk) as u16
+    }
+
+    var invalidated: usize = 0
+    for ti in 0..g.topo_count {
+        let u = g.topo_order[ti]
+        if !reachable[u] {
+            continue
+        }
+        if g.nodes[u].kind == NodeKind.QueryNode {
+            if g.nodes[u].query_valid {
+                g.nodes[u].query_valid = false
+            }
+            invalidated += 1
+            if use_values {
+                for vi in 0..values.len {
+                    if values[vi].has_query_id && (values[vi].query_id as usize) == u {
+                        g.dirty[u] = true
+                        break
+                    }
+                }
+            }
+        } else if g.nodes[u].kind == NodeKind.DerivedNode {
+            g.nodes[u].query_valid = false
+        }
+        for e in 0..g.edge_count {
+            if g.edges[e].from == u {
+                let v = g.edges[e].to
+                reachable[v] = true
+                g.node_op_mask[v] |= g.node_op_mask[u]
+            }
+        }
+    }
+    g.last_invalidated = invalidated
+    g.total_invalidated += invalidated as u64
+
+    let _ = g.transitionTo(PropState.Recomputing)
+    var dirty_sinks: usize = 0
+    var recomputed: usize = 0
+    var short_circuited: usize = 0
+    var scratch: [128]u8
+    var snaps: [32]NodeValSnapshot
+    for i in 0..MAX_NODES {
+        snaps[i].saved = false
+    }
+
+    for ti in 0..g.topo_count {
+        let u = g.topo_order[ti]
+        if !g.dirty[u] {
+            continue
+        }
+        let kind = g.nodes[u].kind
+        if kind == NodeKind.SourceKey {
+            g.saveNodeSnapshot(u, snaps[..])
+            g.nodes[u].eval_count += 1u64
+            let oi = source_op_idx[u]
+            var next_val: []u8 = b""
+            if use_values && oi < values.len {
+                next_val = values[oi].data[0..values[oi].len as usize]
+            } else if !use_values && oi < ops.len && ops[oi].kind != MUT_KV_DEL {
+                next_val = ops[oi].val[0..ops[oi].val_len as usize]
+            }
+            let stored = g.storeNodeValue(u, next_val)
+            if stored.err != 0 {
+                g.restoreNodeSnapshots(snaps[..])
+                g.last_overflow = true
+                let _ = g.transitionTo(PropState.Idle)
+                fail deltadb.ClientErr.ShortOutput
+            }
+            if stored.val {
+                g.markChildrenDirty(u)
+            } else {
+                short_circuited += 1
+                g.dirty[u] = false
+                g.restoreShortCircuitedValidityForSource(u, now_ms)
+            }
+        } else if kind == NodeKind.SourceTable {
+            g.dirty[u] = false
+        } else if kind == NodeKind.QueryNode {
+            if use_values {
+                // Only materialize a QueryNode from an explicit matching query_id.
+                var match_idx: usize = values.len
+                for vi in 0..values.len {
+                    if values[vi].has_query_id && (values[vi].query_id as usize) == u {
+                        match_idx = vi
+                    }
+                }
+                if match_idx >= values.len {
+                    g.nodes[u].query_valid = false
+                    g.dirty[u] = false
+                    continue
+                }
+                let prev_valid = g.was_valid[u] && (g.nodes[u].ttl_ms == 0u64 || now_ms < g.nodes[u].query_expires_ms)
+                g.saveNodeSnapshot(u, snaps[..])
+                g.nodes[u].eval_count += 1u64
+                recomputed += 1
+                let q_val = values[match_idx].data[0..values[match_idx].len as usize]
+                let stored = g.storeNodeValue(u, q_val)
+                if stored.err != 0 {
+                    g.restoreNodeSnapshots(snaps[..])
+                    g.nodes[u].query_valid = false
+                    g.last_overflow = true
+                    let _ = g.transitionTo(PropState.Idle)
+                    fail deltadb.ClientErr.ShortOutput
+                }
+                g.nodes[u].query_valid = true
+                g.nodes[u].query_expires_ms = satAddU64(now_ms, g.nodes[u].ttl_ms)
+                if stored.val || !prev_valid {
+                    g.markChildrenDirty(u)
+                } else if g.hasInvalidDerivedChild(u) {
+                    g.markInvalidDerivedChildrenDirty(u)
+                    g.restoreShortCircuitedValidity(u, now_ms)
+                } else {
+                    short_circuited += 1
+                    g.dirty[u] = false
+                    g.restoreShortCircuitedValidity(u, now_ms)
+                }
+            } else {
+                let prev_valid = g.was_valid[u] && (g.nodes[u].ttl_ms == 0u64 || now_ms < g.nodes[u].query_expires_ms)
+                g.saveNodeSnapshot(u, snaps[..])
+                g.nodes[u].eval_count += 1u64
+                recomputed += 1
+                var src_val: []u8 = b""
+                for e in 0..g.edge_count {
+                    if g.edges[e].to == u {
+                        src_val = g.NodeValue(g.edges[e].from)
+                        break
+                    }
+                }
+                let stored = g.storeNodeValue(u, src_val)
+                if stored.err != 0 {
+                    g.restoreNodeSnapshots(snaps[..])
+                    g.nodes[u].query_valid = false
+                    g.last_overflow = true
+                    let _ = g.transitionTo(PropState.Idle)
+                    fail deltadb.ClientErr.ShortOutput
+                }
+                g.nodes[u].query_valid = true
+                g.nodes[u].query_expires_ms = satAddU64(now_ms, g.nodes[u].ttl_ms)
+                if stored.val || !prev_valid {
+                    g.markChildrenDirty(u)
+                } else if g.hasInvalidDerivedChild(u) {
+                    g.markInvalidDerivedChildrenDirty(u)
+                    g.restoreShortCircuitedValidity(u, now_ms)
+                } else {
+                    short_circuited += 1
+                    g.dirty[u] = false
+                    g.restoreShortCircuitedValidity(u, now_ms)
+                }
+            }
+        } else if kind == NodeKind.DerivedNode {
+            if g.hasInvalidParent(u, now_ms) {
+                g.nodes[u].query_valid = false
+                g.dirty[u] = false
+                continue
+            }
+            let prev_valid = g.was_valid[u]
+            g.saveNodeSnapshot(u, snaps[..])
+            g.nodes[u].eval_count += 1u64
+            recomputed += 1
+            let out_res = g.evalDerived(u, scratch[..])
+            if out_res.err != 0 {
+                g.restoreNodeSnapshots(snaps[..])
+                g.last_overflow = true
+                let _ = g.transitionTo(PropState.Idle)
+                fail deltadb.ClientErr.ShortOutput
+            }
+            let stored = g.storeNodeValue(u, scratch[0..out_res.val])
+            if stored.err != 0 {
+                g.restoreNodeSnapshots(snaps[..])
+                g.last_overflow = true
+                let _ = g.transitionTo(PropState.Idle)
+                fail deltadb.ClientErr.ShortOutput
+            }
+            g.nodes[u].query_valid = true
+            if stored.val || !prev_valid {
+                g.markChildrenDirty(u)
+            } else if g.hasInvalidDerivedChild(u) {
+                g.markInvalidDerivedChildrenDirty(u)
+                g.restoreShortCircuitedValidity(u, now_ms)
+            } else {
+                short_circuited += 1
+                g.dirty[u] = false
+                g.restoreShortCircuitedValidity(u, now_ms)
+            }
+        } else if kind == NodeKind.ViewSink {
+            g.saveNodeSnapshot(u, snaps[..])
+            var pval: []u8 = b""
+            for e in 0..g.edge_count {
+                if g.edges[e].to == u {
+                    pval = g.NodeValue(g.edges[e].from)
+                    break
+                }
+            }
+            let stored = g.storeNodeValue(u, pval)
+            if stored.err != 0 {
+                g.restoreNodeSnapshots(snaps[..])
+                g.last_overflow = true
+                let _ = g.transitionTo(PropState.Idle)
+                fail deltadb.ClientErr.ShortOutput
+            }
+            if stored.val {
+                g.nodes[u].eval_count += 1u64
+                dirty_sinks += 1
+            } else {
+                short_circuited += 1
+                g.dirty[u] = false
+            }
+        }
+    }
+
+    g.last_recomputed = recomputed
+    g.last_short_circuited = short_circuited
+    g.last_dirty_sinks = dirty_sinks
+    g.total_recomputed += recomputed as u64
+    g.total_short_circuited += short_circuited as u64
+    if dirty_sinks == 0 {
+        let _ = g.transitionTo(PropState.Idle)
+        return PropagateResult.{ revision: g.revision, invalidated: invalidated, recomputed: recomputed, short_circuited: short_circuited, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: g.last_overflow }
+    }
+    let res = broadcastKdbWithOps(g, hub, now_ms, ops)
+    if res.overflow {
+        g.restoreNodeSnapshots(snaps[..])
+    }
+    return res
+}
+
+// PropagateBatchValues propagates caller-materialized post-commit values (for
+// example, SELECT results read after COMMIT) into Graph + ScopedHub, tracking
+// contributing source keys per dirty sink so multi-source exact subscriptions
+// never miss updates. Fails with ShortOutput on any value exceeding MAX_VAL_LEN.
+func PropagateBatchValues(mut g: &mut Graph, mut hub: &mut ScopedHub, ops: []Mutation, values: []MaterializedValue, now_ms: u64) -> PropagateResult ! deltadb.ClientErr {
+    return propagateBatchCore(g, hub, ops, values, true, now_ms)?
+}
+
+// PropagateBatchCommitted propagates committed KV mutations and coalesces
+// repeat writes per source. For SQL SourceTable mutations (MUT_SQL_EXEC), it
+// invalidates reachable QueryNodes only and NEVER publishes SQL text as a
+// query result; callers must supply materialized results via
+// PropagateBatchValues.
+func PropagateBatchCommitted(mut g: &mut Graph, mut hub: &mut ScopedHub, ops: []Mutation, now_ms: u64) -> PropagateResult {
+    var empty: [0]MaterializedValue
+    let res = propagateBatchCore(g, hub, ops, empty[..], false, now_ms)
+    if res.err != 0 {
+        return emptyPropagateResult(g.revision, true)
+    }
+    return res.val
+}
+
+// CommitBatchAndPropagate commits ONLY atomic PGWire SQL batches via
+// GroupCommitBatchDetailed and invalidates reachable QueryNodes without
+// publishing SQL text as query results. Returns BatchCommitResult preserving
+// the full BatchTxOutcome (Committed, RolledBack, RollbackFailed,
+// OutcomeUnknown, OutcomeProtocolErr) and DB error on every path.
+// Non-atomic pipelined KV batches are rejected fail-closed; callers must
+// invoke RespPipelineBatch explicitly and reconcile indeterminate outcomes.
+func CommitBatchAndPropagate(cfg: &deltadb.Config, mut g: &mut Graph, mut hub: &mut ScopedHub, ops: []Mutation, now_ms: u64) -> BatchCommitResult uses /net:rw, /clock:ro {
+    g.last_invalidated = 0
+    g.last_recomputed = 0
+    g.last_short_circuited = 0
+    g.last_dirty_sinks = 0
+    g.last_op_count = 0u16
+    g.last_frame_len = 0
+    g.last_overflow = false
+    let empty_prop = emptyPropagateResult(g.revision, false)
+    guard g.compiled && !g.has_cycle else {
+        return BatchCommitResult.{
+            ok: false,
+            commit: failBatchResult(deltadb.ClientErr.BadSQL, BatchTxOutcome.NotStarted, 0u64),
+            propagate: empty_prop,
+        }
+    }
+    if ops.len == 0 {
+        return BatchCommitResult.{
+            ok: true,
+            commit: BatchResult.{ ops: 0, affected: 0, ok: true, rolled_back: false, outcome: BatchTxOutcome.Committed, tx_state: PG_TX_IDLE, has_err: false, db_err: deltadb.ClientErr.Refused, elapsed_ns: 0u64 },
+            propagate: empty_prop,
+        }
+    }
+    guard CanAcceptBatchLen(ops.len as u64, MAX_GROUP_BATCH as u64) else {
+        return BatchCommitResult.{
+            ok: false,
+            commit: failBatchResult(deltadb.ClientErr.BadArgument, BatchTxOutcome.NotStarted, 0u64),
+            propagate: empty_prop,
+        }
+    }
+    let mode = classifyBatch(ops)
+    guard mode == BATCH_MODE_SQL else {
+        return BatchCommitResult.{
+            ok: false,
+            commit: failBatchResult(deltadb.ClientErr.BadArgument, BatchTxOutcome.NotStarted, 0u64),
+            propagate: empty_prop,
+        }
+    }
+    let commit = GroupCommitBatchDetailed(cfg, ops)
+    guard commit.ok else {
+        return BatchCommitResult.{
+            ok: false,
+            commit: commit,
+            propagate: empty_prop,
+        }
+    }
+    let prop = PropagateBatchCommitted(g, hub, ops, now_ms)
+    return BatchCommitResult.{
+        ok: true,
+        commit: commit,
+        propagate: prop,
+    }
+}
+
+verify "group batch length stays bounded within MAX_GROUP_BATCH"(n: u64, max_batch: u64) {
+    verify.invariant(!CanAcceptBatchLen(n, max_batch) || n > 0u64, "accepted batch non-empty")
+    verify.invariant(!CanAcceptBatchLen(n, max_batch) || n <= 64u64, "accepted batch strictly <= 64")
+    verify.invariant(!CanAcceptBatchLen(0u64, max_batch), "empty batch denied")
+    verify.invariant(!CanAcceptBatchLen(n, 0u64), "zero ceiling denied")
+}
+
+verify "batch rollback triggers whenever an op fails in an open tx"(op_failed: bool, tx_open: bool) {
+    verify.invariant(!(op_failed && tx_open) || ShouldRollbackBatch(op_failed, tx_open), "open tx error requires rollback")
+    verify.invariant(op_failed || !ShouldRollbackBatch(op_failed, tx_open), "successful op never rolls back")
+    verify.invariant(tx_open || !ShouldRollbackBatch(op_failed, tx_open), "closed tx never rolls back")
+}
+
+verify "batch propagation requires successful commit and valid size"(commit_ok: bool, ops: u64, max_batch: u64) {
+    verify.invariant(commit_ok || !CanPropagateBatch(commit_ok, ops, max_batch), "failed batch commit never propagates")
+    verify.invariant(ops > 0u64 || !CanPropagateBatch(commit_ok, ops, max_batch), "empty batch never propagates")
+    verify.invariant(!CanPropagateBatch(commit_ok, ops, max_batch) || ops <= 64u64, "propagated batch stays <= 64")
+}
+
+verify "RESP pipeline buffer write never overflows capacity"(room: u64, need: u64, cap: u64) {
+    verify.invariant(!CanWriteRespFrame(room, need, cap) || room <= cap, "remaining room never exceeds buffer capacity")
+    verify.invariant(!CanWriteRespFrame(room, need, cap) || need <= room, "frame fits within remaining bytes")
+    verify.invariant(cap > 0u64 || !CanWriteRespFrame(room, need, cap), "zero buffer denies write")
+}
