@@ -1,0 +1,411 @@
+// shimu.web.schema — Deterministic DeltaDB SQL migration generator, SHA-256
+// migration checksum ledger, and Schema V1 -> V2 diff emitter.
+pkg shimu.web.schema
+
+import (
+    std.crypto
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+)
+
+const MIGRATION_LEDGER_TABLE: []u8 = b"_shimu_migrations"
+
+const HEX_DIGITS: []u8 = b"0123456789abcdef"
+
+const BYTE_SQUOTE: u8 = 39u8
+
+const BYTE_LPAREN: u8 = 40u8
+
+const BYTE_RPAREN: u8 = 41u8
+
+const BYTE_SEMI: u8 = 59u8
+
+func CanAdvanceVersion(from: u32, to: u32) -> bool {
+    return to >= from && to > 0u32
+}
+
+func putChecked(mut out: []mut u8, pos: usize, s: []u8) -> !usize {
+    let n = text.Put(out, pos, s)
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func putByteChecked(mut out: []mut u8, pos: usize, b: u8) -> !usize {
+    let n = text.Byte(out, pos, b)
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func putU64Checked(mut out: []mut u8, pos: usize, v: u64) -> !usize {
+    var digits: [24]u8
+    let s = text.FormatU64(v, digits[..]) ?? b"0"
+    return putChecked(out, pos, s)
+}
+
+func putI64Checked(mut out: []mut u8, pos: usize, v: i64) -> !usize {
+    var p = pos
+    if v < 0 {
+        p = putByteChecked(out, p, BYTE_DASH)?
+        let abs_u = (-(v + 1)) as u64 + 1u64
+        return putU64Checked(out, p, abs_u)
+    }
+    return putU64Checked(out, p, v as u64)
+}
+
+// putSQLLiteral emits a single-quoted literal escaped with deltadb.WriteSQLEsc.
+func putSQLLiteral(mut out: []mut u8, pos: usize, s: []u8) -> !usize {
+    var p = putByteChecked(out, pos, BYTE_SQUOTE)?
+    p = deltadb.WriteSQLEsc(out, p, s)
+    guard p <= out.len else {
+        fail ERR_NOSPC
+    }
+    return putByteChecked(out, p, BYTE_SQUOTE)
+}
+
+// ComputeMigrationChecksum computes SHA-256 of sql bytes and writes 64 lowercase hex bytes.
+func ComputeMigrationChecksum(sql: []u8, mut out_hex: []mut u8) -> !usize {
+    guard out_hex.len >= 64 else {
+        fail ERR_NOSPC
+    }
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, sql)
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut digest)
+    var p: usize = 0
+    for i in 0..32 {
+        let b = digest.bytes[i]
+        out_hex[p] = HEX_DIGITS[(b >> 4u8) as usize]
+        out_hex[p + 1] = HEX_DIGITS[(b & 0x0fu8) as usize]
+        p += 2
+    }
+    return 64
+}
+
+func isHexDigest64(s: []u8) -> bool {
+    guard s.len == 64 else {
+        return false
+    }
+    for b in s {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        guard ok else {
+            return false
+        }
+    }
+    return true
+}
+
+// EmitMigrationLedgerSQL emits the _shimu_migrations tracking table DDL.
+func EmitMigrationLedgerSQL(mut out: []mut u8, pos: usize) -> !usize {
+    var p = pos
+    p = putChecked(out, p, b"CREATE TABLE _shimu_migrations (")?
+    p = putChecked(out, p, b"version BIGINT PRIMARY KEY, ")?
+    p = putChecked(out, p, b"name TEXT NOT NULL, ")?
+    p = putChecked(out, p, b"checksum TEXT NOT NULL, ")?
+    p = putChecked(out, p, b"applied_at BIGINT NOT NULL")?
+    p = putChecked(out, p, b");\n")?
+    return p
+}
+
+// EmitRecordMigrationSQL emits a deterministic ledger INSERT statement using
+// deltadb.WriteSQLEsc for all literal values.
+func EmitRecordMigrationSQL(mut out: []mut u8, pos: usize, version: u32, name: []u8, checksum_hex: []u8, applied_at: i64) -> !usize {
+    guard version > 0u32 && name.len > 0 && name.len <= 128 && isHexDigest64(checksum_hex) else {
+        fail ERR_INVALID
+    }
+    var p = pos
+    p = putChecked(out, p, b"INSERT INTO _shimu_migrations (version, name, checksum, applied_at) VALUES (")?
+    p = putU64Checked(out, p, version as u64)?
+    p = putChecked(out, p, b", ")?
+    p = putSQLLiteral(out, p, name)?
+    p = putChecked(out, p, b", ")?
+    p = putSQLLiteral(out, p, checksum_hex)?
+    p = putChecked(out, p, b", ")?
+    p = putI64Checked(out, p, applied_at)?
+    p = putChecked(out, p, b");\n")?
+    return p
+}
+
+func emitColumnDef(f: &FieldDef, mut out: []mut u8, pos: usize, include_pk: bool) -> !usize {
+    let fname = f.Name()
+    guard IsValidSnake(fname) else {
+        fail ERR_INVALID
+    }
+    var p = putChecked(out, pos, fname)?
+    p = putByteChecked(out, p, BYTE_SPACE)?
+    p = putChecked(out, p, FieldTypeSQL(f.kind))?
+    if include_pk && f.kind == FieldType.Id {
+        p = putChecked(out, p, b" PRIMARY KEY")?
+    } else {
+        if f.constraints.required {
+            p = putChecked(out, p, b" NOT NULL")?
+        }
+        if f.constraints.unique {
+            p = putChecked(out, p, b" UNIQUE")?
+        }
+    }
+    if f.kind == FieldType.Enum && f.enum_count > 0 {
+        p = putChecked(out, p, b" CHECK (")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b" IN (")?
+        for k in 0..f.enum_count {
+            let ev = f.EnumVal(k)
+            guard IsValidEnumVal(ev) else {
+                fail ERR_INVALID
+            }
+            if k > 0 {
+                p = putChecked(out, p, b", ")?
+            }
+            p = putSQLLiteral(out, p, ev)?
+        }
+        p = putChecked(out, p, b"))")?
+    }
+    if f.kind == FieldType.Ref {
+        let rt = f.RefTable()
+        guard IsValidSnake(rt) else {
+            fail ERR_INVALID
+        }
+        p = putChecked(out, p, b" REFERENCES ")?
+        p = putChecked(out, p, rt)?
+        p = putChecked(out, p, b"(id)")?
+    }
+    if f.constraints.has_min_val && FieldTypeIsNumeric(f.kind) {
+        p = putChecked(out, p, b" CHECK (")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b" >= ")?
+        p = putI64Checked(out, p, f.constraints.min_val)?
+        p = putByteChecked(out, p, BYTE_RPAREN)?
+    }
+    if f.constraints.has_max_val && FieldTypeIsNumeric(f.kind) {
+        p = putChecked(out, p, b" CHECK (")?
+        p = putChecked(out, p, fname)?
+        p = putChecked(out, p, b" <= ")?
+        p = putI64Checked(out, p, f.constraints.max_val)?
+        p = putByteChecked(out, p, BYTE_RPAREN)?
+    }
+    return p
+}
+
+func emitCreateIndexSQL(table: []u8, col: []u8, mut out: []mut u8, pos: usize) -> !usize {
+    guard IsValidSnake(table) && IsValidSnake(col) else {
+        fail ERR_INVALID
+    }
+    var p = putChecked(out, pos, b"CREATE INDEX idx_")?
+    p = putChecked(out, p, table)?
+    p = putByteChecked(out, p, BYTE_UNDER)?
+    p = putChecked(out, p, col)?
+    p = putChecked(out, p, b" ON ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" (")?
+    p = putChecked(out, p, col)?
+    p = putChecked(out, p, b");\n")?
+    return p
+}
+
+// EmitCreateTableSQL emits deterministic CREATE TABLE and CREATE INDEX DDL for model.
+func EmitCreateTableSQL(model: &ModelDef, mut out: []mut u8, pos: usize) -> !usize {
+    guard model.Validate().Ok() else {
+        fail ERR_INVALID
+    }
+    let table = model.Table()
+    var p = putChecked(out, pos, b"CREATE TABLE ")?
+    p = putChecked(out, p, table)?
+    p = putChecked(out, p, b" (")?
+    var col_count: usize = 0
+    if !model.HasIdField() {
+        p = putChecked(out, p, b"id TEXT PRIMARY KEY")?
+        col_count += 1
+    }
+    for i in 0..model.field_count {
+        if col_count > 0 {
+            p = putChecked(out, p, b", ")?
+        }
+        p = emitColumnDef(&model.fields[i], out, p, true)?
+        col_count += 1
+    }
+    if model.soft_delete {
+        if col_count > 0 {
+            p = putChecked(out, p, b", ")?
+        }
+        p = putChecked(out, p, b"deleted_at BIGINT")?
+    }
+    p = putChecked(out, p, b");\n")?
+    for i in 0..model.field_count {
+        let f = &model.fields[i]
+        if f.kind != FieldType.Id && (f.constraints.indexed || f.kind == FieldType.Ref) {
+            p = emitCreateIndexSQL(table, f.Name(), out, p)?
+        }
+    }
+    if model.soft_delete {
+        p = emitCreateIndexSQL(table, b"deleted_at", out, p)?
+    }
+    return p
+}
+
+// EmitSchemaSQL emits the migration ledger table followed by DDL for all models in s.
+func EmitSchemaSQL(s: &Schema, mut out: []mut u8, pos: usize) -> !usize {
+    guard s.Validate().Ok() else {
+        fail ERR_INVALID
+    }
+    var p = EmitMigrationLedgerSQL(out, pos)?
+    for i in 0..s.model_count {
+        p = EmitCreateTableSQL(&s.models[i], out, p)?
+    }
+    return p
+}
+
+// CountDiffOps counts additive migration statements needed to move from v1 to v2.
+func CountDiffOps(v1: &Schema, v2: &Schema) -> usize {
+    var ops: usize = 0
+    for i in 0..v2.model_count {
+        let m2 = &v2.models[i]
+        let m1_idx = v1.FindModel(m2.Table())
+        if m1_idx.is_none() {
+            ops += 1
+            for f_i in 0..m2.field_count {
+                let f = &m2.fields[f_i]
+                if f.kind != FieldType.Id && (f.constraints.indexed || f.kind == FieldType.Ref) {
+                    ops += 1
+                }
+            }
+            if m2.soft_delete {
+                ops += 1
+            }
+            continue
+        }
+        let m1 = &v1.models[m1_idx.val]
+        for f_i in 0..m2.field_count {
+            let f2 = &m2.fields[f_i]
+            let f1_idx = m1.FindField(f2.Name())
+            if f1_idx.is_none() {
+                ops += 1
+                if f2.kind != FieldType.Id && (f2.constraints.indexed || f2.kind == FieldType.Ref) {
+                    ops += 1
+                }
+            } else {
+                let f1 = &m1.fields[f1_idx.val]
+                let had_idx = f1.constraints.indexed || f1.kind == FieldType.Ref
+                let want_idx = f2.constraints.indexed || f2.kind == FieldType.Ref
+                if !had_idx && want_idx && f2.kind != FieldType.Id {
+                    ops += 1
+                }
+            }
+        }
+        if m2.soft_delete && !m1.soft_delete {
+            ops += 2
+        }
+    }
+    return ops
+}
+
+// EmitDiffMigrationSQL emits deterministic forward DDL migrating Schema v1 -> v2
+// (new tables, added columns, soft_delete column, and new indexes).
+func EmitDiffMigrationSQL(v1: &Schema, v2: &Schema, mut out: []mut u8, pos: usize) -> !usize {
+    guard v1.Validate().Ok() && v2.Validate().Ok() else {
+        fail ERR_INVALID
+    }
+    guard CanAdvanceVersion(v1.version, v2.version) else {
+        fail ERR_INVALID
+    }
+    var p = putChecked(out, pos, b"-- Migration v")?
+    p = putU64Checked(out, p, v1.version as u64)?
+    p = putChecked(out, p, b" -> v")?
+    p = putU64Checked(out, p, v2.version as u64)?
+    p = putByteChecked(out, p, BYTE_LF)?
+    for i in 0..v2.model_count {
+        let m2 = &v2.models[i]
+        let m1_idx = v1.FindModel(m2.Table())
+        if m1_idx.is_none() {
+            p = EmitCreateTableSQL(m2, out, p)?
+            continue
+        }
+        let m1 = &v1.models[m1_idx.val]
+        let table = m2.Table()
+        for f_i in 0..m2.field_count {
+            let f2 = &m2.fields[f_i]
+            let f1_idx = m1.FindField(f2.Name())
+            if f1_idx.is_none() {
+                p = putChecked(out, p, b"ALTER TABLE ")?
+                p = putChecked(out, p, table)?
+                p = putChecked(out, p, b" ADD COLUMN ")?
+                p = emitColumnDef(f2, out, p, false)?
+                p = putChecked(out, p, b";\n")?
+                if f2.kind != FieldType.Id && (f2.constraints.indexed || f2.kind == FieldType.Ref) {
+                    p = emitCreateIndexSQL(table, f2.Name(), out, p)?
+                }
+            } else {
+                let f1 = &m1.fields[f1_idx.val]
+                let had_idx = f1.constraints.indexed || f1.kind == FieldType.Ref
+                let want_idx = f2.constraints.indexed || f2.kind == FieldType.Ref
+                if !had_idx && want_idx && f2.kind != FieldType.Id {
+                    p = emitCreateIndexSQL(table, f2.Name(), out, p)?
+                }
+            }
+        }
+        if m2.soft_delete && !m1.soft_delete {
+            p = putChecked(out, p, b"ALTER TABLE ")?
+            p = putChecked(out, p, table)?
+            p = putChecked(out, p, b" ADD COLUMN deleted_at BIGINT;\n")?
+            p = emitCreateIndexSQL(table, b"deleted_at", out, p)?
+        }
+    }
+    return p
+}
+
+// EmitMigrationFile wraps sql with a deterministic SHA-256 checksum header comment.
+func EmitMigrationFile(version: u32, name: []u8, sql: []u8, mut out: []mut u8, pos: usize) -> !usize {
+    guard version > 0u32 && name.len > 0 && name.len <= 128 else {
+        fail ERR_INVALID
+    }
+    var sum: [64]u8
+    let sn = ComputeMigrationChecksum(sql, sum[..])?
+    var p = putChecked(out, pos, b"-- version: ")?
+    p = putU64Checked(out, p, version as u64)?
+    p = putChecked(out, p, b"\n-- name: ")?
+    p = putChecked(out, p, name)?
+    p = putChecked(out, p, b"\n-- checksum: sha256:")?
+    p = putChecked(out, p, sum[0..sn])?
+    p = putByteChecked(out, p, BYTE_LF)?
+    p = putChecked(out, p, sql)?
+    return p
+}
+
+// VerifyMigrationFileChecksum verifies the `-- checksum: sha256:<hex>` header matches the SQL body.
+func VerifyMigrationFileChecksum(content: []u8) -> bool {
+    let prefix = b"-- checksum: sha256:"
+    let idx = text.Find(content, prefix)
+    guard idx.is_some() else {
+        return false
+    }
+    let hex_start = idx.val + prefix.len
+    guard content.len >= hex_start + 64 else {
+        return false
+    }
+    let expected = content[hex_start..hex_start + 64]
+    guard isHexDigest64(expected) else {
+        return false
+    }
+    var body_start = hex_start + 64
+    if body_start < content.len && content[body_start] == BYTE_CR {
+        body_start += 1
+    }
+    guard body_start < content.len && content[body_start] == BYTE_LF else {
+        return false
+    }
+    body_start += 1
+    let body = content[body_start..content.len]
+    var actual: [64]u8
+    let an = ComputeMigrationChecksum(body, actual[..])
+    guard an.err == 0 && an.val == 64 else {
+        return false
+    }
+    return text.EqIgnoreCaseASCII(expected, actual[0..64])
+}
+
+verify "migration version advancement stays monotonic"(from: u32, to: u32) {
+    verify.invariant(!CanAdvanceVersion(from, to) || (to >= from && to > 0u32), "target version never regresses below source")
+}

@@ -1,0 +1,215 @@
+pkg shimu.web.schema
+
+import std.text
+
+test "identifier validators accept valid names and reject SQL keywords and injection" {
+    assert(IsValidSnake(b"invoices"))
+    assert(IsValidSnake(b"work_orders"))
+    assert(IsValidSnake(b"owner_id"))
+    assert(IsValidSnake(b"users"))
+    assert(!IsValidSnake(b""))
+    assert(!IsValidSnake(b"Users"))
+    assert(!IsValidSnake(b"1bad"))
+    assert(!IsValidSnake(b"_bad"))
+    assert(!IsValidSnake(b"bad_"))
+    assert(!IsValidSnake(b"bad__name"))
+    assert(!IsValidSnake(b"users;DROP"))
+    assert(!IsValidSnake(b"a' OR 1=1--"))
+    assert(!IsValidSnake(b"select"))
+    assert(!IsValidSnake(b"DELETE"))
+    assert(!IsValidSnake(b"order"))
+    assert(IsValidPascal(b"Invoice"))
+    assert(IsValidPascal(b"WorkOrder"))
+    assert(!IsValidPascal(b"invoice"))
+    assert(!IsValidPascal(b"Work_Order"))
+    assert(!IsValidPascal(b"Select"))
+    assert(!IsValidPascal(b"Drop;"))
+    assert(IsValidRole(b""))
+    assert(IsValidRole(b"admin"))
+    assert(IsValidRole(b"ops:write"))
+    assert(!IsValidRole(b"Admin"))
+    assert(!IsValidRole(b"admin;drop"))
+    assert(IsValidEnumVal(b"draft"))
+    assert(IsValidEnumVal(b"in_progress"))
+    assert(IsValidEnumVal(b"v2-ready"))
+    assert(!IsValidEnumVal(b"draft' OR '1'='1"))
+    assert(!IsValidEnumVal(b"DROP"))
+    var sbuf: [48]u8
+    let sn = PascalToSnake(b"WorkOrder", sbuf[..])
+    assert(text.Equal(sbuf[0..sn], b"work_order"))
+    var pbuf: [48]u8
+    let pn = PluralizeSnake(sbuf[0..sn], pbuf[..])
+    assert(text.Equal(pbuf[0..pn], b"work_orders"))
+    var cbuf: [48]u8
+    let cn = PluralizeSnake(b"category", cbuf[..])
+    assert(text.Equal(cbuf[0..cn], b"categories"))
+}
+
+test "ParseFieldSpec parses types, constraints, enums, and refs and rejects injection" {
+    var m: ModelDef
+    assert(m.Init(b"Invoice", b"").err == 0)
+    assert(text.Equal(m.Table(), b"invoices"))
+    assert(m.SetRoles(b"viewer", b"billing").err == 0)
+    m.soft_delete = true
+    let added = ParseFieldSpec(b"title:text:required:min_len=3:max_len=60,status:enum:draft|sent|paid:indexed,amount:int:required:min_val=0:max_val=1000000,paid:bool,owner:ref:users", &mut m)
+    assert(added.err == 0 && added.val == 5)
+    assert(m.Validate().Ok())
+    let title_idx = m.FindField(b"title")
+    assert(title_idx.is_some())
+    let title = &m.fields[title_idx.val]
+    assert(title.kind == FieldType.Text)
+    assert(title.constraints.required)
+    assert(title.constraints.has_min_len && title.constraints.min_len == 3)
+    assert(title.constraints.has_max_len && title.constraints.max_len == 60)
+    let status_idx = m.FindField(b"status")
+    assert(status_idx.is_some())
+    let status = &m.fields[status_idx.val]
+    assert(status.kind == FieldType.Enum && status.enum_count == 3)
+    assert(status.HasEnumVal(b"draft") && status.HasEnumVal(b"paid"))
+    assert(!status.HasEnumVal(b"bogus"))
+    assert(status.constraints.indexed)
+    let owner_idx = m.FindField(b"owner")
+    assert(owner_idx.is_some())
+    let owner = &m.fields[owner_idx.val]
+    assert(owner.kind == FieldType.Ref && text.Equal(owner.RefTable(), b"users"))
+    assert(owner.constraints.indexed)
+    // Simple prompt spec with bare enum and ref works too.
+    var m2: ModelDef
+    assert(m2.Init(b"Task", b"").err == 0)
+    let a2 = ParseFieldSpec(b"title:text:required,status:enum,owner:ref:users", &mut m2)
+    assert(a2.err == 0 && a2.val == 3)
+    assert(m2.Validate().Ok())
+    // SQL injection & bad bounds must be refused.
+    var bad: ModelDef
+    assert(bad.Init(b"Note", b"").err == 0)
+    assert(ParseFieldSpec(b"drop:text:required", &mut bad).err != 0)
+    assert(ParseFieldSpec(b"x;DROP TABLE users:text", &mut bad).err != 0)
+    assert(ParseFieldSpec(b"owner:ref:users;drop", &mut bad).err != 0)
+    assert(ParseFieldSpec(b"title:text:min_len=10:max_len=2", &mut bad).err != 0)
+    assert(ParseFieldSpec(b"qty:int:min_val=50:max_val=10", &mut bad).err != 0)
+    assert(ParseFieldSpec(b"status:enum:ok|bad'quote", &mut bad).err != 0)
+}
+
+test "DeltaDB migrations emit deterministic DDL, V1 -> V2 diffs, and SHA-256 checksum ledger" {
+    var v1: Schema
+    v1.Init(1u32)
+    var inv1: ModelDef
+    assert(inv1.Init(b"Invoice", b"").err == 0)
+    assert(ParseFieldSpec(b"title:text:required,status:enum:draft|paid", &mut inv1).err == 0)
+    assert(v1.AddModel(inv1).err == 0)
+    var v2: Schema
+    v2.Init(2u32)
+    var inv2 = inv1
+    inv2.soft_delete = true
+    assert(ParseFieldSpec(b"amount:int:required:min_val=0:indexed,owner:ref:users", &mut inv2).err == 0)
+    assert(v2.AddModel(inv2).err == 0)
+    var audit: ModelDef
+    assert(audit.Init(b"AuditEvent", b"").err == 0)
+    assert(ParseFieldSpec(b"actor:text:required,created_at:timestamp:indexed", &mut audit).err == 0)
+    assert(v2.AddModel(audit).err == 0)
+    assert(CountDiffOps(&v1, &v2) > 0)
+    var sql_buf: [8192]u8
+    let dn = EmitDiffMigrationSQL(&v1, &v2, sql_buf[..], 0)
+    assert(dn.err == 0)
+    let diff_sql = sql_buf[0..dn.val]
+    assert(text.Find(diff_sql, b"-- Migration v1 -> v2").is_some())
+    assert(text.Find(diff_sql, b"ALTER TABLE invoices ADD COLUMN amount BIGINT NOT NULL CHECK (amount >= 0);").is_some())
+    assert(text.Find(diff_sql, b"CREATE INDEX idx_invoices_amount ON invoices (amount);").is_some())
+    assert(text.Find(diff_sql, b"ALTER TABLE invoices ADD COLUMN owner TEXT REFERENCES users(id);").is_some())
+    assert(text.Find(diff_sql, b"CREATE INDEX idx_invoices_owner ON invoices (owner);").is_some())
+    assert(text.Find(diff_sql, b"ALTER TABLE invoices ADD COLUMN deleted_at BIGINT;").is_some())
+    assert(text.Find(diff_sql, b"CREATE TABLE audit_events (").is_some())
+    assert(text.Find(diff_sql, b"CREATE INDEX idx_audit_events_created_at ON audit_events (created_at);").is_some())
+    // Deterministic output on repeated runs.
+    var sql_buf2: [8192]u8
+    let dn2 = EmitDiffMigrationSQL(&v1, &v2, sql_buf2[..], 0)
+    assert(dn2.err == 0)
+    assert(text.Equal(diff_sql, sql_buf2[0..dn2.val]))
+    // Regressing version must be refused.
+    assert(EmitDiffMigrationSQL(&v2, &v1, sql_buf[..], 0).err != 0)
+    // Ledger + SHA-256 checksum + tamper detection + SQL literal escaping.
+    var ledger_buf: [1024]u8
+    let ln = EmitMigrationLedgerSQL(ledger_buf[..], 0)
+    assert(ln.err == 0)
+    assert(text.Find(ledger_buf[0..ln.val], b"CREATE TABLE _shimu_migrations").is_some())
+    var sum: [64]u8
+    let sn = ComputeMigrationChecksum(diff_sql, sum[..])
+    assert(sn.err == 0 && sn.val == 64)
+    let rn = EmitRecordMigrationSQL(ledger_buf[..], ln.val, 2u32, b"v2_add'safe", sum[0..64], 1700000000)
+    assert(rn.err == 0)
+    assert(text.Find(ledger_buf[0..rn.val], b"'v2_add''safe'").is_some())
+    var file_buf: [8192]u8
+    let fn_len = EmitMigrationFile(2u32, b"v2_diff", diff_sql, file_buf[..], 0)
+    assert(fn_len.err == 0)
+    assert(VerifyMigrationFileChecksum(file_buf[0..fn_len.val]))
+    // Tampering a single byte must fail checksum verification.
+    file_buf[fn_len.val - 3] = 88u8
+    assert(!VerifyMigrationFileChecksum(file_buf[0..fn_len.val]))
+}
+
+test "codegen emits typed model, workbench .kdm, and RBAC WebMCP tools" {
+    var m: ModelDef
+    assert(m.Init(b"Invoice", b"").err == 0)
+    assert(m.SetRoles(b"staff", b"admin").err == 0)
+    m.soft_delete = true
+    assert(ParseFieldSpec(b"title:text:required:min_len=3,status:enum:draft|sent|paid:indexed,amount:int:min_val=0,paid:bool,owner:ref:users", &mut m).err == 0)
+    var model_buf: [16384]u8
+    let mn = EmitModelKd(&m, b"models", model_buf[..], 0)
+    assert(mn.err == 0)
+    let model_src = model_buf[0..mn.val]
+    assert(text.Find(model_src, b"struct Invoice {").is_some())
+    assert(text.Find(model_src, b"func ValidateInvoice(rec: &Invoice) -> InvoiceValidation").is_some())
+    assert(text.Find(model_src, b"func InvoiceLiveKey(id: []u8, mut out: []mut u8) -> usize").is_some())
+    assert(text.Find(model_src, b"deltadb.WriteSQLEsc").is_some())
+    assert(text.Find(model_src, b"Repo) Insert(").is_some())
+    assert(text.Find(model_src, b"Repo) FindById(").is_some())
+    assert(text.Find(model_src, b"Repo) List(").is_some())
+    assert(text.Find(model_src, b"Repo) Update(").is_some())
+    assert(text.Find(model_src, b"Repo) Delete(").is_some())
+    assert(text.Find(model_src, b"SET deleted_at=1").is_some())
+    var kdm_buf: [16384]u8
+    let kn = EmitWorkbenchKdm(&m, b"pages", kdm_buf[..], 0)
+    assert(kn.err == 0)
+    let kdm_src = kdm_buf[0..kn.val]
+    assert(text.Find(kdm_src, b"shimu.ui.workbench").is_some())
+    assert(text.Find(kdm_src, b"shimu.ui.forms").is_some())
+    assert(text.Find(kdm_src, b"shimu-wb-shell").is_some())
+    assert(text.Find(kdm_src, b"<workbench.FilterBar").is_some())
+    assert(text.Find(kdm_src, b"<workbench.ResourceTable").is_some())
+    assert(text.Find(kdm_src, b"<workbench.CrudInspector").is_some())
+    assert(text.Find(kdm_src, b"<workbench.ApprovalBar").is_some())
+    assert(text.Find(kdm_src, b"<forms.Form action=\"/__actions/createInvoice\"").is_some())
+    assert(text.Find(kdm_src, b"csrfToken={csrfToken}").is_some())
+    assert(text.Find(kdm_src, b"data-shimu-live=\"model:invoices\"").is_some())
+    assert(text.Find(kdm_src, b"@action func createInvoice(").is_some())
+    assert(text.Find(kdm_src, b"@action func updateInvoice(").is_some())
+    assert(text.Find(kdm_src, b"@action func deleteInvoice(").is_some())
+    assert(text.Find(kdm_src, b"component InvoiceIndexPage(").is_some())
+    assert(text.Find(kdm_src, b"component InvoiceDetailPage(").is_some())
+    var mcp_buf: [8192]u8
+    let wn = EmitWebMcpToolsKd(&m, b"pages", mcp_buf[..], 0)
+    assert(wn.err == 0)
+    let mcp_src = mcp_buf[0..wn.val]
+    assert(text.Find(mcp_src, b"invoices.list").is_some())
+    assert(text.Find(mcp_src, b"invoices.get").is_some())
+    assert(text.Find(mcp_src, b"invoices.create").is_some())
+    assert(text.Find(mcp_src, b"invoices.update").is_some())
+    assert(text.Find(mcp_src, b"invoices.delete").is_some())
+    assert(text.Find(mcp_src, b"required_role: b\"staff\"").is_some())
+    assert(text.Find(mcp_src, b"required_role: b\"admin\"").is_some())
+    assert(text.Find(mcp_src, b"destructive: true").is_some())
+    assert(text.Find(mcp_src, b"webmcp.ActionToolSpec").is_some())
+    assert(text.Find(mcp_src, b"webmcp.DispatchActionTool").is_some())
+}
+
+test "codegen refuses invalid models or injection attempts" {
+    var bad: ModelDef
+    bad.name_len = text.Put(bad.name[..], 0, b"Bad;Drop")
+    bad.table_len = text.Put(bad.table[..], 0, b"bad_table")
+    bad.field_count = 0
+    var buf: [2048]u8
+    assert(EmitCreateTableSQL(&bad, buf[..], 0).err != 0)
+    assert(EmitModelKd(&bad, b"models", buf[..], 0).err != 0)
+    assert(EmitWorkbenchKdm(&bad, b"pages", buf[..], 0).err != 0)
+    assert(EmitWebMcpToolsKd(&bad, b"pages", buf[..], 0).err != 0)
+}

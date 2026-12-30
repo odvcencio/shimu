@@ -1,0 +1,329 @@
+// General keyframed CameraCut shot director and standalone TimeDilation
+// envelope driven purely by caller-defined CutSpec definitions.
+// Freestanding wasm32-safe (0 imports, zero heap allocation).
+pkg shimu.scene3d.camera
+
+struct CutKeyframe {
+    // Normalized time in [0, 1].
+    t: f64,
+    // Relative offset from anchor/look_target (or absolute when spec.relative_to_anchor is false).
+    target_offset: [3]f64,
+    // Polar camera offset around the resolved target (used when dist > 0).
+    yaw_offset: f64,
+    pitch_offset: f64,
+    dist: f64,
+    // Optional explicit position offset when dist <= 0.
+    pos_offset: [3]f64,
+    fov: f64,
+    roll: f64,
+    time_scale: f64,
+    ease_kind: u32,
+}
+
+struct CutSpec {
+    id: u32,
+    priority: u32,
+    duration: f64,
+    blend_in: f64,
+    blend_out: f64,
+    relative_to_anchor: bool,
+    keyframe_count: u32,
+    keyframes: [8]CutKeyframe,
+}
+
+struct CutStepResult {
+    active: bool,
+    cut_id: u32,
+    blend: f64,
+    time_scale: f64,
+    pose: Pose,
+}
+
+struct CutDirector {
+    active: bool,
+    spec: CutSpec,
+    elapsed: f64,
+    base_yaw: f64,
+    anchor: [3]f64,
+    look_target: [3]f64,
+    reduced_motion: bool,
+}
+
+func CutInit(mut cd: []mut CutDirector, reduced_motion: bool) {
+    guard cd.len >= 1 else {
+        return
+    }
+    var empty: CutDirector
+    empty.reduced_motion = reduced_motion
+    cd[0] = empty
+}
+
+func CutSetReducedMotion(mut cd: []mut CutDirector, reduced_motion: bool) {
+    guard cd.len >= 1 else {
+        return
+    }
+    cd[0].reduced_motion = reduced_motion
+}
+
+func CutCancel(mut cd: []mut CutDirector) {
+    guard cd.len >= 1 else {
+        return
+    }
+    cd[0].active = false
+    cd[0].elapsed = 0.0
+}
+
+func CutActive(cd: CutDirector) -> bool {
+    return cd.active
+}
+
+func CutActiveId(cd: CutDirector) -> u32 {
+    if !cd.active {
+        return 0u32
+    }
+    return cd.spec.id
+}
+
+func CutTrigger(mut cd: []mut CutDirector, spec: CutSpec, anchor: [3]f64, look_target: [3]f64, base_yaw: f64) -> bool {
+    guard cd.len >= 1 else {
+        return false
+    }
+    if !camFinite(spec.duration) || spec.duration <= 0.0 || spec.keyframe_count == 0u32 {
+        return false
+    }
+    if !camFinite3(anchor) || !camFinite3(look_target) {
+        return false
+    }
+    if cd[0].active && spec.priority < cd[0].spec.priority {
+        return false
+    }
+    var s = spec
+    if s.keyframe_count > 8u32 {
+        s.keyframe_count = 8u32
+    }
+    if !camFinite(s.blend_in) || s.blend_in < 0.0 {
+        s.blend_in = 0.0
+    }
+    if !camFinite(s.blend_out) || s.blend_out < 0.0 {
+        s.blend_out = 0.0
+    }
+    cd[0].active = true
+    cd[0].spec = s
+    cd[0].elapsed = 0.0
+    cd[0].base_yaw = camWrapAnglePi(base_yaw)
+    cd[0].anchor = anchor
+    cd[0].look_target = look_target
+    return true
+}
+
+func lerpKeyframe(a: CutKeyframe, b: CutKeyframe, alpha: f64) -> CutKeyframe {
+    let k = camClamp(alpha, 0.0, 1.0)
+    var ts_a = a.time_scale
+    var ts_b = b.time_scale
+    if !camFinite(ts_a) || ts_a <= 0.0 {
+        ts_a = 1.0
+    }
+    if !camFinite(ts_b) || ts_b <= 0.0 {
+        ts_b = 1.0
+    }
+    return CutKeyframe.{
+        t: a.t + (b.t - a.t) * k,
+        target_offset: camVecLerp(a.target_offset, b.target_offset, k),
+        yaw_offset: a.yaw_offset + camWrapAnglePi(b.yaw_offset - a.yaw_offset) * k,
+        pitch_offset: a.pitch_offset + (b.pitch_offset - a.pitch_offset) * k,
+        dist: a.dist + (b.dist - a.dist) * k,
+        pos_offset: camVecLerp(a.pos_offset, b.pos_offset, k),
+        fov: a.fov + (b.fov - a.fov) * k,
+        roll: a.roll + (b.roll - a.roll) * k,
+        time_scale: ts_a + (ts_b - ts_a) * k,
+        ease_kind: a.ease_kind,
+    }
+}
+
+func sampleCutSpec(spec: CutSpec, u: f64) -> CutKeyframe {
+    let n = spec.keyframe_count
+    if n <= 1u32 {
+        return spec.keyframes[0]
+    }
+    if u <= spec.keyframes[0].t {
+        return spec.keyframes[0]
+    }
+    let last_idx = (n - 1u32) as usize
+    if u >= spec.keyframes[last_idx].t {
+        return spec.keyframes[last_idx]
+    }
+    var i: u32 = 0u32
+    while i + 1u32 < n {
+        let a = spec.keyframes[i as usize]
+        let b = spec.keyframes[(i + 1u32) as usize]
+        if u >= a.t && u <= b.t {
+            let span = b.t - a.t
+            var local = 0.0
+            if camFinite(span) && span > 0.000001 {
+                local = camEase(b.ease_kind, (u - a.t) / span)
+            }
+            return lerpKeyframe(a, b, local)
+        }
+        i += 1u32
+    }
+    return spec.keyframes[last_idx]
+}
+
+func CutStep(mut cd: []mut CutDirector, base_pose: Pose, anchor: [3]f64, look_target: [3]f64, dt: f64) -> CutStepResult {
+    var out = CutStepResult.{ active: false, cut_id: 0u32, blend: 0.0, time_scale: 1.0, pose: base_pose }
+    guard cd.len >= 1 && cd[0].active else {
+        return out
+    }
+    var step = dt
+    if !camFinite(step) || step < 0.0 {
+        step = 0.0
+    }
+    let spec = cd[0].spec
+    if cd[0].elapsed >= spec.duration {
+        cd[0].active = false
+        return out
+    }
+    let t_now = cd[0].elapsed
+    let u = camClamp(t_now / spec.duration, 0.0, 1.0)
+    cd[0].elapsed = t_now + step
+    if cd[0].elapsed >= spec.duration {
+        cd[0].active = false
+    }
+    if cd[0].reduced_motion {
+        return out
+    }
+    var a_pos = anchor
+    var l_pos = look_target
+    if !camFinite3(a_pos) {
+        a_pos = cd[0].anchor
+    }
+    if !camFinite3(l_pos) {
+        l_pos = cd[0].look_target
+    }
+    var blend = 1.0
+    if spec.blend_in > 0.0 && t_now < spec.blend_in {
+        blend = camEase(1u32, t_now / spec.blend_in)
+    }
+    let rem = spec.duration - t_now
+    if spec.blend_out > 0.0 && rem < spec.blend_out {
+        let bout = camEase(1u32, rem / spec.blend_out)
+        if bout < blend {
+            blend = bout
+        }
+    }
+    let kf = sampleCutSpec(spec, u)
+    var tgt = kf.target_offset
+    if spec.relative_to_anchor {
+        tgt = camVecAdd(l_pos, kf.target_offset)
+    }
+    var pos = kf.pos_offset
+    if kf.dist > 0.0 {
+        let yaw = camWrapAnglePi(cd[0].base_yaw + kf.yaw_offset)
+        let pitch = camClamp(kf.pitch_offset, -1.45, 1.45)
+        let dir = Direction(yaw, pitch)
+        pos = camVecAdd(tgt, camVecScale(dir, kf.dist))
+    } else if spec.relative_to_anchor {
+        pos = camVecAdd(a_pos, kf.pos_offset)
+    }
+    var fov = kf.fov
+    if !camFinite(fov) || fov <= 5.0 {
+        fov = base_pose.fov
+        if fov <= 5.0 {
+            fov = 50.0
+        }
+    }
+    var ts = kf.time_scale
+    if !camFinite(ts) || ts <= 0.0 {
+        ts = 1.0
+    }
+    ts = camClamp(ts, 0.05, 4.0)
+    let cut_pose = Pose.{ position: pos, target: tgt, fov: camClamp(fov, 15.0, 120.0), roll: kf.roll }
+    var final_pose = base_pose
+    if PoseValid(cut_pose) {
+        final_pose = PoseLerp(base_pose, cut_pose, blend)
+    }
+    out.active = true
+    out.cut_id = spec.id
+    out.blend = blend
+    out.time_scale = 1.0 + (ts - 1.0) * blend
+    out.pose = final_pose
+    return out
+}
+
+// ---------- Standalone TimeDilation Envelope ----------
+
+struct TimeDilation {
+    active: bool,
+    target_scale: f64,
+    elapsed: f64,
+    hold_duration: f64,
+    recover_duration: f64,
+    ease_kind: u32,
+    current_scale: f64,
+}
+
+func TimeDilationInit(mut td: []mut TimeDilation) {
+    guard td.len >= 1 else {
+        return
+    }
+    td[0] = TimeDilation.{ active: false, target_scale: 1.0, current_scale: 1.0, ease_kind: 1u32 }
+}
+
+func TimeDilationScale(td: TimeDilation) -> f64 {
+    return td.current_scale
+}
+
+func TimeDilationTrigger(mut td: []mut TimeDilation, scale: f64, hold_duration: f64, recover_duration: f64, ease_kind: u32) -> bool {
+    guard td.len >= 1 else {
+        return false
+    }
+    if !camFinite(scale) || scale <= 0.0 || !camFinite(hold_duration) || !camFinite(recover_duration) {
+        return false
+    }
+    let h = camMax(0.0, hold_duration)
+    let r = camMax(0.0, recover_duration)
+    if h + r <= 0.0 {
+        return false
+    }
+    td[0] = TimeDilation.{
+        active: true,
+        target_scale: camClamp(scale, 0.05, 4.0),
+        elapsed: 0.0,
+        hold_duration: h,
+        recover_duration: r,
+        ease_kind: ease_kind,
+        current_scale: camClamp(scale, 0.05, 4.0),
+    }
+    return true
+}
+
+func TimeDilationStep(mut td: []mut TimeDilation, dt: f64) -> f64 {
+    guard td.len >= 1 else {
+        return 1.0
+    }
+    if !td[0].active {
+        td[0].current_scale = 1.0
+        return 1.0
+    }
+    if !camFinite(dt) || dt < 0.0 {
+        return td[0].current_scale
+    }
+    let t = td[0].elapsed
+    let total = td[0].hold_duration + td[0].recover_duration
+    var s = td[0].target_scale
+    if t >= td[0].hold_duration {
+        if td[0].recover_duration > 0.0 {
+            let k = camClamp((t - td[0].hold_duration) / td[0].recover_duration, 0.0, 1.0)
+            s = td[0].target_scale + (1.0 - td[0].target_scale) * camEase(td[0].ease_kind, k)
+        } else {
+            s = 1.0
+        }
+    }
+    td[0].current_scale = s
+    td[0].elapsed = t + dt
+    if td[0].elapsed >= total {
+        td[0].active = false
+        td[0].current_scale = 1.0
+    }
+    return s
+}

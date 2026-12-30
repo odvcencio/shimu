@@ -1,0 +1,888 @@
+// shimu.web.stage — Unified multi-surface rendering hub and KSTG wire codec.
+//
+// Coordinates typed reactive signals and a shared InputFrame across HTML, SVG,
+// Canvas, Selena WebGPU <Stage>, and native desktop/ windows.
+//
+// KSTG binary uniform packet (128 bytes, little-endian, 16-byte WebGPU UBO aligned):
+//   0..4    magic:          u32le = 0x4754534b ("KSTG")
+//   4..6    version:        u16le = 1
+//   6..8    flags:          u16le (bit0 paused, bit1 input, bit2 dirty_svg, bit3 desktop)
+//   8..12   revision:       u32le
+//   12..16  time_s:         f32le
+//   16..20  viewport_w:     f32le
+//   20..24  viewport_h:     f32le
+//   24..28  dpr:            f32le
+//   28..32  pointer_x:      f32le
+//   32..36  pointer_y:      f32le
+//   36..40  buttons_keys:   u32le (low 8 bits pointer buttons, high 24 bits key mask)
+//   40..44  gamepad_x:      f32le
+//   44..48  gamepad_y:      f32le
+//   48..112 signals[0..16]: 16 x f32le (4 x vec4<f32> aligned at byte offset 48)
+//   112..116 signal_count:  u32le (0..=16)
+//   116..120 surface_mask:  u32le (HTML=1, SVG=2, CANVAS=4, WEBGPU=8, DESKTOP=16)
+//   120..124 frame_meta:    u32le
+//   124..128 crc32:         u32le (IEEE CRC32 over bytes 0..124)
+pkg shimu.web.stage
+
+import (
+    std.text
+    std.wire
+    shimu.desktop
+    shimu.web.kdb
+)
+
+const KSTG_MAGIC: u32 = 0x4754534bu32
+
+const KSTG_VERSION: u16 = 1u16
+
+const KSTG_PACKET_SIZE: usize = 128
+
+const KSTG_CRC_OFFSET: usize = 124
+
+const KSTG_MAX_SIGNALS: usize = 16
+
+const KSTG_MAX_NAME_LEN: usize = 48
+
+const KSTG_MAX_STR_LEN: usize = 96
+
+const KSTG_MAX_KEY_MASK: u32 = 0x00ffffffu32
+
+const KSTG_MAX_BUTTONS: u32 = 0xffu32
+
+const KSTG_FLAG_PAUSED: u16 = 1u16
+
+const KSTG_FLAG_HAS_INPUT: u16 = 2u16
+
+const KSTG_FLAG_DIRTY_SVG: u16 = 4u16
+
+const KSTG_FLAG_DESKTOP: u16 = 8u16
+
+const SURFACE_HTML: u32 = 1u32
+
+const SURFACE_SVG: u32 = 2u32
+
+const SURFACE_CANVAS: u32 = 4u32
+
+const SURFACE_WEBGPU: u32 = 8u32
+
+const SURFACE_DESKTOP: u32 = 16u32
+
+const SURFACE_ALL: u32 = 31u32
+
+@wire(size = 128, align = 16)
+struct KstgPacketWire {
+    magic: u32le,
+    version: u16le,
+    flags: u16le,
+    revision: u32le,
+    time_s: u32le,
+    viewport_w: u32le,
+    viewport_h: u32le,
+    dpr: u32le,
+    pointer_x: u32le,
+    pointer_y: u32le,
+    buttons_keys: u32le,
+    gamepad_x: u32le,
+    gamepad_y: u32le,
+    signals: [16]u32le,
+    signal_count: u32le,
+    surface_mask: u32le,
+    frame_meta: u32le,
+    crc32: u32le,
+}
+
+// SurfaceState models the unified rendering surface lifecycle.
+@fsm(initial = Detached, terminal = "Disposed")
+@transition("Detached -> Mounted | Disposed", "Mounted -> Active | Paused | Disposed", "Active -> Paused | Disposed", "Paused -> Active | Disposed")
+enum SurfaceState : u8 {
+    Detached = 0,
+    Mounted = 1,
+    Active = 2,
+    Paused = 3,
+    Disposed = 4,
+}
+
+func CanSurfaceTransition(from: SurfaceState, to: SurfaceState) -> bool {
+    return SurfaceState_can_transition(from, to)
+}
+
+func AdvanceSurfaceState(from: SurfaceState, to: SurfaceState) -> !SurfaceState {
+    return SurfaceState_transition(from, to)
+}
+
+func CanSurfaceTransitionCode(from_code: u64, to_code: u64) -> bool {
+    return (from_code == 0u64 && (to_code == 1u64 || to_code == 4u64)) || (from_code == 1u64 && (to_code == 2u64 || to_code == 3u64 || to_code == 4u64)) || (from_code == 2u64 && (to_code == 3u64 || to_code == 4u64)) || (from_code == 3u64 && (to_code == 2u64 || to_code == 4u64))
+}
+
+func ValidSignalCount(count: u64) -> bool {
+    return count <= 16u64
+}
+
+func ValidPacketLength(len: u64) -> bool {
+    return len >= 128u64
+}
+
+func PackButtonsKeys(buttons: u8, key_mask: u32) -> u32 {
+    return (buttons as u32) | ((key_mask & KSTG_MAX_KEY_MASK) << 8u32)
+}
+
+func UnpackButtons(packed: u32) -> u8 {
+    return (packed & KSTG_MAX_BUTTONS) as u8
+}
+
+func UnpackKeyMask(packed: u32) -> u32 {
+    return (packed >> 8u32) & KSTG_MAX_KEY_MASK
+}
+
+enum SignalKind : u8 {
+    F32 = 0,
+    F64 = 1,
+    I64 = 2,
+    Vec4 = 3,
+    Bool = 4,
+    Str = 5,
+}
+
+struct Vec4 {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+struct InputFrame {
+    pointer_x: f32,
+    pointer_y: f32,
+    pointer_buttons: u8,
+    key_mask: u32,
+    gamepad_x: f32,
+    gamepad_y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    dpr: f32,
+}
+
+func DefaultInputFrame() -> InputFrame {
+    return InputFrame.{ pointer_x: 0.0f32, pointer_y: 0.0f32, pointer_buttons: 0u8, key_mask: 0u32, gamepad_x: 0.0f32, gamepad_y: 0.0f32, viewport_w: 800.0f32, viewport_h: 450.0f32, dpr: 1.0f32 }
+}
+
+struct SignalSlot {
+    name: [48]u8,
+    name_len: usize,
+    target_id: u32,
+    kind: SignalKind,
+    f32_val: f32,
+    f64_val: f64,
+    i64_val: i64,
+    vec4_val: Vec4,
+    bool_val: bool,
+    str_val: [96]u8,
+    str_len: usize,
+    uniform_idx: usize,
+    has_uniform: bool,
+    dirty: bool,
+}
+
+func (s: &SignalSlot) Name() -> []u8 {
+    if s.name_len > s.name.len {
+        return b""
+    }
+    return s.name[0..s.name_len]
+}
+
+func (s: &SignalSlot) StrVal() -> []u8 {
+    if s.str_len > s.str_val.len {
+        return b""
+    }
+    return s.str_val[0..s.str_len]
+}
+
+func (s: &SignalSlot) UniformFloat() -> f32 {
+    return match s.kind {
+        SignalKind.F32 => s.f32_val,
+        SignalKind.F64 => s.f64_val as f32,
+        SignalKind.I64 => s.i64_val as f32,
+        SignalKind.Vec4 => s.vec4_val.x,
+        SignalKind.Bool => {
+            if s.bool_val {
+                1.0f32
+            } else {
+                0.0f32
+            }
+        },
+        SignalKind.Str => 0.0f32,
+    }
+}
+
+struct UniformPacket {
+    version: u16,
+    flags: u16,
+    revision: u32,
+    time_s: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    dpr: f32,
+    pointer_x: f32,
+    pointer_y: f32,
+    pointer_buttons: u8,
+    key_mask: u32,
+    gamepad_x: f32,
+    gamepad_y: f32,
+    signals: [16]f32,
+    signal_count: u32,
+    surface_mask: u32,
+    frame_meta: u32,
+    crc32: u32,
+}
+
+enum PacketError : u8 {
+    Ok = 0,
+    BufferTooSmall = 1,
+    BadMagic = 2,
+    BadVersion = 3,
+    BadSignalCount = 4,
+    CrcMismatch = 5,
+    NonFiniteFloat = 6,
+}
+
+struct SurfaceHub {
+    name: [48]u8,
+    name_len: usize,
+    state: SurfaceState,
+    revision: u32,
+    time_s: f32,
+    surface_mask: u32,
+    input: InputFrame,
+    slots: [16]SignalSlot,
+    slot_count: usize,
+    uniforms_used: usize,
+    last_uniform: [16]f32,
+}
+
+func NewSurfaceHub(name: []u8, surface_mask: u32) -> SurfaceHub {
+    var hub: SurfaceHub
+    var n = name.len
+    if n > KSTG_MAX_NAME_LEN {
+        n = KSTG_MAX_NAME_LEN
+    }
+    hub.name_len = text.Put(hub.name[..], 0, name[0..n])
+    hub.state = SurfaceState.Detached
+    hub.revision = 0u32
+    hub.time_s = 0.0f32
+    hub.surface_mask = if surface_mask == 0u32 {
+        SURFACE_ALL
+    } else {
+        surface_mask
+    }
+    hub.input = DefaultInputFrame()
+    hub.slot_count = 0
+    hub.uniforms_used = 0
+    return hub
+}
+
+func (h: &SurfaceHub) Name() -> []u8 {
+    if h.name_len > h.name.len {
+        return b""
+    }
+    return h.name[0..h.name_len]
+}
+
+func (h: &mut SurfaceHub) Transition(to: SurfaceState) -> bool {
+    guard CanSurfaceTransition(h.state, to) else {
+        return false
+    }
+    h.state = to
+    return true
+}
+
+func (h: &mut SurfaceHub) Mount() -> bool {
+    return h.Transition(SurfaceState.Mounted)
+}
+
+func (h: &mut SurfaceHub) Activate() -> bool {
+    return h.Transition(SurfaceState.Active)
+}
+
+func (h: &mut SurfaceHub) Pause() -> bool {
+    return h.Transition(SurfaceState.Paused)
+}
+
+func (h: &mut SurfaceHub) Dispose() -> bool {
+    return h.Transition(SurfaceState.Disposed)
+}
+
+func (h: &mut SurfaceHub) SetInput(frame: InputFrame) {
+    h.input = frame
+    if h.input.dpr <= 0.0f32 || !(h.input.dpr == h.input.dpr) {
+        h.input.dpr = 1.0f32
+    }
+}
+
+func (h: &SurfaceHub) FindSlot(name: []u8) -> ?usize {
+    for i in 0..h.slot_count {
+        if i >= KSTG_MAX_SIGNALS {
+            break
+        }
+        if text.Equal(h.slots[i].Name(), name) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (h: &mut SurfaceHub) ensureSlot(name: []u8, kind: SignalKind) -> ?usize {
+    guard name.len > 0 && name.len <= KSTG_MAX_NAME_LEN else {
+        return none
+    }
+    let existing = h.FindSlot(name)
+    if existing.is_some() {
+        return existing
+    }
+    guard h.slot_count < KSTG_MAX_SIGNALS else {
+        return none
+    }
+    let idx = h.slot_count
+    let width: usize = if kind == SignalKind.Vec4 {
+        4
+    } else if kind == SignalKind.Str {
+        0
+    } else {
+        1
+    }
+    var has_u = false
+    var u_idx: usize = 0
+    if width > 0 && h.uniforms_used + width <= KSTG_MAX_SIGNALS {
+        u_idx = h.uniforms_used
+        h.uniforms_used += width
+        has_u = true
+    }
+    var slot: SignalSlot
+    slot.name_len = text.Put(slot.name[..], 0, name)
+    slot.target_id = kdb.HashID(name)
+    slot.kind = kind
+    slot.uniform_idx = u_idx
+    slot.has_uniform = has_u
+    slot.dirty = true
+    h.slots[idx] = slot
+    h.slot_count += 1
+    return some(idx)
+}
+
+func (h: &mut SurfaceHub) bumpRevision() {
+    if h.revision < 0xffffffffu32 {
+        h.revision += 1u32
+    }
+}
+
+func isFiniteF32(v: f32) -> bool {
+    let bits = math.f32_bits(v)
+    return (bits & 0x7f800000u32) != 0x7f800000u32
+}
+
+func putU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    if off + 2 <= buf.len {
+        buf[off] = (v & 0xffu16) as u8
+        buf[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+    }
+}
+
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    if off + 4 <= buf.len {
+        buf[off] = (v & 0xffu32) as u8
+        buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+        buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+        buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+    }
+}
+
+func putF32LE(mut buf: []mut u8, off: usize, v: f32) {
+    putU32LE(buf, off, math.f32_bits(v))
+}
+
+func getU16LE(buf: []u8, off: usize) -> u16 {
+    if off + 2 > buf.len {
+        return 0u16
+    }
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    if off + 4 > buf.len {
+        return 0u32
+    }
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+func getF32LE(buf: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(getU32LE(buf, off))
+}
+
+func (h: &mut SurfaceHub) SetF32(name: []u8, val: f32) -> bool {
+    guard isFiniteF32(val) else {
+        return false
+    }
+    let idx_opt = h.ensureSlot(name, SignalKind.F32)
+    guard idx_opt.is_some() else {
+        return false
+    }
+    let idx = idx_opt.val
+    if h.slots[idx].f32_val == val && h.slots[idx].kind == SignalKind.F32 && !h.slots[idx].dirty {
+        return true
+    }
+    h.slots[idx].kind = SignalKind.F32
+    h.slots[idx].f32_val = val
+    h.slots[idx].dirty = true
+    if h.slots[idx].has_uniform && h.slots[idx].uniform_idx < KSTG_MAX_SIGNALS {
+        h.last_uniform[h.slots[idx].uniform_idx] = val
+    }
+    h.bumpRevision()
+    return true
+}
+
+func (h: &mut SurfaceHub) SetF64(name: []u8, val: f64) -> bool {
+    let f = val as f32
+    guard isFiniteF32(f) else {
+        return false
+    }
+    let idx_opt = h.ensureSlot(name, SignalKind.F64)
+    guard idx_opt.is_some() else {
+        return false
+    }
+    let idx = idx_opt.val
+    h.slots[idx].kind = SignalKind.F64
+    h.slots[idx].f64_val = val
+    h.slots[idx].dirty = true
+    if h.slots[idx].has_uniform && h.slots[idx].uniform_idx < KSTG_MAX_SIGNALS {
+        h.last_uniform[h.slots[idx].uniform_idx] = f
+    }
+    h.bumpRevision()
+    return true
+}
+
+func (h: &mut SurfaceHub) SetI64(name: []u8, val: i64) -> bool {
+    let idx_opt = h.ensureSlot(name, SignalKind.I64)
+    guard idx_opt.is_some() else {
+        return false
+    }
+    let idx = idx_opt.val
+    h.slots[idx].kind = SignalKind.I64
+    h.slots[idx].i64_val = val
+    h.slots[idx].dirty = true
+    if h.slots[idx].has_uniform && h.slots[idx].uniform_idx < KSTG_MAX_SIGNALS {
+        h.last_uniform[h.slots[idx].uniform_idx] = val as f32
+    }
+    h.bumpRevision()
+    return true
+}
+
+func (h: &mut SurfaceHub) SetVec4(name: []u8, val: Vec4) -> bool {
+    guard isFiniteF32(val.x) && isFiniteF32(val.y) && isFiniteF32(val.z) && isFiniteF32(val.w) else {
+        return false
+    }
+    let idx_opt = h.ensureSlot(name, SignalKind.Vec4)
+    guard idx_opt.is_some() else {
+        return false
+    }
+    let idx = idx_opt.val
+    h.slots[idx].kind = SignalKind.Vec4
+    h.slots[idx].vec4_val = val
+    h.slots[idx].dirty = true
+    if h.slots[idx].has_uniform && h.slots[idx].uniform_idx + 4 <= KSTG_MAX_SIGNALS {
+        let base = h.slots[idx].uniform_idx
+        h.last_uniform[base] = val.x
+        h.last_uniform[base + 1] = val.y
+        h.last_uniform[base + 2] = val.z
+        h.last_uniform[base + 3] = val.w
+    }
+    h.bumpRevision()
+    return true
+}
+
+func (h: &mut SurfaceHub) SetBool(name: []u8, val: bool) -> bool {
+    let idx_opt = h.ensureSlot(name, SignalKind.Bool)
+    guard idx_opt.is_some() else {
+        return false
+    }
+    let idx = idx_opt.val
+    h.slots[idx].kind = SignalKind.Bool
+    h.slots[idx].bool_val = val
+    h.slots[idx].dirty = true
+    if h.slots[idx].has_uniform && h.slots[idx].uniform_idx < KSTG_MAX_SIGNALS {
+        h.last_uniform[h.slots[idx].uniform_idx] = if val {
+            1.0f32
+        } else {
+            0.0f32
+        }
+    }
+    h.bumpRevision()
+    return true
+}
+
+func (h: &mut SurfaceHub) SetStr(name: []u8, val: []u8) -> bool {
+    guard val.len <= KSTG_MAX_STR_LEN else {
+        return false
+    }
+    let idx_opt = h.ensureSlot(name, SignalKind.Str)
+    guard idx_opt.is_some() else {
+        return false
+    }
+    let idx = idx_opt.val
+    h.slots[idx].kind = SignalKind.Str
+    h.slots[idx].str_len = text.Put(h.slots[idx].str_val[..], 0, val)
+    h.slots[idx].dirty = true
+    h.bumpRevision()
+    return true
+}
+
+func (h: &SurfaceHub) GetF32(name: []u8) -> ?f32 {
+    let idx = h.FindSlot(name)
+    guard idx.is_some() else {
+        return none
+    }
+    return some(h.slots[idx.val].UniformFloat())
+}
+
+func (h: &SurfaceHub) GetBool(name: []u8) -> ?bool {
+    let idx = h.FindSlot(name)
+    guard idx.is_some() else {
+        return none
+    }
+    let s = &h.slots[idx.val]
+    return some(s.bool_val)
+}
+
+func (h: &SurfaceHub) GetI64(name: []u8) -> ?i64 {
+    let idx = h.FindSlot(name)
+    guard idx.is_some() else {
+        return none
+    }
+    return some(h.slots[idx.val].i64_val)
+}
+
+func (h: &SurfaceHub) GetVec4(name: []u8) -> ?Vec4 {
+    let idx = h.FindSlot(name)
+    guard idx.is_some() else {
+        return none
+    }
+    return some(h.slots[idx.val].vec4_val)
+}
+
+func (h: &SurfaceHub) GetStr(name: []u8) -> []u8 {
+    let idx = h.FindSlot(name)
+    guard idx.is_some() else {
+        return b""
+    }
+    return h.slots[idx.val].StrVal()
+}
+
+func (h: &SurfaceHub) DirtyCount() -> usize {
+    var count: usize = 0
+    for i in 0..h.slot_count {
+        if h.slots[i].dirty {
+            count += 1
+        }
+    }
+    return count
+}
+
+func (h: &mut SurfaceHub) ClearDirty() {
+    for i in 0..h.slot_count {
+        h.slots[i].dirty = false
+    }
+}
+
+func (h: &SurfaceHub) BuildUniformPacket() -> UniformPacket {
+    var pkt: UniformPacket
+    pkt.version = KSTG_VERSION
+    var flags: u16 = KSTG_FLAG_HAS_INPUT
+    if h.state == SurfaceState.Paused {
+        flags |= KSTG_FLAG_PAUSED
+    }
+    if (h.surface_mask & SURFACE_SVG) != 0u32 && h.DirtyCount() > 0 {
+        flags |= KSTG_FLAG_DIRTY_SVG
+    }
+    if (h.surface_mask & SURFACE_DESKTOP) != 0u32 {
+        flags |= KSTG_FLAG_DESKTOP
+    }
+    pkt.flags = flags
+    pkt.revision = h.revision
+    pkt.time_s = h.time_s
+    pkt.viewport_w = h.input.viewport_w
+    pkt.viewport_h = h.input.viewport_h
+    pkt.dpr = h.input.dpr
+    pkt.pointer_x = h.input.pointer_x
+    pkt.pointer_y = h.input.pointer_y
+    pkt.pointer_buttons = h.input.pointer_buttons
+    pkt.key_mask = h.input.key_mask
+    pkt.gamepad_x = h.input.gamepad_x
+    pkt.gamepad_y = h.input.gamepad_y
+    var used = h.uniforms_used
+    if used > KSTG_MAX_SIGNALS {
+        used = KSTG_MAX_SIGNALS
+    }
+    for i in 0..used {
+        pkt.signals[i] = h.last_uniform[i]
+    }
+    pkt.signal_count = used as u32
+    pkt.surface_mask = h.surface_mask
+    pkt.frame_meta = h.slot_count as u32
+    pkt.crc32 = 0u32
+    return pkt
+}
+
+// EncodeUniformPacket serializes a 128-byte KSTG binary uniform packet with trailing IEEE CRC32.
+func EncodeUniformPacket(pkt: &UniformPacket, mut out: []mut u8) -> usize {
+    guard out.len >= KSTG_PACKET_SIZE else {
+        return 0
+    }
+    guard (pkt.signal_count as usize) <= KSTG_MAX_SIGNALS else {
+        return 0
+    }
+    putU32LE(out, 0, KSTG_MAGIC)
+    putU16LE(out, 4, KSTG_VERSION)
+    putU16LE(out, 6, pkt.flags)
+    putU32LE(out, 8, pkt.revision)
+    putF32LE(out, 12, pkt.time_s)
+    putF32LE(out, 16, pkt.viewport_w)
+    putF32LE(out, 20, pkt.viewport_h)
+    putF32LE(out, 24, pkt.dpr)
+    putF32LE(out, 28, pkt.pointer_x)
+    putF32LE(out, 32, pkt.pointer_y)
+    putU32LE(out, 36, PackButtonsKeys(pkt.pointer_buttons, pkt.key_mask))
+    putF32LE(out, 40, pkt.gamepad_x)
+    putF32LE(out, 44, pkt.gamepad_y)
+    for i in 0..KSTG_MAX_SIGNALS {
+        putF32LE(out, 48 + i * 4, pkt.signals[i])
+    }
+    putU32LE(out, 112, pkt.signal_count)
+    putU32LE(out, 116, pkt.surface_mask)
+    putU32LE(out, 120, pkt.frame_meta)
+    let crc = wire.Crc32Ieee(out[0..KSTG_CRC_OFFSET])
+    putU32LE(out, KSTG_CRC_OFFSET, crc)
+    return KSTG_PACKET_SIZE
+}
+
+// DecodeUniformPacket validates magic, version, signal count, IEEE CRC32, and finite floats.
+func DecodeUniformPacket(buf: []u8, out: &mut UniformPacket) -> PacketError {
+    guard buf.len >= KSTG_PACKET_SIZE else {
+        return PacketError.BufferTooSmall
+    }
+    guard getU32LE(buf, 0) == KSTG_MAGIC else {
+        return PacketError.BadMagic
+    }
+    let ver = getU16LE(buf, 4)
+    guard ver == KSTG_VERSION else {
+        return PacketError.BadVersion
+    }
+    let sig_count = getU32LE(buf, 112)
+    guard (sig_count as usize) <= KSTG_MAX_SIGNALS else {
+        return PacketError.BadSignalCount
+    }
+    let expected_crc = wire.Crc32Ieee(buf[0..KSTG_CRC_OFFSET])
+    let got_crc = getU32LE(buf, KSTG_CRC_OFFSET)
+    guard expected_crc == got_crc else {
+        return PacketError.CrcMismatch
+    }
+    let time_s = getF32LE(buf, 12)
+    let vw = getF32LE(buf, 16)
+    let vh = getF32LE(buf, 20)
+    let dpr = getF32LE(buf, 24)
+    let px = getF32LE(buf, 28)
+    let py = getF32LE(buf, 32)
+    let gx = getF32LE(buf, 40)
+    let gy = getF32LE(buf, 44)
+    guard isFiniteF32(time_s) && isFiniteF32(vw) && isFiniteF32(vh) && isFiniteF32(dpr) && isFiniteF32(px) && isFiniteF32(py) && isFiniteF32(gx) && isFiniteF32(gy) else {
+        return PacketError.NonFiniteFloat
+    }
+    let bk = getU32LE(buf, 36)
+    for i in 0..KSTG_MAX_SIGNALS {
+        let sv = getF32LE(buf, 48 + i * 4)
+        guard isFiniteF32(sv) else {
+            return PacketError.NonFiniteFloat
+        }
+        out.signals[i] = sv
+    }
+    out.version = ver
+    out.flags = getU16LE(buf, 6)
+    out.revision = getU32LE(buf, 8)
+    out.time_s = time_s
+    out.viewport_w = vw
+    out.viewport_h = vh
+    out.dpr = dpr
+    out.pointer_x = px
+    out.pointer_y = py
+    out.pointer_buttons = UnpackButtons(bk)
+    out.key_mask = UnpackKeyMask(bk)
+    out.gamepad_x = gx
+    out.gamepad_y = gy
+    out.signal_count = sig_count
+    out.surface_mask = getU32LE(buf, 116)
+    out.frame_meta = getU32LE(buf, 120)
+    out.crc32 = got_crc
+    return PacketError.Ok
+}
+
+func formatF32Fixed2(v: f32, mut out: []mut u8) -> usize {
+    var pos: usize = 0
+    var mag = v
+    if mag < 0.0f32 {
+        pos = text.Byte(out, pos, 45u8)
+        mag = -mag
+    }
+    let scaled = (mag * 100.0f32 + 0.5f32) as u64
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    var num_buf: [24]u8
+    let w_slice = text.FormatU64(whole, num_buf[..]) ?? b"0"
+    pos = text.Put(out, pos, w_slice)
+    pos = text.Byte(out, pos, 46u8)
+    let tens = (frac / 10u64) as u8
+    let ones = (frac % 10u64) as u8
+    pos = text.Byte(out, pos, 48u8 + tens)
+    pos = text.Byte(out, pos, 48u8 + ones)
+    return pos
+}
+
+func formatSignalText(slot: &SignalSlot, mut out: []mut u8) -> usize {
+    return match slot.kind {
+        SignalKind.F32 => formatF32Fixed2(slot.f32_val, out),
+        SignalKind.F64 => formatF32Fixed2(slot.f64_val as f32, out),
+        SignalKind.I64 => {
+            var pos: usize = 0
+            var mag: u64 = 0u64
+            if slot.i64_val < 0i64 {
+                pos = text.Byte(out, pos, 45u8)
+                mag = (0i64 - slot.i64_val) as u64
+            } else {
+                mag = slot.i64_val as u64
+            }
+            var nbuf: [24]u8
+            let s = text.FormatU64(mag, nbuf[..]) ?? b"0"
+            text.Put(out, pos, s)
+        },
+        SignalKind.Vec4 => {
+            var pos = formatF32Fixed2(slot.vec4_val.x, out)
+            pos = text.Byte(out, pos, 44u8)
+            pos += formatF32Fixed2(slot.vec4_val.y, out[pos..])
+            pos = text.Byte(out, pos, 44u8)
+            pos += formatF32Fixed2(slot.vec4_val.z, out[pos..])
+            pos = text.Byte(out, pos, 44u8)
+            pos += formatF32Fixed2(slot.vec4_val.w, out[pos..])
+            pos
+        },
+        SignalKind.Bool => {
+            if slot.bool_val {
+                text.Put(out, 0, b"true")
+            } else {
+                text.Put(out, 0, b"false")
+            }
+        },
+        SignalKind.Str => text.Put(out, 0, slot.StrVal()),
+    }
+}
+
+// EmitSurfaceKdb encodes dirty signal slots plus optional SVG path/attr updates
+// into a single fused KDB1 binary frame via shimu.web.kdb.Writer.
+func EmitSurfaceKdb(hub: &mut SurfaceHub, svg_target: []u8, svg_path_d: []u8, mut out: []mut u8) -> usize {
+    var w: kdb.Writer
+    guard w.Init(out) else {
+        return 0
+    }
+    guard w.SetRevision(hub.revision) else {
+        return 0
+    }
+    let stage_id = kdb.HashID(hub.Name())
+    var val_buf: [160]u8
+    var emitted: usize = 0
+    for i in 0..hub.slot_count {
+        if i >= KSTG_MAX_SIGNALS {
+            break
+        }
+        let s = &hub.slots[i]
+        if !s.dirty {
+            continue
+        }
+        let vlen = formatSignalText(s, val_buf[..])
+        let sname = s.Name()
+        let ok_sig = w.Signal(stage_id, sname, val_buf[0..vlen])
+        let ok_txt = w.Text(s.target_id, val_buf[0..vlen])
+        guard ok_sig && ok_txt else {
+            return 0
+        }
+        emitted += 1
+    }
+    if svg_target.len > 0 && svg_path_d.len > 0 {
+        let svg_id = kdb.HashID(svg_target)
+        guard w.Attr(svg_id, b"d", svg_path_d) else {
+            return 0
+        }
+        emitted += 1
+    }
+    if emitted == 0 {
+        return 0
+    }
+    let total = w.Finish()
+    if total > 0 {
+        hub.ClearDirty()
+    }
+    return total
+}
+
+// EncodeDesktopFrame wraps a 128-byte KSTG uniform packet inside a signed
+// shimu.desktop SIPC envelope for native window parity.
+func EncodeDesktopFrame(hub: &SurfaceHub, secret: []u8, origin: []u8, seq: u64, timestamp_ms: u64, nonce: []u8, mut out: []mut u8) -> (desktop.IpcError, usize) {
+    var kstg_buf: [128]u8
+    let pkt = hub.BuildUniformPacket()
+    let kstg_len = EncodeUniformPacket(&pkt, kstg_buf[..])
+    guard kstg_len == KSTG_PACKET_SIZE else {
+        return (desktop.IpcError.DispatchFailed, 0)
+    }
+    return desktop.SignEnvelope(secret, origin, desktop.BRIDGE_FLAG_NONE, seq, timestamp_ms, nonce, kstg_buf[0..kstg_len], out)
+}
+
+func updateSignal(hub: &mut SurfaceHub, name: []u8, val: f32) -> bool {
+    return hub.SetF32(name, val)
+}
+
+func packUniforms(hub: &SurfaceHub, mut kstg_out: []mut u8) -> usize {
+    let pkt = hub.BuildUniformPacket()
+    return EncodeUniformPacket(&pkt, kstg_out)
+}
+
+func emitKdb(hub: &mut SurfaceHub, svg_target: []u8, svg_path_d: []u8, mut kdb_out: []mut u8) -> usize {
+    return EmitSurfaceKdb(hub, svg_target, svg_path_d, kdb_out)
+}
+
+// Protocol-verified entrypoint:
+//   call.stage.updateSignal -> call.stage.packUniforms -> call.stage.emitKdb -> return
+func SyncFrame(hub: &mut SurfaceHub, sig_name: []u8, sig_val: f32, svg_target: []u8, svg_path_d: []u8, mut kstg_out: []mut u8, mut kdb_out: []mut u8) -> (usize, usize) {
+    let _ = updateSignal(hub, sig_name, sig_val)
+    let kstg_len = packUniforms(hub, kstg_out)
+    let kdb_len = emitKdb(hub, svg_target, svg_path_d, kdb_out)
+    return (kstg_len, kdb_len)
+}
+
+verify "KSTG signal slot count stays strictly within 16-float uniform block"(count: u64) {
+    verify.invariant(!ValidSignalCount(count) || count <= 16u64, "signal_count bounded by 16")
+    verify.invariant(ValidSignalCount(0u64) && ValidSignalCount(16u64), "empty and full blocks accepted")
+    verify.invariant(!ValidSignalCount(17u64), "overflowing signal count rejected")
+}
+
+verify "KSTG packet buffer framing stays >= 128 bytes"(len: u64) {
+    verify.invariant(!ValidPacketLength(len) || len >= 128u64, "encoded KSTG packet requires 128 bytes")
+    verify.invariant(!ValidPacketLength(127u64), "truncated packet buffer rejected")
+}
+
+verify "surface FSM disposed state accepts zero outgoing transitions"(to_code: u64) {
+    verify.invariant(!CanSurfaceTransitionCode(4u64, to_code), "disposed surface rejects all transitions")
+}
+
+verify "surface FSM respects Detached -> Mounted -> Active -> Paused -> Disposed"(ok: bool) {
+    verify.invariant(!CanSurfaceTransitionCode(0u64, 2u64), "cannot activate detached surface")
+    verify.invariant(!CanSurfaceTransitionCode(0u64, 3u64), "cannot pause detached surface")
+    verify.invariant(!ok || CanSurfaceTransitionCode(0u64, 1u64), "detached mounts cleanly")
+    verify.invariant(!ok || CanSurfaceTransitionCode(1u64, 2u64), "mounted activates cleanly")
+    verify.invariant(!ok || CanSurfaceTransitionCode(2u64, 3u64), "active pauses cleanly")
+    verify.invariant(!ok || CanSurfaceTransitionCode(3u64, 2u64), "paused resumes cleanly")
+    verify.invariant(!ok || CanSurfaceTransitionCode(3u64, 4u64), "paused disposes cleanly")
+}

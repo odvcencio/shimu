@@ -23,6 +23,14 @@ Shimu is a web framework written in [Kuda](https://github.com/odvcencio/kuda). Y
 
 The same language also reaches the browser as WebAssembly, so games, 3D scenes and their servers can share code. Your app needs no Node, npm or Go to build or run. Guides and live demos are at [shimu.m31labs.dev](https://shimu.m31labs.dev).
 
+### Cycle 1 highlights
+
+- **Reactive data graph (`web/graph`):** Declarative `@query`, `@derive`, and `@live` DAG directives compiled into `pages/graph_gen.kd` with static cycle rejection and KDB delta streaming.
+- **Whole-app verification (`shimu verify --app`):** Static security/budget audits across routes, `@action` handlers, `@live` streams, and `<Stage>` elements, with `--facts` zero-alloc enforcement and emitted `pages/capacities_gen.kd` / `.kuda/app_security.protocol` proofs.
+- **Schema scaffolding (`web/schema` + `shimu generate`):** Zero-alloc `shimu generate resource|migration` emitting models, workbench `.kdm` views, WebMCP tools, and checksummed SQL migrations.
+- **Unified stage runtime (`web/stage`):** Verified `stage.protocol` contract and compiled browser runtime (`web/stage/stage_runtime.js`) powering progressive WebGPU/Canvas2D `<Stage>` surfaces.
+- **Generalized game foundation (`game/{entity,state,ai}`):** Reusable entity pools, hierarchical state machines, and steering/utility AI primitives with zero fighting-game coupling.
+
 ## Build your first app
 
 You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) with [ES module support](https://github.com/odvcencio/kuda/commit/eb62b67bda4fb3b4a4cfee1bfd110a877aa4ef78) on your `PATH`, and a checkout of this repository. The steps take you to Nightwatch, a small observing log with a sky chart, a form and a guide page.
@@ -437,7 +445,7 @@ func TwoSteps() -> bool {
 - The length of `steps` is the most steps one frame may run. `true` in `Init` keeps the rest for later, and `false` drops it.
 - Copy the loop together with your world to save a checkpoint.
 
-Around it are menus and screens (`flow`, `focus`), saves and settings (`storage`, `settings`), replays and training tools (`replay`, `training`, `prove`), opponents and crowds (`fighterai`, `teamai`, `navmesh`), and the rules of a fighting game (`fighter`, `arena3d`, `drama`, `feel`). `clock` and `netsync` keep time.
+Around it are generalized entity/state/AI building blocks (`entity`, `state`, `ai`), menus and screens (`flow`, `focus`), saves and settings (`storage`, `settings`), replays and proof helpers (`replay`, `prove`), crowd and navigation tools (`teamai`, `navmesh`), and game-feel helpers (`feel`). `clock` and `netsync` keep time.
 
 ## Get the same result everywhere: `det/`
 

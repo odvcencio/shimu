@@ -1,0 +1,103 @@
+pkg main
+
+import (
+    std.text
+    shimu.web.appverify
+)
+
+test "appVerifyParseArgs handles flags, defaults, and invalid arguments" {
+    var opts: AppVerifyOpts
+    var empty: [0]str
+    assert(appVerifyParseArgs(empty[..], &mut opts))
+    assert(opts.checkApp && opts.emitProtocol && !opts.checkFacts)
+    assert(text.Equal(opts.root[0..opts.rootLen], b"."))
+    var flags: [4]str = ["--app", "--facts", "--emit-protocol", "--root"]
+    assert(!appVerifyParseArgs(flags[..], &mut opts))
+    var full: [5]str = ["--app", "--facts", "--emit-protocol", "--root", "/tmp/demo-app"]
+    assert(appVerifyParseArgs(full[..], &mut opts))
+    assert(opts.checkApp && opts.checkFacts && opts.emitProtocol)
+    assert(text.Equal(opts.root[0..opts.rootLen], b"/tmp/demo-app"))
+    var bad: [1]str = ["--bogus"]
+    assert(!appVerifyParseArgs(bad[..], &mut opts))
+}
+
+test "appVerifyScanBuffer detects @action, @public_action, @live, and @stage policies" {
+    var spec: appverify.AppSpec
+    appverify.InitAppSpec(&mut spec)
+    let clean = b"@auth\n@csrf\n@role(\"editor\")\n@action func create_note(title: str) {\n    // protected\n}\n\n@public_action @rate_limit\n@action func submit_contact() {\n    // rate-limited\n}\n\n<div @live=\"public:status\"></div>\n<div @live=\"private:admin\" role=\"admin\"></div>\n<div @live=\"tenant:acme\" tenant_scope=\"org_id\"></div>\n<Stage name=\"ocean\" shader=\"shaders/ocean.sel\" />\n"
+    appVerifyScanBuffer(clean, b"notes/page.kdm", true, &mut spec)
+    var report: appverify.AuditReport
+    assert(appverify.AuditApp(&spec, &mut report))
+    assert(spec.route_count == 1)
+    assert(spec.action_count == 2)
+    assert(spec.live_count == 3)
+    assert(spec.stage_count == 1)
+    // Unprotected action + unscoped tenant live stream fail closed.
+    appverify.InitAppSpec(&mut spec)
+    let bad = b"@action func delete_all() {\n    // no auth, no csrf\n}\n<div @live=\"tenant:billing\"></div>\n"
+    appVerifyScanBuffer(bad, b"admin/page.kdm", true, &mut spec)
+    assert(!appverify.AuditApp(&spec, &mut report))
+    assert(report.total_findings >= 3)
+}
+
+test "appVerifyCheckFactsJson enforces max_stack_bytes and zero-alloc budget" {
+    let ok_json = b"{\n  \"functions\": [\n    {\"name\": \"main.handle\", \"stack_bytes_max\": 1024, \"allocates\": false}\n  ]\n}\n"
+    var maxObs: u64 = 0u64
+    var hasAlloc = false
+    var badFn: [96]u8
+    var badLen: usize = 0
+    assert(appVerifyCheckFactsJson(ok_json, true, 4096u64, &mut maxObs, &mut hasAlloc, &mut badFn, &mut badLen))
+    assert(maxObs == 1024u64 && !hasAlloc)
+    let alloc_json = b"{\n  \"functions\": [\n    {\"name\": \"main.leaky\", \"stack_bytes_max\": 256, \"allocates\": true}\n  ]\n}\n"
+    assert(!appVerifyCheckFactsJson(alloc_json, true, 4096u64, &mut maxObs, &mut hasAlloc, &mut badFn, &mut badLen))
+    assert(hasAlloc && text.Equal(badFn[0..badLen], b"main.leaky"))
+    let stack_json = b"{\n  \"functions\": [\n    {\"name\": \"main.deep\", \"stack_bytes_max\": 99999, \"allocates\": false}\n  ]\n}\n"
+    assert(!appVerifyCheckFactsJson(stack_json, true, 4096u64, &mut maxObs, &mut hasAlloc, &mut badFn, &mut badLen))
+    assert(!hasAlloc && maxObs == 99999u64 && text.Equal(badFn[0..badLen], b"main.deep"))
+}
+
+func appVerifyTestCleanup() uses /fs:rw {
+    fs.unlink("/tmp/shimu-app-verify-e2e/pages/capacities_gen.kd")
+    fs.unlink("/tmp/shimu-app-verify-e2e/.kuda/appsec/appsec.kd")
+    fs.unlink("/tmp/shimu-app-verify-e2e/.kuda/app_security.protocol")
+    fs.unlink("/tmp/shimu-app-verify-e2e/app/notes/page.kdm")
+    fs.unlink("/tmp/shimu-app-verify-e2e/public/app.js")
+    fs.unlink("/tmp/shimu-app-verify-e2e/shimu.toml")
+    fs.unlink("/tmp/shimu-app-verify-e2e/kuda.toml")
+    fs.rmdir("/tmp/shimu-app-verify-e2e/pages")
+    fs.rmdir("/tmp/shimu-app-verify-e2e/.kuda/appsec")
+    fs.rmdir("/tmp/shimu-app-verify-e2e/.kuda")
+    fs.rmdir("/tmp/shimu-app-verify-e2e/app/notes")
+    fs.rmdir("/tmp/shimu-app-verify-e2e/app")
+    fs.rmdir("/tmp/shimu-app-verify-e2e/public")
+    fs.rmdir("/tmp/shimu-app-verify-e2e")
+}
+
+test "appVerifyRun end-to-end passes clean app and fails closed on violations" uses /env:ro, /fs:rw, /proc:exec, /io/stdout:wo {
+    appVerifyTestCleanup()
+    defer appVerifyTestCleanup()
+    assert(fs.mkdir_all("/tmp/shimu-app-verify-e2e/app/notes").err == 0)
+    assert(fs.mkdir_all("/tmp/shimu-app-verify-e2e/public").err == 0)
+    let kuda_toml = b"[package]\nname = \"demo_verify\"\nmodule = \"local/demo_verify\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+    assert(fs.write_file("/tmp/shimu-app-verify-e2e/kuda.toml", kuda_toml).err == 0)
+    let shimu_toml = b"[limits]\nmax_connections = 1024\nmax_body_bytes = 65536\nmax_live_subscribers = 128\nmax_kdb_frame_bytes = 1024\nmax_routes = 16\nmax_actions = 16\n[budgets]\nmax_wire_js_bytes = 2048\nmax_stack_bytes = 32768\nrequire_zero_alloc_handlers = true\n"
+    assert(fs.write_file("/tmp/shimu-app-verify-e2e/shimu.toml", shimu_toml).err == 0)
+    assert(fs.write_file("/tmp/shimu-app-verify-e2e/public/app.js", b"export const ok = true;\n").err == 0)
+    let clean_page = b"@auth\n@csrf\n@role(\"editor\")\n@action func save_note() {}\n<div @live=\"tenant:acme\" tenant_scope=\"org_id\"></div>\n<Stage name=\"hero\" shader=\"shaders/hero.sel\" />\n"
+    assert(fs.write_file("/tmp/shimu-app-verify-e2e/app/notes/page.kdm", clean_page).err == 0)
+    var args: [4]str = ["--app", "--emit-protocol", "--root", "/tmp/shimu-app-verify-e2e"]
+    assert(appVerifyRun(args[..]) == 0)
+    assert(exists(b"/tmp/shimu-app-verify-e2e/pages/capacities_gen.kd"))
+    assert(exists(b"/tmp/shimu-app-verify-e2e/.kuda/app_security.protocol"))
+    // Now write an unprotected action -> must fail closed (exit 1).
+    let bad_page = b"@action func nuke_db() {}\n"
+    assert(fs.write_file("/tmp/shimu-app-verify-e2e/app/notes/page.kdm", bad_page).err == 0)
+    assert(appVerifyRun(args[..]) == 1)
+    // Restore clean page, but write an invalid negative limit -> must fail closed (exit 1).
+    assert(fs.write_file("/tmp/shimu-app-verify-e2e/app/notes/page.kdm", clean_page).err == 0)
+    assert(fs.write_file("/tmp/shimu-app-verify-e2e/shimu.toml", b"[limits]\nmax_connections = -1\n").err == 0)
+    assert(appVerifyRun(args[..]) == 1)
+    // Restore valid limits, but make JS exceed max_wire_js_bytes -> must fail closed (exit 1).
+    assert(fs.write_file("/tmp/shimu-app-verify-e2e/shimu.toml", b"[budgets]\nmax_wire_js_bytes = 4\n").err == 0)
+    assert(appVerifyRun(args[..]) == 1)
+}
