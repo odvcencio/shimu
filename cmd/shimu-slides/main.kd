@@ -1,0 +1,442 @@
+pkg main
+
+import (
+    std.fs as stdfs
+    std.text
+    shimu.slides.deck
+    shimu.slides.export
+    shimu.slides.render
+    shimu.slides.studio
+    shimu.slides.theme
+    shimu.web.webmcp
+)
+
+// Static scratch storage keeps stack frames small on native targets.
+var gSource: [65536]u8
+var gOut: [262144]u8
+var gSlideHtml: [16][8192]u8
+var gSlideHtmlLen: [16]usize
+var gDeck: deck.Deck
+var gWorkspace: studio.StudioWorkspace
+var gRegistry: webmcp.Registry
+
+func readAll(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let r = stdfs.ReadFileAll(path, dst)
+    if r.err != 0 {
+        return 0
+    }
+    return r.val
+}
+
+func writeAll(path: str, data: []u8) -> bool uses /fs:rw {
+    let written = fs.write_file(path, data)
+    return written.err == 0 && written.val == data.len
+}
+
+func ensureParent(path: str) uses /fs:rw {
+    let b = str.as_bytes(path)
+    var slash: usize = 0
+    var found = false
+    for i in 0..b.len {
+        if b[i] == 47u8 {
+            slash = i
+            found = true
+        }
+    }
+    if found && slash > 0 {
+        let _ = fs.mkdir_all(b[0..slash].as_str())
+    }
+}
+
+func fileExists(path: str) -> bool uses /fs:ro {
+    let f = fs.open_ro(path)
+    if f.err != 0 {
+        return false
+    }
+    fs.close(f.val)
+    return true
+}
+
+func loadDeck(path: str) -> bool uses /fs:ro, /io/stdout:wo {
+    let n = readAll(path, gSource[..])
+    if n == 0 {
+        println("Cannot read deck file: {}", path)
+        return false
+    }
+    deck.Parse(gSource[0..n], str.as_bytes(path), &mut gDeck)
+    return true
+}
+
+func buildSlideInputs(includeNotes: bool, mut out: []mut export.SlideInput) -> usize {
+    var count = gDeck.slides_len
+    if count > out.len {
+        count = out.len
+    }
+    if count > gSlideHtml.len {
+        count = gSlideHtml.len
+    }
+    let ropts = render.RenderOptions.{ include_notes: includeNotes, embed_styles: false }
+    for i in 0..count {
+        let s = &gDeck.slides[i]
+        let hlen = render.WriteSlideHTML(&gDeck, i, i == 0, &ropts, gSlideHtml[i][..], 0)
+        gSlideHtmlLen[i] = if hlen <= gSlideHtml[i].len { hlen } else { 0 }
+        let title = if s.title.len > 0 { s.title } else { s.id }
+        let notes = if includeNotes { deck.SlideNotes(&gDeck, i) } else { b"" }
+        out[i] = export.SlideInput.{
+            id: s.id,
+            title: title,
+            body_html: gSlideHtml[i][0..gSlideHtmlLen[i]],
+            plain_body: deck.SlideBody(&gDeck, i),
+            notes: notes,
+            png_bytes: b"",
+            duration_ms: 4000u32,
+        }
+    }
+    return count
+}
+
+func cmdThemes() -> i32 uses /io/stdout:wo {
+    for i in 0..theme.ThemeCount {
+        println("{}", theme.ThemeNameAt(i).as_str())
+    }
+    return 0
+}
+
+func cmdLayouts() -> i32 uses /io/stdout:wo {
+    for i in 0..theme.LayoutCount {
+        println("{}", theme.LayoutNameAt(i).as_str())
+    }
+    return 0
+}
+
+func cmdCheck(deckPath: str) -> i32 uses /fs:ro, /io/stdout:wo {
+    guard loadDeck(deckPath) else {
+        return 1
+    }
+    deck.Lint(&mut gDeck)
+    let st = deck.Analyze(&gDeck)
+    var errs: usize = 0
+    for i in 0..gDeck.diagnostics_len {
+        let d = &gDeck.diagnostics[i]
+        if d.severity == deck.DiagSeverity.Error {
+            errs += 1
+            println("ERROR {}:{}: {} ({})", d.file.as_str(), d.line, d.message.as_str(), d.code.as_str())
+        } else if d.severity == deck.DiagSeverity.Warning {
+            println("WARN {}:{}: {} ({})", d.file.as_str(), d.line, d.message.as_str(), d.code.as_str())
+        }
+    }
+    let valid = deck.Validate(&gDeck)
+    println("SLIDES_CHECK slides={} cues={} directives={} components={} errors={} valid={}", st.slide_count, st.cue_count, st.directive_count, st.component_count, errs, valid)
+    return if valid && errs == 0 { 0 } else { 1 }
+}
+
+func cmdBuild(deckPath: str, outPath: str, includeNotes: bool) -> i32 uses /fs:rw, /io/stdout:wo {
+    guard loadDeck(deckPath) else {
+        return 1
+    }
+    let opts = render.RenderOptions.{ include_notes: includeNotes, embed_styles: true }
+    let n = render.WriteDeckHTML(&gDeck, &opts, gOut[..])
+    guard n > 0 && n <= gOut.len else {
+        println("Deck render overflow.")
+        return 1
+    }
+    ensureParent(outPath)
+    guard writeAll(outPath, gOut[0..n]) else {
+        println("Cannot write {}", outPath)
+        return 1
+    }
+    println("Built {} ({} B)", outPath, n)
+    return 0
+}
+
+func cmdExport() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo {
+    var fmtRaw = b"single"
+    var deckPath = "deck.md"
+    var outPath = ""
+    var includeNotes = false
+    var pdfCapture = false
+    var pdfSteps = false
+    var pdfNav = false
+    var i: usize = 2
+    while i < os.argc() {
+        let arg = str.as_bytes(os.argv(i))
+        i += 1
+        if text.Equal(arg, b"--format") && i < os.argc() {
+            fmtRaw = str.as_bytes(os.argv(i))
+            i += 1
+        } else if text.Equal(arg, b"--deck") && i < os.argc() {
+            deckPath = os.argv(i)
+            i += 1
+        } else if text.Equal(arg, b"--out") && i < os.argc() {
+            outPath = os.argv(i)
+            i += 1
+        } else if text.Equal(arg, b"--no-notes") {
+            includeNotes = false
+        } else if text.Equal(arg, b"--include-notes") {
+            includeNotes = true
+        } else if text.Equal(arg, b"--capture") {
+            pdfCapture = true
+        } else if text.Equal(arg, b"--steps") {
+            pdfSteps = true
+        } else if text.Equal(arg, b"--pdf-navigation") {
+            pdfNav = true
+        } else {
+            println("Unknown export argument: {}", arg.as_str())
+            return 2
+        }
+    }
+    let fmtOpt = export.ParseExportFormat(fmtRaw)
+    guard fmtOpt.is_some() else {
+        println("Invalid export format: {}", fmtRaw.as_str())
+        return 2
+    }
+    let fmt = fmtOpt.val
+    guard loadDeck(deckPath) else {
+        return 1
+    }
+    var inputs: [16]export.SlideInput
+    let count = buildSlideInputs(includeNotes, inputs[..])
+    var opts = export.DefaultExportOptions(fmt)
+    if gDeck.meta.title.len > 0 {
+        opts.title = gDeck.meta.title
+    }
+    opts.theme = theme.NormalizeTheme(gDeck.meta.theme)
+    opts.include_notes = includeNotes
+    opts.pdf_capture = pdfCapture
+    opts.pdf_steps = pdfSteps
+    opts.pdf_navigation = pdfNav
+
+    var n: usize = 0
+    var target = outPath
+    match fmt {
+        export.ExportFormat.Single => {
+            if target.len == 0 {
+                target = "dist/deck.html"
+            }
+            n = export.WriteSingleHTML(opts, inputs[0..count], gOut[..])
+        },
+        export.ExportFormat.Spa => {
+            if target.len == 0 {
+                target = "dist/manifest.json"
+            }
+            n = export.WriteSpaManifestJSON(opts, inputs[0..count], gOut[..])
+        },
+        export.ExportFormat.Handout => {
+            if target.len == 0 {
+                target = "dist/handout.html"
+            }
+            n = export.WriteHandoutHTML(opts, inputs[0..count], gOut[..])
+        },
+        export.ExportFormat.Pdf => {
+            if target.len == 0 {
+                target = "dist/cdp-pdf.json"
+            }
+            n = export.BuildCDPPrintToPDF(1u64, opts, gOut[..])
+        },
+        export.ExportFormat.Frames => {
+            if target.len == 0 {
+                target = "dist/cdp-frames.json"
+            }
+            n = export.BuildCDPCaptureScreenshot(1u64, gOut[..])
+        },
+        export.ExportFormat.Mjpeg => {
+            if target.len == 0 {
+                target = "dist/video-manifest.json"
+            }
+            n = export.WriteVideoManifestJSON(opts, inputs[0..count], gOut[..])
+        },
+        export.ExportFormat.Pptx => {
+            if target.len == 0 {
+                target = "dist/deck.pptx"
+            }
+            n = export.WritePPTX(opts, inputs[0..count], gOut[..])
+        },
+    }
+    guard n > 0 && n <= gOut.len else {
+        println("Export failed or exceeded buffer.")
+        return 1
+    }
+    ensureParent(target)
+    guard writeAll(target, gOut[0..n]) else {
+        println("Cannot write export output: {}", target)
+        return 1
+    }
+    println("Exported {} ({} B, format={}, slides={}, notes={})", target, n, export.ExportFormatName(fmt).as_str(), count, includeNotes)
+    return 0
+}
+
+func cmdImport() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo {
+    var fromRaw = b""
+    var inputPath = ""
+    var outPath = ""
+    var i: usize = 2
+    while i < os.argc() {
+        let arg = str.as_bytes(os.argv(i))
+        i += 1
+        if text.Equal(arg, b"--from") && i < os.argc() {
+            fromRaw = str.as_bytes(os.argv(i))
+            i += 1
+        } else if text.Equal(arg, b"--out") && i < os.argc() {
+            outPath = os.argv(i)
+            i += 1
+        } else if inputPath.len == 0 {
+            inputPath = os.argv(i - 1)
+        } else {
+            return 2
+        }
+    }
+    let fmtOpt = export.ParseImportFormat(fromRaw)
+    guard fmtOpt.is_some() && inputPath.len > 0 else {
+        println("Usage: shimu slides import --from slidev|marp|quarto|pptx <input> [--out deck.md]")
+        return 2
+    }
+    let srcLen = readAll(inputPath, gSource[..])
+    guard srcLen > 0 else {
+        println("Cannot read input: {}", inputPath)
+        return 1
+    }
+    var n: usize = 0
+    if fmtOpt.val == export.ImportFormat.Pptx {
+        var slideXml: [65536]u8
+        let xmlLen = export.ReadZipEntry(gSource[0..srcLen], b"ppt/slides/slide1.xml", slideXml[..])
+        guard xmlLen > 0 else {
+            println("No ppt/slides/slide1.xml found in PPTX.")
+            return 1
+        }
+        n = export.ExtractPPTXSlideText(slideXml[0..xmlLen], gOut[..])
+    } else {
+        n = export.ImportMarkdownDeck(fmtOpt.val, gSource[0..srcLen], gOut[..])
+    }
+    guard n > 0 && n <= gOut.len else {
+        println("Import produced empty output or overflowed.")
+        return 1
+    }
+    if outPath.len > 0 {
+        ensureParent(outPath)
+        guard writeAll(outPath, gOut[0..n]) else {
+            return 1
+        }
+        println("Imported {} ({} B)", outPath, n)
+    } else {
+        println("{}", gOut[0..n].as_str())
+    }
+    return 0
+}
+
+func cmdPreview(deckPath: str) -> i32 uses /fs:ro, /io/stdout:wo {
+    guard loadDeck(deckPath) else {
+        return 1
+    }
+    let opts = render.RenderOptions.{ include_notes: false, embed_styles: true }
+    let n = render.WriteDeckHTML(&gDeck, &opts, gOut[..])
+    guard n > 0 && n <= gOut.len else {
+        return 1
+    }
+    var sha: [64]u8
+    let sn = studio.Sha256Hex(gOut[0..n], sha[..])
+    println("SLIDES_PREVIEW bytes={} slides={} sha256={}", n, gDeck.slides_len, sha[0..sn].as_str())
+    return 0
+}
+
+func cmdMCP() -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo {
+    guard studio.RegisterStudioTools(&mut gRegistry) else {
+        return 1
+    }
+    gWorkspace.edit_enabled = true
+    gWorkspace.watch_enabled = true
+    var reqBuf: [8192]u8
+    let n = fs.read_fd(0, reqBuf[..])
+    if n.err != 0 || n.val == 0 {
+        let outLen = gRegistry.WriteInitializeJSON(b"1", gOut[..])
+        println("{}", gOut[0..outLen].as_str())
+        return 0
+    }
+    let trimmed = text.TrimAscii(reqBuf[0..n.val])
+    let outLen = studio.DispatchStudioMCP(&gRegistry, &mut gWorkspace, trimmed, gOut[..])
+    println("{}", gOut[0..outLen].as_str())
+    return 0
+}
+
+func cmdVideo() -> i32 uses /env:ro, /fs:ro, /proc:exec, /io/stdout:wo {
+    let root = os.env("SHIMU_PATH") ?? "."
+    var dirBuf: [4096]u8
+    var n = text.Put(dirBuf[..], 0, str.as_bytes(root))
+    if n > 0 && dirBuf[n - 1] != 47u8 {
+        n = text.Byte(dirBuf[..], n, 47u8)
+    }
+    n = text.Put(dirBuf[..], n, b"slides/offline")
+    guard n <= dirBuf.len else {
+        return 1
+    }
+    let kudaBin = os.env("KUDA_BIN") ?? "kuda"
+    var args: [2]str = ["run", dirBuf[0..n].as_str()]
+    let rc = proc.spawn(kudaBin, args[..])
+    if rc.err != 0 {
+        println("Cannot execute slides/offline via {}.", kudaBin)
+        return 1
+    }
+    return rc.val
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /net:rw, /clock:ro, /rand:ro {
+    guard os.argc() >= 2 else {
+        println("Usage: shimu slides <check|lint|themes|layouts|packs|build|export|import|mcp|preview|video>")
+        return 2
+    }
+    let sub = str.as_bytes(os.argv(1))
+    if text.Equal(sub, b"themes") {
+        return cmdThemes()
+    }
+    if text.Equal(sub, b"layouts") {
+        return cmdLayouts()
+    }
+    if text.Equal(sub, b"check") || text.Equal(sub, b"lint") {
+        let p = if os.argc() >= 3 { os.argv(2) } else { "deck.md" }
+        return cmdCheck(p)
+    }
+    if text.Equal(sub, b"build") {
+        var deckPath = "deck.md"
+        var outPath = "dist/index.html"
+        var includeNotes = false
+        var i: usize = 2
+        while i < os.argc() {
+            let a = str.as_bytes(os.argv(i))
+            i += 1
+            if text.Equal(a, b"--out") && i < os.argc() {
+                outPath = os.argv(i)
+                i += 1
+            } else if text.Equal(a, b"--include-notes") {
+                includeNotes = true
+            } else {
+                deckPath = os.argv(i - 1)
+            }
+        }
+        return cmdBuild(deckPath, outPath, includeNotes)
+    }
+    if text.Equal(sub, b"export") {
+        return cmdExport()
+    }
+    if text.Equal(sub, b"import") {
+        return cmdImport()
+    }
+    if text.Equal(sub, b"preview") {
+        let p = if os.argc() >= 3 { os.argv(2) } else { "deck.md" }
+        return cmdPreview(p)
+    }
+    if text.Equal(sub, b"mcp") {
+        return cmdMCP()
+    }
+    if text.Equal(sub, b"video") {
+        return cmdVideo()
+    }
+    if text.Equal(sub, b"packs") {
+        if !fileExists("packs") {
+            println("No packs directory.")
+            return 0
+        }
+        println("packs directory present.")
+        return 0
+    }
+    println("Unknown shimu-slides subcommand: {}", sub.as_str())
+    return 2
+}
