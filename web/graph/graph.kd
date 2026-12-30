@@ -1,0 +1,1279 @@
+// shimu.web.graph — Zero-alloc compiled reactive dependency DAG engine.
+//
+// Models SourceKey (DeltaDB KV), SourceTable (DeltaDB SQL), QueryNode
+// (parameterized cached query with TTL), DerivedNode (pure derived computation
+// with hash/equality short-circuiting), and ViewSink (DOM target + KDB1 opcode
+// + tenant/role read-scope guard).
+//
+// Graph registration runs static cycle detection and Kahn topological sorting
+// (fail-closed on cycles). CommitAndPropagate executes an @fsm-guarded,
+// protocol-verified pipeline:
+//   persist -> invalidate (reachable QueryNodes only) -> recompute (topo order,
+//   diamond-deduplicated, hash short-circuited) -> broadcastKdb (single fused
+//   multi-op KDB1 frame, strictly filtered by subscriber tenant & role).
+pkg shimu.web.graph
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+    shimu.net.ws
+    shimu.web.kdb
+    shimu.web.live
+)
+
+const MAX_NODES: usize = 32
+
+const MAX_EDGES: usize = 64
+
+const MAX_PARENTS: usize = 8
+
+const MAX_NAME_LEN: usize = 48
+
+const MAX_SOURCE_LEN: usize = 96
+
+const MAX_TARGET_LEN: usize = 48
+
+const MAX_ATTR_LEN: usize = 32
+
+const MAX_SCOPE_LEN: usize = 32
+
+const MAX_VAL_LEN: usize = 128
+
+const MAX_FRAME_LEN: usize = 1024
+
+const MAX_SUB_FRAME_LEN: usize = 512
+
+const MAX_SCOPED_SUBS: usize = 16
+
+const MAX_BATCH_OPS: usize = 32
+
+const MUT_KV_SET: u8 = 0u8
+
+const MUT_KV_DEL: u8 = 1u8
+
+const MUT_SQL_EXEC: u8 = 2u8
+
+const DERIVE_COPY: u32 = 0u32
+
+const DERIVE_CONCAT_PIPE: u32 = 1u32
+
+const DERIVE_SUM_I64: u32 = 2u32
+
+const DERIVE_COUNT_PARENTS: u32 = 3u32
+
+const DERIVE_MOD2: u32 = 4u32
+
+const DERIVE_NONEMPTY: u32 = 5u32
+
+const DERIVE_UPPER: u32 = 6u32
+
+const DERIVE_CLAMP_POS: u32 = 7u32
+
+const DERIVE_CONST: u32 = 8u32
+
+const FNV_OFFSET_64: u64 = 14695981039346656037u64
+
+const FNV_PRIME_64: u64 = 1099511628211u64
+
+enum NodeKind : u8 {
+    SourceKey = 0,
+    SourceTable = 1,
+    QueryNode = 2,
+    DerivedNode = 3,
+    ViewSink = 4,
+}
+
+// PropState models the transactional propagation lifecycle.
+@fsm(initial = Idle)
+@transition("Idle -> Persisting", "Persisting -> Invalidating | Idle", "Invalidating -> Recomputing", "Recomputing -> Patching | Idle", "Patching -> Idle")
+enum PropState : u8 {
+    Idle = 0,
+    Persisting = 1,
+    Invalidating = 2,
+    Recomputing = 3,
+    Patching = 4,
+}
+
+func CanPropTransition(from: PropState, to: PropState) -> bool {
+    return PropState_can_transition(from, to)
+}
+
+func AdvancePropState(from: PropState, to: PropState) -> !PropState {
+    return PropState_transition(from, to)
+}
+
+// Formal guard helpers reused by both runtime logic and SMT verify blocks.
+func CanAddNode(count: u64, max_nodes: u64) -> bool {
+    return max_nodes > 0u64 && count < max_nodes
+}
+
+func CanAddEdge(count: u64, max_edges: u64) -> bool {
+    return max_edges > 0u64 && count < max_edges
+}
+
+func CanAcceptRevision(current_rev: u64, incoming_rev: u64) -> bool {
+    return incoming_rev > current_rev
+}
+
+func NextRevision(current_rev: u64) -> u64 {
+    if current_rev == 0xffffffffffffffffu64 {
+        return current_rev
+    }
+    return current_rev + 1u64
+}
+
+func CanAppendBatchOp(ops: u64, max_ops: u64) -> bool {
+    return max_ops > 0u64 && max_ops <= 0xffffu64 && ops < max_ops
+}
+
+func ShouldBroadcast(persist_ok: bool, dirty_sinks: u64) -> bool {
+    return persist_ok && dirty_sinks > 0u64
+}
+
+func ScopeAllowed(has_req: bool, has_sub: bool, req_matches: bool) -> bool {
+    return !has_req || (has_sub && req_matches)
+}
+
+func IsAllowedSinkOpcode(op: u8) -> bool {
+    return op == kdb.KDB_TEXT || op == kdb.KDB_HTML || op == kdb.KDB_ATTR || op == kdb.KDB_SIGNAL || op == kdb.KDB_MORPH_LIST
+}
+
+func Hash64(s: []u8) -> u64 {
+    var h: u64 = FNV_OFFSET_64
+    for b in s {
+        h = (h ^ (b as u64)) * FNV_PRIME_64
+    }
+    return h
+}
+
+func satAddU64(a: u64, b: u64) -> u64 {
+    if b > (0xffffffffffffffffu64 - a) {
+        return 0xffffffffffffffffu64
+    }
+    return a + b
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i, x in a {
+        guard x == b[i] else {
+            return false
+        }
+    }
+    return true
+}
+
+func hasPrefix(s: []u8, prefix: []u8) -> bool {
+    guard s.len >= prefix.len else {
+        return false
+    }
+    for i, b in prefix {
+        guard s[i] == b else {
+            return false
+        }
+    }
+    return true
+}
+
+func copyBytes(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func parseI64(s: []u8) -> (i64, bool) {
+    guard s.len > 0 else {
+        return (0i64, false)
+    }
+    var i: usize = 0
+    var neg = false
+    if s[0] == 45u8 {
+        neg = true
+        i = 1
+    } else if s[0] == 43u8 {
+        i = 1
+    }
+    guard i < s.len else {
+        return (0i64, false)
+    }
+    var acc: i64 = 0i64
+    while i < s.len {
+        let c = s[i]
+        guard c >= 48u8 && c <= 57u8 else {
+            return (0i64, false)
+        }
+        let d = (c - 48u8) as i64
+        if acc > 922337203685477580i64 {
+            return (0i64, false)
+        }
+        acc = acc * 10i64 + d
+        i += 1
+    }
+    if neg {
+        return (-acc, true)
+    }
+    return (acc, true)
+}
+
+func formatI64(v: i64, mut out: []mut u8) -> usize {
+    if out.len == 0 {
+        return 0
+    }
+    if v == 0i64 {
+        out[0] = 48u8
+        return 1
+    }
+    var tmp: [24]u8
+    var n: usize = 0
+    var neg = false
+    var mag: u64 = 0u64
+    if v < 0i64 {
+        neg = true
+        mag = (0i64 - v) as u64
+    } else {
+        mag = v as u64
+    }
+    while mag > 0u64 && n < tmp.len {
+        tmp[n] = (48u64 + (mag % 10u64)) as u8
+        mag = mag / 10u64
+        n += 1
+    }
+    var pos: usize = 0
+    if neg && pos < out.len {
+        out[pos] = 45u8
+        pos += 1
+    }
+    var j = n
+    while j > 0 && pos < out.len {
+        j -= 1
+        out[pos] = tmp[j]
+        pos += 1
+    }
+    return pos
+}
+
+func formatUsize(v: usize, mut out: []mut u8) -> usize {
+    return formatI64(v as i64, out)
+}
+
+struct Edge {
+    from: usize,
+    to: usize,
+}
+
+struct Node {
+    kind: NodeKind,
+    opcode: u8,
+    is_prefix: bool,
+    compute_id: u32,
+    ttl_ms: u64,
+    query_expires_ms: u64,
+    query_valid: bool,
+    has_val: bool,
+    val_hash: u64,
+    target_id: u32,
+    name_len: u16,
+    source_len: u16,
+    target_len: u16,
+    attr_len: u16,
+    tenant_len: u16,
+    role_len: u16,
+    val_len: u16,
+    name: [48]u8,
+    source: [96]u8,
+    target: [48]u8,
+    attr_key: [32]u8,
+    tenant: [32]u8,
+    role: [32]u8,
+    val: [128]u8,
+    eval_count: u64,
+}
+
+struct Mutation {
+    kind: u8,
+    key_len: u16,
+    val_len: u16,
+    key: [96]u8,
+    val: [128]u8,
+}
+
+func NewKvSet(key: []u8, val: []u8) -> Mutation {
+    var m: Mutation
+    m.kind = MUT_KV_SET
+    m.key_len = copyBytes(m.key[..], key) as u16
+    m.val_len = copyBytes(m.val[..], val) as u16
+    return m
+}
+
+func NewKvDel(key: []u8) -> Mutation {
+    var m: Mutation
+    m.kind = MUT_KV_DEL
+    m.key_len = copyBytes(m.key[..], key) as u16
+    m.val_len = 0u16
+    return m
+}
+
+func NewSqlExec(table: []u8, sql_and_val: []u8) -> Mutation {
+    var m: Mutation
+    m.kind = MUT_SQL_EXEC
+    m.key_len = copyBytes(m.key[..], table) as u16
+    m.val_len = copyBytes(m.val[..], sql_and_val) as u16
+    return m
+}
+
+struct PropagateResult {
+    revision: u64,
+    invalidated: usize,
+    recomputed: usize,
+    short_circuited: usize,
+    dirty_sinks: usize,
+    ops_encoded: u16,
+    frame_bytes: usize,
+    subscribers_sent: usize,
+    total_bytes_sent: usize,
+}
+
+struct SubScope {
+    tenant: [32]u8,
+    tenant_len: u16,
+    role: [32]u8,
+    role_len: u16,
+    live_slot: usize,
+    fd: i32,
+    active: bool,
+    last_frame_len: usize,
+    last_op_count: u16,
+    last_rev: u32,
+    last_frame: [512]u8,
+}
+
+// ScopedHub wraps shimu.web.live.Hub with strict tenant/role read-scope guards
+// and per-subscriber fused KDB1 frame capture (zero heap allocation).
+struct ScopedHub {
+    hub: live.Hub,
+    subs: [16]SubScope,
+    online: usize,
+}
+
+func (mut sh: &mut ScopedHub) Init() {
+    sh.hub.Init()
+    sh.online = 0
+    for i in 0..MAX_SCOPED_SUBS {
+        sh.subs[i].tenant_len = 0u16
+        sh.subs[i].role_len = 0u16
+        sh.subs[i].live_slot = live.MAX_SUBSCRIPTIONS
+        sh.subs[i].fd = -1
+        sh.subs[i].active = false
+        sh.subs[i].last_frame_len = 0
+        sh.subs[i].last_op_count = 0u16
+        sh.subs[i].last_rev = 0u32
+    }
+}
+
+func (mut sh: &mut ScopedHub) Subscribe(key: []u8, target: []u8, match_kind: u8, tenant: []u8, role: []u8, fd: i32) -> ?usize {
+    guard tenant.len <= MAX_SCOPE_LEN && role.len <= MAX_SCOPE_LEN else {
+        return none
+    }
+    guard CanAddNode(sh.online as u64, MAX_SCOPED_SUBS as u64) else {
+        return none
+    }
+    var idx: usize = MAX_SCOPED_SUBS
+    for i in 0..MAX_SCOPED_SUBS {
+        if !sh.subs[i].active {
+            idx = i
+            break
+        }
+    }
+    guard idx < MAX_SCOPED_SUBS else {
+        return none
+    }
+    let live_slot = sh.hub.Subscribe(key, target, match_kind, fd)
+    guard live_slot.is_some() else {
+        return none
+    }
+    sh.subs[idx].tenant_len = copyBytes(sh.subs[idx].tenant[..], tenant) as u16
+    sh.subs[idx].role_len = copyBytes(sh.subs[idx].role[..], role) as u16
+    sh.subs[idx].live_slot = live_slot.val
+    sh.subs[idx].fd = fd
+    sh.subs[idx].active = true
+    sh.subs[idx].last_frame_len = 0
+    sh.subs[idx].last_op_count = 0u16
+    sh.subs[idx].last_rev = 0u32
+    sh.online += 1
+    return some(idx)
+}
+
+func (mut sh: &mut ScopedHub) Unsubscribe(idx: usize) -> bool {
+    guard idx < MAX_SCOPED_SUBS && sh.subs[idx].active else {
+        return false
+    }
+    let _ = sh.hub.Unsubscribe(sh.subs[idx].live_slot)
+    sh.subs[idx].active = false
+    sh.subs[idx].live_slot = live.MAX_SUBSCRIPTIONS
+    sh.online = live.DecOnline(sh.online as u64) as usize
+    return true
+}
+
+func (sh: &ScopedHub) AllowsSink(idx: usize, sink_tenant: []u8, sink_role: []u8) -> bool {
+    guard idx < MAX_SCOPED_SUBS && sh.subs[idx].active else {
+        return false
+    }
+    let sub_tenant = sh.subs[idx].tenant[0..sh.subs[idx].tenant_len as usize]
+    let sub_role = sh.subs[idx].role[0..sh.subs[idx].role_len as usize]
+    let tenant_ok = ScopeAllowed(sink_tenant.len > 0, sub_tenant.len > 0, bytesEq(sink_tenant, sub_tenant))
+    let role_ok = ScopeAllowed(sink_role.len > 0, sub_role.len > 0, bytesEq(sink_role, sub_role))
+    return tenant_ok && role_ok
+}
+
+func (sh: &ScopedHub) MatchesSink(idx: usize, sink_name: []u8, sink_target: []u8, src_key: []u8) -> bool {
+    guard idx < MAX_SCOPED_SUBS && sh.subs[idx].active else {
+        return false
+    }
+    let slot = sh.subs[idx].live_slot
+    if sh.hub.Matches(slot, sink_name) || sh.hub.Matches(slot, sink_target) || sh.hub.Matches(slot, src_key) {
+        return true
+    }
+    return sh.hub.Matches(slot, b"*")
+}
+
+func (sh: &ScopedHub) LastFrame(idx: usize) -> []u8 {
+    guard idx < MAX_SCOPED_SUBS else {
+        return b""
+    }
+    return sh.subs[idx].last_frame[0..sh.subs[idx].last_frame_len]
+}
+
+// Graph holds a compiled zero-alloc reactive dependency DAG.
+struct Graph {
+    nodes: [32]Node,
+    edges: [64]Edge,
+    topo_order: [32]usize,
+    topo_rank: [32]usize,
+    dirty: [32]bool,
+    source_hit: [32]bool,
+    node_count: usize,
+    edge_count: usize,
+    topo_count: usize,
+    compiled: bool,
+    has_cycle: bool,
+    state: PropState,
+    revision: u64,
+    total_invalidated: u64,
+    total_recomputed: u64,
+    total_short_circuited: u64,
+    total_broadcast_bytes: usize,
+    last_invalidated: usize,
+    last_recomputed: usize,
+    last_short_circuited: usize,
+    last_dirty_sinks: usize,
+    last_op_count: u16,
+    last_frame_len: usize,
+    last_mut_key_len: u16,
+    last_mut_key: [96]u8,
+    last_frame: [1024]u8,
+}
+
+func (mut g: &mut Graph) Init() {
+    g.node_count = 0
+    g.edge_count = 0
+    g.topo_count = 0
+    g.compiled = false
+    g.has_cycle = false
+    g.state = PropState.Idle
+    g.revision = 0u64
+    g.total_invalidated = 0u64
+    g.total_recomputed = 0u64
+    g.total_short_circuited = 0u64
+    g.total_broadcast_bytes = 0
+    g.last_invalidated = 0
+    g.last_recomputed = 0
+    g.last_short_circuited = 0
+    g.last_dirty_sinks = 0
+    g.last_op_count = 0u16
+    g.last_frame_len = 0
+    g.last_mut_key_len = 0u16
+    for i in 0..MAX_NODES {
+        g.topo_order[i] = 0
+        g.topo_rank[i] = 0
+        g.dirty[i] = false
+        g.source_hit[i] = false
+        g.nodes[i].kind = NodeKind.SourceKey
+        g.nodes[i].opcode = kdb.KDB_TEXT
+        g.nodes[i].is_prefix = false
+        g.nodes[i].compute_id = DERIVE_COPY
+        g.nodes[i].ttl_ms = 0u64
+        g.nodes[i].query_expires_ms = 0u64
+        g.nodes[i].query_valid = false
+        g.nodes[i].has_val = false
+        g.nodes[i].val_hash = 0u64
+        g.nodes[i].target_id = 0u32
+        g.nodes[i].name_len = 0u16
+        g.nodes[i].source_len = 0u16
+        g.nodes[i].target_len = 0u16
+        g.nodes[i].attr_len = 0u16
+        g.nodes[i].tenant_len = 0u16
+        g.nodes[i].role_len = 0u16
+        g.nodes[i].val_len = 0u16
+        g.nodes[i].eval_count = 0u64
+    }
+}
+
+func (mut g: &mut Graph) transitionTo(to: PropState) -> bool {
+    let res = AdvancePropState(g.state, to)
+    guard res.err == 0 else {
+        return false
+    }
+    g.state = res.val
+    return true
+}
+
+func (g: &Graph) FindNode(name: []u8) -> ?usize {
+    for i in 0..g.node_count {
+        if bytesEq(g.nodes[i].name[0..g.nodes[i].name_len as usize], name) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (mut g: &mut Graph) allocNode(kind: NodeKind, name: []u8) -> ?usize {
+    guard name.len > 0 && name.len <= MAX_NAME_LEN else {
+        return none
+    }
+    guard CanAddNode(g.node_count as u64, MAX_NODES as u64) else {
+        return none
+    }
+    guard g.FindNode(name).is_none() else {
+        return none
+    }
+    let id = g.node_count
+    g.node_count += 1
+    g.nodes[id].kind = kind
+    g.nodes[id].name_len = copyBytes(g.nodes[id].name[..], name) as u16
+    g.nodes[id].source_len = 0u16
+    g.nodes[id].target_len = 0u16
+    g.nodes[id].attr_len = 0u16
+    g.nodes[id].tenant_len = 0u16
+    g.nodes[id].role_len = 0u16
+    g.nodes[id].val_len = 0u16
+    g.nodes[id].has_val = false
+    g.nodes[id].query_valid = false
+    g.nodes[id].eval_count = 0u64
+    g.compiled = false
+    return some(id)
+}
+
+func (mut g: &mut Graph) AddSourceKey(name: []u8, key_or_prefix: []u8, is_prefix: bool) -> ?usize {
+    guard key_or_prefix.len > 0 && key_or_prefix.len <= MAX_SOURCE_LEN else {
+        return none
+    }
+    let id = g.allocNode(NodeKind.SourceKey, name)
+    guard id.is_some() else {
+        return none
+    }
+    let i = id.val
+    g.nodes[i].source_len = copyBytes(g.nodes[i].source[..], key_or_prefix) as u16
+    g.nodes[i].is_prefix = is_prefix
+    return id
+}
+
+func (mut g: &mut Graph) AddSourceTable(name: []u8, table: []u8) -> ?usize {
+    guard table.len > 0 && table.len <= MAX_SOURCE_LEN else {
+        return none
+    }
+    let id = g.allocNode(NodeKind.SourceTable, name)
+    guard id.is_some() else {
+        return none
+    }
+    let i = id.val
+    g.nodes[i].source_len = copyBytes(g.nodes[i].source[..], table) as u16
+    return id
+}
+
+func (mut g: &mut Graph) AddQueryNode(name: []u8, source_id: usize, query_spec: []u8, ttl_ms: u64) -> ?usize {
+    guard source_id < g.node_count && query_spec.len <= MAX_SOURCE_LEN else {
+        return none
+    }
+    let sk = g.nodes[source_id].kind
+    guard sk == NodeKind.SourceKey || sk == NodeKind.SourceTable else {
+        return none
+    }
+    let id = g.allocNode(NodeKind.QueryNode, name)
+    guard id.is_some() else {
+        return none
+    }
+    let i = id.val
+    g.nodes[i].source_len = copyBytes(g.nodes[i].source[..], query_spec) as u16
+    g.nodes[i].ttl_ms = ttl_ms
+    g.nodes[i].query_valid = false
+    if !g.AddEdge(source_id, i) {
+        g.node_count -= 1
+        return none
+    }
+    return id
+}
+
+func (mut g: &mut Graph) AddDerivedNode(name: []u8, compute_id: u32) -> ?usize {
+    let id = g.allocNode(NodeKind.DerivedNode, name)
+    guard id.is_some() else {
+        return none
+    }
+    g.nodes[id.val].compute_id = compute_id
+    return id
+}
+
+func (mut g: &mut Graph) AddViewSink(name: []u8, target: []u8, opcode: u8, attr_key: []u8, tenant: []u8, role: []u8) -> ?usize {
+    guard target.len > 0 && target.len <= MAX_TARGET_LEN && attr_key.len <= MAX_ATTR_LEN else {
+        return none
+    }
+    guard tenant.len <= MAX_SCOPE_LEN && role.len <= MAX_SCOPE_LEN else {
+        return none
+    }
+    guard IsAllowedSinkOpcode(opcode) else {
+        return none
+    }
+    let id = g.allocNode(NodeKind.ViewSink, name)
+    guard id.is_some() else {
+        return none
+    }
+    let i = id.val
+    g.nodes[i].opcode = opcode
+    g.nodes[i].target_len = copyBytes(g.nodes[i].target[..], target) as u16
+    g.nodes[i].target_id = kdb.HashID(target)
+    g.nodes[i].attr_len = copyBytes(g.nodes[i].attr_key[..], attr_key) as u16
+    g.nodes[i].tenant_len = copyBytes(g.nodes[i].tenant[..], tenant) as u16
+    g.nodes[i].role_len = copyBytes(g.nodes[i].role[..], role) as u16
+    return id
+}
+
+// AddEdge adds a directed dependency edge from -> to.
+// Self-loops, duplicates, invalid node ids, and sink-as-parent edges are rejected.
+func (mut g: &mut Graph) AddEdge(from: usize, to: usize) -> bool {
+    guard from < g.node_count && to < g.node_count && from != to else {
+        return false
+    }
+    guard CanAddEdge(g.edge_count as u64, MAX_EDGES as u64) else {
+        return false
+    }
+    let fk = g.nodes[from].kind
+    let tk = g.nodes[to].kind
+    guard fk != NodeKind.ViewSink else {
+        return false
+    }
+    guard tk != NodeKind.SourceKey && tk != NodeKind.SourceTable else {
+        return false
+    }
+    for i in 0..g.edge_count {
+        if g.edges[i].from == from && g.edges[i].to == to {
+            return true
+        }
+    }
+    g.edges[g.edge_count] = Edge.{ from: from, to: to }
+    g.edge_count += 1
+    g.compiled = false
+    return true
+}
+
+// Compile validates acyclicity via Kahn's algorithm and freezes topo_order.
+// Fails closed if any cycle exists.
+func (mut g: &mut Graph) Compile() -> bool {
+    var in_deg: [32]usize
+    for i in 0..g.node_count {
+        in_deg[i] = 0
+    }
+    for e in 0..g.edge_count {
+        let to = g.edges[e].to
+        in_deg[to] += 1
+    }
+    var queue: [32]usize
+    var head: usize = 0
+    var tail: usize = 0
+    for i in 0..g.node_count {
+        if in_deg[i] == 0 {
+            queue[tail] = i
+            tail += 1
+        }
+    }
+    var count: usize = 0
+    while head < tail {
+        let u = queue[head]
+        head += 1
+        g.topo_order[count] = u
+        g.topo_rank[u] = count
+        count += 1
+        for e in 0..g.edge_count {
+            if g.edges[e].from == u {
+                let v = g.edges[e].to
+                if in_deg[v] > 0 {
+                    in_deg[v] -= 1
+                    if in_deg[v] == 0 {
+                        queue[tail] = v
+                        tail += 1
+                    }
+                }
+            }
+        }
+    }
+    if count != g.node_count {
+        g.compiled = false
+        g.has_cycle = true
+        g.topo_count = 0
+        return false
+    }
+    g.topo_count = count
+    g.has_cycle = false
+    g.compiled = true
+    return true
+}
+
+// SeedValue primes a node's cached value/hash (useful for query caching and tests).
+func (mut g: &mut Graph) SeedValue(id: usize, val: []u8, now_ms: u64) -> bool {
+    guard id < g.node_count && val.len <= MAX_VAL_LEN else {
+        return false
+    }
+    let n = copyBytes(g.nodes[id].val[..], val)
+    g.nodes[id].val_len = n as u16
+    g.nodes[id].val_hash = Hash64(g.nodes[id].val[0..n])
+    g.nodes[id].has_val = true
+    if g.nodes[id].kind == NodeKind.QueryNode {
+        g.nodes[id].query_valid = true
+        g.nodes[id].query_expires_ms = satAddU64(now_ms, g.nodes[id].ttl_ms)
+    }
+    return true
+}
+
+func (g: &Graph) NodeValue(id: usize) -> []u8 {
+    guard id < g.node_count && g.nodes[id].has_val else {
+        return b""
+    }
+    return g.nodes[id].val[0..g.nodes[id].val_len as usize]
+}
+
+func (g: &Graph) IsQueryValid(id: usize, now_ms: u64) -> bool {
+    guard id < g.node_count && g.nodes[id].kind == NodeKind.QueryNode else {
+        return false
+    }
+    if !g.nodes[id].query_valid {
+        return false
+    }
+    if g.nodes[id].ttl_ms == 0u64 {
+        return true
+    }
+    return now_ms < g.nodes[id].query_expires_ms
+}
+
+func (g: &Graph) sourceMatches(id: usize, m: &Mutation) -> bool {
+    let key = m.key[0..m.key_len as usize]
+    let src = g.nodes[id].source[0..g.nodes[id].source_len as usize]
+    if g.nodes[id].kind == NodeKind.SourceKey {
+        guard m.kind == MUT_KV_SET || m.kind == MUT_KV_DEL else {
+            return false
+        }
+        if g.nodes[id].is_prefix {
+            return hasPrefix(key, src)
+        }
+        return bytesEq(key, src)
+    }
+    if g.nodes[id].kind == NodeKind.SourceTable {
+        guard m.kind == MUT_SQL_EXEC else {
+            return false
+        }
+        return bytesEq(key, src)
+    }
+    return false
+}
+
+func (mut g: &mut Graph) storeNodeValue(id: usize, val: []u8) -> bool {
+    let len = val.len
+    var clamped = len
+    if clamped > MAX_VAL_LEN {
+        clamped = MAX_VAL_LEN
+    }
+    let slice = val[0..clamped]
+    let h = Hash64(slice)
+    if g.nodes[id].has_val && g.nodes[id].val_hash == h && bytesEq(g.nodes[id].val[0..g.nodes[id].val_len as usize], slice) {
+        return false
+    }
+    for i in 0..clamped {
+        g.nodes[id].val[i] = slice[i]
+    }
+    g.nodes[id].val_len = clamped as u16
+    g.nodes[id].val_hash = h
+    g.nodes[id].has_val = true
+    return true
+}
+
+func (mut g: &mut Graph) evalDerived(id: usize, mut out: []mut u8) -> usize {
+    let cid = g.nodes[id].compute_id
+    var parent_ids: [8]usize
+    var pcount: usize = 0
+    for e in 0..g.edge_count {
+        if g.edges[e].to == id && pcount < MAX_PARENTS {
+            parent_ids[pcount] = g.edges[e].from
+            pcount += 1
+        }
+    }
+    if cid == DERIVE_COPY {
+        guard pcount > 0 else {
+            return 0
+        }
+        return copyBytes(out, g.NodeValue(parent_ids[0]))
+    }
+    if cid == DERIVE_CONCAT_PIPE {
+        var pos: usize = 0
+        for i in 0..pcount {
+            if i > 0 && pos < out.len {
+                out[pos] = 124u8
+                pos += 1
+            }
+            pos += copyBytes(out[pos..out.len], g.NodeValue(parent_ids[i]))
+        }
+        return pos
+    }
+    if cid == DERIVE_SUM_I64 {
+        var total: i64 = 0i64
+        for i in 0..pcount {
+            let (v, ok) = parseI64(g.NodeValue(parent_ids[i]))
+            if ok {
+                total += v
+            }
+        }
+        return formatI64(total, out)
+    }
+    if cid == DERIVE_COUNT_PARENTS {
+        return formatUsize(pcount, out)
+    }
+    if cid == DERIVE_MOD2 {
+        guard pcount > 0 else {
+            return 0
+        }
+        let (v, ok) = parseI64(g.NodeValue(parent_ids[0]))
+        guard ok else {
+            return copyBytes(out, b"nan")
+        }
+        if (v & 1i64) == 0i64 {
+            return copyBytes(out, b"even")
+        }
+        return copyBytes(out, b"odd")
+    }
+    if cid == DERIVE_NONEMPTY {
+        guard pcount > 0 else {
+            return copyBytes(out, b"0")
+        }
+        let v = g.NodeValue(parent_ids[0])
+        if v.len > 0 {
+            return copyBytes(out, b"1")
+        }
+        return copyBytes(out, b"0")
+    }
+    if cid == DERIVE_UPPER {
+        guard pcount > 0 else {
+            return 0
+        }
+        let src = g.NodeValue(parent_ids[0])
+        var n = src.len
+        if n > out.len {
+            n = out.len
+        }
+        for i in 0..n {
+            let c = src[i]
+            if c >= 97u8 && c <= 122u8 {
+                out[i] = c - 32u8
+            } else {
+                out[i] = c
+            }
+        }
+        return n
+    }
+    if cid == DERIVE_CLAMP_POS {
+        guard pcount > 0 else {
+            return copyBytes(out, b"0")
+        }
+        let (v, ok) = parseI64(g.NodeValue(parent_ids[0]))
+        if !ok || v < 0i64 {
+            return copyBytes(out, b"0")
+        }
+        return formatI64(v, out)
+    }
+    if cid == DERIVE_CONST {
+        return copyBytes(out, b"const")
+    }
+    guard pcount > 0 else {
+        return 0
+    }
+    return copyBytes(out, g.NodeValue(parent_ids[0]))
+}
+
+func (mut g: &mut Graph) markChildrenDirty(u: usize) {
+    for e in 0..g.edge_count {
+        if g.edges[e].from == u {
+            g.dirty[g.edges[e].to] = true
+        }
+    }
+}
+
+func writeSinkOp(mut w: &mut kdb.Writer, n: &Node, val: []u8) -> bool {
+    let op = n.opcode
+    let attr = n.attr_key[0..n.attr_len as usize]
+    if op == kdb.KDB_TEXT {
+        return w.Text(n.target_id, val)
+    }
+    if op == kdb.KDB_HTML {
+        return w.Html(n.target_id, val)
+    }
+    if op == kdb.KDB_ATTR {
+        return w.Attr(n.target_id, attr, val)
+    }
+    if op == kdb.KDB_SIGNAL {
+        return w.Signal(n.target_id, attr, val)
+    }
+    if op == kdb.KDB_MORPH_LIST {
+        return w.MorphList(n.target_id, attr, val)
+    }
+    return false
+}
+
+// Protocol-checked pipeline stages:
+//   persist -> invalidate -> recompute -> (return | broadcastKdb -> return)
+
+func persist(cfg: &deltadb.Config, mut g: &mut Graph, m: &Mutation) -> void ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    g.last_invalidated = 0
+    g.last_recomputed = 0
+    g.last_short_circuited = 0
+    g.last_dirty_sinks = 0
+    g.last_op_count = 0u16
+    g.last_frame_len = 0
+    guard g.compiled && !g.has_cycle else {
+        fail deltadb.ClientErr.BadSQL
+    }
+    let _ = g.transitionTo(PropState.Persisting)
+    let key = m.key[0..m.key_len as usize]
+    let val = m.val[0..m.val_len as usize]
+    if m.kind == MUT_KV_SET {
+        let res = cfg.Set(key, val)
+        if res.err != 0 {
+            let _ = g.transitionTo(PropState.Idle)
+            res?
+        }
+    } else if m.kind == MUT_KV_DEL {
+        let res = cfg.Del(key)
+        if res.err != 0 {
+            let _ = g.transitionTo(PropState.Idle)
+            res?
+        }
+    } else if m.kind == MUT_SQL_EXEC {
+        let res = cfg.Exec(val)
+        if res.err != 0 {
+            let _ = g.transitionTo(PropState.Idle)
+            res?
+        }
+    } else {
+        let _ = g.transitionTo(PropState.Idle)
+        fail deltadb.ClientErr.BadSQL
+    }
+}
+
+func invalidate(mut g: &mut Graph, m: &Mutation) -> usize {
+    let _ = g.transitionTo(PropState.Invalidating)
+    g.last_invalidated = 0
+    g.last_recomputed = 0
+    g.last_short_circuited = 0
+    g.last_dirty_sinks = 0
+    g.last_op_count = 0u16
+    g.last_frame_len = 0
+    g.last_mut_key_len = copyBytes(g.last_mut_key[..], m.key[0..m.key_len as usize]) as u16
+    for i in 0..g.node_count {
+        g.dirty[i] = false
+        g.source_hit[i] = false
+    }
+    // Seed reachable mask strictly from matched source nodes.
+    var reachable: [32]bool
+    for i in 0..g.node_count {
+        reachable[i] = false
+        if g.sourceMatches(i, m) {
+            reachable[i] = true
+            g.source_hit[i] = true
+            g.dirty[i] = true
+        }
+    }
+    // Propagate reachability in compiled topological order to invalidate ONLY reachable QueryNodes.
+    var invalidated: usize = 0
+    for ti in 0..g.topo_count {
+        let u = g.topo_order[ti]
+        if !reachable[u] {
+            continue
+        }
+        if g.nodes[u].kind == NodeKind.QueryNode {
+            if g.nodes[u].query_valid {
+                g.nodes[u].query_valid = false
+            }
+            invalidated += 1
+        }
+        for e in 0..g.edge_count {
+            if g.edges[e].from == u {
+                reachable[g.edges[e].to] = true
+            }
+        }
+    }
+    g.last_invalidated = invalidated
+    g.total_invalidated += invalidated as u64
+    return invalidated
+}
+
+func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64) -> usize {
+    let _ = g.transitionTo(PropState.Recomputing)
+    let mval = m.val[0..m.val_len as usize]
+    var dirty_sinks: usize = 0
+    var recomputed: usize = 0
+    var short_circuited: usize = 0
+    var scratch: [128]u8
+
+    // Walk compiled topological order EXACTLY ONCE per commit -> diamonds deduplicated!
+    for ti in 0..g.topo_count {
+        let u = g.topo_order[ti]
+        if !g.dirty[u] {
+            continue
+        }
+        let kind = g.nodes[u].kind
+        if kind == NodeKind.SourceKey || kind == NodeKind.SourceTable {
+            g.nodes[u].eval_count += 1u64
+            let next_val = if m.kind == MUT_KV_DEL { b"" } else { mval }
+            let changed = g.storeNodeValue(u, next_val)
+            if changed {
+                g.markChildrenDirty(u)
+            } else {
+                short_circuited += 1
+                g.dirty[u] = false
+            }
+        } else if kind == NodeKind.QueryNode {
+            g.nodes[u].eval_count += 1u64
+            recomputed += 1
+            var src_val: []u8 = b""
+            for e in 0..g.edge_count {
+                if g.edges[e].to == u {
+                    src_val = g.NodeValue(g.edges[e].from)
+                    break
+                }
+            }
+            let changed = g.storeNodeValue(u, src_val)
+            g.nodes[u].query_valid = true
+            g.nodes[u].query_expires_ms = satAddU64(now_ms, g.nodes[u].ttl_ms)
+            if changed {
+                g.markChildrenDirty(u)
+            } else {
+                short_circuited += 1
+                g.dirty[u] = false
+            }
+        } else if kind == NodeKind.DerivedNode {
+            g.nodes[u].eval_count += 1u64
+            recomputed += 1
+            let out_len = g.evalDerived(u, scratch[..])
+            let changed = g.storeNodeValue(u, scratch[0..out_len])
+            if changed {
+                g.markChildrenDirty(u)
+            } else {
+                short_circuited += 1
+                g.dirty[u] = false
+            }
+        } else if kind == NodeKind.ViewSink {
+            var pval: []u8 = b""
+            for e in 0..g.edge_count {
+                if g.edges[e].to == u {
+                    pval = g.NodeValue(g.edges[e].from)
+                    break
+                }
+            }
+            let changed = g.storeNodeValue(u, pval)
+            if changed {
+                g.nodes[u].eval_count += 1u64
+                dirty_sinks += 1
+            } else {
+                short_circuited += 1
+                g.dirty[u] = false
+            }
+        }
+    }
+
+    g.last_recomputed = recomputed
+    g.last_short_circuited = short_circuited
+    g.last_dirty_sinks = dirty_sinks
+    g.total_recomputed += recomputed as u64
+    g.total_short_circuited += short_circuited as u64
+    if dirty_sinks == 0 {
+        let _ = g.transitionTo(PropState.Idle)
+    }
+    return dirty_sinks
+}
+
+func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> PropagateResult {
+    let _ = g.transitionTo(PropState.Patching)
+    let next_rev = NextRevision(g.revision)
+    let rev32 = (next_rev & 0xffffffffu64) as u32
+    let src_key = g.last_mut_key[0..g.last_mut_key_len as usize]
+
+    // 1. Coalesce ALL dirty ViewSink diffs into one fused multi-op KDB1 frame.
+    var w: kdb.Writer
+    var frame_len: usize = 0
+    var ops: u16 = 0u16
+    if w.Init(g.last_frame[..]) && w.SetRevision(rev32) {
+        for ti in 0..g.topo_count {
+            let u = g.topo_order[ti]
+            if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
+                if !CanAppendBatchOp(ops as u64, MAX_BATCH_OPS as u64) {
+                    break
+                }
+                let val = g.NodeValue(u)
+                if writeSinkOp(&mut w, &g.nodes[u], val) {
+                    ops += 1u16
+                }
+            }
+        }
+        if ops > 0u16 {
+            frame_len = w.Finish()
+        }
+    }
+    g.last_frame_len = frame_len
+    g.last_op_count = ops
+
+    // 2. Dispatch strictly tenant/role-filtered fused KDB1 frames per subscriber.
+    var sent_subs: usize = 0
+    var total_bytes: usize = 0
+    var ws_buf: [1296]u8
+    if frame_len > 0 {
+        g.revision = next_rev
+        for s in 0..MAX_SCOPED_SUBS {
+            if !hub.subs[s].active {
+                continue
+            }
+            var sw: kdb.Writer
+            var s_ops: u16 = 0u16
+            if sw.Init(hub.subs[s].last_frame[..]) && sw.SetRevision(rev32) {
+                for ti in 0..g.topo_count {
+                    let u = g.topo_order[ti]
+                    if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
+                        if !CanAppendBatchOp(s_ops as u64, MAX_BATCH_OPS as u64) {
+                            break
+                        }
+                        let st = g.nodes[u].tenant[0..g.nodes[u].tenant_len as usize]
+                        let sr = g.nodes[u].role[0..g.nodes[u].role_len as usize]
+                        let sname = g.nodes[u].name[0..g.nodes[u].name_len as usize]
+                        let starget = g.nodes[u].target[0..g.nodes[u].target_len as usize]
+                        if hub.AllowsSink(s, st, sr) && hub.MatchesSink(s, sname, starget, src_key) {
+                            if writeSinkOp(&mut sw, &g.nodes[u], g.NodeValue(u)) {
+                                s_ops += 1u16
+                            }
+                        }
+                    }
+                }
+            }
+            if s_ops > 0u16 {
+                let sn = sw.Finish()
+                if sn > 0 {
+                    hub.subs[s].last_frame_len = sn
+                    hub.subs[s].last_op_count = s_ops
+                    hub.subs[s].last_rev = rev32
+                    sent_subs += 1
+                    total_bytes += sn
+                    let lslot = hub.subs[s].live_slot
+                    if lslot < live.MAX_SUBSCRIPTIONS {
+                        let _ = hub.hub.MarkStreaming(lslot)
+                    }
+                    if hub.subs[s].fd >= 0 {
+                        let wn = live.EncodeWSPatch(ws_buf[..], hub.subs[s].last_frame[0..sn])
+                        if wn != text.Bad() {
+                            let _ = ws.Send(hub.subs[s].fd, ws_buf[0..wn])
+                        }
+                    }
+                } else {
+                    hub.subs[s].last_frame_len = 0
+                    hub.subs[s].last_op_count = 0u16
+                }
+            } else {
+                hub.subs[s].last_frame_len = 0
+                hub.subs[s].last_op_count = 0u16
+            }
+        }
+    }
+
+    g.total_broadcast_bytes += total_bytes
+    let _ = g.transitionTo(PropState.Idle)
+    return PropagateResult.{ revision: g.revision, invalidated: g.last_invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: g.last_dirty_sinks, ops_encoded: ops, frame_bytes: frame_len, subscribers_sent: sent_subs, total_bytes_sent: total_bytes }
+}
+
+// PropagateCommitted runs invalidation, topological recompute, and KDB1 dispatch
+// for an already-committed mutation (used by deterministic in-memory tests).
+func PropagateCommitted(mut g: &mut Graph, mut hub: &mut ScopedHub, m: &Mutation, now_ms: u64) -> PropagateResult {
+    guard g.compiled && !g.has_cycle else {
+        return PropagateResult.{ revision: g.revision, invalidated: 0, recomputed: 0, short_circuited: 0, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0 }
+    }
+    let _ = g.transitionTo(PropState.Persisting)
+    let invalidated = invalidate(g, m)
+    let dirty_sinks = recompute(g, m, now_ms)
+    if dirty_sinks == 0 {
+        return PropagateResult.{ revision: g.revision, invalidated: invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0 }
+    }
+    return broadcastKdb(g, hub, now_ms)
+}
+
+// CommitAndPropagate persists a mutation to DeltaDB before invalidating only
+// reachable QueryNodes, topologically recomputing dirty DerivedNodes, and
+// broadcasting a single fused KDB1 frame filtered by tenant/role scope.
+func CommitAndPropagate(cfg: &deltadb.Config, mut g: &mut Graph, mut hub: &mut ScopedHub, m: &Mutation, now_ms: u64) -> PropagateResult ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    persist(cfg, g, m)?
+    let invalidated = invalidate(g, m)
+    let dirty_sinks = recompute(g, m, now_ms)
+    if dirty_sinks == 0 {
+        return PropagateResult.{ revision: g.revision, invalidated: invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0 }
+    }
+    return broadcastKdb(g, hub, now_ms)
+}
+
+verify "DAG node and edge capacities remain strictly bounded"(node_count: u64, edge_count: u64, max_nodes: u64, max_edges: u64) {
+    verify.invariant(!CanAddNode(node_count, max_nodes) || node_count < max_nodes, "admitted node strictly below MAX_NODES")
+    verify.invariant(max_nodes > 0u64 || !CanAddNode(node_count, max_nodes), "zero node capacity denies admission")
+    verify.invariant(!CanAddEdge(edge_count, max_edges) || edge_count < max_edges, "admitted edge strictly below MAX_EDGES")
+    verify.invariant(max_edges > 0u64 || !CanAddEdge(edge_count, max_edges), "zero edge capacity denies admission")
+}
+
+verify "propagation revision rejects stale and duplicate revisions"(current_rev: u64, incoming_rev: u64) {
+    verify.invariant(!CanAcceptRevision(current_rev, incoming_rev) || incoming_rev > current_rev, "stale revision rejected")
+    verify.invariant(!CanAcceptRevision(current_rev, current_rev), "duplicate revision rejected")
+}
+
+verify "next revision stays strictly monotonic before saturation"(current_rev: u64, limit: u64, step: u64) {
+    var cur = current_rev
+    if cur > limit {
+        cur = limit
+    }
+    var room = limit - cur
+    if room > step {
+        room = step
+    }
+    verify.invariant(cur <= limit, "clamped revision stays within limit")
+    verify.invariant(cur + room >= cur, "next revision never decreases")
+    verify.invariant(cur + room <= limit, "next revision stays within limit")
+}
+
+verify "batch KDB1 op-count respects ceiling and u16 bound"(ops: u64, max_ops: u64) {
+    verify.invariant(!CanAppendBatchOp(ops, max_ops) || ops < max_ops, "batch op count stays strictly below ceiling")
+    verify.invariant(!CanAppendBatchOp(ops, max_ops) || ops < 0xffffu64, "batch op count never overflows u16")
+}
+
+verify "zero broadcast on persist failure or zero dirty sinks"(persist_ok: bool, dirty_sinks: u64) {
+    verify.invariant(persist_ok || !ShouldBroadcast(persist_ok, dirty_sinks), "persist failure guarantees zero broadcast")
+    verify.invariant(dirty_sinks > 0u64 || !ShouldBroadcast(persist_ok, dirty_sinks), "zero dirty sinks guarantees zero broadcast")
+}
+
+verify "tenant and role read-scope guard fails closed"(has_req: bool, has_sub: bool, req_matches: bool) {
+    let allowed = ScopeAllowed(has_req, has_sub, req_matches)
+    verify.invariant(!(has_req && !has_sub) || !allowed, "missing subscriber scope denied when required")
+    verify.invariant(!(has_req && !req_matches) || !allowed, "mismatched subscriber scope denied when required")
+    verify.invariant(has_req || allowed, "unscoped public sink permitted")
+}

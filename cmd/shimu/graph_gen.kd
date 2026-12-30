@@ -1,0 +1,792 @@
+// Zero-alloc @query / @derive / @live reactive DAG directive compiler and
+// pages/graph_gen.kd emitter for cmd/shimu.
+pkg main
+
+import (
+    std.text
+    x.web
+)
+
+const GRAPH_GEN_MAX_NODES: usize = 32
+
+const GRAPH_GEN_MAX_EDGES: usize = 64
+
+const GRAPH_GEN_MAX_NAME: usize = 48
+
+const GRAPH_GEN_MAX_VAL: usize = 96
+
+const GRAPH_GEN_MAX_DEPS_STR: usize = 192
+
+const GRAPH_GEN_KIND_SOURCE_KEY: u8 = 0u8
+
+const GRAPH_GEN_KIND_SOURCE_TABLE: u8 = 1u8
+
+const GRAPH_GEN_KIND_QUERY: u8 = 2u8
+
+const GRAPH_GEN_KIND_DERIVE: u8 = 3u8
+
+const GRAPH_GEN_KIND_SINK: u8 = 4u8
+
+struct GraphGenNode {
+    kind: u8,
+    isPrefix: bool,
+    nameLen: u16,
+    sourceLen: u16,
+    depsLen: u16,
+    targetLen: u16,
+    roleLen: u16,
+    tenantLen: u16,
+    opLen: u16,
+    attrLen: u16,
+    ttlMs: u64,
+    name: [48]u8,
+    source: [96]u8,
+    deps: [192]u8,
+    target: [48]u8,
+    role: [32]u8,
+    tenant: [32]u8,
+    op: [16]u8,
+    attr: [32]u8,
+}
+
+struct GraphGenEdge {
+    from: usize,
+    to: usize,
+}
+
+struct GraphGenSpec {
+    nodes: [32]GraphGenNode,
+    edges: [64]GraphGenEdge,
+    topoOrder: [32]usize,
+    nodeCount: usize,
+    edgeCount: usize,
+    topoCount: usize,
+    sourceCount: usize,
+    queryCount: usize,
+    derivedCount: usize,
+    sinkCount: usize,
+    validated: bool,
+}
+
+func graphGenReset(spec: &mut GraphGenSpec) {
+    spec.nodeCount = 0
+    spec.edgeCount = 0
+    spec.topoCount = 0
+    spec.sourceCount = 0
+    spec.queryCount = 0
+    spec.derivedCount = 0
+    spec.sinkCount = 0
+    spec.validated = false
+}
+
+func graphGenIsAlpha(c: u8) -> bool {
+    let l = text.LowerASCII(c)
+    return l >= BYTE_LOWER_A && l <= BYTE_LOWER_Z
+}
+
+func graphGenIsDigit(c: u8) -> bool {
+    return c >= BYTE_DIGIT_0 && c <= BYTE_DIGIT_9
+}
+
+func graphGenValidIdent(s: []u8) -> bool {
+    guard s.len > 0 && s.len <= GRAPH_GEN_MAX_NAME else {
+        return false
+    }
+    guard graphGenIsAlpha(s[0]) || s[0] == BYTE_UNDER else {
+        return false
+    }
+    for i in 1..s.len {
+        let c = s[i]
+        guard graphGenIsAlpha(c) || graphGenIsDigit(c) || c == BYTE_UNDER else {
+            return false
+        }
+    }
+    return true
+}
+
+func graphGenValidSafeText(s: []u8, maxLen: usize) -> bool {
+    guard s.len <= maxLen else {
+        return false
+    }
+    for c in s {
+        guard c >= BYTE_CTRL_LIMIT && c != BYTE_DEL else {
+            return false
+        }
+    }
+    return true
+}
+
+func graphGenParseU64(s: []u8) -> ?u64 {
+    guard s.len > 0 && s.len <= 18 else {
+        return none
+    }
+    var val: u64 = 0u64
+    for c in s {
+        guard graphGenIsDigit(c) else {
+            return none
+        }
+        val = val * 10u64 + ((c - BYTE_DIGIT_0) as u64)
+    }
+    return some(val)
+}
+
+func graphGenDeriveOpConst(op: []u8) -> ?[]u8 {
+    if op.len == 0 || text.Equal(op, b"copy") {
+        return some(b"graph.DERIVE_COPY")
+    }
+    if text.Equal(op, b"concat") || text.Equal(op, b"concat_pipe") {
+        return some(b"graph.DERIVE_CONCAT_PIPE")
+    }
+    if text.Equal(op, b"sum") || text.Equal(op, b"sum_i64") {
+        return some(b"graph.DERIVE_SUM_I64")
+    }
+    if text.Equal(op, b"count") || text.Equal(op, b"count_parents") {
+        return some(b"graph.DERIVE_COUNT_PARENTS")
+    }
+    if text.Equal(op, b"mod2") {
+        return some(b"graph.DERIVE_MOD2")
+    }
+    if text.Equal(op, b"nonempty") {
+        return some(b"graph.DERIVE_NONEMPTY")
+    }
+    if text.Equal(op, b"upper") {
+        return some(b"graph.DERIVE_UPPER")
+    }
+    if text.Equal(op, b"clamp_pos") {
+        return some(b"graph.DERIVE_CLAMP_POS")
+    }
+    if text.Equal(op, b"const") {
+        return some(b"graph.DERIVE_CONST")
+    }
+    return none
+}
+
+func graphGenSinkOpConst(op: []u8) -> ?[]u8 {
+    if op.len == 0 || text.Equal(op, b"text") || text.Equal(op, b"KDB_TEXT") {
+        return some(b"kdb.KDB_TEXT")
+    }
+    if text.Equal(op, b"html") || text.Equal(op, b"KDB_HTML") {
+        return some(b"kdb.KDB_HTML")
+    }
+    if text.Equal(op, b"attr") || text.Equal(op, b"KDB_ATTR") {
+        return some(b"kdb.KDB_ATTR")
+    }
+    if text.Equal(op, b"signal") || text.Equal(op, b"KDB_SIGNAL") {
+        return some(b"kdb.KDB_SIGNAL")
+    }
+    if text.Equal(op, b"morph_list") || text.Equal(op, b"KDB_MORPH_LIST") {
+        return some(b"kdb.KDB_MORPH_LIST")
+    }
+    return none
+}
+
+func graphGenLineIsComment(src: []u8, pos: usize) -> bool {
+    var lineStart = pos
+    while lineStart > 0 && src[lineStart - 1] != 10u8 {
+        lineStart -= 1
+    }
+    var p = lineStart
+    while p < pos && (src[p] == 32u8 || src[p] == 9u8) {
+        p += 1
+    }
+    return p + 1 < pos && src[p] == BYTE_SLASH && src[p + 1] == BYTE_SLASH
+}
+
+func graphGenResetNode(node: &mut GraphGenNode, kind: u8) {
+    node.kind = kind
+    node.isPrefix = false
+    node.nameLen = 0u16
+    node.sourceLen = 0u16
+    node.depsLen = 0u16
+    node.targetLen = 0u16
+    node.roleLen = 0u16
+    node.tenantLen = 0u16
+    node.opLen = 0u16
+    node.attrLen = 0u16
+    node.ttlMs = 0u64
+}
+
+func graphGenFindByName(spec: &GraphGenSpec, name: []u8) -> ?usize {
+    for i in 0..spec.nodeCount {
+        let nlen = spec.nodes[i].nameLen as usize
+        if text.Equal(spec.nodes[i].name[0..nlen], name) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func graphGenFindSource(spec: &GraphGenSpec, isTable: bool, key: []u8) -> ?usize {
+    let wantKind = if isTable { GRAPH_GEN_KIND_SOURCE_TABLE } else { GRAPH_GEN_KIND_SOURCE_KEY }
+    for i in 0..spec.nodeCount {
+        if spec.nodes[i].kind == wantKind {
+            let slen = spec.nodes[i].sourceLen as usize
+            if text.Equal(spec.nodes[i].source[0..slen], key) {
+                return some(i)
+            }
+        }
+    }
+    return none
+}
+
+func graphGenAllocNode(spec: &mut GraphGenSpec, kind: u8) -> !usize {
+    guard spec.nodeCount < GRAPH_GEN_MAX_NODES else {
+        fail ERR_NOSPC
+    }
+    let idx = spec.nodeCount
+    spec.nodeCount += 1
+    graphGenResetNode(&mut spec.nodes[idx], kind)
+    return idx
+}
+
+func graphGenEnsureSource(spec: &mut GraphGenSpec, rawSource: []u8) -> !usize {
+    guard rawSource.len > 0 && rawSource.len <= GRAPH_GEN_MAX_VAL else {
+        fail ERR_PROTO
+    }
+    var isTable = false
+    var key = rawSource
+    if rawSource.len > 6 && text.Equal(rawSource[0..6], b"table:") {
+        isTable = true
+        key = rawSource[6..rawSource.len]
+    } else if rawSource.len > 4 && text.Equal(rawSource[0..4], b"sql:") {
+        isTable = true
+        key = rawSource[4..rawSource.len]
+    }
+    guard key.len > 0 && graphGenValidSafeText(key, GRAPH_GEN_MAX_VAL) else {
+        fail ERR_PROTO
+    }
+    let existing = graphGenFindSource(spec, isTable, key)
+    if existing.is_some() {
+        return existing.val
+    }
+    let idx = graphGenAllocNode(spec, if isTable { GRAPH_GEN_KIND_SOURCE_TABLE } else { GRAPH_GEN_KIND_SOURCE_KEY })?
+    var nameBuf: [48]u8
+    var numBuf: [16]u8
+    var nLen = text.Put(nameBuf[..], 0, b"src_")
+    let idStr = text.FormatU64(idx as u64, numBuf[..]) ?? b"0"
+    nLen = text.Put(nameBuf[..], nLen, idStr)
+    guard nLen <= GRAPH_GEN_MAX_NAME else {
+        fail ERR_PROTO
+    }
+    spec.nodes[idx].nameLen = text.Put(spec.nodes[idx].name[..], 0, nameBuf[0..nLen]) as u16
+    spec.nodes[idx].sourceLen = text.Put(spec.nodes[idx].source[..], 0, key) as u16
+    if !isTable && (key[key.len - 1] == 58u8 || key[key.len - 1] == 42u8) {
+        spec.nodes[idx].isPrefix = true
+    }
+    spec.sourceCount += 1
+    return idx
+}
+
+func graphGenAddEdge(spec: &mut GraphGenSpec, from: usize, to: usize) -> !void {
+    guard from < spec.nodeCount && to < spec.nodeCount && from != to else {
+        fail ERR_PROTO
+    }
+    for i in 0..spec.edgeCount {
+        if spec.edges[i].from == from && spec.edges[i].to == to {
+            return
+        }
+    }
+    guard spec.edgeCount < GRAPH_GEN_MAX_EDGES else {
+        fail ERR_NOSPC
+    }
+    spec.edges[spec.edgeCount] = GraphGenEdge.{ from: from, to: to }
+    spec.edgeCount += 1
+}
+
+func graphGenApplyQueryAttr(node: &mut GraphGenNode, key: []u8, val: []u8) -> !void {
+    if text.Equal(key, b"name") {
+        guard graphGenValidIdent(val) else {
+            fail ERR_PROTO
+        }
+        node.nameLen = text.Put(node.name[..], 0, val) as u16
+    } else if text.Equal(key, b"source") {
+        guard val.len > 0 && graphGenValidSafeText(val, GRAPH_GEN_MAX_VAL) else {
+            fail ERR_PROTO
+        }
+        node.sourceLen = text.Put(node.source[..], 0, val) as u16
+    } else if text.Equal(key, b"query") {
+        guard graphGenValidSafeText(val, GRAPH_GEN_MAX_VAL) else {
+            fail ERR_PROTO
+        }
+        node.depsLen = text.Put(node.deps[..], 0, val) as u16
+    } else if text.Equal(key, b"ttl") {
+        let ttl = graphGenParseU64(val)
+        guard ttl.is_some() else {
+            fail ERR_PROTO
+        }
+        node.ttlMs = ttl.val
+    }
+}
+
+func graphGenApplyDeriveAttr(node: &mut GraphGenNode, key: []u8, val: []u8) -> !void {
+    if text.Equal(key, b"name") {
+        guard graphGenValidIdent(val) else {
+            fail ERR_PROTO
+        }
+        node.nameLen = text.Put(node.name[..], 0, val) as u16
+    } else if text.Equal(key, b"deps") {
+        guard val.len > 0 && graphGenValidSafeText(val, GRAPH_GEN_MAX_DEPS_STR) else {
+            fail ERR_PROTO
+        }
+        node.depsLen = text.Put(node.deps[..], 0, val) as u16
+    } else if text.Equal(key, b"op") {
+        guard val.len <= 16 && graphGenDeriveOpConst(val).is_some() else {
+            fail ERR_PROTO
+        }
+        node.opLen = text.Put(node.op[..], 0, val) as u16
+    }
+}
+
+func graphGenApplyLiveAttr(node: &mut GraphGenNode, key: []u8, val: []u8) -> !void {
+    if text.Equal(key, b"target") {
+        guard val.len > 0 && graphGenValidSafeText(val, GRAPH_GEN_MAX_NAME) else {
+            fail ERR_PROTO
+        }
+        node.targetLen = text.Put(node.target[..], 0, val) as u16
+    } else if text.Equal(key, b"from") {
+        guard graphGenValidIdent(val) else {
+            fail ERR_PROTO
+        }
+        node.depsLen = text.Put(node.deps[..], 0, val) as u16
+    } else if text.Equal(key, b"role") {
+        guard graphGenValidSafeText(val, 32) else {
+            fail ERR_PROTO
+        }
+        node.roleLen = text.Put(node.role[..], 0, val) as u16
+    } else if text.Equal(key, b"tenant") {
+        guard graphGenValidSafeText(val, 32) else {
+            fail ERR_PROTO
+        }
+        node.tenantLen = text.Put(node.tenant[..], 0, val) as u16
+    } else if text.Equal(key, b"op") {
+        guard val.len <= 16 && graphGenSinkOpConst(val).is_some() else {
+            fail ERR_PROTO
+        }
+        node.opLen = text.Put(node.op[..], 0, val) as u16
+    } else if text.Equal(key, b"attr") {
+        guard graphGenValidSafeText(val, 32) else {
+            fail ERR_PROTO
+        }
+        node.attrLen = text.Put(node.attr[..], 0, val) as u16
+    } else if text.Equal(key, b"name") {
+        guard graphGenValidIdent(val) else {
+            fail ERR_PROTO
+        }
+        node.nameLen = text.Put(node.name[..], 0, val) as u16
+    }
+}
+
+func graphGenParseAttrs(attrSrc: []u8, kind: u8, node: &mut GraphGenNode) -> !void {
+    graphGenResetNode(node, kind)
+    var i: usize = 0
+    while i < attrSrc.len {
+        while i < attrSrc.len && isAsciiWs(attrSrc[i]) {
+            i += 1
+        }
+        if i >= attrSrc.len {
+            break
+        }
+        let kStart = i
+        while i < attrSrc.len && (graphGenIsAlpha(attrSrc[i]) || graphGenIsDigit(attrSrc[i]) || attrSrc[i] == BYTE_UNDER || attrSrc[i] == BYTE_DASH) {
+            i += 1
+        }
+        guard i > kStart else {
+            fail ERR_PROTO
+        }
+        let key = attrSrc[kStart..i]
+        while i < attrSrc.len && isAsciiWs(attrSrc[i]) {
+            i += 1
+        }
+        guard i < attrSrc.len && attrSrc[i] == 61u8 else {
+            fail ERR_PROTO
+        }
+        i += 1
+        while i < attrSrc.len && isAsciiWs(attrSrc[i]) {
+            i += 1
+        }
+        guard i < attrSrc.len && (attrSrc[i] == BYTE_QUOTE || attrSrc[i] == 39u8) else {
+            fail ERR_PROTO
+        }
+        let q = attrSrc[i]
+        i += 1
+        let vStart = i
+        while i < attrSrc.len && attrSrc[i] != q {
+            i += 1
+        }
+        guard i < attrSrc.len else {
+            fail ERR_PROTO
+        }
+        let val = attrSrc[vStart..i]
+        i += 1
+        if kind == GRAPH_GEN_KIND_QUERY {
+            graphGenApplyQueryAttr(node, key, val)?
+        } else if kind == GRAPH_GEN_KIND_DERIVE {
+            graphGenApplyDeriveAttr(node, key, val)?
+        } else if kind == GRAPH_GEN_KIND_SINK {
+            graphGenApplyLiveAttr(node, key, val)?
+        }
+    }
+}
+
+func graphGenMatchDirective(src: []u8, pos: usize, kw: []u8) -> bool {
+    return src.len - pos > kw.len && text.Equal(src[pos..pos + kw.len], kw) && isAsciiWs(src[pos + kw.len])
+}
+
+func graphGenParse(src: []u8, spec: &mut GraphGenSpec) -> !void {
+    graphGenReset(spec)
+    var i: usize = 0
+    while i < src.len {
+        if src[i] == 64u8 && !graphGenLineIsComment(src, i) {
+            if graphGenMatchDirective(src, i, b"@query") {
+                let lineEnd = web.Find(src, i, 10u8)
+                let attrSlice = text.TrimAscii(src[i + 6..lineEnd])
+                var tmp: GraphGenNode
+                graphGenParseAttrs(attrSlice, GRAPH_GEN_KIND_QUERY, &mut tmp)?
+                guard tmp.nameLen > 0 && tmp.sourceLen > 0 else {
+                    fail ERR_PROTO
+                }
+                guard graphGenFindByName(spec, tmp.name[0..tmp.nameLen as usize]).is_none() else {
+                    fail ERR_PROTO
+                }
+                let idx = graphGenAllocNode(spec, GRAPH_GEN_KIND_QUERY)?
+                spec.nodes[idx] = tmp
+                spec.queryCount += 1
+                i = lineEnd + 1
+                continue
+            }
+            if graphGenMatchDirective(src, i, b"@derive") {
+                let lineEnd = web.Find(src, i, 10u8)
+                let attrSlice = text.TrimAscii(src[i + 7..lineEnd])
+                var tmp: GraphGenNode
+                graphGenParseAttrs(attrSlice, GRAPH_GEN_KIND_DERIVE, &mut tmp)?
+                guard tmp.nameLen > 0 && tmp.depsLen > 0 else {
+                    fail ERR_PROTO
+                }
+                guard graphGenFindByName(spec, tmp.name[0..tmp.nameLen as usize]).is_none() else {
+                    fail ERR_PROTO
+                }
+                let idx = graphGenAllocNode(spec, GRAPH_GEN_KIND_DERIVE)?
+                spec.nodes[idx] = tmp
+                spec.derivedCount += 1
+                i = lineEnd + 1
+                continue
+            }
+            if graphGenMatchDirective(src, i, b"@live") {
+                let lineEnd = web.Find(src, i, 10u8)
+                let attrSlice = text.TrimAscii(src[i + 5..lineEnd])
+                if text.Find(attrSlice, b"target=").is_some() || text.Find(attrSlice, b"from=").is_some() {
+                    var tmp: GraphGenNode
+                    graphGenParseAttrs(attrSlice, GRAPH_GEN_KIND_SINK, &mut tmp)?
+                    guard tmp.targetLen > 0 && tmp.depsLen > 0 else {
+                        fail ERR_PROTO
+                    }
+                    if tmp.nameLen == 0 {
+                        var sname: [48]u8
+                        var numBuf: [16]u8
+                        var snLen = text.Put(sname[..], 0, b"sink_")
+                        let idStr = text.FormatU64(spec.sinkCount as u64, numBuf[..]) ?? b"0"
+                        snLen = text.Put(sname[..], snLen, idStr)
+                        tmp.nameLen = text.Put(tmp.name[..], 0, sname[0..snLen]) as u16
+                    }
+                    guard graphGenFindByName(spec, tmp.name[0..tmp.nameLen as usize]).is_none() else {
+                        fail ERR_PROTO
+                    }
+                    let idx = graphGenAllocNode(spec, GRAPH_GEN_KIND_SINK)?
+                    spec.nodes[idx] = tmp
+                    spec.sinkCount += 1
+                    i = lineEnd + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    graphGenValidate(spec)?
+}
+
+func graphGenValidate(spec: &mut GraphGenSpec) -> !void {
+    spec.edgeCount = 0
+    spec.topoCount = 0
+    spec.validated = false
+
+    // 1. Register sources for all @query nodes and wire source -> query edges.
+    let initialCount = spec.nodeCount
+    var srcBuf: [96]u8
+    for i in 0..initialCount {
+        if spec.nodes[i].kind == GRAPH_GEN_KIND_QUERY {
+            let sLen = spec.nodes[i].sourceLen as usize
+            let cLen = text.Put(srcBuf[..], 0, spec.nodes[i].source[0..sLen])
+            let srcIdx = graphGenEnsureSource(spec, srcBuf[0..cLen])?
+            graphGenAddEdge(spec, srcIdx, i)?
+        }
+    }
+
+    // 2. Resolve @derive deps="a,b" references (fail-closed on unknown dep or self-cycle).
+    for i in 0..spec.nodeCount {
+        if spec.nodes[i].kind == GRAPH_GEN_KIND_DERIVE {
+            let deps = spec.nodes[i].deps[0..spec.nodes[i].depsLen as usize]
+            var pos: usize = 0
+            var depCount: usize = 0
+            while pos < deps.len {
+                let comma = web.Find(deps, pos, 44u8)
+                let tok = text.TrimAscii(deps[pos..comma])
+                pos = comma + 1
+                guard tok.len > 0 else {
+                    fail ERR_PROTO
+                }
+                let parent = graphGenFindByName(spec, tok)
+                guard parent.is_some() else {
+                    fail ERR_PROTO
+                }
+                guard parent.val != i else {
+                    fail ERR_PROTO
+                }
+                graphGenAddEdge(spec, parent.val, i)?
+                depCount += 1
+            }
+            guard depCount > 0 else {
+                fail ERR_PROTO
+            }
+        } else if spec.nodes[i].kind == GRAPH_GEN_KIND_SINK {
+            let from = spec.nodes[i].deps[0..spec.nodes[i].depsLen as usize]
+            let parent = graphGenFindByName(spec, from)
+            guard parent.is_some() && parent.val != i else {
+                fail ERR_PROTO
+            }
+            graphGenAddEdge(spec, parent.val, i)?
+        }
+    }
+
+    // 3. Static cycle detection via Kahn topological ordering (fail-closed).
+    var inDeg: [32]usize
+    for i in 0..spec.nodeCount {
+        inDeg[i] = 0
+    }
+    for e in 0..spec.edgeCount {
+        inDeg[spec.edges[e].to] += 1
+    }
+    var queue: [32]usize
+    var head: usize = 0
+    var tail: usize = 0
+    for i in 0..spec.nodeCount {
+        if inDeg[i] == 0 {
+            queue[tail] = i
+            tail += 1
+        }
+    }
+    var count: usize = 0
+    while head < tail {
+        let u = queue[head]
+        head += 1
+        spec.topoOrder[count] = u
+        count += 1
+        for e in 0..spec.edgeCount {
+            if spec.edges[e].from == u {
+                let v = spec.edges[e].to
+                if inDeg[v] > 0 {
+                    inDeg[v] -= 1
+                    if inDeg[v] == 0 {
+                        queue[tail] = v
+                        tail += 1
+                    }
+                }
+            }
+        }
+    }
+    guard count == spec.nodeCount else {
+        fail ERR_PROTO
+    }
+    spec.topoCount = count
+    spec.validated = true
+}
+
+func graphGenBuildSource(spec: &GraphGenSpec, mut buf: []mut u8) -> !usize {
+    guard spec.validated else {
+        fail ERR_PROTO
+    }
+    var numBuf: [24]u8
+    var n = text.Put(buf, 0, b"// Generated by shimu. Compiled @query / @derive / @live reactive dependency DAG.\npkg pages\n\nimport (\n    shimu.web.graph\n    shimu.web.kdb\n)\n\nfunc GraphSourceCount() -> usize { return ")
+    n = text.Put(buf, n, text.FormatU64(spec.sourceCount as u64, numBuf[..]) ?? b"0")
+    n = text.Put(buf, n, b" }\n\nfunc GraphQueryCount() -> usize { return ")
+    n = text.Put(buf, n, text.FormatU64(spec.queryCount as u64, numBuf[..]) ?? b"0")
+    n = text.Put(buf, n, b" }\n\nfunc GraphDerivedCount() -> usize { return ")
+    n = text.Put(buf, n, text.FormatU64(spec.derivedCount as u64, numBuf[..]) ?? b"0")
+    n = text.Put(buf, n, b" }\n\nfunc GraphSinkCount() -> usize { return ")
+    n = text.Put(buf, n, text.FormatU64(spec.sinkCount as u64, numBuf[..]) ?? b"0")
+    n = text.Put(buf, n, b" }\n\nfunc GraphNodeCount() -> usize { return ")
+    n = text.Put(buf, n, text.FormatU64(spec.nodeCount as u64, numBuf[..]) ?? b"0")
+    n = text.Put(buf, n, b" }\n\nfunc GraphEdgeCount() -> usize { return ")
+    n = text.Put(buf, n, text.FormatU64(spec.edgeCount as u64, numBuf[..]) ?? b"0")
+    n = text.Put(buf, n, b" }\n\nfunc GraphBuild(mut g: &mut graph.Graph) -> bool {\n    g.Init()\n")
+    guard n <= buf.len else {
+        fail ERR_NOSPC
+    }
+
+    // 1. Emit SourceKey / SourceTable nodes first.
+    for i in 0..spec.nodeCount {
+        let kind = spec.nodes[i].kind
+        if kind != GRAPH_GEN_KIND_SOURCE_KEY && kind != GRAPH_GEN_KIND_SOURCE_TABLE {
+            continue
+        }
+        let idxStr = text.FormatU64(i as u64, numBuf[..]) ?? b"0"
+        n = text.Put(buf, n, b"    let n")
+        n = text.Put(buf, n, idxStr)
+        if kind == GRAPH_GEN_KIND_SOURCE_KEY {
+            n = text.Put(buf, n, b"_opt = g.AddSourceKey(")
+            n = emitLiteralInto(buf, n, spec.nodes[i].name[0..spec.nodes[i].nameLen as usize])?
+            n = text.Put(buf, n, b", ")
+            n = emitLiteralInto(buf, n, spec.nodes[i].source[0..spec.nodes[i].sourceLen as usize])?
+            n = text.Put(buf, n, if spec.nodes[i].isPrefix { b", true)\n" } else { b", false)\n" })
+        } else {
+            n = text.Put(buf, n, b"_opt = g.AddSourceTable(")
+            n = emitLiteralInto(buf, n, spec.nodes[i].name[0..spec.nodes[i].nameLen as usize])?
+            n = text.Put(buf, n, b", ")
+            n = emitLiteralInto(buf, n, spec.nodes[i].source[0..spec.nodes[i].sourceLen as usize])?
+            n = text.Put(buf, n, b")\n")
+        }
+        n = text.Put(buf, n, b"    guard n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt.is_some() else { return false }\n    let n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b" = n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt.val\n")
+        guard n <= buf.len else {
+            fail ERR_NOSPC
+        }
+    }
+
+    // 2. Emit QueryNode declarations linked to their source node.
+    for i in 0..spec.nodeCount {
+        if spec.nodes[i].kind != GRAPH_GEN_KIND_QUERY {
+            continue
+        }
+        var srcIdx: usize = 0
+        for e in 0..spec.edgeCount {
+            if spec.edges[e].to == i {
+                srcIdx = spec.edges[e].from
+                break
+            }
+        }
+        let idxStr = text.FormatU64(i as u64, numBuf[..]) ?? b"0"
+        var srcBuf: [16]u8
+        let srcStr = text.FormatU64(srcIdx as u64, srcBuf[..]) ?? b"0"
+        var ttlBuf: [24]u8
+        let ttlStr = text.FormatU64(spec.nodes[i].ttlMs, ttlBuf[..]) ?? b"0"
+        n = text.Put(buf, n, b"    let n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt = g.AddQueryNode(")
+        n = emitLiteralInto(buf, n, spec.nodes[i].name[0..spec.nodes[i].nameLen as usize])?
+        n = text.Put(buf, n, b", n")
+        n = text.Put(buf, n, srcStr)
+        n = text.Put(buf, n, b", ")
+        n = emitLiteralInto(buf, n, spec.nodes[i].deps[0..spec.nodes[i].depsLen as usize])?
+        n = text.Put(buf, n, b", ")
+        n = text.Put(buf, n, ttlStr)
+        n = text.Put(buf, n, b"u64)\n    guard n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt.is_some() else { return false }\n    let n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b" = n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt.val\n")
+        guard n <= buf.len else {
+            fail ERR_NOSPC
+        }
+    }
+
+    // 3. Emit DerivedNode declarations.
+    for i in 0..spec.nodeCount {
+        if spec.nodes[i].kind != GRAPH_GEN_KIND_DERIVE {
+            continue
+        }
+        let opSlice = spec.nodes[i].op[0..spec.nodes[i].opLen as usize]
+        let opConst = graphGenDeriveOpConst(opSlice) ?? b"graph.DERIVE_COPY"
+        let idxStr = text.FormatU64(i as u64, numBuf[..]) ?? b"0"
+        n = text.Put(buf, n, b"    let n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt = g.AddDerivedNode(")
+        n = emitLiteralInto(buf, n, spec.nodes[i].name[0..spec.nodes[i].nameLen as usize])?
+        n = text.Put(buf, n, b", ")
+        n = text.Put(buf, n, opConst)
+        n = text.Put(buf, n, b")\n    guard n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt.is_some() else { return false }\n    let n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b" = n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt.val\n")
+        guard n <= buf.len else {
+            fail ERR_NOSPC
+        }
+    }
+
+    // 4. Emit ViewSink declarations.
+    for i in 0..spec.nodeCount {
+        if spec.nodes[i].kind != GRAPH_GEN_KIND_SINK {
+            continue
+        }
+        let opSlice = spec.nodes[i].op[0..spec.nodes[i].opLen as usize]
+        let opConst = graphGenSinkOpConst(opSlice) ?? b"kdb.KDB_TEXT"
+        let idxStr = text.FormatU64(i as u64, numBuf[..]) ?? b"0"
+        n = text.Put(buf, n, b"    let n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt = g.AddViewSink(")
+        n = emitLiteralInto(buf, n, spec.nodes[i].name[0..spec.nodes[i].nameLen as usize])?
+        n = text.Put(buf, n, b", ")
+        n = emitLiteralInto(buf, n, spec.nodes[i].target[0..spec.nodes[i].targetLen as usize])?
+        n = text.Put(buf, n, b", ")
+        n = text.Put(buf, n, opConst)
+        n = text.Put(buf, n, b", ")
+        n = emitLiteralInto(buf, n, spec.nodes[i].attr[0..spec.nodes[i].attrLen as usize])?
+        n = text.Put(buf, n, b", ")
+        n = emitLiteralInto(buf, n, spec.nodes[i].tenant[0..spec.nodes[i].tenantLen as usize])?
+        n = text.Put(buf, n, b", ")
+        n = emitLiteralInto(buf, n, spec.nodes[i].role[0..spec.nodes[i].roleLen as usize])?
+        n = text.Put(buf, n, b")\n    guard n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt.is_some() else { return false }\n    let n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b" = n")
+        n = text.Put(buf, n, idxStr)
+        n = text.Put(buf, n, b"_opt.val\n")
+        guard n <= buf.len else {
+            fail ERR_NOSPC
+        }
+    }
+
+    // 5. Emit remaining edges (derive & sink edges; source -> query already wired by AddQueryNode).
+    for e in 0..spec.edgeCount {
+        let toIdx = spec.edges[e].to
+        if spec.nodes[toIdx].kind == GRAPH_GEN_KIND_QUERY {
+            continue
+        }
+        var fromBuf: [16]u8
+        var toBuf: [16]u8
+        let fromStr = text.FormatU64(spec.edges[e].from as u64, fromBuf[..]) ?? b"0"
+        let toStr = text.FormatU64(toIdx as u64, toBuf[..]) ?? b"0"
+        n = text.Put(buf, n, b"    guard g.AddEdge(n")
+        n = text.Put(buf, n, fromStr)
+        n = text.Put(buf, n, b", n")
+        n = text.Put(buf, n, toStr)
+        n = text.Put(buf, n, b") else { return false }\n")
+        guard n <= buf.len else {
+            fail ERR_NOSPC
+        }
+    }
+
+    n = text.Put(buf, n, b"    return g.Compile()\n}\n")
+    guard n <= buf.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func graphGenEmit(spec: &GraphGenSpec) -> !void uses /fs:rw {
+    guard spec.validated && spec.nodeCount > 0 else {
+        return
+    }
+    var buf: [32768]u8
+    let n = graphGenBuildSource(spec, buf[..])?
+    generated(b"pages", b"graph_gen.kd", buf[0..n])?
+}
