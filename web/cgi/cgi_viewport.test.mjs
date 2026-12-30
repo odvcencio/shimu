@@ -708,9 +708,11 @@ test('WebGPU full lifecycle: exclusive canvases, bindings 0..6, naga + Kuda pari
     dom.splitEl.dispatch('input');
     assert.equal(handle.state.backend, 'webgpu');
 
-    // Hold an active pointer capture and confirm destroy() releases it cleanly.
+    // Hold an active pointer capture, attempt a second multi-touch pointerdown (ignored), and confirm destroy() releases pointer 12 cleanly.
     cvGpu.dispatch('pointerdown', { pointerId: 12, clientX: 5, clientY: 5 });
+    cvGpu.dispatch('pointerdown', { pointerId: 13, clientX: 8, clientY: 8 });
     assert.ok(cvGpu.captures.has(12));
+    assert.equal(cvGpu.captures.has(13), false, 'multi-touch pointerdown while dragging must be ignored');
 
     // Idempotent destroy() cleans up listeners, capture, rAF, context, buffers, device, and created canvas.
     handle.destroy();
@@ -846,6 +848,43 @@ test('Async init race abort + validation error + device loss + swapchain throw r
       assert.equal(handle.state.backend, 'canvas2d');
       assert.equal(rafQueue.size, 0);
       assert.equal(mock.deviceDestroyed, true);
+      handle.destroy();
+    }
+
+    // 7. Initial popErrorScope() resolving after Beauty -> Normal -> Beauty preserves the active GPU.
+    {
+      let releasePop;
+      const popGate = new Promise((r) => { releasePop = r; });
+      const mock = makeMockWebGpu({ w: 16, h: 12 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 16, h: 12 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const origAdapter = mock.gpu.requestAdapter;
+      mock.gpu.requestAdapter = async () => {
+        const ad = await origAdapter();
+        return {
+          requestDevice: async () => {
+            const dev = await ad.requestDevice();
+            dev.popErrorScope = () => popGate;
+            return dev;
+          },
+        };
+      };
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(handle.state.backend, 'webgpu');
+      dom.aovSel.value = 'normal';
+      dom.aovSel.dispatch('change');
+      assert.equal(handle.state.backend, 'canvas2d');
+      dom.aovSel.value = 'beauty';
+      dom.aovSel.dispatch('change');
+      assert.equal(handle.state.backend, 'webgpu');
+      releasePop(null);
+      await handle.ready;
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(mock.deviceDestroyed, false, 'active reactivated GPU must NOT be disposed on delayed popErrorScope');
+      assert.equal(handle.state.backend, 'webgpu');
       handle.destroy();
     }
   } finally {
