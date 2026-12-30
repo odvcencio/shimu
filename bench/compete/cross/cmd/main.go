@@ -38,14 +38,16 @@ type ServerSpec struct {
 }
 
 type BuildManifest struct {
-	BuiltAt      string `json:"built_at"`
-	KudaBin      string `json:"kuda_bin"`
-	KudaVersion  string `json:"kuda_version"`
-	GoBin        string `json:"go_bin"`
-	GoVersion    string `json:"go_version"`
-	RustcVersion string `json:"rustc_version"`
-	NodeBin      string `json:"node_bin"`
-	NodeVersion  string `json:"node_version"`
+	BuiltAt         string `json:"built_at"`
+	KudaBin         string `json:"kuda_bin"`
+	KudaVersion     string `json:"kuda_version"`
+	ShimuIOMode     string `json:"shimu_io_mode,omitempty"`
+	ShimuBuildFlags string `json:"shimu_build_flags,omitempty"`
+	GoBin           string `json:"go_bin"`
+	GoVersion       string `json:"go_version"`
+	RustcVersion    string `json:"rustc_version"`
+	NodeBin         string `json:"node_bin"`
+	NodeVersion     string `json:"node_version"`
 }
 
 type LatencyStats struct {
@@ -126,14 +128,16 @@ type ServerResult struct {
 }
 
 type HostInfo struct {
-	OS            string `json:"os"`
-	Arch          string `json:"arch"`
-	NumCPU        int    `json:"num_cpu"`
-	GoVer         string `json:"go_version"`
-	KudaVer       string `json:"kuda_version,omitempty"`
-	RustVer       string `json:"rust_version,omitempty"`
-	NodeVer       string `json:"node_version,omitempty"`
-	ManifestFound bool   `json:"manifest_found"`
+	OS              string `json:"os"`
+	Arch            string `json:"arch"`
+	NumCPU          int    `json:"num_cpu"`
+	GoVer           string `json:"go_version"`
+	KudaVer         string `json:"kuda_version,omitempty"`
+	ShimuIOMode     string `json:"shimu_io_mode,omitempty"`
+	ShimuBuildFlags string `json:"shimu_build_flags,omitempty"`
+	RustVer         string `json:"rust_version,omitempty"`
+	NodeVer         string `json:"node_version,omitempty"`
+	ManifestFound   bool   `json:"manifest_found"`
 }
 
 type Report struct {
@@ -1095,6 +1099,11 @@ func formatMarkdown(rep Report) string {
 	if rep.Host.KudaVer != "" {
 		fmt.Fprintf(&b, " | %s", rep.Host.KudaVer)
 	}
+	if rep.Host.ShimuBuildFlags != "" {
+		fmt.Fprintf(&b, " [shimu compiled: %s; runtime ring backend not probed by driver]", rep.Host.ShimuBuildFlags)
+	} else if rep.Host.ShimuIOMode != "" {
+		fmt.Fprintf(&b, " [shimu compiled: --io=%s; runtime ring backend not probed by driver]", rep.Host.ShimuIOMode)
+	}
 	if rep.Host.RustVer != "" {
 		fmt.Fprintf(&b, " | %s", rep.Host.RustVer)
 	}
@@ -1182,12 +1191,16 @@ func main() {
 
 	goVer := runtime.Version()
 	kudaVer := ""
+	shimuIOMode := ""
+	shimuBuildFlags := ""
 	rustVer := ""
 	if manifestOK {
 		if manifest.GoVersion != "" {
 			goVer = manifest.GoVersion
 		}
 		kudaVer = manifest.KudaVersion
+		shimuIOMode = manifest.ShimuIOMode
+		shimuBuildFlags = manifest.ShimuBuildFlags
 		rustVer = manifest.RustcVersion
 	} else {
 		kudaBin := os.Getenv("KUDA_BIN")
@@ -1242,14 +1255,16 @@ func main() {
 		WarmupReqs:    warmupReqs,
 		ColdBurstConn: coldBurst,
 		Host: HostInfo{
-			OS:            runtime.GOOS,
-			Arch:          runtime.GOARCH,
-			NumCPU:        runtime.NumCPU(),
-			GoVer:         goVer,
-			KudaVer:       kudaVer,
-			RustVer:       rustVer,
-			NodeVer:       nodeVer,
-			ManifestFound: manifestOK,
+			OS:              runtime.GOOS,
+			Arch:            runtime.GOARCH,
+			NumCPU:          runtime.NumCPU(),
+			GoVer:           goVer,
+			KudaVer:         kudaVer,
+			ShimuIOMode:     shimuIOMode,
+			ShimuBuildFlags: shimuBuildFlags,
+			RustVer:         rustVer,
+			NodeVer:         nodeVer,
+			ManifestFound:   manifestOK,
 		},
 		PayloadBytes: map[string]int{
 			"/":         len(payloads.IndexHTML),

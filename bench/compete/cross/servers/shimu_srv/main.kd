@@ -9,7 +9,15 @@ import (
     shimu.net.server
 )
 
-const WORKER_COUNT: usize = 8
+// Single source of truth for the spawned worker topology: 8 groups x 8 workers
+// = 64 workers (74 total tasks incl. main + Accept), fitting inside both
+// --io=poll (128 tasks) and --io=uring (4,096 tasks).
+// Sentinel shutdown is cooperative and drains between connections; active
+// keep-alive clients with max_requests == 0 must close or hit idle_timeout_ms.
+const WORKER_GROUPS: usize = 8
+const WORKERS_PER_GROUP: usize = 8
+const WORKER_COUNT: usize = WORKER_GROUPS * WORKERS_PER_GROUP
+const ACCEPT_QUEUE_CAP: usize = 256
 
 func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
     if pos > dst.len || src.len > dst.len - pos {
@@ -104,6 +112,19 @@ func serveWorker(clients: chan<i32>) uses /net:rw {
     }
 }
 
+func serveGroup8(clients: chan<i32>) uses /net:rw {
+    par {
+        { serveWorker(clients) }
+        { serveWorker(clients) }
+        { serveWorker(clients) }
+        { serveWorker(clients) }
+        { serveWorker(clients) }
+        { serveWorker(clients) }
+        { serveWorker(clients) }
+        { serveWorker(clients) }
+    }
+}
+
 func main() -> i32 uses /net:rw, /env:ro, /io/stdout:wo {
     var portBuf: [16]u8
     let portLen = resolvePort(portBuf[..])
@@ -131,18 +152,32 @@ func main() -> i32 uses /net:rw, /env:ro, /io/stdout:wo {
     }
     println("READY {}", localPortRes.val)
 
-    let clients = chan<i32>(128)
+    let cfg = server.PoolConfig.{
+        workers: WORKER_COUNT,
+        queue_cap: ACCEPT_QUEUE_CAP,
+        accept_timeout_ms: server.DEFAULT_ACCEPT_TIMEOUT_MS,
+        policy: server.DefaultConnectionPolicy(),
+    }
+    guard server.ValidPoolConfig(&cfg) && server.GroupedFanoutFits(WORKER_COUNT, WORKERS_PER_GROUP, server.POLL_RUNTIME_TASK_LIMIT) else {
+        return 2
+    }
+    // Guard against constant drift relative to the hardcoded 8x8 par topology
+    // and the KD2415 literal channel capacity below.
+    guard WORKER_GROUPS == 8 && WORKERS_PER_GROUP == 8 && ACCEPT_QUEUE_CAP == 256 else {
+        return 2
+    }
+    let clients = chan<i32>(256)
     var acceptStatus: i32 = 0
     par {
-        { acceptStatus = server.Accept(&ln, clients, WORKER_COUNT, 0) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
+        { acceptStatus = server.AcceptWithTimeout(&ln, clients, WORKER_COUNT, 0, cfg.accept_timeout_ms) }
+        { serveGroup8(clients) }
+        { serveGroup8(clients) }
+        { serveGroup8(clients) }
+        { serveGroup8(clients) }
+        { serveGroup8(clients) }
+        { serveGroup8(clients) }
+        { serveGroup8(clients) }
+        { serveGroup8(clients) }
     }
     if acceptStatus != 0 {
         return acceptStatus
