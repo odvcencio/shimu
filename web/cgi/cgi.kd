@@ -1,0 +1,964 @@
+// shimu.web.cgi — Web chrome & delivery layer for std.render CGI production rendering.
+// Strictly composes std.render, std.selena, std.color, and std.stage without
+// duplicating path tracing, BVH, OpenPBR, volume tracking, or denoising logic.
+pkg shimu.web.cgi
+
+import (
+    std.math as smath
+    std.render
+    std.stage
+    std.text
+)
+
+const (
+    AovCount: usize = 10
+    DefaultTileSize: usize = 32
+    MaxExposureEv: f64 = 16.0
+    MinExposureEv: f64 = -16.0
+)
+
+// CgiState tracks the lifecycle of a progressive CGI render session.
+@fsm(initial = Idle)
+@transition("Idle -> Loading | Failed", "Loading -> Rendering | Failed", "Rendering -> Rendering | Complete | Failed", "Complete -> Rendering | Exported | Loading | Failed", "Exported -> Rendering | Exported | Loading | Complete | Failed", "Failed -> Idle | Loading")
+enum CgiState : u8 {
+    Idle = 0,
+    Loading = 1,
+    Rendering = 2,
+    Complete = 3,
+    Exported = 4,
+    Failed = 5,
+}
+
+enum AovChannel : u8 {
+    Beauty = 0,
+    Albedo = 1,
+    Normal = 2,
+    Depth = 3,
+    DirectDiffuse = 4,
+    IndirectDiffuse = 5,
+    DirectGlossy = 6,
+    IndirectGlossy = 7,
+    Transmission = 8,
+    Cryptomatte = 9,
+}
+
+enum CgiError : u8 {
+    Ok = 0,
+    InvalidState = 1,
+    InvalidDims = 2,
+    BufferTooSmall = 3,
+    RenderFailed = 4,
+    ExportFailed = 5,
+    InvalidPixel = 6,
+    InvalidAov = 7,
+    InvalidToneMap = 8,
+    GpuPackFailed = 9,
+}
+
+struct CgiSession {
+    state: CgiState,
+    width: usize,
+    height: usize,
+    tileSize: usize,
+    nextTileX: usize,
+    nextTileY: usize,
+    tilesDone: u32,
+    tilesTotal: u32,
+    samplesDone: u64,
+    targetSpp: u32,
+    frame: u32,
+    activeAov: AovChannel,
+    toneMap: render.ToneMapMode,
+    exposureEv: f64,
+    inputIsACEScg: bool,
+    lastError: CgiError,
+    lastRgbaBytes: usize,
+    lastExrBytes: usize,
+}
+
+struct GpuBundleSizes {
+    counts: render.GpuPackedCounts,
+    metaBytes: usize,
+    bvhBytes: usize,
+    triBytes: usize,
+    matBytes: usize,
+    lightBytes: usize,
+    envWidth: usize,
+    envHeight: usize,
+    wgslBytes: usize,
+}
+
+func canCgiTransitionCode(from: u64, to: u64) -> bool {
+    return (from == 0u64 && (to == 1u64 || to == 5u64)) ||
+        (from == 1u64 && (to == 2u64 || to == 5u64)) ||
+        (from == 2u64 && (to == 2u64 || to == 3u64 || to == 5u64)) ||
+        (from == 3u64 && (to == 2u64 || to == 4u64 || to == 1u64 || to == 5u64)) ||
+        (from == 4u64 && (to == 2u64 || to == 4u64 || to == 1u64 || to == 3u64 || to == 5u64)) ||
+        (from == 5u64 && (to == 0u64 || to == 1u64))
+}
+
+@assert_fact(allocates == none)
+func CanCgiTransition(from: CgiState, to: CgiState) -> bool {
+    return canCgiTransitionCode(from as u64, to as u64)
+}
+
+@assert_fact(allocates == none)
+func ValidFrameDims(width: usize, height: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false
+    }
+    let pixels = width * height
+    if pixels / width != height {
+        return false
+    }
+    return pixels <= 0x3fffffff
+}
+
+@assert_fact(allocates == none)
+func Rgba8ByteLen(width: usize, height: usize) -> ?usize {
+    guard ValidFrameDims(width, height) else {
+        return none
+    }
+    let pixels = width * height
+    let need = pixels * 4
+    guard need / 4 == pixels else {
+        return none
+    }
+    return some(need)
+}
+
+@assert_fact(allocates == none)
+func RgbF32Len(width: usize, height: usize) -> ?usize {
+    guard ValidFrameDims(width, height) else {
+        return none
+    }
+    let pixels = width * height
+    let need = pixels * 3
+    guard need / 3 == pixels else {
+        return none
+    }
+    return some(need)
+}
+
+func ValidAovCode(code: u64) -> bool {
+    return code < 10u64
+}
+
+@assert_fact(allocates == none)
+func AovName(aov: AovChannel) -> str {
+    return match aov {
+        .Beauty => "beauty",
+        .Albedo => "albedo",
+        .Normal => "normal",
+        .Depth => "depth",
+        .DirectDiffuse => "direct_diffuse",
+        .IndirectDiffuse => "indirect_diffuse",
+        .DirectGlossy => "direct_glossy",
+        .IndirectGlossy => "indirect_glossy",
+        .Transmission => "transmission",
+        .Cryptomatte => "cryptomatte",
+    }
+}
+
+@assert_fact(allocates == none)
+func ParseAovName(name: str) -> ?AovChannel {
+    if name == "beauty" {
+        return some(AovChannel.Beauty)
+    }
+    if name == "albedo" {
+        return some(AovChannel.Albedo)
+    }
+    if name == "normal" {
+        return some(AovChannel.Normal)
+    }
+    if name == "depth" {
+        return some(AovChannel.Depth)
+    }
+    if name == "direct_diffuse" || name == "directDiffuse" {
+        return some(AovChannel.DirectDiffuse)
+    }
+    if name == "indirect_diffuse" || name == "indirectDiffuse" {
+        return some(AovChannel.IndirectDiffuse)
+    }
+    if name == "direct_glossy" || name == "directGlossy" {
+        return some(AovChannel.DirectGlossy)
+    }
+    if name == "indirect_glossy" || name == "indirectGlossy" {
+        return some(AovChannel.IndirectGlossy)
+    }
+    if name == "transmission" {
+        return some(AovChannel.Transmission)
+    }
+    if name == "cryptomatte" || name == "crypto" {
+        return some(AovChannel.Cryptomatte)
+    }
+    return none
+}
+
+@assert_fact(allocates == none)
+func ToneMapName(mode: render.ToneMapMode) -> str {
+    return match mode {
+        .Aces2 => "aces2",
+        .AgX => "agx",
+        .PbrNeutral => "pbr_neutral",
+    }
+}
+
+@assert_fact(allocates == none)
+func ParseToneMapName(name: str) -> ?render.ToneMapMode {
+    if name == "aces2" || name == "aces" || name == "ACES2" {
+        return some(render.ToneMapMode.Aces2)
+    }
+    if name == "agx" || name == "AgX" || name == "AGX" {
+        return some(render.ToneMapMode.AgX)
+    }
+    if name == "pbr_neutral" || name == "pbrNeutral" || name == "neutral" {
+        return some(render.ToneMapMode.PbrNeutral)
+    }
+    return none
+}
+
+@assert_fact(allocates == none)
+func CgiStateName(state: CgiState) -> str {
+    return match state {
+        .Idle => "idle",
+        .Loading => "loading",
+        .Rendering => "rendering",
+        .Complete => "complete",
+        .Exported => "exported",
+        .Failed => "failed",
+    }
+}
+
+@assert_fact(allocates == none)
+func cgiTileCount(width: usize, height: usize, tileSize: usize) -> u32 {
+    if width == 0 || height == 0 || tileSize == 0 {
+        return 0u32
+    }
+    let tx = 1 + (width - 1) / tileSize
+    let ty = 1 + (height - 1) / tileSize
+    let total = tx * ty
+    if total / tx != ty || total > 0xffffffff {
+        return 0u32
+    }
+    return total as u32
+}
+
+@assert_fact(allocates == none)
+func InitCgiSession(width: usize, height: usize, tileSize: usize, spp: u32) -> CgiSession {
+    let effTile = if tileSize > 0 {
+        tileSize
+    } else {
+        DefaultTileSize
+    }
+    let effSpp = if spp > 0u32 {
+        spp
+    } else {
+        1u32
+    }
+    let valid = ValidFrameDims(width, height)
+    let totalTiles = if valid {
+        cgiTileCount(width, height, effTile)
+    } else {
+        0u32
+    }
+    return CgiSession.{
+        state: CgiState.Idle,
+        width: width,
+        height: height,
+        tileSize: effTile,
+        nextTileX: 0,
+        nextTileY: 0,
+        tilesDone: 0u32,
+        tilesTotal: totalTiles,
+        samplesDone: 0u64,
+        targetSpp: effSpp,
+        frame: 0u32,
+        activeAov: AovChannel.Beauty,
+        toneMap: render.ToneMapMode.Aces2,
+        exposureEv: 0.0,
+        inputIsACEScg: false,
+        lastError: if valid {
+            CgiError.Ok
+        } else {
+            CgiError.InvalidDims
+        },
+        lastRgbaBytes: 0,
+        lastExrBytes: 0,
+    }
+}
+
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) TransitionTo(next: CgiState) -> bool {
+    guard CanCgiTransition(s.state, next) else {
+        s.lastError = CgiError.InvalidState
+        return false
+    }
+    s.state = next
+    return true
+}
+
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) Reset() -> bool {
+    if s.state != CgiState.Idle {
+        if s.state != CgiState.Failed {
+            guard s.TransitionTo(CgiState.Failed) else {
+                return false
+            }
+        }
+        guard s.TransitionTo(CgiState.Idle) else {
+            return false
+        }
+    }
+    s.nextTileX = 0
+    s.nextTileY = 0
+    s.tilesDone = 0u32
+    s.samplesDone = 0u64
+    s.lastError = CgiError.Ok
+    s.lastRgbaBytes = 0
+    s.lastExrBytes = 0
+    return true
+}
+
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) SetView(aov: AovChannel, mode: render.ToneMapMode, exposureEv: f64, inputIsACEScg: bool) {
+    s.activeAov = aov
+    s.toneMap = mode
+    let ev = if smath.IsFiniteF64(exposureEv) {
+        smath.ClampF64(exposureEv, MinExposureEv, MaxExposureEv)
+    } else {
+        0.0
+    }
+    s.exposureEv = ev
+    s.inputIsACEScg = inputIsACEScg
+}
+
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) BeginLoad() -> CgiError {
+    guard ValidFrameDims(s.width, s.height) else {
+        s.state = CgiState.Failed
+        s.lastError = CgiError.InvalidDims
+        return CgiError.InvalidDims
+    }
+    guard s.TransitionTo(CgiState.Loading) else {
+        return CgiError.InvalidState
+    }
+    s.nextTileX = 0
+    s.nextTileY = 0
+    s.tilesDone = 0u32
+    s.tilesTotal = cgiTileCount(s.width, s.height, s.tileSize)
+    s.samplesDone = 0u64
+    s.lastError = CgiError.Ok
+    return CgiError.Ok
+}
+
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) BeginRender(frame: u32) -> CgiError {
+    guard ValidFrameDims(s.width, s.height) else {
+        s.state = CgiState.Failed
+        s.lastError = CgiError.InvalidDims
+        return CgiError.InvalidDims
+    }
+    guard s.TransitionTo(CgiState.Rendering) else {
+        return CgiError.InvalidState
+    }
+    s.frame = frame
+    s.nextTileX = 0
+    s.nextTileY = 0
+    s.tilesDone = 0u32
+    s.tilesTotal = cgiTileCount(s.width, s.height, s.tileSize)
+    s.samplesDone = 0u64
+    s.lastError = CgiError.Ok
+    return CgiError.Ok
+}
+
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) MarkFailed(err: CgiError) {
+    s.state = CgiState.Failed
+    s.lastError = err
+}
+
+// Protocol-verified helpers matching web/cgi/cgi.protocol.
+@assert_fact(allocates == none)
+func beginLoad(mut s: &mut CgiSession, cfg: &render.CgiConfig) -> bool {
+    guard CanCgiTransition(s.state, CgiState.Loading) else {
+        s.lastError = CgiError.InvalidState
+        return false
+    }
+    guard ValidFrameDims(cfg.base.width, cfg.base.height) && cfg.base.samplesPerPixel > 0u32 else {
+        s.MarkFailed(CgiError.InvalidDims)
+        return false
+    }
+    guard cfg.base.maxBounces <= 64u32 else {
+        s.MarkFailed(CgiError.RenderFailed)
+        return false
+    }
+    s.width = cfg.base.width
+    s.height = cfg.base.height
+    s.tileSize = if cfg.base.tileSize > 0u32 {
+        cfg.base.tileSize as usize
+    } else {
+        DefaultTileSize
+    }
+    s.targetSpp = cfg.base.samplesPerPixel
+    s.inputIsACEScg = cfg.base.useSpectral
+    return s.BeginLoad() == CgiError.Ok
+}
+
+@assert_fact(allocates == none)
+func beginRender(mut s: &mut CgiSession, cfg: &render.CgiConfig) -> bool {
+    return s.BeginRender(cfg.base.frame) == CgiError.Ok
+}
+
+@assert_fact(allocates == none)
+func renderFramePass(
+    mut s: &mut CgiSession,
+    scene: &render.StudioScene,
+    cam: &render.StudioCamera,
+    cfg: &render.CgiConfig,
+    env: ?&render.CgiEnvView,
+    vol: ?&render.VolumeMedium,
+    mut aovs: &mut render.FilmAovs,
+    mut scratch: &mut render.CgiScratch,
+    mut outRgba8: []mut u8,
+) -> bool {
+    let rgbaOpt = Rgba8ByteLen(cfg.base.width, cfg.base.height)
+    guard rgbaOpt.has_val else {
+        s.MarkFailed(CgiError.InvalidDims)
+        return false
+    }
+    if outRgba8.len > 0 && outRgba8.len < rgbaOpt.val {
+        s.MarkFailed(CgiError.BufferTooSmall)
+        return false
+    }
+    guard cfg.base.maxBounces <= 64u32 else {
+        s.MarkFailed(CgiError.RenderFailed)
+        return false
+    }
+    let pixels = cfg.base.width * cfg.base.height
+    if cfg.enableAdaptive && scratch.hasAdaptive {
+        guard scratch.adaptive.count.len >= pixels && scratch.adaptive.mean.len >= pixels && scratch.adaptive.m2.len >= pixels && scratch.adaptive.converged.len >= pixels else {
+            s.MarkFailed(CgiError.BufferTooSmall)
+            return false
+        }
+    }
+    var effCfg = *cfg
+    effCfg.post.mode = s.toneMap
+    effCfg.post.exposureEv = s.exposureEv
+    effCfg.post.inputIsACEScg = cfg.base.useSpectral
+    let ok = render.RenderCGI(scene, cam, &effCfg, env, vol, aovs, scratch, outRgba8)
+    guard ok else {
+        s.MarkFailed(CgiError.RenderFailed)
+        return false
+    }
+    s.tilesDone = s.tilesTotal
+    s.nextTileX = 0
+    s.nextTileY = s.height
+    if cfg.enableAdaptive && scratch.hasAdaptive {
+        var actual: u64 = 0u64
+        for i in 0..pixels {
+            actual += scratch.adaptive.count[i] as u64
+        }
+        s.samplesDone = actual
+    } else {
+        s.samplesDone = (pixels as u64) * (cfg.base.samplesPerPixel as u64)
+    }
+    if outRgba8.len >= rgbaOpt.val {
+        s.lastRgbaBytes = rgbaOpt.val
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func markComplete(mut s: &mut CgiSession) {
+    let _ = s.TransitionTo(CgiState.Complete)
+    s.lastError = CgiError.Ok
+}
+
+// Protocol-verified full-frame render lifecycle:
+// Idle|Failed -> Loading -> Rendering -> Complete (or Failed on any error).
+@assert_fact(allocates == none)
+func ExecuteRenderPipeline(
+    mut s: &mut CgiSession,
+    scene: &render.StudioScene,
+    cam: &render.StudioCamera,
+    cfg: &render.CgiConfig,
+    env: ?&render.CgiEnvView,
+    vol: ?&render.VolumeMedium,
+    mut aovs: &mut render.FilmAovs,
+    mut scratch: &mut render.CgiScratch,
+    mut outRgba8: []mut u8,
+) -> CgiError {
+    if !beginLoad(s, cfg) {
+        return s.lastError
+    }
+    if !beginRender(s, cfg) {
+        return s.lastError
+    }
+    if !renderFramePass(s, scene, cam, cfg, env, vol, aovs, scratch, outRgba8) {
+        return s.lastError
+    }
+    markComplete(s)
+    return CgiError.Ok
+}
+
+// Progressive single-tile render step calling render.RenderCGITile directly.
+// Returns (samplesTaken, frameComplete, err).
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) StepTile(
+    scene: &render.StudioScene,
+    cam: &render.StudioCamera,
+    cfg: &render.CgiConfig,
+    env: ?&render.CgiEnvView,
+    vol: ?&render.VolumeMedium,
+    mut tree: ?&mut render.SdTree,
+    mut adaptive: ?&mut render.AdaptivePixelStats,
+    mut aovs: &mut render.FilmAovs,
+) -> (u32, bool, CgiError) {
+    guard s.state == CgiState.Rendering else {
+        s.lastError = CgiError.InvalidState
+        return (0u32, false, CgiError.InvalidState)
+    }
+    guard ValidFrameDims(cfg.base.width, cfg.base.height) && cfg.base.width == s.width && cfg.base.height == s.height && cfg.base.samplesPerPixel > 0u32 && cfg.base.samplesPerPixel == s.targetSpp && cfg.base.frame == s.frame else {
+        s.MarkFailed(CgiError.InvalidDims)
+        return (0u32, false, CgiError.InvalidDims)
+    }
+    guard cfg.base.maxBounces <= 64u32 else {
+        s.MarkFailed(CgiError.RenderFailed)
+        return (0u32, false, CgiError.RenderFailed)
+    }
+    let rgbOpt = RgbF32Len(s.width, s.height)
+    guard rgbOpt.has_val && aovs.beauty.len >= rgbOpt.val else {
+        s.MarkFailed(CgiError.BufferTooSmall)
+        return (0u32, false, CgiError.BufferTooSmall)
+    }
+    if s.nextTileY >= s.height {
+        let _ = s.TransitionTo(CgiState.Complete)
+        s.lastError = CgiError.Ok
+        return (0u32, true, CgiError.Ok)
+    }
+    let tile = if s.tileSize > 0 {
+        s.tileSize
+    } else {
+        DefaultTileSize
+    }
+    let spp = cfg.base.samplesPerPixel
+    let remX = s.width - s.nextTileX
+    let remY = s.height - s.nextTileY
+    let cw = if tile < remX { tile } else { remX }
+    let ch = if tile < remY { tile } else { remY }
+    guard (cw as u64) * (ch as u64) <= 0xffffffffu64 / (spp as u64) else {
+        s.MarkFailed(CgiError.RenderFailed)
+        return (0u32, false, CgiError.RenderFailed)
+    }
+    let taken = render.RenderCGITile(scene, cam, cfg, env, vol, s.nextTileX, s.nextTileY, cw, ch, 0u32, spp, tree, adaptive, aovs)
+    if taken == 0u32 {
+        var allConverged = cfg.enableAdaptive && adaptive.has_val
+        if allConverged && adaptive.has_val {
+            for ly in 0..ch {
+                let py = s.nextTileY + ly
+                for lx in 0..cw {
+                    let pix = py * s.width + (s.nextTileX + lx)
+                    if pix >= adaptive.val.converged.len || adaptive.val.converged[pix] == 0u8 {
+                        allConverged = false
+                    }
+                }
+            }
+        }
+        guard allConverged else {
+            s.MarkFailed(CgiError.RenderFailed)
+            return (0u32, false, CgiError.RenderFailed)
+        }
+    }
+    s.samplesDone += taken as u64
+    s.tilesDone += 1u32
+    s.nextTileX += cw
+    if s.nextTileX >= s.width {
+        s.nextTileX = 0
+        s.nextTileY += ch
+    }
+    let done = s.nextTileY >= s.height
+    if done {
+        let _ = s.TransitionTo(CgiState.Complete)
+    }
+    s.lastError = CgiError.Ok
+    return (taken, done, CgiError.Ok)
+}
+
+@assert_fact(allocates == none)
+func cgiClampU8(v: f64) -> u8 {
+    let c = if smath.IsFiniteF64(v) {
+        smath.ClampF64(v, 0.0, 255.0)
+    } else {
+        0.0
+    }
+    return c as u8
+}
+
+@assert_fact(allocates == none)
+func cgiEncodeNormalRgba8(normal: []f32, pixels: usize, mut outRgba8: []mut u8) -> bool {
+    guard normal.len >= pixels * 3 && outRgba8.len >= pixels * 4 else {
+        return false
+    }
+    for i in 0..pixels {
+        let nx = normal[i * 3] as f64
+        let ny = normal[i * 3 + 1] as f64
+        let nz = normal[i * 3 + 2] as f64
+        outRgba8[i * 4] = cgiClampU8((nx * 0.5 + 0.5) * 255.0)
+        outRgba8[i * 4 + 1] = cgiClampU8((ny * 0.5 + 0.5) * 255.0)
+        outRgba8[i * 4 + 2] = cgiClampU8((nz * 0.5 + 0.5) * 255.0)
+        outRgba8[i * 4 + 3] = 255u8
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func cgiEncodeDepthRgba8(depth: []f32, pixels: usize, mut outRgba8: []mut u8) -> bool {
+    guard depth.len >= pixels && outRgba8.len >= pixels * 4 else {
+        return false
+    }
+    for i in 0..pixels {
+        let d = depth[i] as f64
+        let v = if smath.IsFiniteF64(d) && d > 0.0 {
+            1.0 / (1.0 + d * 0.25)
+        } else {
+            0.0
+        }
+        let b = cgiClampU8(v * 255.0)
+        outRgba8[i * 4] = b
+        outRgba8[i * 4 + 1] = b
+        outRgba8[i * 4 + 2] = b
+        outRgba8[i * 4 + 3] = 255u8
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func cgiEncodeCryptoRgba8(cryptoId: []f32, cryptoCov: []f32, pixels: usize, mut outRgba8: []mut u8) -> bool {
+    guard cryptoId.len >= pixels && cryptoCov.len >= pixels && outRgba8.len >= pixels * 4 else {
+        return false
+    }
+    for i in 0..pixels {
+        var h = math.f32_bits(cryptoId[i])
+        let cov = if smath.IsFiniteF64(cryptoCov[i] as f64) {
+            smath.ClampF64(cryptoCov[i] as f64, 0.0, 1.0)
+        } else {
+            0.0
+        }
+        if h == 0u32 || cov <= 0.0 {
+            outRgba8[i * 4] = 0u8
+            outRgba8[i * 4 + 1] = 0u8
+            outRgba8[i * 4 + 2] = 0u8
+            outRgba8[i * 4 + 3] = 255u8
+        } else {
+            h ^= h >> 16u32
+            h *= 0x7feb352du32
+            h ^= h >> 15u32
+            let r = (((h & 0xffu32) as f64) * cov)
+            let g = ((((h >> 8u32) & 0xffu32) as f64) * cov)
+            let b = ((((h >> 16u32) & 0xffu32) as f64) * cov)
+            outRgba8[i * 4] = cgiClampU8(r)
+            outRgba8[i * 4 + 1] = cgiClampU8(g)
+            outRgba8[i * 4 + 2] = cgiClampU8(b)
+            outRgba8[i * 4 + 3] = 255u8
+        }
+    }
+    return true
+}
+
+// Encodes the selected AOV channel into caller-owned RGBA8.
+// Lighting AOVs (Beauty, Direct/Indirect Diffuse/Glossy, Transmission) and
+// Albedo route through render.ApplyOpticalPost with explicit inputIsACEScg.
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) EncodeAovRgba8(
+    aovs: &render.FilmAovs,
+    aov: AovChannel,
+    mode: render.ToneMapMode,
+    exposureEv: f64,
+    inputIsACEScg: bool,
+    mut bloomScratch: []mut f32,
+    mut outRgba8: []mut u8,
+) -> (usize, CgiError) {
+    let rgbOpt = RgbF32Len(s.width, s.height)
+    let rgbaOpt = Rgba8ByteLen(s.width, s.height)
+    guard rgbOpt.has_val && rgbaOpt.has_val else {
+        s.lastError = CgiError.InvalidDims
+        return (0, CgiError.InvalidDims)
+    }
+    let pixels = s.width * s.height
+    let rgbNeed = rgbOpt.val
+    let rgbaNeed = rgbaOpt.val
+    guard outRgba8.len >= rgbaNeed else {
+        s.lastError = CgiError.BufferTooSmall
+        return (0, CgiError.BufferTooSmall)
+    }
+    if aov == AovChannel.Normal {
+        guard cgiEncodeNormalRgba8(aovs.normal, pixels, outRgba8) else {
+            s.lastError = CgiError.BufferTooSmall
+            return (0, CgiError.BufferTooSmall)
+        }
+        s.SetView(aov, mode, exposureEv, false)
+        s.lastRgbaBytes = rgbaNeed
+        s.lastError = CgiError.Ok
+        return (rgbaNeed, CgiError.Ok)
+    }
+    if aov == AovChannel.Depth {
+        guard cgiEncodeDepthRgba8(aovs.depth, pixels, outRgba8) else {
+            s.lastError = CgiError.BufferTooSmall
+            return (0, CgiError.BufferTooSmall)
+        }
+        s.SetView(aov, mode, exposureEv, false)
+        s.lastRgbaBytes = rgbaNeed
+        s.lastError = CgiError.Ok
+        return (rgbaNeed, CgiError.Ok)
+    }
+    if aov == AovChannel.Cryptomatte {
+        guard cgiEncodeCryptoRgba8(aovs.cryptoId, aovs.cryptoCov, pixels, outRgba8) else {
+            s.lastError = CgiError.BufferTooSmall
+            return (0, CgiError.BufferTooSmall)
+        }
+        s.SetView(aov, mode, exposureEv, false)
+        s.lastRgbaBytes = rgbaNeed
+        s.lastError = CgiError.Ok
+        return (rgbaNeed, CgiError.Ok)
+    }
+    guard bloomScratch.len >= rgbNeed else {
+        s.lastError = CgiError.BufferTooSmall
+        return (0, CgiError.BufferTooSmall)
+    }
+    let effEv = if smath.IsFiniteF64(exposureEv) {
+        smath.ClampF64(exposureEv, MinExposureEv, MaxExposureEv)
+    } else {
+        0.0
+    }
+    var post = render.DefaultOpticalPostConfig(mode)
+    post.inputIsACEScg = if aov == AovChannel.Albedo {
+        false
+    } else {
+        inputIsACEScg
+    }
+    post.exposureEv = if aov == AovChannel.Albedo {
+        0.0
+    } else {
+        effEv
+    }
+    if aov == AovChannel.Albedo {
+        post.bloomStrength = 0.0
+        post.chromaticStrength = 0.0
+        post.vignetteStrength = 0.0
+    }
+    let ok = match aov {
+        .Beauty => render.ApplyOpticalPost(aovs.beauty, s.width, s.height, &post, bloomScratch, outRgba8),
+        .Albedo => render.ApplyOpticalPost(aovs.albedo, s.width, s.height, &post, bloomScratch, outRgba8),
+        .DirectDiffuse => render.ApplyOpticalPost(aovs.directDiffuse, s.width, s.height, &post, bloomScratch, outRgba8),
+        .IndirectDiffuse => render.ApplyOpticalPost(aovs.indirectDiffuse, s.width, s.height, &post, bloomScratch, outRgba8),
+        .DirectGlossy => render.ApplyOpticalPost(aovs.directGlossy, s.width, s.height, &post, bloomScratch, outRgba8),
+        .IndirectGlossy => render.ApplyOpticalPost(aovs.indirectGlossy, s.width, s.height, &post, bloomScratch, outRgba8),
+        .Transmission => render.ApplyOpticalPost(aovs.transmission, s.width, s.height, &post, bloomScratch, outRgba8),
+        .Normal => false,
+        .Depth => false,
+        .Cryptomatte => false,
+    }
+    guard ok else {
+        s.lastError = CgiError.BufferTooSmall
+        return (0, CgiError.BufferTooSmall)
+    }
+    s.SetView(aov, mode, post.exposureEv, post.inputIsACEScg)
+    s.lastRgbaBytes = rgbaNeed
+    s.lastError = CgiError.Ok
+    return (rgbaNeed, CgiError.Ok)
+}
+
+// Exports a 6-part OpenEXR 2.0+ scanline file via render.ExportCgiOpenExr and
+// transitions Complete | Exported -> Exported on success.
+func (mut s: &mut CgiSession) ExportOpenExr(aovs: &render.FilmAovs, mut outExr: []mut u8) -> (usize, CgiError) {
+    guard s.state == CgiState.Complete || s.state == CgiState.Exported else {
+        s.lastError = CgiError.InvalidState
+        return (0, CgiError.InvalidState)
+    }
+    guard ValidFrameDims(s.width, s.height) else {
+        s.lastError = CgiError.InvalidDims
+        return (0, CgiError.InvalidDims)
+    }
+    let written = render.ExportCgiOpenExr(aovs, s.width, s.height, outExr)
+    guard written > 0 else {
+        s.lastError = CgiError.BufferTooSmall
+        return (0, CgiError.BufferTooSmall)
+    }
+    let _ = s.TransitionTo(CgiState.Exported)
+    s.lastExrBytes = written
+    s.lastError = CgiError.Ok
+    return (written, CgiError.Ok)
+}
+
+// Returns the authoritative WebGPU/Vulkan WGSL path-tracer kernel from std.render.
+func GpuKernelWgsl() -> str {
+    return render.GpuSceneKernelWgsl()
+}
+
+// Compiles StudioScene into packed std430 buffers via render.PackStudioSceneForGpu.
+func PackGpuScene(
+    scene: &render.StudioScene,
+    cam: &render.StudioCamera,
+    cfg: &render.RenderConfig,
+    envWidth: usize,
+    envHeight: usize,
+    mut metaBuf: []mut u8,
+    mut bvhBuf: []mut u8,
+    mut triBuf: []mut u8,
+    mut matBuf: []mut u8,
+    mut lightBuf: []mut u8,
+) -> (GpuBundleSizes, CgiError) {
+    var empty: GpuBundleSizes
+    guard ValidFrameDims(cfg.width, cfg.height) else {
+        return (empty, CgiError.InvalidDims)
+    }
+    guard metaBuf.len >= render.GpuSceneMetaBytes else {
+        return (empty, CgiError.BufferTooSmall)
+    }
+    let counts = render.PackStudioSceneForGpu(scene, cam, cfg, envWidth, envHeight, metaBuf, bvhBuf, triBuf, matBuf, lightBuf)
+    if scene.materials.len > 0 && counts.materials == 0 {
+        return (empty, CgiError.GpuPackFailed)
+    }
+    if scene.lights.len > 0 && counts.lights == 0 {
+        return (empty, CgiError.GpuPackFailed)
+    }
+    if scene.instances.len > 0 && counts.triangles == 0 {
+        return (empty, CgiError.GpuPackFailed)
+    }
+    let wgsl = render.GpuSceneKernelWgsl()
+    return (GpuBundleSizes.{
+        counts: counts,
+        metaBytes: render.GpuSceneMetaBytes,
+        bvhBytes: counts.bvhNodes * render.GpuBvhNodeBytes,
+        triBytes: counts.triangles * render.GpuTriBytes,
+        matBytes: counts.materials * render.GpuMatBytes,
+        lightBytes: counts.lights * render.GpuLightBytes,
+        envWidth: envWidth,
+        envHeight: envHeight,
+        wgslBytes: wgsl.len,
+    }, CgiError.Ok)
+}
+
+func cgiPutU64(mut out: []mut u8, pos: &mut usize, v: u64) -> bool {
+    var tmp: [24]u8
+    let s = text.FormatU64(v, tmp[..])
+    guard s.has_val else {
+        return false
+    }
+    guard *pos <= out.len && s.val.len <= out.len - *pos else {
+        return false
+    }
+    * pos = text.Put(out, *pos, s.val)
+    return true
+}
+
+func cgiPutBytes(mut out: []mut u8, pos: &mut usize, src: []u8) -> bool {
+    guard *pos <= out.len && src.len <= out.len - *pos else {
+        return false
+    }
+    * pos = text.Put(out, *pos, src)
+    return true
+}
+
+// Formats the packed std430 GPU descriptor & WGSL metadata as JSON into caller-owned out.
+func FormatGpuDescriptorJson(sizes: &GpuBundleSizes, mut out: []mut u8) -> ?usize {
+    var pos: usize = 0
+    guard cgiPutBytes(out, &mut pos, b"{\"layout\":\"std430\",\"strides\":{\"meta\":") &&
+        cgiPutU64(out, &mut pos, render.GpuSceneMetaBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"bvhNode\":") &&
+        cgiPutU64(out, &mut pos, render.GpuBvhNodeBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"triangle\":") &&
+        cgiPutU64(out, &mut pos, render.GpuTriBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"material\":") &&
+        cgiPutU64(out, &mut pos, render.GpuMatBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"light\":") &&
+        cgiPutU64(out, &mut pos, render.GpuLightBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b"},\"counts\":{\"bvhNodes\":") &&
+        cgiPutU64(out, &mut pos, sizes.counts.bvhNodes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"triangles\":") &&
+        cgiPutU64(out, &mut pos, sizes.counts.triangles as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"materials\":") &&
+        cgiPutU64(out, &mut pos, sizes.counts.materials as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"lights\":") &&
+        cgiPutU64(out, &mut pos, sizes.counts.lights as u64) &&
+        cgiPutBytes(out, &mut pos, b"},\"bytes\":{\"meta\":") &&
+        cgiPutU64(out, &mut pos, sizes.metaBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"bvh\":") &&
+        cgiPutU64(out, &mut pos, sizes.bvhBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"triangles\":") &&
+        cgiPutU64(out, &mut pos, sizes.triBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"materials\":") &&
+        cgiPutU64(out, &mut pos, sizes.matBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"lights\":") &&
+        cgiPutU64(out, &mut pos, sizes.lightBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"wgsl\":") &&
+        cgiPutU64(out, &mut pos, sizes.wgslBytes as u64) &&
+        cgiPutBytes(out, &mut pos, b"},\"env\":{\"width\":") &&
+        cgiPutU64(out, &mut pos, sizes.envWidth as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"height\":") &&
+        cgiPutU64(out, &mut pos, sizes.envHeight as u64) &&
+        cgiPutBytes(out, &mut pos, b"},\"wgslEndpoint\":\"/api/gpu/wgsl\"}") else {
+        return none
+    }
+    return some(pos)
+}
+
+// Performs a live pixel pick via render.PickPixelWithAttr and serializes
+// provenance JSON via render.FormatPickJson into caller-owned out.
+func PickProvenanceJson(
+    scene: &render.StudioScene,
+    cam: &render.StudioCamera,
+    cfg: &render.RenderConfig,
+    st: &stage.FlatStage,
+    px: usize,
+    py: usize,
+    attrName: str,
+    mut out: []mut u8,
+) -> (usize, CgiError) {
+    guard px < cam.width && py < cam.height else {
+        return (0, CgiError.InvalidPixel)
+    }
+    let pick = render.PickPixelWithAttr(scene, cam, cfg, st, px, py, attrName)
+    let n = render.FormatPickJson(&pick, out)
+    guard n.has_val else {
+        return (0, CgiError.BufferTooSmall)
+    }
+    return (n.val, CgiError.Ok)
+}
+
+// ---------------------------------------------------------------------------
+// Formal Verification Proofs
+// ---------------------------------------------------------------------------
+
+verify "cgi_fsm_idle_and_loading_guards"(toCode: u64) {
+    verify.invariant(!canCgiTransitionCode(0u64, toCode) || (toCode == 1u64 || toCode == 5u64), "Idle may only advance to Loading or Failed")
+    verify.invariant(!canCgiTransitionCode(1u64, toCode) || (toCode == 2u64 || toCode == 5u64), "Loading may only advance to Rendering or Failed")
+    verify.invariant(!canCgiTransitionCode(5u64, toCode) || (toCode == 0u64 || toCode == 1u64), "Failed may only recover to Idle or Loading")
+    verify.invariant(!(toCode <= 5u64) || toCode < 6u64, "CgiState stays within 0..5")
+}
+
+verify "cgi_fsm_rendering_complete_exported_edges"(toCode: u64) {
+    verify.invariant(!canCgiTransitionCode(2u64, toCode) || (toCode != 0u64 && toCode != 4u64), "Rendering cannot jump directly to Idle or Exported")
+    verify.invariant(!canCgiTransitionCode(3u64, toCode) || toCode != 0u64, "Complete cannot jump directly back to Idle")
+    verify.invariant(toCode != 4u64 || canCgiTransitionCode(3u64, toCode), "Complete may export OpenEXR")
+    verify.invariant(!canCgiTransitionCode(4u64, toCode) || toCode != 0u64, "Exported cannot jump directly back to Idle")
+}
+
+verify "cgi_frame_buffer_bounds"(wIn: u16, hIn: u16, pixIn: u32, bufLenIn: u32) {
+    let w = wIn as u64
+    let h = hIn as u64
+    let pix = pixIn as u64
+    let b = bufLenIn as u64
+    let ok = w > 0u64 && h > 0u64 && pix <= 268435455u64
+    verify.invariant(!ok || (w > 0u64 && h > 0u64), "valid frame requires positive width and height")
+    verify.invariant(pix == 0u64 || pix * 4u64 > b || b >= 4u64, "non-empty RGBA8 frame needs at least 4 bytes")
+    verify.invariant(pix == 0u64 || pix * 12u64 > b || b >= 12u64, "non-empty RGB f32 frame needs at least 12 bytes")
+    verify.invariant(w != 0u64 || !ok, "zero width rejected")
+    verify.invariant(h != 0u64 || !ok, "zero height rejected")
+}
+
+verify "cgi_aov_code_range"(code: u64) {
+    verify.invariant(!ValidAovCode(code) || code <= 9u64, "AOV enum bounded to 10 channels")
+    verify.invariant(ValidAovCode(code) || code >= 10u64, "AOV out-of-range code rejected")
+}

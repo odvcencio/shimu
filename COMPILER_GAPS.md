@@ -1,6 +1,6 @@
 # Compiler gaps
 
-Status verified against **Kuda `v0.21.0`** (`c83d12eb`, including PRs `#427–#430`, `#473`, `#484`, `#494`, `#497–#500`, `#502`, and `#503`) on Linux amd64.
+Status verified against **Kuda `v0.22.0`** (`b5afa6d4`, including PRs `#427–#430`, `#473`, `#484`, `#494`, `#497–#500`, `#502`, `#503`, `#510`, and `#511`) on Linux amd64.
 
 The [documentation site](site/README.md), `examples/kdm_app`, `examples/markup`, and Shimu's Cycle 1–4 packages all build, verify, and test cleanly with native Kuda.
 
@@ -10,28 +10,15 @@ kuda test examples/kdm_app
 kuda run examples/markup
 ```
 
-## Still open in Kuda `v0.21.0` (`c83d12eb`)
+## Still open in Kuda `v0.22.0` (`b5afa6d4`)
 
-### 1. Compiler `std.*` packages on `--target=wasm32`
+### 1. Scoped `--target=wasm32` stdlib limits (post-`kuda#511`)
 
-Standalone WebAssembly builds support functions, receiver methods, optionals (`?T`, `??`), fixed byte-order integers (`u32le`), and `@export("name")`, but importing native `std.*` packages such as `std.text` still fails during lowering.
+Single-file and directory `--target=wasm32` builds now link pure `std.text` (`Put`, `Equal`, `TrimAscii`, `FmtI64`, etc.) and pure `std.json` writer/scanner helpers (`JsonInit`, `ObjBegin`/`ArrBegin`/`I64Val`/`U64Val`/`BoolVal`/`NullVal`/`SkipWs`) with zero Wasm imports (see [`web/split/split_test.kd`](web/split/split_test.kd)). Two scoped limits remain:
 
-```kuda
-pkg gap
-
-import std.text
-
-func Put(mut out: []mut u8) -> usize {
-    return text.Put(out, 0, b"abc")
-}
-```
-
-```text
-$ kuda build --target=wasm32 stdtext.kd stdtext.wasm
-stdtext.kd:6:12: lowering failed in Put (2 errors)
-```
-
-Workaround: keep browser-targeted `.wasm` packages self-contained with plain types and no `std.*` imports (see [`game/runtime/runtime.kd`](game/runtime/runtime.kd) and [`netplay/wasm_core.kd`](netplay/wasm_core.kd)).
+- **Error-union stdlib functions (`!T`):** e.g. `json.ReadU64` currently fails lowering (`stdlib/json.kd:39:23: lowering failed in is_digit (2 errors)`).
+- **Selective imports:** use qualified imports (`import std.text` -> `text.Put(...)`); selective imports are rejected by the compiler's fail-fast guard.
+- **Host-capability packages:** packages such as `std.http` are intentionally rejected with `cannot link trusted package import`.
 
 ### 2. Legacy `--target=js --browser-runtime` flag
 
@@ -46,10 +33,11 @@ New apps use the pure-Kuda generated modules in [`web/runtime/`](web/runtime) an
 
 ## Resolved since Kuda `0.18.0`
 
-Every item below was checked against Kuda `v0.21.0` (`c83d12eb`) and is no longer a blocker:
+Every item below was checked against Kuda `v0.22.0` (`b5afa6d4`) and is no longer a blocker:
 
-| Former gap / upstream item | Resolution in Kuda `v0.21.0` |
+| Former gap / upstream item | Resolution in Kuda `v0.22.0` |
 | --- | --- |
+| `--target=wasm32` `std.text` / pure `std.json` single-file lowering | **RESOLVED** (`#511`, `b5afa6d4`): zero-import linking of `std.text` and pure `std.json` writer/scanner helpers via qualified imports (error-union functions & selective imports remain scoped limits above) |
 | `.kdm` components (`KD2415`) | Supported natively (`kuda check site/pages`: `check passed (101 declarations)`) |
 | `@mdpp` / `@mdpp_file` intrinsics (`KD2415`) | Supported natively (`std.mdpp`, verified with `kuda check`) |
 | `--target=wasm32` receiver methods | Lowered cleanly (`method.wasm` compiles and exports `Press`) |

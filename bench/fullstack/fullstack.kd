@@ -11,10 +11,14 @@
 pkg shimu.bench.fullstack
 
 import (
+    std.ec
     std.http
     std.text
+    std.tls
+    std.x509
     "github.com/odvcencio/deltadb/client" as deltadb
     shimu.net.server
+    shimu.net.tls_server
     shimu.web.browsertest
     shimu.web.graph
     shimu.web.kdb
@@ -32,6 +36,11 @@ const LEG2B_FULL_BATCHES: usize = 20
 const LEG2B_BATCH_SIZE: usize = 64
 const LEG3_QUICK_ITERS: usize = 15
 const LEG3_FULL_ITERS: usize = 30
+const LEG4_H2_QUICK_REQS: usize = 24
+const LEG4_H2_FULL_REQS: usize = 120
+const LEG4_H2_PIPE_BATCH: usize = 4
+const LEG4_H1_QUICK_REQS: usize = 8
+const LEG4_H1_FULL_REQS: usize = 24
 
 struct Options {
     quick: bool,
@@ -60,6 +69,7 @@ struct LegResult {
     mutations: usize,
     batch_size: usize,
     latency_samples: usize,
+    handshake_us: u64,
     elapsed_ns: u64,
     mut_per_sec: u64,
     last_frame_bytes: usize,
@@ -79,6 +89,9 @@ struct Report {
     leg2: LegResult,
     leg2b: LegResult,
     leg3: LegResult,
+    leg4_h2: LegResult,
+    leg4_h1: LegResult,
+    leg4_h1_keepalive: LegResult,
 }
 
 struct SseDecodeInfo {
@@ -1684,20 +1697,681 @@ func BenchLeg3(root: []u8, iters: usize) -> LegResult uses /env:ro, /fs:ro, /net
     return res
 }
 
+// ── Leg 4: Loopback Hybrid PQ TLS 1.3 (ALPN h2 pipelined vs http/1.1) ────────
+
+var g_fsb_ca_priv: [32]u8
+var g_fsb_ca_der: [2048]u8
+var g_fsb_ca_der_len: usize
+var g_fsb_ca_pem: [4096]u8
+var g_fsb_ca_pem_len: usize
+var g_fsb_srv_priv: [32]u8
+var g_fsb_srv_pub65: [65]u8
+var g_fsb_srv_cert_der: [2048]u8
+var g_fsb_srv_cert_len: usize
+var g_fsb_srv_conn: tls.Conn
+var g_fsb_cli_conn: tls.Conn
+var g_fsb_tls_certs_ready: bool = false
+
+func initFsbTlsCerts() -> bool uses /clock:ro {
+    if g_fsb_tls_certs_ready {
+        return true
+    }
+    for i in 0..32 {
+        g_fsb_ca_priv[i] = (i + 0x21) as u8
+        g_fsb_srv_priv[i] = (i + 0x31) as u8
+    }
+    guard ec.PublicKey(ec.Curve.P256, g_fsb_srv_priv[..], g_fsb_srv_pub65[..]) else {
+        return false
+    }
+    let now = (clock.wall_ns() / 1000000000) as i64
+    let nb = now - 3600
+    let na = now + 86400 * 30
+    let ca_r = x509.MakeSelfSignedP256(g_fsb_ca_priv[..], b"shimu-bench-ca", nb, na, g_fsb_ca_der[..])
+    guard ca_r.err == 0 else {
+        return false
+    }
+    g_fsb_ca_der_len = ca_r.val
+    let pem_r = x509.DerToPem(g_fsb_ca_der[0..g_fsb_ca_der_len], g_fsb_ca_pem[..])
+    guard pem_r.err == 0 else {
+        return false
+    }
+    g_fsb_ca_pem_len = pem_r.val
+    let srv_r = x509.SignLeafCertP256(g_fsb_ca_priv[..], b"shimu-bench-ca", b"localhost", b"localhost", g_fsb_srv_pub65[..], nb, na, true, false, g_fsb_srv_cert_der[..])
+    guard srv_r.err == 0 else {
+        return false
+    }
+    g_fsb_srv_cert_len = srv_r.val
+    g_fsb_tls_certs_ready = true
+    return true
+}
+
+func fsbReadH2Frame(r: &mut tls_server.H2TlsReader, conn: &mut tls.Conn, fd: i32, hdr_out: &mut tls_server.H2FrameHeader, mut payload_out: []mut u8) -> bool uses /net:rw, /clock:ro {
+    var hbuf: [9]u8
+    let got_h = r.ReadExact(conn, fd, hbuf[..])
+    guard got_h.err == 0 && got_h.val else {
+        return false
+    }
+    guard tls_server.DecodeH2FrameHeader(hbuf[..], tls_server.H2_DEFAULT_MAX_FRAME_SIZE, hdr_out) else {
+        return false
+    }
+    let plen = hdr_out.length as usize
+    guard plen <= payload_out.len else {
+        return false
+    }
+    if plen > 0 {
+        let got_p = r.ReadExact(conn, fd, payload_out[0..plen])
+        guard got_p.err == 0 && got_p.val else {
+            return false
+        }
+    }
+    return true
+}
+
+func fsbH2Server(listen_fd: i32, max_frames: usize, expected_reqs: usize, srv_ok: &mut bool) uses /net:rw, /clock:ro, /rand:ro {
+    *srv_ok = false
+    let fd = net.accept_timeout(listen_fd, 15000)
+    guard fd.err == 0 else {
+        return
+    }
+    defer net.close(fd.val)
+    let cfg = tls_server.NewTlsServerConfig(g_fsb_srv_cert_der[0..g_fsb_srv_cert_len], g_fsb_srv_priv[..], 15000u32)
+    let ar = tls_server.AcceptTls(&mut g_fsb_srv_conn, fd.val, &cfg)
+    guard ar.err == 0 && tls_server.IsH2Negotiated(&g_fsb_srv_conn) else {
+        return
+    }
+    let hr = tls_server.ServeTlsH2(&mut g_fsb_srv_conn, fd.val, max_frames, 200u16, b"application/json", b"{\"ok\":true}")
+    tls_server.CloseTls(&mut g_fsb_srv_conn, fd.val)
+    *srv_ok = hr.err == 0 && hr.val.responses_sent == expected_reqs
+}
+
+func fsbH2Client(port: u16, reqs: usize, batch_size: usize, res: &mut LegResult) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    var addrBuf: [64]u8
+    let an = formatAddr(port, addrBuf[..])
+    let dial = net.dial_timeout(addrBuf[0..an].as_str(), 10000)
+    guard dial.err == 0 else {
+        setNote(res, b"h2 dial failed")
+        return
+    }
+    let fd = dial.val
+    defer net.close(fd)
+    guard tls.OfferAlpn(&mut g_fsb_cli_conn, b"h2,http/1.1") else {
+        setNote(res, b"h2 OfferAlpn failed")
+        return
+    }
+    let hsStart = clock.mono_ns()
+    let cr = tls.ConnectHybrid(&mut g_fsb_cli_conn, fd, b"localhost", g_fsb_ca_pem[0..g_fsb_ca_pem_len], 15000)
+    res.handshake_us = (clock.mono_ns() - hsStart) / 1000u64
+    guard cr.err == 0 && text.Equal(tls.NegotiatedAlpn(&g_fsb_cli_conn), b"h2") else {
+        setNote(res, b"h2 TLS handshake failed")
+        return
+    }
+
+    var tx: [256]u8
+    var hp: [128]u8
+    guard tls_server.WriteTls(&mut g_fsb_cli_conn, fd, tls_server.H2Preface()).err == 0 else {
+        setNote(res, b"h2 preface write failed")
+        return
+    }
+    let sn = tls_server.EncodeH2Settings(16u32, tls_server.H2_DEFAULT_WINDOW_SIZE, tls_server.H2_DEFAULT_MAX_FRAME_SIZE, tx[..])
+    guard tls_server.WriteTls(&mut g_fsb_cli_conn, fd, tx[0..sn]).err == 0 else {
+        setNote(res, b"h2 settings write failed")
+        return
+    }
+
+    let hn = tls_server.HpackEncodeRequestHeadersWithAuthority(b"GET", b"/api/ping", b"https", b"localhost", hp[..])
+    var r: tls_server.H2TlsReader
+    r.Init()
+    var hdr: tls_server.H2FrameHeader
+    var pay: [1024]u8
+
+    // Wait for server SETTINGS & ACK it before timing request throughput.
+    var got_srv_settings = false
+    for _ in 0..8 {
+        if !fsbReadH2Frame(&mut r, &mut g_fsb_cli_conn, fd, &mut hdr, pay[..]) {
+            break
+        }
+        if hdr.frame_type == tls_server.H2_FRAME_SETTINGS && (hdr.flags & tls_server.H2_FLAG_ACK) == 0u8 {
+            let ack_n = tls_server.EncodeH2SettingsAck(tx[..])
+            guard tls_server.WriteTls(&mut g_fsb_cli_conn, fd, tx[0..ack_n]).err == 0 else {
+                setNote(res, b"h2 settings ack failed")
+                return
+            }
+            got_srv_settings = true
+            break
+        }
+    }
+    guard got_srv_settings else {
+        setNote(res, b"h2 missing server SETTINGS")
+        return
+    }
+
+    var samples: [1024]u64
+    var sample_count: usize = 0
+    var completed: usize = 0
+    var failed: usize = 0
+    var tx_count: usize = 0
+    var next_sid: u32 = 1u32
+    var total_bytes: u64 = 0u64
+
+    let bodyStart = clock.mono_ns()
+    var hl: tls_server.H2HeaderList
+    while completed + failed < reqs {
+        var bsz = batch_size
+        let rem = reqs - (completed + failed)
+        if bsz > rem {
+            bsz = rem
+        }
+        let batch_first_sid = next_sid
+        let t0 = clock.mono_ns()
+        var send_ok = true
+        for _ in 0..bsz {
+            let fn_req = tls_server.EncodeH2Frame(
+                tls_server.H2_FRAME_HEADERS,
+                tls_server.H2_FLAG_END_HEADERS | tls_server.H2_FLAG_END_STREAM,
+                next_sid,
+                hp[0..hn],
+                tx[..],
+            )
+            if tls_server.WriteTls(&mut g_fsb_cli_conn, fd, tx[0..fn_req]).err != 0 {
+                send_ok = false
+                break
+            }
+            next_sid += 2u32
+        }
+        if !send_ok {
+            failed += bsz
+            break
+        }
+        var hdr_mask: u32 = 0u32
+        var data_mask: u32 = 0u32
+        var hdr_wire: [32]usize
+        let full_mask: u32 = (1u32 << (bsz as u32)) - 1u32
+        var got_complete: usize = 0
+        var proto_ok = bsz <= 32
+        for _ in 0..(bsz * 4 + 4) {
+            if !proto_ok || !fsbReadH2Frame(&mut r, &mut g_fsb_cli_conn, fd, &mut hdr, pay[..]) {
+                break
+            }
+            if hdr.stream_id == 0u32 {
+                continue
+            }
+            let plen = hdr.length as usize
+            if hdr.stream_id < batch_first_sid || ((hdr.stream_id - batch_first_sid) & 1u32) != 0u32 {
+                proto_ok = false
+                break
+            }
+            let idx = ((hdr.stream_id - batch_first_sid) >> 1u32) as usize
+            if idx >= bsz {
+                proto_ok = false
+                break
+            }
+            let bit: u32 = 1u32 << (idx as u32)
+            let frame_wire = 9 + plen
+            if hdr.frame_type == tls_server.H2_FRAME_HEADERS {
+                let end_hdr = (hdr.flags & tls_server.H2_FLAG_END_HEADERS) != 0u8
+                let end_str = (hdr.flags & tls_server.H2_FLAG_END_STREAM) != 0u8
+                if !end_hdr || end_str || (hdr_mask & bit) != 0u32 || !tls_server.HpackDecodeHeaders(pay[0..plen], &mut hl) || !text.Equal(hl.Get(b":status"), b"200") {
+                    proto_ok = false
+                    break
+                }
+                hdr_mask |= bit
+                hdr_wire[idx] = frame_wire
+                total_bytes += frame_wire as u64
+            } else if hdr.frame_type == tls_server.H2_FRAME_DATA {
+                // Reject DATA before HEADERS, duplicate DATA, non-terminal DATA, or wrong body.
+                if (hdr_mask & bit) == 0u32 || (data_mask & bit) != 0u32 || (hdr.flags & tls_server.H2_FLAG_END_STREAM) == 0u8 || !text.Equal(pay[0..plen], b"{\"ok\":true}") {
+                    proto_ok = false
+                    break
+                }
+                data_mask |= bit
+                got_complete += 1
+                total_bytes += frame_wire as u64
+                res.last_frame_bytes = plen
+                res.last_sse_bytes = hdr_wire[idx] + frame_wire
+                if hdr_mask == full_mask && data_mask == full_mask {
+                    break
+                }
+            }
+        }
+        let t1 = clock.mono_ns()
+        if proto_ok && hdr_mask == full_mask && data_mask == full_mask {
+            completed += bsz
+            tx_count += 1
+            if sample_count < MAX_SAMPLES {
+                samples[sample_count] = (t1 - t0) / 1000u64
+                sample_count += 1
+            }
+        } else {
+            completed += got_complete
+            failed += bsz - got_complete
+            break
+        }
+    }
+    let bodyEnd = clock.mono_ns()
+
+    // RFC 9113 §6.8: client processed no server-initiated streams, so last_stream_id = 0.
+    let gn = tls_server.EncodeH2Goaway(0u32, tls_server.H2_ERR_NO_ERROR, tx[..])
+    var goaway_ok = tls_server.WriteTls(&mut g_fsb_cli_conn, fd, tx[0..gn]).err == 0
+    if goaway_ok {
+        var got_ga = false
+        for _ in 0..8 {
+            if !fsbReadH2Frame(&mut r, &mut g_fsb_cli_conn, fd, &mut hdr, pay[..]) {
+                break
+            }
+            if hdr.stream_id != 0u32 {
+                got_ga = false
+                break
+            }
+            if hdr.frame_type == tls_server.H2_FRAME_GOAWAY {
+                if hdr.length >= 8u32 {
+                    let err_code = ((pay[4] as u32) << 24u32) | ((pay[5] as u32) << 16u32) | ((pay[6] as u32) << 8u32) | (pay[7] as u32)
+                    got_ga = err_code == tls_server.H2_ERR_NO_ERROR
+                }
+                break
+            }
+        }
+        goaway_ok = got_ga
+    }
+    tls.Close(&mut g_fsb_cli_conn, fd)
+
+    res.completed = completed
+    res.failed = failed
+    res.transactions = tx_count
+    res.mutations = completed
+    res.batch_size = batch_size
+    res.elapsed_ns = bodyEnd - bodyStart
+    res.mut_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
+    res.total_kdb_bytes = (completed as u64) * (res.last_frame_bytes as u64)
+    res.total_sse_bytes = total_bytes
+    res.ops_decoded = completed as u64
+    res.latency = ComputePercentiles(samples[0..sample_count])
+    res.latency_samples = res.latency.count
+    res.batch_latency_us = res.latency
+    res.ok = completed == reqs && failed == 0 && goaway_ok
+}
+
+// BenchLeg4H2 benchmarks persistent hybrid PQ TLS 1.3 ALPN `h2` 4-stream pipelining over loopback.
+func BenchLeg4H2(reqs: usize) -> LegResult uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
+    var res: LegResult
+    res.ok = false
+    res.available = true
+    var n = reqs
+    if n == 0 {
+        n = 1
+    }
+    if n > MAX_SAMPLES {
+        n = MAX_SAMPLES
+    }
+    res.iterations = n
+    res.completed = 0
+    res.failed = 0
+    res.transactions = 0
+    res.mutations = 0
+    res.batch_size = LEG4_H2_PIPE_BATCH
+    res.latency_samples = 0
+    res.elapsed_ns = 0u64
+    res.mut_per_sec = 0u64
+    res.last_frame_bytes = 0
+    res.last_sse_bytes = 0
+    res.total_kdb_bytes = 0u64
+    res.total_sse_bytes = 0u64
+    res.ops_decoded = 0u64
+    res.note_len = 0
+
+    guard initFsbTlsCerts() else {
+        setNote(&mut res, b"TLS cert init failed")
+        return res
+    }
+    let ln = net.listen("127.0.0.1:0")
+    guard ln.err == 0 else {
+        setNote(&mut res, b"h2 listen failed")
+        return res
+    }
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    guard port.err == 0 else {
+        setNote(&mut res, b"h2 local_port failed")
+        return res
+    }
+    res.available = true
+    var srv_ok = false
+    par {
+        { fsbH2Server(ln.val, n + 16, n, &mut srv_ok) }
+        { fsbH2Client(port.val, n, LEG4_H2_PIPE_BATCH, &mut res) }
+    }
+    if !srv_ok {
+        res.ok = false
+        setNote(&mut res, b"h2 server response count mismatch")
+    }
+    return res
+}
+
+func fsbH1Server(listen_fd: i32, reqs: usize, ok_out: &mut usize) uses /net:rw, /clock:ro, /rand:ro {
+    *ok_out = 0
+    let cfg = tls_server.NewTlsServerConfig(g_fsb_srv_cert_der[0..g_fsb_srv_cert_len], g_fsb_srv_priv[..], 15000u32)
+    var io_buf: [1024]u8
+    var resp_buf: [1024]u8
+    var req: tls_server.Http1Request
+    for _ in 0..reqs {
+        let fd = net.accept_timeout(listen_fd, 15000)
+        if fd.err != 0 {
+            break
+        }
+        let ar = tls_server.AcceptTls(&mut g_fsb_srv_conn, fd.val, &cfg)
+        if ar.err == 0 && !tls_server.IsH2Negotiated(&g_fsb_srv_conn) {
+            let sr = tls_server.ServeTlsHttp1(&mut g_fsb_srv_conn, fd.val, io_buf[..], resp_buf[..], 200u16, b"application/json", b"{\"ok\":true}", &mut req)
+            if sr.err == 0 && sr.val {
+                *ok_out += 1
+            }
+            tls_server.CloseTls(&mut g_fsb_srv_conn, fd.val)
+        }
+        net.close(fd.val)
+    }
+}
+
+func fsbH1Client(port: u16, reqs: usize, res: &mut LegResult) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    var addrBuf: [64]u8
+    let an = formatAddr(port, addrBuf[..])
+    var samples: [1024]u64
+    var completed: usize = 0
+    var failed: usize = 0
+    var total_bytes: u64 = 0u64
+    var hs_total_us: u64 = 0u64
+    var hs_count: u64 = 0u64
+    var rx: [1024]u8
+
+    let batchStart = clock.mono_ns()
+    for _ in 0..reqs {
+        let t0 = clock.mono_ns()
+        let dial = net.dial_timeout(addrBuf[0..an].as_str(), 10000)
+        if dial.err != 0 {
+            failed += 1
+            continue
+        }
+        let fd = dial.val
+        var ok = false
+        if tls.OfferAlpn(&mut g_fsb_cli_conn, b"http/1.1") {
+            let hsStart = clock.mono_ns()
+            let cr = tls.ConnectHybrid(&mut g_fsb_cli_conn, fd, b"localhost", g_fsb_ca_pem[0..g_fsb_ca_pem_len], 15000)
+            let hsEnd = clock.mono_ns()
+            if cr.err == 0 {
+                hs_total_us += (hsEnd - hsStart) / 1000u64
+                hs_count += 1u64
+            }
+            if cr.err == 0 && tls_server.WriteTls(&mut g_fsb_cli_conn, fd, b"GET /api/ping HTTP/1.1\r\nHost: localhost\r\n\r\n").err == 0 {
+                var total: usize = 0
+                while total < rx.len {
+                    let nr = tls.Read(&mut g_fsb_cli_conn, fd, rx[total..rx.len])
+                    if nr.err != 0 || nr.val == 0 {
+                        break
+                    }
+                    total += nr.val
+                }
+                if total > 0 && text.Find(rx[0..total], b"{\"ok\":true}").is_some() {
+                    ok = true
+                    total_bytes += total as u64
+                    res.last_frame_bytes = 11
+                    res.last_sse_bytes = total
+                }
+            }
+            tls.Close(&mut g_fsb_cli_conn, fd)
+        }
+        net.close(fd)
+        let t1 = clock.mono_ns()
+        if ok {
+            if completed < MAX_SAMPLES {
+                samples[completed] = (t1 - t0) / 1000u64
+            }
+            completed += 1
+        } else {
+            failed += 1
+        }
+    }
+    let batchEnd = clock.mono_ns()
+
+    res.completed = completed
+    res.failed = failed
+    res.transactions = completed
+    res.mutations = completed
+    res.batch_size = 1
+    res.elapsed_ns = batchEnd - batchStart
+    res.handshake_us = if hs_count > 0u64 { hs_total_us / hs_count } else { 0u64 }
+    res.mut_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
+    res.total_kdb_bytes = (completed as u64) * 11u64
+    res.total_sse_bytes = total_bytes
+    res.ops_decoded = completed as u64
+    let sc = if completed < MAX_SAMPLES { completed } else { MAX_SAMPLES }
+    res.latency = ComputePercentiles(samples[0..sc])
+    res.latency_samples = res.latency.count
+    res.batch_latency_us = res.latency
+    res.ok = completed == reqs && failed == 0
+}
+
+// BenchLeg4H1 benchmarks sequential hybrid PQ TLS 1.3 ALPN `http/1.1` (Connection: close per req).
+func BenchLeg4H1(reqs: usize) -> LegResult uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
+    var res: LegResult
+    res.ok = false
+    res.available = true
+    var n = reqs
+    if n == 0 {
+        n = 1
+    }
+    if n > MAX_SAMPLES {
+        n = MAX_SAMPLES
+    }
+    res.iterations = n
+    res.completed = 0
+    res.failed = 0
+    res.transactions = 0
+    res.mutations = 0
+    res.batch_size = 1
+    res.latency_samples = 0
+    res.elapsed_ns = 0u64
+    res.mut_per_sec = 0u64
+    res.last_frame_bytes = 0
+    res.last_sse_bytes = 0
+    res.total_kdb_bytes = 0u64
+    res.total_sse_bytes = 0u64
+    res.ops_decoded = 0u64
+    res.note_len = 0
+
+    guard initFsbTlsCerts() else {
+        setNote(&mut res, b"TLS cert init failed")
+        return res
+    }
+    let ln = net.listen("127.0.0.1:0")
+    guard ln.err == 0 else {
+        setNote(&mut res, b"h1 listen failed")
+        return res
+    }
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    guard port.err == 0 else {
+        setNote(&mut res, b"h1 local_port failed")
+        return res
+    }
+    res.available = true
+    var srv_ok: usize = 0
+    par {
+        { fsbH1Server(ln.val, n, &mut srv_ok) }
+        { fsbH1Client(port.val, n, &mut res) }
+    }
+    if srv_ok != n {
+        res.ok = false
+        setNote(&mut res, b"h1 server response count mismatch")
+    }
+    return res
+}
+
+func fsbH1KeepAliveServer(listen_fd: i32, reqs: usize, ok_out: &mut usize) uses /net:rw, /clock:ro, /rand:ro {
+    *ok_out = 0
+    let fd = net.accept_timeout(listen_fd, 15000)
+    guard fd.err == 0 else {
+        return
+    }
+    defer net.close(fd.val)
+    let cfg = tls_server.NewTlsServerConfig(g_fsb_srv_cert_der[0..g_fsb_srv_cert_len], g_fsb_srv_priv[..], 15000u32)
+    let ar = tls_server.AcceptTls(&mut g_fsb_srv_conn, fd.val, &cfg)
+    guard ar.err == 0 && !tls_server.IsH2Negotiated(&g_fsb_srv_conn) else {
+        return
+    }
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}"
+    var io_buf: [1024]u8
+    var req: tls_server.Http1Request
+    for _ in 0..reqs {
+        let rr = tls_server.ReadHttp1Request(&mut g_fsb_srv_conn, fd.val, io_buf[..], &mut req)
+        if rr.err != 0 || !rr.val {
+            break
+        }
+        if tls_server.WriteTls(&mut g_fsb_srv_conn, fd.val, resp).err != 0 {
+            break
+        }
+        *ok_out += 1
+    }
+    tls_server.CloseTls(&mut g_fsb_srv_conn, fd.val)
+}
+
+func fsbH1KeepAliveClient(port: u16, reqs: usize, res: &mut LegResult) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    var addrBuf: [64]u8
+    let an = formatAddr(port, addrBuf[..])
+    let dial = net.dial_timeout(addrBuf[0..an].as_str(), 10000)
+    guard dial.err == 0 else {
+        setNote(res, b"h1-ka dial failed")
+        return
+    }
+    let fd = dial.val
+    defer net.close(fd)
+    guard tls.OfferAlpn(&mut g_fsb_cli_conn, b"http/1.1") else {
+        setNote(res, b"h1-ka OfferAlpn failed")
+        return
+    }
+    let hsStart = clock.mono_ns()
+    let cr = tls.ConnectHybrid(&mut g_fsb_cli_conn, fd, b"localhost", g_fsb_ca_pem[0..g_fsb_ca_pem_len], 15000)
+    res.handshake_us = (clock.mono_ns() - hsStart) / 1000u64
+    guard cr.err == 0 else {
+        setNote(res, b"h1-ka TLS handshake failed")
+        return
+    }
+    let req = b"GET /api/ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+    var rx: [1024]u8
+    var samples: [1024]u64
+    var completed: usize = 0
+    var failed: usize = 0
+    var total_bytes: u64 = 0u64
+    let bodyStart = clock.mono_ns()
+    for _ in 0..reqs {
+        let t0 = clock.mono_ns()
+        if tls_server.WriteTls(&mut g_fsb_cli_conn, fd, req).err != 0 {
+            failed += 1
+            break
+        }
+        var total: usize = 0
+        var done = false
+        while total < rx.len {
+            let nr = tls.Read(&mut g_fsb_cli_conn, fd, rx[total..rx.len])
+            if nr.err != 0 || nr.val == 0 {
+                break
+            }
+            total += nr.val
+            if text.Find(rx[0..total], b"{\"ok\":true}").is_some() {
+                done = true
+                break
+            }
+        }
+        let t1 = clock.mono_ns()
+        if done && text.Find(rx[0..total], b"200 OK").is_some() {
+            if completed < MAX_SAMPLES {
+                samples[completed] = (t1 - t0) / 1000u64
+            }
+            completed += 1
+            total_bytes += total as u64
+            res.last_frame_bytes = 11
+            res.last_sse_bytes = total
+        } else {
+            failed += 1
+            break
+        }
+    }
+    let bodyEnd = clock.mono_ns()
+    tls.Close(&mut g_fsb_cli_conn, fd)
+    res.completed = completed
+    res.failed = failed
+    res.transactions = completed
+    res.mutations = completed
+    res.batch_size = 1
+    res.elapsed_ns = bodyEnd - bodyStart
+    res.mut_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
+    res.total_kdb_bytes = (completed as u64) * 11u64
+    res.total_sse_bytes = total_bytes
+    res.ops_decoded = completed as u64
+    let sc = if completed < MAX_SAMPLES { completed } else { MAX_SAMPLES }
+    res.latency = ComputePercentiles(samples[0..sc])
+    res.latency_samples = res.latency.count
+    res.batch_latency_us = res.latency
+    res.ok = completed == reqs && failed == 0
+}
+
+// BenchLeg4H1KeepAlive benchmarks persistent hybrid PQ TLS 1.3 ALPN `http/1.1` keep-alive over loopback.
+func BenchLeg4H1KeepAlive(reqs: usize) -> LegResult uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
+    var res: LegResult
+    res.ok = false
+    res.available = true
+    var n = reqs
+    if n == 0 {
+        n = 1
+    }
+    if n > MAX_SAMPLES {
+        n = MAX_SAMPLES
+    }
+    res.iterations = n
+    res.batch_size = 1
+    guard initFsbTlsCerts() else {
+        setNote(&mut res, b"TLS cert init failed")
+        return res
+    }
+    let ln = net.listen("127.0.0.1:0")
+    guard ln.err == 0 else {
+        setNote(&mut res, b"h1-ka listen failed")
+        return res
+    }
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    guard port.err == 0 else {
+        setNote(&mut res, b"h1-ka local_port failed")
+        return res
+    }
+    res.available = true
+    var srv_ok: usize = 0
+    par {
+        { fsbH1KeepAliveServer(ln.val, n, &mut srv_ok) }
+        { fsbH1KeepAliveClient(port.val, n, &mut res) }
+    }
+    if srv_ok != n {
+        res.ok = false
+        setNote(&mut res, b"h1-ka server response count mismatch")
+    }
+    return res
+}
+
 // ── Suite Runner & Formatters ────────────────────────────────────────────────
 
-func RunAll(opt: &Options) -> Report uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+func RunAll(opt: &Options) -> Report uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro, /rand:ro {
     let root = opt.root[0..opt.root_len]
     let n1 = if opt.quick { LEG1_QUICK_ITERS } else { LEG1_FULL_ITERS }
     let n2 = if opt.quick { LEG2_QUICK_ITERS } else { LEG2_FULL_ITERS }
     let b2b = if opt.quick { LEG2B_QUICK_BATCHES } else { LEG2B_FULL_BATCHES }
     let n3 = if opt.quick { LEG3_QUICK_ITERS } else { LEG3_FULL_ITERS }
+    let n4h2 = if opt.quick { LEG4_H2_QUICK_REQS } else { LEG4_H2_FULL_REQS }
+    let n4h1 = if opt.quick { LEG4_H1_QUICK_REQS } else { LEG4_H1_FULL_REQS }
     var rep: Report
     rep.quick = opt.quick
     rep.leg1 = BenchLeg1(n1)
     rep.leg2 = BenchLeg2(n2)
     rep.leg2b = BenchLeg2b(b2b, LEG2B_BATCH_SIZE)
     rep.leg3 = BenchLeg3(root, n3)
+    rep.leg4_h2 = BenchLeg4H2(n4h2)
+    rep.leg4_h1 = BenchLeg4H1(n4h1)
+    rep.leg4_h1_keepalive = BenchLeg4H1KeepAlive(n4h2)
     return rep
 }
 
@@ -1764,23 +2438,135 @@ func writeLegMarkdown(w: &mut BufWriter, title: []u8, leg: &LegResult, use_ms: b
     w.Bytes(b"B) |\n")
 }
 
+func legOkOrSkipped(leg: &LegResult) -> bool {
+    return !leg.available || leg.ok
+}
+
+func reportAllOk(rep: &Report) -> bool {
+    return legOkOrSkipped(&rep.leg1) &&
+        legOkOrSkipped(&rep.leg2) &&
+        legOkOrSkipped(&rep.leg2b) &&
+        legOkOrSkipped(&rep.leg3) &&
+        legOkOrSkipped(&rep.leg4_h2) &&
+        legOkOrSkipped(&rep.leg4_h1) &&
+        legOkOrSkipped(&rep.leg4_h1_keepalive)
+}
+
+func writeLegHttpMarkdown(w: &mut BufWriter, title: []u8, leg: &LegResult) {
+    w.Bytes(b"| ")
+    w.Bytes(title)
+    w.Bytes(b" | ")
+    if !leg.available {
+        w.Bytes(b"unavailable | ")
+        if leg.note_len > 0 {
+            w.Bytes(leg.note[0..leg.note_len])
+        } else {
+            w.Bytes(b"skipped")
+        }
+        w.Bytes(b" |\n")
+        return
+    }
+    if leg.ok {
+        w.Bytes(b"ok | ")
+    } else {
+        w.Bytes(b"failed (fail=")
+        w.U64(leg.failed as u64)
+        w.Bytes(b") | ")
+    }
+    w.U64(leg.mut_per_sec)
+    w.Bytes(b" req/s | ")
+    if leg.batch_size > 1 {
+        w.Bytes(b"batch_p50=")
+        w.U64(leg.batch_latency_us.p50_us)
+        w.Bytes(b"us batch_p95=")
+        w.U64(leg.batch_latency_us.p95_us)
+        w.Bytes(b"us batch_p99=")
+        w.U64(leg.batch_latency_us.p99_us)
+        w.Bytes(b"us")
+    } else {
+        w.Bytes(b"p50=")
+        w.U64(leg.latency.p50_us)
+        w.Bytes(b"us p95=")
+        w.U64(leg.latency.p95_us)
+        w.Bytes(b"us p99=")
+        w.U64(leg.latency.p99_us)
+        w.Bytes(b"us")
+    }
+    w.Bytes(b" (reqs=")
+    w.U64(leg.completed as u64)
+    w.Bytes(b", batch=")
+    w.U64(leg.batch_size as u64)
+    w.Bytes(b", hs=")
+    w.U64(leg.handshake_us)
+    w.Bytes(b"us, body=")
+    w.U64(leg.last_frame_bytes as u64)
+    w.Bytes(b"B, wire=")
+    w.U64(leg.last_sse_bytes as u64)
+    w.Bytes(b"B) |\n")
+}
+
+func writeBaselineRow(w: &mut BufWriter, label: []u8, leg: &LegResult, unit: []u8, isBatch: bool) {
+    w.Bytes(b"| ")
+    w.Bytes(label)
+    w.Bytes(b" | ")
+    if !leg.available {
+        w.Bytes(b"unavailable | skipped |\n")
+        return
+    }
+    if !leg.ok {
+        w.Bytes(b"failed | fail=")
+        w.U64(leg.failed as u64)
+        w.Bytes(b" |\n")
+        return
+    }
+    w.Bytes(b"live-measured | ")
+    w.U64(leg.mut_per_sec)
+    w.Bytes(b" ")
+    w.Bytes(unit)
+    if isBatch {
+        w.Bytes(b", batch_p50=")
+        w.U64(leg.batch_latency_us.p50_us)
+    } else {
+        w.Bytes(b", p50=")
+        w.U64(leg.latency.p50_us)
+    }
+    w.Bytes(b"us |\n")
+}
+
 func FormatReportMarkdown(rep: &Report, mut out: []mut u8) -> usize {
     var w: BufWriter
     w.Init(out)
-    w.Bytes(b"# Shimu Full-Stack 4-Layer Reactive Benchmark\n\n")
-    w.Bytes(b"Mode: ")
+    w.Bytes(b"# Shimu Full-Stack Reactive Benchmark\n\nMode: ")
     if rep.quick {
         w.Bytes(b"quick\n\n")
     } else {
         w.Bytes(b"full\n\n")
     }
-    w.Bytes(b"| Leg | Status | Measured |\n")
-    w.Bytes(b"| --- | --- | --- |\n")
+    w.Bytes(b"| Leg | Status | Measured |\n| --- | --- | --- |\n")
     writeLegMarkdown(&mut w, b"1. Graph -> KDB1 -> Loopback TCP/SSE", &rep.leg1, false)
     writeLegMarkdown(&mut w, b"2. DeltaDB RESP (1-op) -> Graph -> KDB1 -> SSE", &rep.leg2, false)
     writeLegMarkdown(&mut w, b"2b. DeltaDB PGWire Group-Commit (64/tx) -> KDB1 -> SSE", &rep.leg2b, false)
     writeLegMarkdown(&mut w, b"3. Headless Chrome Mut -> DOM -> Ack", &rep.leg3, true)
-    w.Bytes(b"\nBENCH_FULLSTACK_OK\n")
+    writeLegHttpMarkdown(&mut w, b"4a. TLS 1.3 ALPN h2 (4-stream pipelined, persistent)", &rep.leg4_h2)
+    writeLegHttpMarkdown(&mut w, b"4b. TLS 1.3 ALPN http/1.1 (cold TCP+TLS/req)", &rep.leg4_h1)
+    writeLegHttpMarkdown(&mut w, b"4c. TLS 1.3 ALPN http/1.1 (persistent keep-alive)", &rep.leg4_h1_keepalive)
+    w.Bytes(b"\n## Reference Targets (Architectural Benchmarks vs Shimu Live-Measured)\n\n")
+    w.Bytes(b"| Stack | Source | Metric / Target |\n| --- | --- | --- |\n")
+    writeBaselineRow(&mut w, b"Shimu (Graph->SSE)", &rep.leg1, b"mut/s", false)
+    writeBaselineRow(&mut w, b"Shimu (TLS 1.3 h2, persistent)", &rep.leg4_h2, b"req/s", true)
+    writeBaselineRow(&mut w, b"Shimu (TLS 1.3 h1, keep-alive)", &rep.leg4_h1_keepalive, b"req/s", false)
+    writeBaselineRow(&mut w, b"Shimu (TLS 1.3 h1, cold conn/req)", &rep.leg4_h1, b"req/s", false)
+    w.Bytes(b"| Axum | architectural target (unverified here) | native async HTTP/JSON throughput & sub-ms loopback TLS |\n")
+    w.Bytes(b"| Astro | architectural target (unverified here) | 0 KB JS static shell & fast SSR TTFB |\n")
+    w.Bytes(b"| Phoenix LiveView | architectural target (unverified here) | compact wire diffs & low local RTT |\n")
+    w.Bytes(b"| SvelteKit | architectural target (unverified here) | small client bundle & low SSR TTFB |\n")
+    w.Bytes(b"| Babylon.js | architectural target (unverified here) | real-time 60 FPS GPU rendering target |\n")
+    w.Bytes(b"\n*External rows are qualitative architectural targets only (not measured or cross-benchmarked here).*\n\n")
+    if reportAllOk(rep) {
+        w.Bytes(b"BENCH_FULLSTACK_OK\n")
+    } else {
+        w.Bytes(b"BENCH_FULLSTACK_FAIL\n")
+    }
     return w.Finish()
 }
 
@@ -1805,6 +2591,8 @@ func writeLegJSON(w: &mut BufWriter, leg: &LegResult, avail_key: []u8) {
     w.U64(leg.batch_size as u64)
     w.Bytes(b",\"latency_samples\":")
     w.U64(leg.latency_samples as u64)
+    w.Bytes(b",\"handshake_us\":")
+    w.U64(leg.handshake_us)
     w.Bytes(b",\"elapsed_ns\":")
     w.U64(leg.elapsed_ns)
     w.Bytes(b",\"mut_per_sec\":")
@@ -1867,6 +2655,18 @@ func FormatReportJSON(rep: &Report, mut out: []mut u8) -> usize {
     writeLegJSON(&mut w, &rep.leg2b, b"deltadb_available")
     w.Bytes(b",\"leg3_chrome\":")
     writeLegJSON(&mut w, &rep.leg3, b"chrome_available")
-    w.Bytes(b",\"status\":\"BENCH_FULLSTACK_OK\"}\n")
+    w.Bytes(b",\"leg4_tls_h2\":")
+    writeLegJSON(&mut w, &rep.leg4_h2, b"available")
+    w.Bytes(b",\"leg4_tls_h1\":")
+    writeLegJSON(&mut w, &rep.leg4_h1, b"available")
+    w.Bytes(b",\"leg4_tls_h1_keepalive\":")
+    writeLegJSON(&mut w, &rep.leg4_h1_keepalive, b"available")
+    w.Bytes(b",\"status\":\"")
+    if reportAllOk(rep) {
+        w.Bytes(b"BENCH_FULLSTACK_OK")
+    } else {
+        w.Bytes(b"BENCH_FULLSTACK_FAIL")
+    }
+    w.Bytes(b"\"}\n")
     return w.Finish()
 }

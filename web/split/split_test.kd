@@ -549,3 +549,71 @@ test "Comments do not trigger false escapes and malformed syntax fails closed" {
     assert(!SplitPlanSafe(true, false, false, false, true))
     assert(!SplitPlanSafe(false, true, false, false, true))
 }
+
+test "KDM @wasm block importing std.text compiles via --target=wasm32 and runs in Node (kuda#511)" uses /env:ro, /fs:rw, /proc:exec {
+    let kdm = b"@wasm {\n  @export(\"fmt_trim_byte\")\n  func fmt_trim_byte(v: i32, idx: i32) -> i32 {\n    var raw: [64]u8\n    var n: usize = 0\n    n = text.Put(raw[..], n, b\"  v=\")\n    var nbuf: [24]u8\n    let nl = text.FmtI64(v as i64, nbuf[..])\n    n = text.Put(raw[..], n, nbuf[0..nl])\n    n = text.Put(raw[..], n, b\" \\t\")\n    let trimmed = text.TrimAscii(raw[0..n])\n    if !text.Equal(trimmed[0..2], b\"v=\") {\n      return -1\n    }\n    if idx < 0 {\n      return trimmed.len as i32\n    }\n    if (idx as usize) >= trimmed.len {\n      return -2\n    }\n    return trimmed[idx as usize] as i32\n  }\n}\n"
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-stdtext-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+
+    var plan: SplitPlan
+    let written = SplitToDir(b"pages/wasm_text.kdm", kdm, out_dir, &mut plan)
+    assert(written.err == 0 && written.val == 6)
+    assert(plan.safe && plan.wasm_count == 1)
+
+    var kuda_buf: [4096]u8
+    let kn = findKudaBin(kuda_buf[..])
+    guard kn > 0 && kn <= kuda_buf.len else {
+        return
+    }
+    let kuda_bin = kuda_buf[0..kn].as_str()
+
+    // Extract the emitted @wasm function body and prepend `import std.text` (qualified
+    // import, non-main pkg + @export per kuda#511).
+    var wasm_p: [256]u8
+    let wasm_len = subPath(out_dir, b"wasm_gen.kd", wasm_p[..])
+    var emitted: [8192]u8
+    let erd = readFileBuf(wasm_p[0..wasm_len].as_str(), emitted[..])
+    assert(erd.err == 0 && erd.val > 0)
+    let fn_pos = text.Find(emitted[0..erd.val], b"@export(\"fmt_trim_byte\")")
+    assert(fn_pos.is_some())
+    var linked: [8192]u8
+    var lp = text.Put(linked[..], 0, b"pkg wasm_std_text\n\nimport std.text\n\n")
+    lp = text.Put(linked[..], lp, emitted[fn_pos.val..erd.val])
+    assert(lp <= linked.len)
+    assert(fs.write_file(wasm_p[0..wasm_len].as_str(), linked[0..lp]).err == 0)
+
+    var wasm_out_p: [256]u8
+    let wasm_out_len = subPath(out_dir, b"wasm_gen.wasm", wasm_out_p[..])
+    var cmd_out: [4096]u8
+    var cmd_written: usize = 0
+    var build_args: [4]str = ["build", "--target=wasm32", wasm_p[0..wasm_len].as_str(), wasm_out_p[0..wasm_out_len].as_str()]
+    let br = proc.run(kuda_bin, build_args[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(br.err == 0 && br.val == 0)
+    assert(fs.exists(wasm_out_p[0..wasm_out_len].as_str()))
+
+    // Execute in Node verifying zero Wasm imports and exact byte-for-byte output.
+    var js_code: [2048]u8
+    var jp = text.Put(js_code[..], 0, b"import fs from 'node:fs'; const bytes = fs.readFileSync('")
+    jp = text.Put(js_code[..], jp, wasm_out_p[0..wasm_out_len])
+    jp = text.Put(js_code[..], jp, b"'); const mod = new WebAssembly.Module(bytes); if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('unexpected imports'); const ex = new WebAssembly.Instance(mod, {}).exports; const read = (v) => { const n = ex.fmt_trim_byte(v, -1); if (n < 0) throw new Error('bad len ' + n); let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(ex.fmt_trim_byte(v, i)); return s; }; if (read(-42) !== 'v=-42' || read(0) !== 'v=0' || read(12345) !== 'v=12345') throw new Error('mismatch'); console.log('STDTEXT_WASM_OK');")
+    assert(jp <= js_code.len)
+    let node_bin = os.env("NODE_BIN") ?? ""
+    var nr_err: i32 = 0
+    var nr_val: i32 = 0
+    if node_bin.len > 0 {
+        var node_args: [3]str = ["--input-type=module", "-e", js_code[0..jp].as_str()]
+        let nr = proc.run(node_bin, node_args[..], b"", cmd_out[..], &mut cmd_written, 30000)
+        nr_err = nr.err
+        nr_val = nr.val
+    } else {
+        var env_args: [4]str = ["node", "--input-type=module", "-e", js_code[0..jp].as_str()]
+        let nr = proc.run("/usr/bin/env", env_args[..], b"", cmd_out[..], &mut cmd_written, 30000)
+        nr_err = nr.err
+        nr_val = nr.val
+    }
+    assert(nr_err == 0 && nr_val == 0)
+    assert(text.Find(cmd_out[0..cmd_written], b"STDTEXT_WASM_OK").is_some())
+}

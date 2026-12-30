@@ -1,6 +1,7 @@
 pkg main
 
 import (
+    std.mldsa
     std.text
     shimu.web.release
 )
@@ -184,4 +185,375 @@ test "releaseCmdParseArgs and HMAC/SBOM helpers handle --sbom, --sign-key, and @
     // Tampered receipt payload fails HMAC verification even before binary check.
     assert(fs.write_file(receiptPath, b"{\"schema_version\":1,\"tampered\":true}").err == 0)
     assert(releaseCmdRun(verSigned[..]) == 1)
+}
+
+test "releaseCmd ML-DSA-65 sidecar sign, verify OK, dual HMAC+PQ, tamper and bad-key rejection" {
+    var opts: ReleaseCmdOpts
+    let hexSeed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let wrongHexSeed = "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let rawSeed32 = "0123456789abcdef0123456789abcdef"
+
+    let parseOk: [4]str = ["--mldsa-key", hexSeed, "--sign-key", "hmac-ok"]
+    assert(releaseCmdParseArgs(parseOk[..], &mut opts))
+    assert(opts.hasMldsaKey && opts.hasSignKey)
+    assert(text.Equal(opts.mldsaKey[0..opts.mldsaKeyLen], str.as_bytes(hexSeed)))
+
+    let parseEnvBare: [2]str = ["--mldsa-key", "@"]
+    assert(!releaseCmdParseArgs(parseEnvBare[..], &mut opts))
+
+    let parseVerDual: [6]str = ["--verify", "r.json", "--sign-key", "k", "--mldsa-key", "@SHIMU_MLDSA_SEED"]
+    assert(releaseCmdParseArgs(parseVerDual[..], &mut opts))
+    assert(opts.verifyMode && opts.hasSignKey && opts.hasMldsaKey)
+
+    let dir = "/tmp/shimu-release-cmd-mldsa-test"
+    let binPath = "/tmp/shimu-release-cmd-mldsa-test/app"
+    let receiptPath = "/tmp/shimu-release-cmd-mldsa-test/receipt.json"
+    let hmacSigPath = "/tmp/shimu-release-cmd-mldsa-test/receipt.json.sig"
+    let mldsaSigPath = "/tmp/shimu-release-cmd-mldsa-test/receipt.json.mldsa.sig"
+    let _ = fs.unlink_checked(mldsaSigPath)
+    let _ = fs.unlink_checked(hmacSigPath)
+    let _ = fs.unlink_checked(receiptPath)
+    let _ = fs.unlink_checked(binPath)
+    let _ = fs.rmdir(dir)
+    assert(fs.mkdir_all(dir).err == 0)
+    defer fs.rmdir(dir)
+    defer fs.unlink_checked(mldsaSigPath)
+    defer fs.unlink_checked(hmacSigPath)
+    defer fs.unlink_checked(receiptPath)
+    defer fs.unlink_checked(binPath)
+
+    assert(fs.write_file(binPath, b"SHIMU-MLDSA-BIN-V1").err == 0)
+    var cfg: release.ReleaseConfig
+    assert(release.InitConfig(&mut cfg, b"demo", b"0.8.1", b"linux/amd64", str.as_bytes(binPath), 1735689600u64))
+    cfg.verify_passed = true
+    cfg.facts_passed = true
+    cfg.zero_alloc_main = true
+    var rec: release.ReleaseReceipt
+    assert(release.BuildReceipt(&cfg, &mut rec))
+    var buf: [8192]u8
+    let jlen = release.EmitReceiptJSON(&rec, buf[..])
+    assert(jlen > 0)
+    let payload = buf[0..jlen]
+    assert(fs.write_file(receiptPath, payload).err == 0)
+
+    // 1. Bad key lengths and non-hex 64B keys fail closed on both sign and verify.
+    let badShort = b"too-short"
+    let bad31 = b"0123456789abcdef0123456789abcde"
+    let bad33 = b"0123456789abcdef0123456789abcdef0"
+    let bad63 = b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1"
+    let bad64NonHex = b"zz0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let badUnsetEnv = b"@SHIMU_DEFINITELY_UNSET_MLDSA_SEED_999"
+    assert(!releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, badShort))
+    assert(!releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, bad31))
+    assert(!releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, bad33))
+    assert(!releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, bad63))
+    assert(!releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, bad64NonHex))
+    assert(!releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, badUnsetEnv))
+    assert(!releaseCmdVerifyMldsaSidecar(str.as_bytes(receiptPath), payload, badUnsetEnv))
+
+    // 2. Missing .mldsa.sig sidecar fails closed.
+    let verMldsa: [4]str = ["--verify", receiptPath, "--mldsa-key", hexSeed]
+    assert(releaseCmdRun(verMldsa[..]) == 1)
+
+    // 3. Sign with 64-hex seed -> verify OK; wrong seed fails closed.
+    assert(releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, str.as_bytes(hexSeed)))
+    assert(releaseCmdRun(verMldsa[..]) == 0)
+    let verWrong: [4]str = ["--verify", receiptPath, "--mldsa-key", wrongHexSeed]
+    assert(releaseCmdRun(verWrong[..]) == 1)
+
+    // 4. Dual HMAC + ML-DSA-65 verification passes when both sidecars are valid.
+    assert(releaseCmdWriteSignatureSidecar(str.as_bytes(receiptPath), payload, b"dual-hmac-secret"))
+    let verDual: [6]str = ["--verify", receiptPath, "--sign-key", "dual-hmac-secret", "--mldsa-key", hexSeed]
+    assert(releaseCmdRun(verDual[..]) == 0)
+
+    // 5. Raw 32-byte seed also round-trips cleanly.
+    assert(releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, str.as_bytes(rawSeed32)))
+    let verRaw32: [4]str = ["--verify", receiptPath, "--mldsa-key", rawSeed32]
+    assert(releaseCmdRun(verRaw32[..]) == 0)
+    assert(releaseCmdRun(verMldsa[..]) == 1)
+
+    // 6. Tampered .mldsa.sig sidecar byte rejected.
+    var sigRead: [8192]u8
+    let srd = releaseCmdReadAll(str.as_bytes(mldsaSigPath), sigRead[..])
+    assert(srd.err == 0 && srd.val == 6619)
+    sigRead[0] = if sigRead[0] == 48u8 {
+        49u8
+    } else {
+        48u8
+    }
+    assert(fs.write_file(mldsaSigPath, sigRead[0..srd.val]).err == 0)
+    assert(releaseCmdRun(verRaw32[..]) == 1)
+
+    // 7. Truncated .mldsa.sig sidecar rejected.
+    assert(fs.write_file(mldsaSigPath, sigRead[0..100]).err == 0)
+    assert(releaseCmdRun(verRaw32[..]) == 1)
+
+    // 8. Re-sign cleanly, then flip a single hex digit inside binary_sha256 (preserving full JSON schema) -> rejected by ML-DSA-65 verification.
+    assert(releaseCmdWriteMldsaSidecar(str.as_bytes(receiptPath), payload, str.as_bytes(hexSeed)))
+    assert(releaseCmdRun(verMldsa[..]) == 0)
+    var tamperedBuf: [8192]u8
+    let tlen = text.Put(tamperedBuf[..], 0, payload)
+    let shaPos = text.Find(tamperedBuf[0..tlen], b"\"sha256\":\"")
+    assert(shaPos.has_val)
+    let flipAt = shaPos.val + 10
+    tamperedBuf[flipAt] = if tamperedBuf[flipAt] == 48u8 {
+        49u8
+    } else {
+        48u8
+    }
+    var checkParsed: release.ReleaseReceipt
+    assert(releaseCmdParseReceiptJSON(tamperedBuf[0..tlen], &mut checkParsed))
+    assert(fs.write_file(receiptPath, tamperedBuf[0..tlen]).err == 0)
+    // Independently assert ML-DSA-65 signature verification rejects the tampered payload (separate from receipt digest check).
+    assert(!releaseCmdVerifyMldsaSidecar(str.as_bytes(receiptPath), tamperedBuf[0..tlen], str.as_bytes(hexSeed)))
+    assert(releaseCmdRun(verMldsa[..]) == 1)
+
+    // 9. Restore receipt, derive public key, and verify with --mldsa-pub (raw 1952 B and 3904-hex) without signing seed.
+    assert(fs.write_file(receiptPath, payload).err == 0)
+    var optsPub: ReleaseCmdOpts
+    let pubWithBuild: [2]str = ["--mldsa-pub", "/tmp/pk.bin"]
+    assert(!releaseCmdParseArgs(pubWithBuild[..], &mut optsPub))
+    let pubWithKey: [6]str = ["--verify", receiptPath, "--mldsa-key", hexSeed, "--mldsa-pub", "/tmp/pk.bin"]
+    assert(!releaseCmdParseArgs(pubWithKey[..], &mut optsPub))
+
+    let pkRawPath = "/tmp/shimu-release-cmd-mldsa-test/pk.bin"
+    let pkHexPath = "/tmp/shimu-release-cmd-mldsa-test/pk.hex"
+    let _ = fs.unlink_checked(pkRawPath)
+    let _ = fs.unlink_checked(pkHexPath)
+    defer fs.unlink_checked(pkRawPath)
+    defer fs.unlink_checked(pkHexPath)
+
+    var seedBytes: [32]u8
+    assert(releaseCmdResolveMldsaSeed(str.as_bytes(hexSeed), seedBytes[..]))
+    var pk: [1952]u8
+    var sk: [4032]u8
+    assert(mldsa.MlDsa65KeyGenInternal(seedBytes[..], pk[..], sk[..]))
+    releaseCmdZeroBytes(seedBytes[..])
+    releaseCmdZeroBytes(sk[..])
+    assert(!releaseCmdVerifyMldsaSidecarWithPk(str.as_bytes(receiptPath), tamperedBuf[0..tlen], pk[..]))
+    assert(fs.write_file(pkRawPath, pk[..]).err == 0)
+    var pkHex: [3905]u8
+    assert(releaseCmdEncodeHex(pk[..], pkHex[0..3904]) == 3904)
+    pkHex[3904] = 10u8
+    assert(fs.write_file(pkHexPath, pkHex[..]).err == 0)
+
+    let verPubRaw: [4]str = ["--verify", receiptPath, "--mldsa-pub", pkRawPath]
+    assert(releaseCmdRun(verPubRaw[..]) == 0)
+    let verPubHex: [4]str = ["--verify", receiptPath, "--mldsa-pub", pkHexPath]
+    assert(releaseCmdRun(verPubHex[..]) == 0)
+
+    // Wrong public key fails closed.
+    pk[0] ^= 0xffu8
+    assert(fs.write_file(pkRawPath, pk[..]).err == 0)
+    assert(releaseCmdRun(verPubRaw[..]) == 1)
+
+    // 10. Normalized distinct output path check catches ./, //, .., abs-vs-rel, binary, manifest, AppRun, and overflow.
+    let cwd = b"/work/proj"
+    assert(releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"d/sbom.json", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"./d/r.json", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"d//r.json", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"d/sub/../r.json.sig", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"d/./r.json.mldsa.sig", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"./d/app", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"d/sub/../manifest.json", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"/work/proj/d/r.json", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"d/AppRun", cwd))
+    // Mixed abs/rel without cwd fails closed.
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"/abs/sbom.json", b""))
+
+    // 11. Exclusive staging refuses to overwrite existing files; transactional publish restores prior destinations on failure.
+    let (clobOk, clobClean) = releaseCmdWriteExclusive(str.as_bytes(receiptPath), b"CLOBBER")
+    assert(!clobOk && clobClean)
+    var origBuf: [8192]u8
+    let ord = releaseCmdReadAll(str.as_bytes(receiptPath), origBuf[..])
+    assert(ord.err == 0 && text.Equal(origBuf[0..ord.val], payload))
+
+    let pubDir = "/tmp/shimu-release-cmd-pub-rollback"
+    let pRec = "/tmp/shimu-release-cmd-pub-rollback/r.json"
+    let pSig = "/tmp/shimu-release-cmd-pub-rollback/r.json.sig"
+    let pBadDest = "/tmp/shimu-release-cmd-pub-rollback/missing_subdir/sbom.json"
+    let pBadTmp = "/tmp/shimu-release-cmd-pub-rollback/sbom.tmp.stage"
+    let _ = fs.unlink_checked(pRec)
+    let _ = fs.unlink_checked(pSig)
+    let _ = fs.unlink_checked(pBadTmp)
+    let _ = fs.rmdir(pubDir)
+    assert(fs.mkdir_all(pubDir).err == 0)
+    defer fs.rmdir(pubDir)
+    defer fs.unlink_checked(pRec)
+    defer fs.unlink_checked(pSig)
+    defer fs.unlink_checked(pBadTmp)
+
+    assert(fs.write_file(pRec, b"OLD-REC").err == 0)
+    assert(fs.write_file(pSig, b"OLD-SIG").err == 0)
+    var t1: [320]u8
+    var t2: [320]u8
+    var emptyAvoid: [0][]u8 = []
+    let (t1n, t1c) = releaseCmdStageTemp(str.as_bytes(pRec), b"NEW-REC", emptyAvoid[..], 0, b"/tmp", t1[..])
+    let (t2n, t2c) = releaseCmdStageTemp(str.as_bytes(pSig), b"NEW-SIG", emptyAvoid[..], 0, b"/tmp", t2[..])
+    assert(t1n > 0 && t1c && t2n > 0 && t2c)
+    let (bwOk, bwClean) = releaseCmdWriteExclusive(str.as_bytes(pBadTmp), b"NEW-SBOM")
+    assert(bwOk && bwClean)
+    let pDests: [3][]u8 = [str.as_bytes(pRec), str.as_bytes(pSig), str.as_bytes(pBadDest)]
+    let pTmps: [3][]u8 = [t1[0..t1n], t2[0..t2n], str.as_bytes(pBadTmp)]
+    let (pubOk, pubClean) = releaseCmdPublishStaged(pDests[..], pTmps[..], 3)
+    assert(!pubOk && pubClean)
+
+    var chkBuf: [64]u8
+    let cr1 = releaseCmdReadAll(str.as_bytes(pRec), chkBuf[..])
+    assert(cr1.err == 0 && text.Equal(chkBuf[0..cr1.val], b"OLD-REC"))
+    let cr2 = releaseCmdReadAll(str.as_bytes(pSig), chkBuf[..])
+    assert(cr2.err == 0 && text.Equal(chkBuf[0..cr2.val], b"OLD-SIG"))
+    assert(!fs.exists(t1[0..t1n].as_str()) && !fs.exists(t2[0..t2n].as_str()) && !fs.exists(pBadTmp))
+
+    // 12. Truncated cwd buffer rejected; symlinked parent directory collision caught; dangling symlink destination preserved.
+    var tinyCwd: [4]u8
+    assert(releaseCmdGetCwd(tinyCwd[..]) == 0)
+
+    let symDir = "/tmp/shimu-release-cmd-sym-test"
+    let realSub = "/tmp/shimu-release-cmd-sym-test/out"
+    let linkSub = "/tmp/shimu-release-cmd-sym-test/dist"
+    let pDangling = "/tmp/shimu-release-cmd-sym-test/dangling.json"
+    let _ = fs.unlink_checked(pDangling)
+    let _ = fs.unlink_checked(linkSub)
+    let _ = fs.rmdir(realSub)
+    let _ = fs.rmdir(symDir)
+    assert(fs.mkdir_all(realSub).err == 0)
+    defer fs.rmdir(symDir)
+    defer fs.rmdir(realSub)
+    defer fs.unlink_checked(linkSub)
+    defer fs.unlink_checked(pDangling)
+    assert(fs.symlink(realSub, linkSub).err == 0)
+    assert(!releaseCmdPathsDistinct(
+        b"/tmp/shimu-release-cmd-sym-test/dist/r.json",
+        b"/tmp/shimu-release-cmd-sym-test/dist/r.json.sig",
+        b"/tmp/shimu-release-cmd-sym-test/dist/r.json.mldsa.sig",
+        b"/tmp/shimu-release-cmd-sym-test/dist/app",
+        b"/tmp/shimu-release-cmd-sym-test/dist/manifest.json",
+        b"/tmp/shimu-release-cmd-sym-test/dist/AppRun",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json",
+        b"/tmp",
+    ))
+
+    assert(fs.symlink("/nonexistent-shimu-target-12345", pDangling).err == 0)
+    assert(releaseCmdEntryExists(str.as_bytes(pDangling)))
+    var td: [320]u8
+    var emptyAvoid2: [0][]u8 = []
+    let (tdn, tdc) = releaseCmdStageTemp(str.as_bytes(pDangling), b"NEW-DANGLING", emptyAvoid2[..], 0, b"/tmp", td[..])
+    assert(tdn > 0 && tdc)
+    let (bdOk, bdClean) = releaseCmdWriteExclusive(str.as_bytes(pBadTmp), b"NEW-SBOM")
+    assert(bdOk && bdClean)
+    let dDests: [2][]u8 = [str.as_bytes(pDangling), str.as_bytes(pBadDest)]
+    let dTmps: [2][]u8 = [td[0..tdn], str.as_bytes(pBadTmp)]
+    let (dOk, dClean) = releaseCmdPublishStaged(dDests[..], dTmps[..], 2)
+    assert(!dOk && dClean)
+    var linkChk: [128]u8
+    let lkr = fs.readlink(pDangling, linkChk[..])
+    assert(lkr.err == 0 && text.Equal(linkChk[0..lkr.val], b"/nonexistent-shimu-target-12345"))
+
+    // 13. Physical symlink-before-.. traversal, symlinked ancestor dir replacement, prefix collision, and trailing slash fail closed.
+    let subOut = "/tmp/shimu-release-cmd-sym-test/out/sub"
+    let linkToSub = "/tmp/shimu-release-cmd-sym-test/link_sub"
+    let _ = fs.unlink_checked(linkToSub)
+    let _ = fs.rmdir(subOut)
+    assert(fs.mkdir_all(subOut).err == 0)
+    defer fs.rmdir(subOut)
+    defer fs.unlink_checked(linkToSub)
+    assert(fs.symlink(subOut, linkToSub).err == 0)
+    // link_sub -> out/sub, so link_sub/../r.json resolves to out/r.json!
+    assert(!releaseCmdPathsDistinct(
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json.sig",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json.mldsa.sig",
+        b"/tmp/shimu-release-cmd-sym-test/out/app",
+        b"/tmp/shimu-release-cmd-sym-test/out/manifest.json",
+        b"/tmp/shimu-release-cmd-sym-test/out/AppRun",
+        b"/tmp/shimu-release-cmd-sym-test/link_sub/../r.json",
+        b"/tmp",
+    ))
+    // Replacing symlinked ancestor directory `dist` with --sbom while binPath traverses `dist/app` fails closed.
+    assert(!releaseCmdPathsDistinct(
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json.sig",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json.mldsa.sig",
+        b"/tmp/shimu-release-cmd-sym-test/dist/app",
+        b"/tmp/shimu-release-cmd-sym-test/dist/manifest.json",
+        b"/tmp/shimu-release-cmd-sym-test/dist/AppRun",
+        b"/tmp/shimu-release-cmd-sym-test/dist",
+        b"/tmp",
+    ))
+    // Exact directory prefix collision and trailing slash fail closed.
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/sub/app", b"d/manifest.json", b"d/AppRun", b"d/sub", cwd))
+    assert(!releaseCmdPathsDistinct(b"d/r.json", b"d/r.json.sig", b"d/r.json.mldsa.sig", b"d/app", b"d/manifest.json", b"d/AppRun", b"d/sbom.json/", cwd))
+
+    // 14. Round 6 regressions: backup path avoids absent destination; ENOTDIR rejected; ni strict prefix of ej rejected.
+    var pidBuf: [24]u8
+    let pidSlice = text.FormatU64(os.pid() as u64, pidBuf[..])
+    assert(pidSlice.has_val)
+    var collideSbom: [256]u8
+    var cp = text.Put(collideSbom[..], 0, str.as_bytes(pRec))
+    cp = text.Put(collideSbom[..], cp, b".bak.")
+    cp = text.Put(collideSbom[..], cp, pidSlice.val)
+    cp = text.Put(collideSbom[..], cp, b".0")
+    let _ = fs.unlink_checked(collideSbom[0..cp].as_str())
+    defer fs.unlink_checked(collideSbom[0..cp].as_str())
+
+    assert(fs.write_file(pRec, b"EXISTING-REC").err == 0)
+    var bRecTmp: [320]u8
+    var bSbomTmp: [320]u8
+    let avoidBak: [2][]u8 = [str.as_bytes(pRec), collideSbom[0..cp]]
+    let (brn, brc) = releaseCmdStageTemp(str.as_bytes(pRec), b"UPDATED-REC", avoidBak[..], 2, b"/tmp", bRecTmp[..])
+    let (bsn, bsc) = releaseCmdStageTemp(collideSbom[0..cp], b"PUBLISHED-SBOM", avoidBak[..], 2, b"/tmp", bSbomTmp[..])
+    assert(brn > 0 && brc && bsn > 0 && bsc)
+    let bakDests: [2][]u8 = [str.as_bytes(pRec), collideSbom[0..cp]]
+    let bakTmps: [2][]u8 = [bRecTmp[0..brn], bSbomTmp[0..bsn]]
+    let (bPubOk, bPubClean) = releaseCmdPublishStaged(bakDests[..], bakTmps[..], 2)
+    assert(bPubOk && bPubClean)
+    let bcr = releaseCmdReadAll(collideSbom[0..cp], chkBuf[..])
+    assert(bcr.err == 0 && text.Equal(chkBuf[0..bcr.val], b"PUBLISHED-SBOM"))
+
+    // ENOTDIR: regular file used as intermediate directory fails closed.
+    let regFile = "/tmp/shimu-release-cmd-sym-test/regfile"
+    let _ = fs.unlink_checked(regFile)
+    defer fs.unlink_checked(regFile)
+    assert(fs.write_file(regFile, b"x").err == 0)
+    assert(!releaseCmdPathsDistinct(
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json.sig",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json.mldsa.sig",
+        b"/tmp/shimu-release-cmd-sym-test/out/app",
+        b"/tmp/shimu-release-cmd-sym-test/out/manifest.json",
+        b"/tmp/shimu-release-cmd-sym-test/out/AppRun",
+        b"/tmp/shimu-release-cmd-sym-test/regfile/sbom.json",
+        b"/tmp",
+    ))
+    assert(!releaseCmdPathsDistinct(
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json.sig",
+        b"/tmp/shimu-release-cmd-sym-test/out/r.json.mldsa.sig",
+        b"/tmp/shimu-release-cmd-sym-test/out/app",
+        b"/tmp/shimu-release-cmd-sym-test/out/manifest.json",
+        b"/tmp/shimu-release-cmd-sym-test/out/AppRun",
+        b"/tmp/shimu-release-cmd-sym-test/regfile/../sbom.json",
+        b"/tmp",
+    ))
+
+    // ni strict prefix of ej: SBOM symlink targets out/ while bin entry is out/app -> external target.
+    let sbomToOut = "/tmp/shimu-release-cmd-sym-test/sbom_dir_link"
+    let binLinkInOut = "/tmp/shimu-release-cmd-sym-test/out/app"
+    let _ = fs.unlink_checked(sbomToOut)
+    let _ = fs.unlink_checked(binLinkInOut)
+    defer fs.unlink_checked(sbomToOut)
+    defer fs.unlink_checked(binLinkInOut)
+    assert(fs.symlink(realSub, sbomToOut).err == 0)
+    assert(fs.symlink("/tmp/shimu-release-cmd-sym-test/external_bin", binLinkInOut).err == 0)
+    assert(!releaseCmdPathsDistinct(
+        b"/tmp/shimu-release-cmd-sym-test/r.json",
+        b"/tmp/shimu-release-cmd-sym-test/r.json.sig",
+        b"/tmp/shimu-release-cmd-sym-test/r.json.mldsa.sig",
+        b"/tmp/shimu-release-cmd-sym-test/out/app",
+        b"/tmp/shimu-release-cmd-sym-test/manifest.json",
+        b"/tmp/shimu-release-cmd-sym-test/AppRun",
+        b"/tmp/shimu-release-cmd-sym-test/sbom_dir_link",
+        b"/tmp",
+    ))
 }
