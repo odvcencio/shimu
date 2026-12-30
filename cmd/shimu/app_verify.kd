@@ -1,0 +1,719 @@
+// Zero-alloc whole-app verification, budget enforcement, and capacity generation
+// handler for `shimu verify [--app] [--facts] [--emit-protocol] [--root <dir>]`.
+pkg main
+
+import (
+    std.text
+    shimu.web.appverify
+)
+
+const APP_VERIFY_MAX_DEPTH: usize = 12
+
+struct AppVerifyOpts {
+    checkApp: bool,
+    checkFacts: bool,
+    emitProtocol: bool,
+    root: [512]u8,
+    rootLen: usize,
+}
+
+func appVerifyValidPath(p: []u8) -> bool {
+    guard p.len > 0 && p.len <= 512 else {
+        return false
+    }
+    for b in p {
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func appVerifyParseArgs(args: []str, opts: &mut AppVerifyOpts) -> bool {
+    opts.checkApp = false
+    opts.checkFacts = false
+    opts.emitProtocol = false
+    opts.rootLen = text.Put(opts.root[..], 0, b".")
+    var i: usize = 0
+    while i < args.len {
+        let a = str.as_bytes(args[i])
+        i += 1
+        if text.Equal(a, b"--app") {
+            opts.checkApp = true
+        } else if text.Equal(a, b"--facts") {
+            opts.checkFacts = true
+        } else if text.Equal(a, b"--emit-protocol") {
+            opts.emitProtocol = true
+        } else if text.Equal(a, b"--root") {
+            guard i < args.len else {
+                return false
+            }
+            let r = str.as_bytes(args[i])
+            i += 1
+            guard appVerifyValidPath(r) else {
+                return false
+            }
+            opts.rootLen = text.Put(opts.root[..], 0, r)
+        } else {
+            return false
+        }
+    }
+    if !opts.checkApp && !opts.checkFacts && !opts.emitProtocol {
+        opts.checkApp = true
+        opts.emitProtocol = true
+    }
+    return true
+}
+
+func appVerifyJoin(mut out: []mut u8, base: []u8, rel: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != BYTE_SLASH {
+        n = text.Byte(out, n, BYTE_SLASH)
+    }
+    return text.Put(out, n, rel)
+}
+
+func appVerifyHasSuffix(s: []u8, suf: []u8) -> bool {
+    return s.len >= suf.len && text.Equal(s[s.len - suf.len..s.len], suf)
+}
+
+func appVerifyFindByte(src: []u8, start: usize, needle: u8) -> usize {
+    var i = start
+    while i < src.len {
+        if src[i] == needle {
+            return i
+        }
+        i += 1
+    }
+    return src.len
+}
+
+func appVerifyStripLineComment(line: []u8) -> []u8 {
+    var quote: u8 = 0u8
+    var i: usize = 0
+    while i < line.len {
+        let c = line[i]
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+            }
+        } else if c == BYTE_QUOTE || c == 39u8 {
+            quote = c
+        } else if c == BYTE_SLASH && i + 1 < line.len && line[i + 1] == BYTE_SLASH {
+            return text.TrimAscii(line[0..i])
+        }
+        i += 1
+    }
+    return text.TrimAscii(line)
+}
+
+func appVerifyExtractQuotedAttr(line: []u8, attr: []u8, mut out: []mut u8) -> usize {
+    let found = text.Find(line, attr)
+    guard found.is_some() else {
+        return 0
+    }
+    var i = found.val + attr.len
+    while i < line.len && (line[i] == 32u8 || line[i] == 9u8 || line[i] == 61u8 || line[i] == 40u8) {
+        i += 1
+    }
+    guard i < line.len && (line[i] == BYTE_QUOTE || line[i] == 39u8) else {
+        return 0
+    }
+    let q = line[i]
+    i += 1
+    let start = i
+    while i < line.len && line[i] != q {
+        i += 1
+    }
+    guard i < line.len && i > start && (i - start) <= out.len else {
+        return 0
+    }
+    return text.Put(out, 0, line[start..i])
+}
+
+func appVerifyIsIdent(c: u8) -> bool {
+    let l = text.LowerASCII(c)
+    return (l >= BYTE_LOWER_A && l <= BYTE_LOWER_Z) || (c >= BYTE_DIGIT_0 && c <= BYTE_DIGIT_9) || c == BYTE_UNDER
+}
+
+func appVerifyStartsWith(src: []u8, prefix: []u8) -> bool {
+    return src.len >= prefix.len && text.Equal(src[0..prefix.len], prefix)
+}
+
+func appVerifyScanActionLine(src: []u8, lineStart: usize, lineEnd: usize, prev1: []u8, prev2: []u8, spec: &mut appverify.AppSpec) {
+    let clean = appVerifyStripLineComment(src[lineStart..lineEnd])
+    var rest: []u8 = b""
+    var inlinePublic = false
+    if text.Find(clean, b"@action func ").is_some() {
+        let pos = text.Find(clean, b"@action func ").val + 13
+        rest = text.TrimAscii(clean[pos..clean.len])
+        if text.Find(clean, b"@public_action").is_some() {
+            inlinePublic = true
+        }
+    } else if text.Find(clean, b"@public_action func ").is_some() {
+        let pos = text.Find(clean, b"@public_action func ").val + 20
+        rest = text.TrimAscii(clean[pos..clean.len])
+        inlinePublic = true
+    } else {
+        return
+    }
+    var nameLen: usize = 0
+    while nameLen < rest.len && appVerifyIsIdent(rest[nameLen]) {
+        nameLen += 1
+    }
+    guard nameLen > 0 && nameLen <= 48 else {
+        return
+    }
+    let name = rest[0..nameLen]
+    var publicAction = inlinePublic
+    var rateLimited = false
+    var hasAuth = false
+    var hasCsrf = false
+    var noCsrf = false
+    var roleBuf: [32]u8
+    var roleLen: usize = 0
+    // Inspect preceding 2 annotation lines and current line, then up to 40 body lines.
+    var ctxLines: [3][]u8
+    ctxLines[0] = appVerifyStripLineComment(prev2)
+    ctxLines[1] = appVerifyStripLineComment(prev1)
+    ctxLines[2] = clean
+    for li in 0..3 {
+        let l = ctxLines[li]
+        if text.Find(l, b"@public_action").is_some() {
+            publicAction = true
+        }
+        if text.Find(l, b"@rate_limit").is_some() || text.Find(l, b"ratelimit.").is_some() {
+            rateLimited = true
+        }
+        if text.Find(l, b"@auth").is_some() || text.Find(l, b"requireAuth").is_some() {
+            hasAuth = true
+        }
+        if text.Find(l, b"@csrf").is_some() {
+            hasCsrf = true
+        }
+        if text.Find(l, b"@no_csrf").is_some() {
+            noCsrf = true
+        }
+        if roleLen == 0 {
+            roleLen = appVerifyExtractQuotedAttr(l, b"@role", roleBuf[..])
+        }
+        if roleLen == 0 {
+            roleLen = appVerifyExtractQuotedAttr(l, b"@rbac", roleBuf[..])
+        }
+    }
+    var bpos = lineEnd + 1
+    var scanned: usize = 0
+    while bpos < src.len && scanned < 40 {
+        let bend = appVerifyFindByte(src, bpos, 10u8)
+        let rawLine = src[bpos..bend]
+        bpos = bend + 1
+        scanned += 1
+        let bl = appVerifyStripLineComment(rawLine)
+        if text.Find(bl, b"@action func ").is_some() || text.Find(bl, b"@public_action func ").is_some() {
+            break
+        }
+        if text.Find(bl, b"ratelimit.").is_some() || text.Find(bl, b"@rate_limit").is_some() {
+            rateLimited = true
+        }
+        if text.Find(bl, b"requireAuth").is_some() || text.Find(bl, b"requireRole").is_some() || text.Find(bl, b"auth.Guard").is_some() || text.Find(bl, b"verifySession").is_some() || text.Find(bl, b"session.").is_some() {
+            hasAuth = true
+        }
+        if text.Find(bl, b"checkActionCSRF").is_some() || text.Find(bl, b"verifyCsrf").is_some() || text.Find(bl, b"keys.Guard").is_some() || text.Find(bl, b"_kd_csrf").is_some() {
+            hasCsrf = true
+        }
+        if text.Find(bl, b"@no_csrf").is_some() {
+            noCsrf = true
+        }
+        if roleLen == 0 {
+            roleLen = appVerifyExtractQuotedAttr(bl, b"requireRole", roleBuf[..])
+        }
+        if bl.len == 1 && bl[0] == 125u8 {
+            break
+        }
+    }
+    if noCsrf {
+        hasCsrf = false
+    }
+    let idx = spec.action_count
+    let added = spec.AddAction(name, true, hasCsrf, hasAuth, roleBuf[0..roleLen], publicAction, rateLimited)
+    if added {
+        var tbuf: [32]u8
+        let tlen = appVerifyExtractQuotedAttr(clean, b"writes", tbuf[..])
+        if tlen > 0 {
+            let _ = spec.AddActionTable(idx, tbuf[0..tlen])
+        }
+    }
+}
+
+func appVerifyScanLiveLine(clean: []u8, spec: &mut appverify.AppSpec) {
+    let hasLive = text.Find(clean, b"@live").is_some() || text.Find(clean, b"data-shimu-live").is_some() || text.Find(clean, b"data-kdm-live").is_some()
+    guard hasLive else {
+        return
+    }
+    var keyBuf: [64]u8
+    var keyLen = appVerifyExtractQuotedAttr(clean, b"@live", keyBuf[..])
+    if keyLen == 0 {
+        keyLen = appVerifyExtractQuotedAttr(clean, b"data-shimu-live", keyBuf[..])
+    }
+    if keyLen == 0 {
+        keyLen = appVerifyExtractQuotedAttr(clean, b"data-kdm-live", keyBuf[..])
+    }
+    if keyLen == 0 {
+        keyLen = text.Put(keyBuf[..], 0, b"live_stream")
+    }
+    let key = keyBuf[0..keyLen]
+    var isPrivate = appVerifyStartsWith(key, b"private:") || appVerifyStartsWith(key, b"user:") || appVerifyStartsWith(key, b"admin:") || text.Find(clean, b"private").is_some()
+    var isTenant = appVerifyStartsWith(key, b"tenant:") || appVerifyStartsWith(key, b"org:") || text.Find(clean, b"tenant").is_some()
+    var roleBuf: [32]u8
+    var roleLen = appVerifyExtractQuotedAttr(clean, b"role", roleBuf[..])
+    if roleLen == 0 {
+        roleLen = appVerifyExtractQuotedAttr(clean, b"@role", roleBuf[..])
+    }
+    var scopeBuf: [32]u8
+    var scopeLen = appVerifyExtractQuotedAttr(clean, b"tenant_scope", scopeBuf[..])
+    if scopeLen == 0 {
+        scopeLen = appVerifyExtractQuotedAttr(clean, b"scope", scopeBuf[..])
+    }
+    let hasTenantScope = scopeLen > 0
+    let _ = spec.AddLive(key, isPrivate, isTenant, hasTenantScope, roleBuf[0..roleLen], 0u64)
+}
+
+func appVerifyScanStageLine(clean: []u8, spec: &mut appverify.AppSpec) {
+    guard text.Find(clean, b"@stage").is_some() || text.Find(clean, b"<Stage ").is_some() else {
+        return
+    }
+    var nameBuf: [48]u8
+    var nameLen = appVerifyExtractQuotedAttr(clean, b"name", nameBuf[..])
+    if nameLen == 0 {
+        nameLen = text.Put(nameBuf[..], 0, b"stage")
+    }
+    var shaderBuf: [96]u8
+    let shaderLen = appVerifyExtractQuotedAttr(clean, b"shader", shaderBuf[..])
+    let _ = spec.AddStage(nameBuf[0..nameLen], shaderBuf[0..shaderLen])
+}
+
+func appVerifyScanBuffer(src: []u8, relRoute: []u8, isRoute: bool, spec: &mut appverify.AppSpec) {
+    if isRoute {
+        let isApi = appVerifyHasSuffix(relRoute, b"route.kd") || appVerifyHasSuffix(relRoute, b"api.kd")
+        let hasAuth = text.Find(src, b"@auth").is_some() || text.Find(src, b"requireAuth").is_some() || text.Find(src, b"auth.Guard").is_some()
+        let isStatic = !isApi && text.Find(src, b"@action").is_none() && text.Find(src, b"@live").is_none() && text.Find(src, b"loader").is_none()
+        let _ = spec.AddRoute(relRoute, isApi, isStatic, hasAuth)
+    }
+    var prev2: []u8 = b""
+    var prev1: []u8 = b""
+    var pos: usize = 0
+    while pos < src.len {
+        let end = appVerifyFindByte(src, pos, 10u8)
+        let line = src[pos..end]
+        let clean = appVerifyStripLineComment(line)
+        appVerifyScanActionLine(src, pos, end, prev1, prev2, spec)
+        appVerifyScanLiveLine(clean, spec)
+        appVerifyScanStageLine(clean, spec)
+        prev2 = prev1
+        prev1 = line
+        pos = end + 1
+    }
+}
+
+func appVerifyReadSmall(path: []u8, mut buf: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path.as_str())?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    if sz > (buf.len as u64) {
+        fail ERR_NOSPC
+    }
+    var pos: u64 = 0u64
+    var total: usize = 0
+    while pos < sz {
+        let n = fs.pread(fd, pos, buf[total..buf.len])?
+        if n == 0 {
+            break
+        }
+        total += n
+        pos += n as u64
+    }
+    return total
+}
+
+func appVerifyScanFile(path: []u8, relRoute: []u8, isRoute: bool, spec: &mut appverify.AppSpec) uses /fs:ro {
+    var buf: [32768]u8
+    let got = appVerifyReadSmall(path, buf[..])
+    if got.err != 0 {
+        spec.truncated = true
+        return
+    }
+    appVerifyScanBuffer(buf[0..got.val], relRoute, isRoute, spec)
+}
+
+func appVerifyIsRouteFile(name: []u8) -> bool {
+    return text.Equal(name, b"page.kdm") || text.Equal(name, b"page.html") || text.Equal(name, b"page.kd") || text.Equal(name, b"route.kd") || text.Equal(name, b"api.kd")
+}
+
+func appVerifyWalkApp(dir: []u8, relPrefix: []u8, depth: usize, spec: &mut appverify.AppSpec) uses /fs:ro {
+    if depth > APP_VERIFY_MAX_DEPTH {
+        spec.truncated = true
+        return
+    }
+    var buf: [8192]u8
+    let sz = fs.list(dir.as_str(), buf)
+    if sz.err != 0 {
+        return
+    }
+    if sz.val >= buf.len - 280 {
+        spec.truncated = true
+        return
+    }
+    var i: usize = 0
+    while i < sz.val {
+        let ent = dirEntry(buf[0..sz.val], i)
+        if ent.err != 0 {
+            break
+        }
+        i = ent.val.next
+        let name = buf[ent.val.start..ent.val.end]
+        if name.len == 0 || name[0] == 46u8 {
+            continue
+        }
+        var full: [512]u8
+        let fn_len = appVerifyJoin(full[..], dir, name)
+        guard fn_len <= full.len else {
+            spec.truncated = true
+            continue
+        }
+        var rel: [96]u8
+        let rlen = appVerifyJoin(rel[..], relPrefix, name)
+        if ent.val.kind == 4 {
+            if rlen <= rel.len {
+                appVerifyWalkApp(full[0..fn_len], rel[0..rlen], depth + 1, spec)
+            } else {
+                spec.truncated = true
+            }
+        } else if appVerifyHasSuffix(name, b".kdm") || appVerifyHasSuffix(name, b".kd") || appVerifyHasSuffix(name, b".html") {
+            let isRoute = appVerifyIsRouteFile(name)
+            if rlen <= rel.len {
+                appVerifyScanFile(full[0..fn_len], rel[0..rlen], isRoute, spec)
+            } else {
+                spec.truncated = true
+            }
+        }
+    }
+}
+
+func appVerifyWalkPublicJS(dir: []u8, depth: usize, spec: &mut appverify.AppSpec) uses /fs:ro {
+    if depth > 8 {
+        return
+    }
+    var buf: [8192]u8
+    let sz = fs.list(dir.as_str(), buf)
+    if sz.err != 0 || sz.val >= buf.len - 280 {
+        return
+    }
+    var i: usize = 0
+    while i < sz.val {
+        let ent = dirEntry(buf[0..sz.val], i)
+        if ent.err != 0 {
+            break
+        }
+        i = ent.val.next
+        let name = buf[ent.val.start..ent.val.end]
+        if name.len == 0 || name[0] == 46u8 {
+            continue
+        }
+        var full: [512]u8
+        let fn_len = appVerifyJoin(full[..], dir, name)
+        guard fn_len <= full.len else {
+            continue
+        }
+        if ent.val.kind == 4 {
+            appVerifyWalkPublicJS(full[0..fn_len], depth + 1, spec)
+        } else if appVerifyHasSuffix(name, b".js") || appVerifyHasSuffix(name, b".mjs") {
+            let fd = fs.open_ro(full[0..fn_len].as_str())
+            if fd.err == 0 {
+                let fs_res = fs.fsize(fd.val)
+                if fs_res.err == 0 {
+                    spec.wire_js_bytes += fs_res.val
+                }
+                fs.close(fd.val)
+            }
+        }
+    }
+}
+
+func appVerifyParseUintPrefix(s: []u8) -> ?u64 {
+    var i: usize = 0
+    while i < s.len && (s[i] == 32u8 || s[i] == 9u8 || s[i] == 58u8) {
+        i += 1
+    }
+    if i >= s.len || s[i] < 48u8 || s[i] > 57u8 {
+        return none
+    }
+    var acc: u64 = 0u64
+    while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+        let d = (s[i] - 48u8) as u64
+        if acc > (appverify.U64_MAX - d) / 10u64 {
+            return none
+        }
+        acc = acc * 10u64 + d
+        i += 1
+    }
+    return some(acc)
+}
+
+// appVerifyCheckFactsJson inspects `kuda facts --json` output with zero heap
+// allocation, recording max observed stack_bytes_max and detecting any function
+// with "allocates": true when requireZeroAlloc is set.
+func appVerifyCheckFactsJson(json: []u8, requireZeroAlloc: bool, maxStackBytes: u64, maxObserved: &mut u64, hasAlloc: &mut bool, badFn: &mut [96]u8, badFnLen: &mut usize) -> bool {
+    let fnKey = b"\"functions\":"
+    let fpos = text.Find(json, fnKey)
+    guard fpos.is_some() else {
+        return true
+    }
+    var pos = fpos.val + fnKey.len
+    * maxObserved = 0u64
+    * hasAlloc = false
+    * badFnLen = 0
+    var ok = true
+    while pos < json.len {
+        let lineEnd = appVerifyFindByte(json, pos, 10u8)
+        let line = json[pos..lineEnd]
+        pos = lineEnd + 1
+        var curName: [96]u8
+        var curNameLen: usize = 0
+        let npos = text.Find(line, b"\"name\": \"")
+        if npos.is_some() {
+            let start = npos.val + 9
+            let end = appVerifyFindByte(line, start, BYTE_QUOTE)
+            if end > start && (end - start) <= curName.len {
+                curNameLen = text.Put(curName[..], 0, line[start..end])
+            }
+        }
+        let spos = text.Find(line, b"\"stack_bytes_max\":")
+        if spos.is_some() {
+            let num = appVerifyParseUintPrefix(line[spos.val + 18..line.len])
+            if num.is_some() {
+                if num.val > *maxObserved {
+                    *maxObserved = num.val
+                }
+                if num.val > maxStackBytes {
+                    ok = false
+                    if *badFnLen == 0 && curNameLen > 0 {
+                        *badFnLen = text.Put(badFn[..], 0, curName[0..curNameLen])
+                    }
+                }
+            }
+        }
+        if requireZeroAlloc && text.Find(line, b"\"allocates\": true").is_some() {
+            *hasAlloc = true
+            ok = false
+            if *badFnLen == 0 && curNameLen > 0 {
+                *badFnLen = text.Put(badFn[..], 0, curName[0..curNameLen])
+            }
+        }
+    }
+    return ok
+}
+
+func appVerifyLoadLimits(root: []u8, spec: &mut appverify.AppSpec, res: &mut appverify.LimitsParseResult) -> bool uses /fs:ro {
+    var path: [512]u8
+    let plen = appVerifyJoin(path[..], root, b"shimu.toml")
+    guard plen <= path.len else {
+        return false
+    }
+    if !exists(path[0..plen]) {
+        res.ok = true
+        res.err = appverify.LimitsError.None
+        return true
+    }
+    var buf: [16384]u8
+    let got = appVerifyReadSmall(path[0..plen], buf[..])
+    if got.err != 0 {
+        res.ok = false
+        res.err = appverify.LimitsError.MalformedLine
+        res.line = 0
+        res.msg_len = text.Put(res.message[..], 0, b"shimu.toml exceeds 16 KiB limit or could not be read")
+        return false
+    }
+    * res = appverify.ParseLimitsToml(buf[0..got.val], &mut spec.limits)
+    return res.ok
+}
+
+func appVerifyEmitAndProve(root: []u8, spec: &appverify.AppSpec, emitProtocol: bool, kudaBin: []u8) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo {
+    var pagesDir: [512]u8
+    let pdl = appVerifyJoin(pagesDir[..], root, b"pages")
+    guard pdl <= pagesDir.len else {
+        return false
+    }
+    if fs.mkdir_all(pagesDir[0..pdl].as_str()).err != 0 {
+        println("[FAIL] cannot create pages/ directory")
+        return false
+    }
+    var capBuf: [8192]u8
+    let capLen = appverify.EmitCapacitiesKd(spec, capBuf[..])
+    if capLen.err != 0 {
+        println("[FAIL] EmitCapacitiesKd failed (error {})", capLen.err)
+        return false
+    }
+    var capPath: [512]u8
+    let cpl = appVerifyJoin(capPath[..], pagesDir[0..pdl], b"capacities_gen.kd")
+    guard cpl <= capPath.len && fs.write_file(capPath[0..cpl].as_str(), capBuf[0..capLen.val]).err == 0 else {
+        println("[FAIL] cannot write pages/capacities_gen.kd")
+        return false
+    }
+    var protoPath: [512]u8
+    var appsecDir: [512]u8
+    if emitProtocol {
+        let adl = appVerifyJoin(appsecDir[..], root, b".kuda/appsec")
+        var kudaDir: [512]u8
+        let kdl = appVerifyJoin(kudaDir[..], root, b".kuda")
+        guard adl <= appsecDir.len && kdl <= kudaDir.len else {
+            return false
+        }
+        if fs.mkdir_all(appsecDir[0..adl].as_str()).err != 0 {
+            println("[FAIL] cannot create .kuda/appsec directory")
+            return false
+        }
+        var protoBuf: [16384]u8
+        let pn = appverify.EmitAppProtocol(spec, b"appsec", protoBuf[..])
+        if pn.err != 0 {
+            println("[FAIL] EmitAppProtocol failed (error {})", pn.err)
+            return false
+        }
+        let ppl = appVerifyJoin(protoPath[..], kudaDir[0..kdl], b"app_security.protocol")
+        guard ppl <= protoPath.len && fs.write_file(protoPath[0..ppl].as_str(), protoBuf[0..pn.val]).err == 0 else {
+            println("[FAIL] cannot write .kuda/app_security.protocol")
+            return false
+        }
+        var harnessBuf: [16384]u8
+        let hn = appverify.EmitAppProtocolHarness(spec, b"appsec", harnessBuf[..])
+        if hn.err != 0 {
+            println("[FAIL] EmitAppProtocolHarness failed (error {})", hn.err)
+            return false
+        }
+        var hPath: [512]u8
+        let hpl = appVerifyJoin(hPath[..], appsecDir[0..adl], b"appsec.kd")
+        guard hpl <= hPath.len && fs.write_file(hPath[0..hpl].as_str(), harnessBuf[0..hn.val]).err == 0 else {
+            println("[FAIL] cannot write .kuda/appsec/appsec.kd")
+            return false
+        }
+    }
+    if kudaBin.len > 0 {
+        let kb = kudaBin.as_str()
+        var outBuf: [4096]u8
+        var written: usize = 0
+        var vargs: [2]str = ["verify", pagesDir[0..pdl].as_str()]
+        let vr = proc.run(kb, vargs[..], b"", outBuf[..], &mut written, 30000)
+        if vr.err != 0 || vr.val != 0 {
+            println("[FAIL] kuda verify pages/ failed")
+            return false
+        }
+        if emitProtocol {
+            let ppl = appVerifyJoin(protoPath[..], root, b".kuda/app_security.protocol")
+            let adl = appVerifyJoin(appsecDir[..], root, b".kuda/appsec")
+            var pargs: [4]str = ["verify", "--protocol", protoPath[0..ppl].as_str(), appsecDir[0..adl].as_str()]
+            let pr = proc.run(kb, pargs[..], b"", outBuf[..], &mut written, 30000)
+            if pr.err != 0 || pr.val != 0 {
+                println("[FAIL] kuda verify --protocol .kuda/app_security.protocol failed")
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func appVerifyRunFacts(kudaBin: []u8, root: []u8, spec: &mut appverify.AppSpec) -> bool uses /fs:ro, /proc:exec, /io/stdout:wo {
+    guard kudaBin.len > 0 else {
+        println("[FAIL] --facts requires kuda binary (set KUDA_BIN or PATH)")
+        return false
+    }
+    var mainPath: [512]u8
+    let mpl = appVerifyJoin(mainPath[..], root, b"main.kd")
+    guard mpl <= mainPath.len && exists(mainPath[0..mpl]) else {
+        println("[FAIL] --facts requires main.kd in target directory")
+        return false
+    }
+    var outBuf: [65536]u8
+    var written: usize = 0
+    var args: [3]str = ["facts", "--json", root.as_str()]
+    let r = proc.run(kudaBin.as_str(), args[..], b"", outBuf[..], &mut written, 60000)
+    if r.err != 0 || r.val != 0 {
+        println("[FAIL] kuda facts --json failed")
+        return false
+    }
+    var badFn: [96]u8
+    var badFnLen: usize = 0
+    var maxObs: u64 = 0u64
+    var hasAlloc = false
+    let ok = appVerifyCheckFactsJson(outBuf[0..written], spec.limits.require_zero_alloc_handlers, spec.limits.max_stack_bytes, &mut maxObs, &mut hasAlloc, &mut badFn, &mut badFnLen)
+    spec.max_observed_stack_bytes = maxObs
+    spec.has_allocating_handler = hasAlloc
+    if !ok {
+        if hasAlloc {
+            println("[FAIL] allocating_handler {}: allocates while require_zero_alloc_handlers = true", badFn[0..badFnLen].as_str())
+        } else {
+            println("[FAIL] budget_exceeded max_stack_bytes {}: observed={} > limit={}", badFn[0..badFnLen].as_str(), maxObs, spec.limits.max_stack_bytes)
+        }
+        return false
+    }
+    return true
+}
+
+func appVerifyPrintFindings(report: &appverify.AuditReport) uses /io/stdout:wo {
+    println("[FAIL] shimu verify ({} finding(s))", report.total_findings)
+    for i in 0..report.count {
+        let f = &report.findings[i]
+        println("  - {} {}: {}", appverify.FindingKindName(f.kind).as_str(), f.subject[0..f.subject_len].as_str(), f.detail[0..f.detail_len].as_str())
+    }
+}
+
+// appVerifyRun implements `shimu verify [--app] [--facts] [--emit-protocol] [--root <dir>]`.
+func appVerifyRun(args: []str) -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stdout:wo {
+    var opts: AppVerifyOpts
+    guard appVerifyParseArgs(args, &mut opts) else {
+        println("usage: shimu verify [--app] [--facts] [--emit-protocol] [--root <dir>]")
+        return 2
+    }
+    let root = opts.root[0..opts.rootLen]
+    var spec: appverify.AppSpec
+    appverify.InitAppSpec(&mut spec)
+    var limRes: appverify.LimitsParseResult
+    if !appVerifyLoadLimits(root, &mut spec, &mut limRes) {
+        println("[FAIL] shimu verify: invalid_limits shimu.toml line {}: {}", limRes.line, limRes.message[0..limRes.msg_len].as_str())
+        return 1
+    }
+    var appDir: [512]u8
+    let adl = appVerifyJoin(appDir[..], root, b"app")
+    if adl <= appDir.len {
+        appVerifyWalkApp(appDir[0..adl], b"", 0, &mut spec)
+    }
+    var pubDir: [512]u8
+    let pdl = appVerifyJoin(pubDir[..], root, b"public")
+    if pdl <= pubDir.len {
+        appVerifyWalkPublicJS(pubDir[0..pdl], 0, &mut spec)
+    }
+    var kudaBuf: [4096]u8
+    let kn = binary(kudaBuf[..], b"kuda")
+    let kudaBin = kudaBuf[0..kn]
+    if opts.checkFacts {
+        if !appVerifyRunFacts(kudaBin, root, &mut spec) {
+            return 1
+        }
+    }
+    var report: appverify.AuditReport
+    if !appverify.AuditApp(&spec, &mut report) {
+        appVerifyPrintFindings(&report)
+        return 1
+    }
+    if !appVerifyEmitAndProve(root, &spec, opts.emitProtocol, kudaBin) {
+        return 1
+    }
+    let cap = appverify.DeriveCapacities(&spec)
+    println("[PASS] shimu verify")
+    println("  routes={}/{} actions={}/{} live={}/{} stages={}/{}", cap.discovered_routes, cap.route_cap, cap.discovered_actions, cap.action_cap, cap.discovered_live_nodes, cap.live_node_cap, cap.discovered_stages, cap.stage_cap)
+    println("  limits: body={}B kdb={}B live_subs={} wire_js={}/{}B stack_max={}/{}B", cap.max_body_bytes, cap.max_kdb_frame_bytes, cap.live_sub_cap, spec.wire_js_bytes, spec.limits.max_wire_js_bytes, spec.max_observed_stack_bytes, spec.limits.max_stack_bytes)
+    if opts.emitProtocol {
+        println("  emitted: pages/capacities_gen.kd, .kuda/app_security.protocol")
+    } else {
+        println("  emitted: pages/capacities_gen.kd")
+    }
+    return 0
+}
