@@ -1,0 +1,457 @@
+// Operations Command Center pure SSR views (zero server-only capabilities,
+// zero heap allocation, fixed stack buffers).
+pkg pages
+
+import (
+    std.text
+    shimu.scene3d.ocean
+    shimu.slides.deck
+    shimu.slides.render
+    shimu.web.prefetch
+    shimu.web.resumable
+    shimu.web.stream
+)
+
+const WAVE_SAMPLES: usize = 24
+
+struct IncidentView {
+    id: u64,
+    title: [80]u8,
+    title_len: usize,
+    service: [32]u8,
+    service_len: usize,
+    severity: [16]u8,
+    severity_len: usize,
+    status: [16]u8,
+    status_len: usize,
+}
+
+func appendU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
+    var nb: [24]u8
+    let s = text.FormatU64(val, nb[..]) ?? b"0"
+    return text.Put(out, pos, s)
+}
+
+func appendI64(mut out: []mut u8, pos: usize, val: i64) -> usize {
+    var p = pos
+    var mag: u64 = 0u64
+    if val < 0i64 {
+        p = text.Byte(out, p, 45u8)
+        mag = (0i64 - val) as u64
+    } else {
+        mag = val as u64
+    }
+    return appendU64(out, p, mag)
+}
+
+func appendF32Fixed2(mut out: []mut u8, pos: usize, v: f32) -> usize {
+    var p = pos
+    var mag = v
+    if mag < 0.0f32 {
+        p = text.Byte(out, p, 45u8)
+        mag = -mag
+    }
+    let scaled = (mag * 100.0f32 + 0.5f32) as u64
+    p = appendU64(out, p, scaled / 100u64)
+    p = text.Byte(out, p, 46u8)
+    let frac = scaled % 100u64
+    p = text.Byte(out, p, 48u8 + ((frac / 10u64) as u8))
+    p = text.Byte(out, p, 48u8 + ((frac % 10u64) as u8))
+    return p
+}
+
+func appendHexU32(mut out: []mut u8, pos: usize, v: u32) -> usize {
+    var p = pos
+    var shift: i32 = 28
+    while shift >= 0 {
+        let nib = ((v >> (shift as u32)) & 0x0fu32) as u8
+        let ch = if nib < 10u8 {
+            48u8 + nib
+        } else {
+            87u8 + nib
+        }
+        p = text.Byte(out, p, ch)
+        shift -= 4
+    }
+    return p
+}
+
+func appendEscaped(mut out: []mut u8, pos: usize, src: []u8) -> usize {
+    let end = stream.EscapeSlotText(out, pos, src)
+    if end == text.Bad() {
+        return out.len + 1
+    }
+    return end
+}
+
+// Shared navigation CSS emitted inline (no external CSS or JS requests).
+func appendBaseCss(mut out: []mut u8, pos: usize) -> usize {
+    var p = pos
+    p = text.Put(out, p, b":root{color-scheme:dark;--bg:#0b1020;--panel:#131b31;--line:#263252;--ink:#e7edf9;--muted:#90a0c2;--accent:#38bdf8;--ok:#34d399;--warn:#f59e0b;--crit:#f43f5e;}")
+    p = text.Put(out, p, b"*{box-sizing:border-box}body{margin:0;font:14px/1.5 ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--ink)}")
+    p = text.Put(out, p, b"header{display:flex;align-items:center;justify-content:space-between;padding:14px 24px;border-bottom:1px solid var(--line);background:#0f162b}")
+    p = text.Put(out, p, b"header a{color:var(--muted);text-decoration:none;margin-left:16px;font-weight:500}header a:hover,header a.active{color:var(--accent)}")
+    p = text.Put(out, p, b"main{max-width:1080px;margin:0 auto;padding:24px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin:16px 0}")
+    p = text.Put(out, p, b".card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}.kpi{font-size:28px;font-weight:700;margin-top:4px}")
+    p = text.Put(out, p, b".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line)}")
+    p = text.Put(out, p, b".sev-critical{color:var(--crit);border-color:var(--crit)}.sev-high{color:var(--warn);border-color:var(--warn)}.sev-medium{color:var(--accent)}.sev-low{color:var(--ok)}")
+    p = text.Put(out, p, b"button{background:#1c2847;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}button:hover{border-color:var(--accent)}")
+    p = text.Put(out, p, b"table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left}")
+    return p
+}
+
+func appendNav(mut out: []mut u8, pos: usize, active: []u8) -> usize {
+    var p = pos
+    p = text.Put(out, p, b"<header><strong>Operations Command Center</strong><nav>")
+    var paths: [5][]u8
+    paths[0] = b"/"
+    paths[1] = b"/dashboard"
+    paths[2] = b"/stage"
+    paths[3] = b"/slides"
+    paths[4] = b"/live"
+    var labels: [5][]u8
+    labels[0] = b"Overview"
+    labels[1] = b"Dashboard"
+    labels[2] = b"Ocean Stage"
+    labels[3] = b"Review Deck"
+    labels[4] = b"Live Ledger"
+    for i in 0..5 {
+        p = text.Put(out, p, b"<a href=\"")
+        p = text.Put(out, p, paths[i])
+        p = text.Put(out, p, b"\"")
+        if text.Equal(paths[i], active) {
+            p = text.Put(out, p, b" class=\"active\"")
+        }
+        p = text.Put(out, p, b">")
+        p = text.Put(out, p, labels[i])
+        p = text.Put(out, p, b"</a>")
+    }
+    return text.Put(out, p, b"</nav></header>")
+}
+
+// BuildOceanSvgPath evaluates a real Gerstner wave profile from shimu.scene3d.ocean.
+func BuildOceanSvgPath(wave_amp: f32, time_s: f32, mut out: []mut u8) -> usize {
+    var bands: [6]ocean.WaveBand
+    let params = ocean.PhillipsParams.{
+        wind_speed: 14.0f32,
+        wind_dir_x: 1.0f32,
+        wind_dir_z: 0.25f32,
+        amplitude_scale: 0.08f32,
+        min_wavelength: 4.0f32,
+        max_wavelength: 48.0f32,
+        loop_period: 12.0f32,
+        seed: 2026u32,
+    }
+    let count = ocean.BuildPhillipsBands(params, bands[..])
+    var pos: usize = 0
+    for i in 0..WAVE_SAMPLES {
+        let fx = (i as f32) / ((WAVE_SAMPLES - 1) as f32)
+        let world_x = fx * 40.0f32
+        let sample = ocean.EvaluateOcean(bands[..], count, world_x, 0.0f32, time_s)
+        let px = (fx * 640.0f32 + 0.5f32) as i64
+        var py = (90.0f32 - sample.dy * wave_amp * 36.0f32 + 0.5f32) as i64
+        if py < 8i64 {
+            py = 8i64
+        }
+        if py > 172i64 {
+            py = 172i64
+        }
+        pos = text.Byte(out, pos, if i == 0 {
+            77u8
+        } else {
+            76u8
+        })
+        pos = appendI64(out, pos, px)
+        pos = text.Byte(out, pos, 44u8)
+        pos = appendI64(out, pos, py)
+        if i + 1 < WAVE_SAMPLES {
+            pos = text.Byte(out, pos, 32u8)
+        }
+    }
+    return pos
+}
+
+func fillSpeculationRoutes(mut routes: []mut prefetch.RouteSpec) {
+    guard routes.len >= 7 else {
+        return
+    }
+    routes[0] = prefetch.RouteSpec.{ path: b"/", method: prefetch.HttpMethod.Get, is_static: true, is_cacheable: true, is_auth_private: false, is_action: false, transition_name: b"ops-overview" }
+    routes[1] = prefetch.RouteSpec.{ path: b"/dashboard", method: prefetch.HttpMethod.Get, is_static: false, is_cacheable: false, is_auth_private: false, is_action: false, transition_name: b"ops-dashboard" }
+    routes[2] = prefetch.RouteSpec.{ path: b"/stage", method: prefetch.HttpMethod.Get, is_static: false, is_cacheable: false, is_auth_private: false, is_action: false, transition_name: b"ops-stage" }
+    routes[3] = prefetch.RouteSpec.{ path: b"/slides", method: prefetch.HttpMethod.Get, is_static: true, is_cacheable: true, is_auth_private: false, is_action: false, transition_name: b"ops-slides" }
+    routes[4] = prefetch.RouteSpec.{ path: b"/live", method: prefetch.HttpMethod.Get, is_static: false, is_cacheable: false, is_auth_private: false, is_action: false, transition_name: b"ops-live" }
+    // Non-GET action and auth-private admin routes MUST be excluded by prefetch proofs.
+    routes[5] = prefetch.RouteSpec.{ path: b"/api/incidents", method: prefetch.HttpMethod.Post, is_static: false, is_cacheable: false, is_auth_private: false, is_action: true, transition_name: b"" }
+    routes[6] = prefetch.RouteSpec.{ path: b"/admin", method: prefetch.HttpMethod.Get, is_static: false, is_cacheable: false, is_auth_private: true, is_action: false, transition_name: b"" }
+}
+
+// RenderOverviewPage renders GET / as a zero-JS static overview page with
+// @view-transition CSS and compiler-proven <script type="speculationrules">.
+func RenderOverviewPage(open_count: usize, critical_count: usize, revision: u64, db_mode: []u8, mut out: []mut u8) -> usize {
+    var routes: [7]prefetch.RouteSpec
+    fillSpeculationRoutes(routes[..])
+    var p: usize = 0
+    p = text.Put(out, p, b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Operations Command Center</title><style>")
+    p = appendBaseCss(out, p)
+    var vt_buf: [1024]u8
+    let vt_len = prefetch.EmitRouteTransitionCSS(routes[..], vt_buf[..])
+    if vt_len != text.Bad() {
+        p = text.Put(out, p, vt_buf[0..vt_len])
+    }
+    p = text.Put(out, p, b"</style>")
+    var spec_buf: [1024]u8
+    let spec_len = prefetch.EmitSpeculationRulesScript(routes[..], spec_buf[..])
+    if spec_len != text.Bad() {
+        p = text.Put(out, p, spec_buf[0..spec_len])
+    }
+    p = text.Put(out, p, b"</head><body>")
+    p = appendNav(out, p, b"/")
+    p = text.Put(out, p, b"<main data-vt=\"ops-overview\"><h1>Operations Command Center</h1><p>Zero-JS static overview proving Kuda + Selena/Ocean + DeltaDB + Shimu compose cleanly in one native binary.</p>")
+    p = text.Put(out, p, b"<section class=\"grid\">")
+    p = text.Put(out, p, b"<div class=\"card\"><div>Open Incidents</div><div class=\"kpi\">")
+    p = appendU64(out, p, open_count as u64)
+    p = text.Put(out, p, b"</div></div>")
+    p = text.Put(out, p, b"<div class=\"card\"><div>Critical Alerts</div><div class=\"kpi\" style=\"color:var(--crit)\">")
+    p = appendU64(out, p, critical_count as u64)
+    p = text.Put(out, p, b"</div></div>")
+    p = text.Put(out, p, b"<div class=\"card\"><div>Graph Revision</div><div class=\"kpi\">r")
+    p = appendU64(out, p, revision)
+    p = text.Put(out, p, b"</div></div>")
+    p = text.Put(out, p, b"<div class=\"card\"><div>Storage Engine</div><div class=\"kpi\" style=\"font-size:20px\">")
+    p = appendEscaped(out, p, db_mode)
+    p = text.Put(out, p, b"</div></div></section>")
+    p = text.Put(out, p, b"<h2>Four-Layer Composition</h2><section class=\"grid\">")
+    p = text.Put(out, p, b"<div class=\"card\"><strong>Layer 1: Kuda</strong><p>Fixed-buffer native binary, capability-scoped effects, io_uring build parity.</p></div>")
+    p = text.Put(out, p, b"<div class=\"card\"><strong>Layer 2: Selena / Ocean</strong><p>Real Gerstner Phillips bands driving SVG wave + 128B KSTG CRC32 packet.</p></div>")
+    p = text.Put(out, p, b"<div class=\"card\"><strong>Layer 3: DeltaDB</strong><p>Typed schema DDL and optional live RESP commit with clean in-memory fallback.</p></div>")
+    p = text.Put(out, p, b"<div class=\"card\"><strong>Layer 4: Shimu</strong><p>Streaming SSR, resumable controls, reactive graph KDB1, Stage SIPC, Slides.</p></div></section></main></body></html>")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+// RenderIncidentRows renders escaped HTML table rows with resumable ack buttons.
+func RenderIncidentRows(items: []IncidentView, mut out: []mut u8) -> usize {
+    var allow = resumable.NewHandlerAllowlist()
+    guard allow.Register(b"ack") && allow.Register(b"filter") else {
+        return 0
+    }
+    var p: usize = 0
+    p = text.Put(out, p, b"<table><thead><tr><th>ID</th><th>Service</th><th>Incident</th><th>Severity</th><th>Status</th><th>Action</th></tr></thead><tbody>")
+    var id_buf: [24]u8
+    var btn_buf: [512]u8
+    for i in 0..items.len {
+        let it = &items[i]
+        let sev = it.severity[0..it.severity_len]
+        let status = it.status[0..it.status_len]
+        let id_s = text.FormatU64(it.id, id_buf[..]) ?? b"0"
+        p = text.Put(out, p, b"<tr><td>#")
+        p = text.Put(out, p, id_s)
+        p = text.Put(out, p, b"</td><td>")
+        p = appendEscaped(out, p, it.service[0..it.service_len])
+        p = text.Put(out, p, b"</td><td>")
+        p = appendEscaped(out, p, it.title[0..it.title_len])
+        p = text.Put(out, p, b"</td><td><span class=\"badge sev-")
+        p = appendEscaped(out, p, sev)
+        p = text.Put(out, p, b"\">")
+        p = appendEscaped(out, p, sev)
+        p = text.Put(out, p, b"</span></td><td>")
+        p = appendEscaped(out, p, status)
+        p = text.Put(out, p, b"</td><td>")
+        var st = resumable.NewSignalState()
+        let _ = st.Set(b"id", id_s)
+        let _ = st.Set(b"status", status)
+        let bn = resumable.EmitResumableElement(&allow, b"button", b"click", b"ack", &st, b"Ack", btn_buf[..])
+        if bn != text.Bad() {
+            p = text.Put(out, p, btn_buf[0..bn])
+        }
+        p = text.Put(out, p, b"</td></tr>")
+    }
+    p = text.Put(out, p, b"</tbody></table>")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+// RenderDashboardStream renders GET /dashboard using out-of-order streaming SSR
+// (StreamShell) and zero-hydration resumable filter/ack attributes.
+func RenderDashboardStream(open_count: usize, critical_count: usize, items: []IncidentView, revision: u64, mut out: []mut u8) -> usize {
+    var shell = stream.NewStreamShell(5000u64)
+    var chunk: [8192]u8
+    var p: usize = 0
+
+    // 1. Head flush
+    var head_buf: [2048]u8
+    var hp: usize = 0
+    hp = text.Put(head_buf[..], hp, b"<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Ops Dashboard</title><style>")
+    hp = appendBaseCss(head_buf[..], hp)
+    hp = text.Put(head_buf[..], hp, b"</style>")
+    let h_len = shell.FlushHead(head_buf[0..hp], chunk[..])
+    guard h_len != text.Bad() else {
+        return 0
+    }
+    p = text.Put(out, p, chunk[0..h_len])
+
+    // 2. Shell flush with 2 slots (slot 0 = telemetry summary, slot 1 = incident table)
+    var prefix_buf: [1536]u8
+    var pp: usize = 0
+    pp = appendNav(prefix_buf[..], pp, b"/dashboard")
+    pp = text.Put(prefix_buf[..], pp, b"<main><h1>Live Streaming Dashboard</h1><div style=\"margin:12px 0\">")
+    var allow = resumable.NewHandlerAllowlist()
+    guard allow.Register(b"filter") && allow.Register(b"ack") else {
+        return 0
+    }
+    var f_state = resumable.NewSignalState()
+    let _ = f_state.Set(b"severity", b"critical")
+    var f_btn: [512]u8
+    let fn_len = resumable.EmitResumableElement(&allow, b"button", b"click", b"filter", &f_state, b"Filter Critical", f_btn[..])
+    if fn_len != text.Bad() {
+        pp = text.Put(prefix_buf[..], pp, f_btn[0..fn_len])
+    }
+    pp = text.Put(prefix_buf[..], pp, b"</div>")
+    let s_len = shell.FlushShell(prefix_buf[0..pp], b"</main>", 2, chunk[..])
+    guard s_len != text.Bad() else {
+        return 0
+    }
+    p = text.Put(out, p, chunk[0..s_len])
+
+    // 3. Out-of-order resolution: slot 1 (incidents) resolves BEFORE slot 0 (telemetry)
+    var rows_buf: [4096]u8
+    let rows_len = RenderIncidentRows(items, rows_buf[..])
+    guard rows_len > 0 else {
+        return 0
+    }
+    let r1 = shell.ResolveSlot(1, rows_buf[0..rows_len], chunk[..])
+    guard r1 != text.Bad() else {
+        return 0
+    }
+    p = text.Put(out, p, chunk[0..r1])
+
+    // 4. Slot 0 (telemetry KPIs) resolves second
+    var tel_buf: [1024]u8
+    var tp: usize = 0
+    tp = text.Put(tel_buf[..], tp, b"<section class=\"grid\"><div class=\"card\"><div>Open</div><div class=\"kpi\" id=\"open-count\">")
+    tp = appendU64(tel_buf[..], tp, open_count as u64)
+    tp = text.Put(tel_buf[..], tp, b"</div></div><div class=\"card\"><div>Critical</div><div class=\"kpi\" style=\"color:var(--crit)\">")
+    tp = appendU64(tel_buf[..], tp, critical_count as u64)
+    tp = text.Put(tel_buf[..], tp, b"</div></div><div class=\"card\"><div>DAG Revision</div><div class=\"kpi\">r")
+    tp = appendU64(tel_buf[..], tp, revision)
+    tp = text.Put(tel_buf[..], tp, b"</div></div></section>")
+    let r0 = shell.ResolveSlot(0, tel_buf[0..tp], chunk[..])
+    guard r0 != text.Bad() else {
+        return 0
+    }
+    p = text.Put(out, p, chunk[0..r0])
+
+    // 5. Finish stream
+    let end_len = shell.Finish(chunk[..])
+    guard end_len != text.Bad() else {
+        return 0
+    }
+    p = text.Put(out, p, chunk[0..end_len])
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+// RenderStagePage renders GET /stage with [data-shimu-stage], live SVG ocean wave,
+// 128B KSTG CRC32 summary, fused KDB1 byte count, and signed SIPC parity size.
+func RenderStagePage(wave_amp: f32, sun_elev: f32, paused: bool, svg_path_d: []u8, revision: u32, kstg_crc: u32, kdb_len: usize, sipc_len: usize, mut out: []mut u8) -> usize {
+    var p: usize = 0
+    p = text.Put(out, p, b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Unified Ocean Stage</title><style>")
+    p = appendBaseCss(out, p)
+    p = text.Put(out, p, b"</style></head><body>")
+    p = appendNav(out, p, b"/stage")
+    p = text.Put(out, p, b"<main><h1>Unified Multi-Surface &lt;Stage&gt;</h1><section class=\"card\" data-shimu-stage=\"ops_ocean\" data-shimu-shader=\"ocean.wgsl\" data-shimu-sim=\"scene3d/ocean\">")
+    p = text.Put(out, p, b"<figure style=\"margin:0\"><svg viewBox=\"0 0 640 180\" width=\"100%\" height=\"180\" style=\"background:#081226;border-radius:8px;border:1px solid var(--line)\"><path data-stage-bind=\"wave_path\" data-stage-attr=\"d\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"3\" d=\"")
+    p = text.Put(out, p, svg_path_d)
+    p = text.Put(out, p, b"\" /></svg></figure>")
+    p = text.Put(out, p, b"<form class=\"grid\" style=\"margin-top:16px\"><label class=\"card\">Wave Amp <input type=\"range\" data-stage-bind=\"wave_amp\" value=\"")
+    p = appendF32Fixed2(out, p, wave_amp)
+    p = text.Put(out, p, b"\" /> <output>")
+    p = appendF32Fixed2(out, p, wave_amp)
+    p = text.Put(out, p, b"</output></label><label class=\"card\">Sun Elev <input type=\"range\" data-stage-bind=\"sun_elev\" value=\"")
+    p = appendF32Fixed2(out, p, sun_elev)
+    p = text.Put(out, p, b"\" /> <output>")
+    p = appendF32Fixed2(out, p, sun_elev)
+    p = text.Put(out, p, b"</output></label><label class=\"card\">Paused <input type=\"checkbox\" data-stage-bind=\"paused\"")
+    if paused {
+        p = text.Put(out, p, b" checked")
+    }
+    p = text.Put(out, p, b" /></label></form>")
+    p = text.Put(out, p, b"<div class=\"grid\"><div class=\"card\"><div>KSTG Packet</div><div class=\"kpi\">128 B</div></div><div class=\"card\"><div>IEEE CRC32</div><div class=\"kpi\" style=\"font-size:20px\">0x")
+    p = appendHexU32(out, p, kstg_crc)
+    p = text.Put(out, p, b"</div></div><div class=\"card\"><div>Fused KDB1</div><div class=\"kpi\">")
+    p = appendU64(out, p, kdb_len as u64)
+    p = text.Put(out, p, b" B</div></div><div class=\"card\"><div>Signed SIPC</div><div class=\"kpi\">")
+    p = appendU64(out, p, sipc_len as u64)
+    p = text.Put(out, p, b" B</div></div></div><p>Stage rev ")
+    p = appendU64(out, p, revision as u64)
+    p = text.Put(out, p, b" — raw packets available at <a href=\"/api/stage.kstg\">/api/stage.kstg</a> and <a href=\"/api/stage.sipc\">/api/stage.sipc</a>.</p></section></main></body></html>")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+// RenderSlidesDeck renders GET /slides via Shimu Slides (slides/deck + slides/render).
+func RenderSlidesDeck(open_count: usize, critical_count: usize, revision: u64, mut out: []mut u8) -> usize {
+    var md_buf: [2048]u8
+    var mp: usize = 0
+    mp = text.Put(md_buf[..], mp, b"---\ntitle: Operations Incident Review\ntheme: midnight\ntransition: fade\n---\n# Operations Incident Review\n\nLive deck rendered by `shimu.slides.render`.\n\n- Open incidents: **")
+    mp = appendU64(md_buf[..], mp, open_count as u64)
+    mp = text.Put(md_buf[..], mp, b"**\n- Critical alerts: **")
+    mp = appendU64(md_buf[..], mp, critical_count as u64)
+    mp = text.Put(md_buf[..], mp, b"**\n- Reactive revision: **r")
+    mp = appendU64(md_buf[..], mp, revision)
+    mp = text.Put(md_buf[..], mp, b"**\n\n<!-- notes: Internal post-mortem review notes stay hidden from audience exports -->\n\n---\n\n# Four-Layer Architecture\n\n- **Kuda**: zero-alloc native binary + io_uring\n- **Selena / Ocean**: Gerstner SVG + 128B KSTG CRC32\n- **DeltaDB**: typed schema DDL + RESP commit\n- **Shimu**: streaming SSR + resumable + KDB1 + Slides\n")
+    var d: deck.Deck
+    deck.Parse(md_buf[0..mp], b"incident_review.md", &mut d)
+    let opts = render.RenderOptions.{
+        include_notes: false,
+        audience: b"",
+        custom_css: b"",
+        use_custom_math: false,
+        embed_styles: false,
+    }
+    let written = render.WriteDeckHTML(&d, &opts, out)
+    if written > out.len {
+        return 0
+    }
+    return written
+}
+
+// RenderLivePage renders GET /live showing the reactive incident ledger, graph revision,
+// KDB1 frame size, and POST form to create new incidents.
+func RenderLivePage(open_count: usize, critical_count: usize, items: []IncidentView, revision: u64, kdb_len: usize, db_mode: []u8, mut out: []mut u8) -> usize {
+    var p: usize = 0
+    p = text.Put(out, p, b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Live Incident Ledger</title><style>")
+    p = appendBaseCss(out, p)
+    p = text.Put(out, p, b"</style></head><body>")
+    p = appendNav(out, p, b"/live")
+    p = text.Put(out, p, b"<main><h1>Live Reactive Incident Ledger</h1><section class=\"grid\">")
+    p = text.Put(out, p, b"<div class=\"card\"><div>Open Incidents</div><div class=\"kpi\" id=\"open-count\">")
+    p = appendU64(out, p, open_count as u64)
+    p = text.Put(out, p, b"</div></div><div class=\"card\"><div>Critical</div><div class=\"kpi\" style=\"color:var(--crit)\">")
+    p = appendU64(out, p, critical_count as u64)
+    p = text.Put(out, p, b"</div></div><div class=\"card\"><div>Graph Revision</div><div class=\"kpi\">r")
+    p = appendU64(out, p, revision)
+    p = text.Put(out, p, b"</div></div><div class=\"card\"><div>Latest KDB1 Frame</div><div class=\"kpi\">")
+    p = appendU64(out, p, kdb_len as u64)
+    p = text.Put(out, p, b" B</div></div></section><section class=\"card\" style=\"margin:16px 0\"><h2>Report Incident (POST /api/incidents)</h2><p>Mode: <strong>")
+    p = appendEscaped(out, p, db_mode)
+    p = text.Put(out, p, b"</strong> &middot; Binary frame: <a href=\"/api/live.kdb\">/api/live.kdb</a></p><form method=\"post\" action=\"/api/incidents\" style=\"display:flex;gap:8px;flex-wrap:wrap\"><input name=\"title\" placeholder=\"Incident summary\" required /><input name=\"service\" value=\"api-gateway\" required /><select name=\"severity\"><option value=\"low\">low</option><option value=\"medium\">medium</option><option value=\"high\">high</option><option value=\"critical\">critical</option></select><button type=\"submit\">Create Incident</button></form></section>")
+    var rows_buf: [4096]u8
+    let rows_len = RenderIncidentRows(items, rows_buf[..])
+    if rows_len > 0 {
+        p = text.Put(out, p, rows_buf[0..rows_len])
+    }
+    p = text.Put(out, p, b"</main></body></html>")
+    if p > out.len {
+        return 0
+    }
+    return p
+}

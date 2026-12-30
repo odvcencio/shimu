@@ -1,0 +1,355 @@
+// Operations Command Center flagship binary proving all 4 layers
+// (Kuda + Selena/Ocean + DeltaDB + Shimu) compose cleanly in one app.
+//
+// Modes:
+//   (default) | --smoke   Self-contained loopback verification across all 5 routes +
+//                         POST /api/incidents -> KDB1 + KSTG CRC32 + SIPC verification.
+//   --serve [port]        Serve live HTTP/1.1 keep-alive on 127.0.0.1:<port> (default 8080).
+pkg main
+
+import (
+    std.http
+    std.text
+    shimu.desktop
+    shimu.net.server as kserver
+    shimu.web.kdb
+    shimu.web.stage
+    "github.com/odvcencio/shimu/examples/flagship_ops/server"
+)
+
+var gState: server.OpsState
+
+func formatLoopbackAddr(port: u16, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"127.0.0.1:")
+    var nb: [16]u8
+    let ps = text.FormatU64(port as u64, nb[..]) ?? b"0"
+    return text.Put(out, p, ps)
+}
+
+func parsePort(s: str) -> u16 {
+    let bs = str.as_bytes(s)
+    if bs.len == 0 {
+        return 8080u16
+    }
+    var acc: u32 = 0u32
+    for b in bs {
+        if b < 48u8 || b > 57u8 {
+            return 8080u16
+        }
+        acc = acc * 10u32 + ((b - 48u8) as u32)
+        if acc > 65535u32 {
+            return 8080u16
+        }
+    }
+    if acc == 0u32 {
+        return 8080u16
+    }
+    return acc as u16
+}
+
+func writeAll(fd: i32, data: []u8) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < data.len {
+        let w = net.write_timeout(fd, data[sent..data.len], 3000)
+        if w.err != 0 || w.val == 0 {
+            return false
+        }
+        sent += w.val
+    }
+    return true
+}
+
+func parseContentLength(hdrs: []u8) -> ?usize {
+    let needle = b"Content-Length: "
+    let idx = text.Find(hdrs, needle)
+    guard idx.is_some() else {
+        return none
+    }
+    var pos = idx.val + needle.len
+    var val: usize = 0
+    var seen = false
+    while pos < hdrs.len && hdrs[pos] >= 48u8 && hdrs[pos] <= 57u8 {
+        val = val * 10 + ((hdrs[pos] - 48u8) as usize)
+        pos += 1
+        seen = true
+    }
+    if !seen {
+        return none
+    }
+    return some(val)
+}
+
+func parseStatusCode(raw: []u8) -> usize {
+    if raw.len < 12 || !text.Equal(raw[0..9], b"HTTP/1.1 ") {
+        return 0
+    }
+    var code: usize = 0
+    for i in 9..12 {
+        if raw[i] < 48u8 || raw[i] > 57u8 {
+            return 0
+        }
+        code = code * 10 + ((raw[i] - 48u8) as usize)
+    }
+    return code
+}
+
+func smokeExchange(ln: &http.Listener, port: u16, st: &mut server.OpsState, req_raw: []u8, mut resp_buf: []mut u8) -> (usize, usize, usize) uses /net:rw, /clock:ro {
+    var addr_buf: [32]u8
+    let alen = formatLoopbackAddr(port, addr_buf[..])
+    let cfd_res = net.dial_timeout(addr_buf[0..alen].as_str(), 3000)
+    guard cfd_res.err == 0 else {
+        return (0, 0, 0)
+    }
+    let cfd = cfd_res.val
+    defer net.close(cfd)
+    guard writeAll(cfd, req_raw) else {
+        return (0, 0, 0)
+    }
+    let sfd_res = ln.AcceptClient(3000)
+    guard sfd_res.err == 0 else {
+        return (0, 0, 0)
+    }
+    let sfd = sfd_res.val
+    var req_buf: [8192]u8
+    let req_opt = kserver.Receive(sfd, req_buf[..], 3000)
+    guard req_opt.is_some() else {
+        net.close(sfd)
+        return (0, 0, 0)
+    }
+    let req = req_opt.val
+    let _ = server.HandleHttpRequest(st, &req, false)
+    net.close(sfd)
+
+    var got: usize = 0
+    var hdr_end: i64 = -1
+    var total_need: usize = 0
+    while got < resp_buf.len {
+        let rd = net.read_timeout(cfd, resp_buf[got..resp_buf.len], 3000)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        got += rd.val
+        if hdr_end < 0 {
+            let hpos = text.Find(resp_buf[0..got], b"\r\n\r\n")
+            if hpos.is_some() {
+                hdr_end = hpos.val as i64
+                let cl_opt = parseContentLength(resp_buf[0..hpos.val])
+                if cl_opt.is_some() {
+                    total_need = hpos.val + 4 + cl_opt.val
+                } else {
+                    total_need = got
+                }
+            }
+        }
+        if hdr_end >= 0 && got >= total_need {
+            break
+        }
+    }
+    guard hdr_end >= 0 && got >= total_need else {
+        return (0, 0, 0)
+    }
+    let body_start = (hdr_end as usize) + 4
+    let status = parseStatusCode(resp_buf[0..got])
+    return (status, body_start, total_need)
+}
+
+func runSmoke() -> i32 uses /env:ro, /net:rw, /clock:ro, /io/stdout:wo {
+    let db_addr = str.as_bytes(os.env("DELTADB_ADDR") ?? "")
+    let db_pass = str.as_bytes(os.env("DELTADB_PASSWORD") ?? "")
+    guard server.InitOpsState(&mut gState, db_addr, db_pass) else {
+        println("FLAGSHIP_OPS_FAIL: InitOpsState failed")
+        return 1
+    }
+    guard server.VerifyLatestSipc(&gState) else {
+        println("FLAGSHIP_OPS_FAIL: initial SIPC verification failed")
+        return 1
+    }
+    let ln_res = http.Bind("127.0.0.1:0")
+    guard ln_res.err == 0 else {
+        println("FLAGSHIP_OPS_FAIL: Bind failed err={}", ln_res.err)
+        return 1
+    }
+    let ln = ln_res.val
+    defer ln.Close()
+    let port_res = ln.LocalPort()
+    guard port_res.err == 0 else {
+        println("FLAGSHIP_OPS_FAIL: LocalPort failed")
+        return 1
+    }
+    let port = port_res.val
+
+    var client_ok = true
+    var route_count: usize = 0
+    var kdb_bytes: usize = 0
+    var kdb_ops: u16 = 0u16
+    var kstg_crc: u32 = 0u32
+    var sipc_bytes: usize = 0
+    var resp: [32768]u8
+
+    // 1. GET / (zero-JS overview + speculationrules excluding POST & /admin)
+    let (st1, bs1, te1) = smokeExchange(&ln, port, &mut gState, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    let b1 = resp[bs1..te1]
+    if st1 != 200 || text.Find(b1, b"Operations Command Center").is_none() || text.Find(b1, b"speculationrules").is_none() || text.Find(b1, b"@view-transition").is_none() || text.Find(b1, b"<script src=").is_some() || text.Find(b1, b"/api/incidents").is_some() || text.Find(b1, b"/admin").is_some() {
+        client_ok = false
+    } else {
+        route_count += 1
+    }
+
+    // 2. GET /dashboard (out-of-order streaming SSR + resumable attrs)
+    let (st2, bs2, te2) = smokeExchange(&ln, port, &mut gState, b"GET /dashboard HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    let b2 = resp[bs2..te2]
+    let s1_pos = text.Find(b2, b"id=\"shimu-s-1\"")
+    let s0_pos = text.Find(b2, b"id=\"shimu-s-0\"")
+    if st2 != 200 || s1_pos.is_none() || s0_pos.is_none() || s1_pos.val >= s0_pos.val || text.Find(b2, b"data-shimu-on=\"click:ack\"").is_none() || text.Find(b2, b"data-shimu-on=\"click:filter\"").is_none() {
+        client_ok = false
+    } else {
+        route_count += 1
+    }
+
+    // 3. GET /stage (Ocean Stage + live SVG path + KSTG/KDB1/SIPC metadata)
+    let (st3, bs3, te3) = smokeExchange(&ln, port, &mut gState, b"GET /stage HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    let b3 = resp[bs3..te3]
+    if st3 != 200 || text.Find(b3, b"data-shimu-stage=\"ops_ocean\"").is_none() || text.Find(b3, b"data-stage-bind=\"wave_path\"").is_none() || text.Find(b3, b"128 B").is_none() {
+        client_ok = false
+    } else {
+        route_count += 1
+    }
+
+    // 4. GET /slides (embedded Shimu Slides deck without private speaker notes)
+    let (st4, bs4, te4) = smokeExchange(&ln, port, &mut gState, b"GET /slides HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    let b4 = resp[bs4..te4]
+    if st4 != 200 || text.Find(b4, b"Operations Incident Review").is_none() || text.Find(b4, b"Four-Layer Architecture").is_none() || text.Find(b4, b"Internal post-mortem review notes").is_some() {
+        client_ok = false
+    } else {
+        route_count += 1
+    }
+
+    // 5. GET /live (reactive ledger view)
+    let (st5, bs5, te5) = smokeExchange(&ln, port, &mut gState, b"GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    let b5 = resp[bs5..te5]
+    if st5 != 200 || text.Find(b5, b"Live Reactive Incident Ledger").is_none() || text.Find(b5, b"/api/live.kdb").is_none() {
+        client_ok = false
+    } else {
+        route_count += 1
+    }
+
+    // 6. POST /api/incidents -> live reactive mutation -> KDB1 + KSTG + SIPC
+    let req_post = b"POST /api/incidents HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 60\r\nConnection: close\r\n\r\ntitle=Checkout+queue+spike&service=billing&severity=critical"
+    let (st6, bs6, te6) = smokeExchange(&ln, port, &mut gState, req_post, resp[..])
+    let b6 = resp[bs6..te6]
+    if st6 != 201 || text.Find(b6, b"\"open_count\":3").is_none() || text.Find(b6, b"\"revision\":2").is_none() {
+        client_ok = false
+    }
+
+    // 7. GET /api/live.kdb -> verify binary KDB1 frame decodes cleanly
+    let (st7, bs7, te7) = smokeExchange(&ln, port, &mut gState, b"GET /api/live.kdb HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    let b7 = resp[bs7..te7]
+    var kdb_reader: kdb.Reader
+    if st7 != 200 || !kdb_reader.ParseHeader(b7) || kdb_reader.op_count == 0u16 {
+        client_ok = false
+    } else {
+        kdb_bytes = b7.len
+        kdb_ops = kdb_reader.op_count
+    }
+
+    // 8. GET /api/stage.kstg -> verify 128B KSTG packet + IEEE CRC32
+    let (st8, bs8, te8) = smokeExchange(&ln, port, &mut gState, b"GET /api/stage.kstg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    let b8 = resp[bs8..te8]
+    var pkt: stage.UniformPacket
+    if st8 != 200 || b8.len != 128 || stage.DecodeUniformPacket(b8, &mut pkt) != stage.PacketError.Ok {
+        client_ok = false
+    } else {
+        kstg_crc = pkt.crc32
+    }
+
+    // 9. GET /api/stage.sipc -> verify signed desktop SIPC envelope
+    let (st9, bs9, te9) = smokeExchange(&ln, port, &mut gState, b"GET /api/stage.sipc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    let b9 = resp[bs9..te9]
+    if st9 != 200 || b9.len != desktop.BRIDGE_HEADER_LEN + 128 + desktop.BRIDGE_MAC_LEN {
+        client_ok = false
+    } else {
+        sipc_bytes = b9.len
+    }
+
+    guard client_ok && route_count == 5 && server.VerifyLatestSipc(&gState) else {
+        println("FLAGSHIP_OPS_FAIL: client_ok={} routes={}", client_ok, route_count)
+        return 1
+    }
+    var crc_buf: [8]u8
+    var shift: i32 = 28
+    var ci: usize = 0
+    while shift >= 0 {
+        let nib = ((kstg_crc >> (shift as u32)) & 0x0fu32) as u8
+        crc_buf[ci] = if nib < 10u8 {
+            48u8 + nib
+        } else {
+            87u8 + nib
+        }
+        ci += 1
+        shift -= 4
+    }
+    println("flagship_ops: routes={}/5 kdb={}B ({} ops) kstg=128B crc=0x{} sipc={}B rev={}", route_count, kdb_bytes, kdb_ops, crc_buf[..].as_str(), sipc_bytes, gState.last_revision)
+    println("FLAGSHIP_OPS_OK")
+    return 0
+}
+
+func serveHandler(req: &http.Request) -> bool uses /net:rw, /clock:ro {
+    let pol = kserver.DefaultConnectionPolicy()
+    let keep = kserver.ShouldKeepAlive(req, 1, &pol)
+    return server.HandleHttpRequest(&mut gState, req, keep)
+}
+
+func runServe(port: u16) -> i32 uses /env:ro, /net:rw, /clock:ro, /io/stdout:wo {
+    let db_addr = str.as_bytes(os.env("DELTADB_ADDR") ?? "")
+    let db_pass = str.as_bytes(os.env("DELTADB_PASSWORD") ?? "")
+    guard server.InitOpsState(&mut gState, db_addr, db_pass) else {
+        println("FLAGSHIP_OPS_FAIL: InitOpsState failed")
+        return 1
+    }
+    var bind_buf: [32]u8
+    let blen = formatLoopbackAddr(port, bind_buf[..])
+    let ln_res = http.Bind(bind_buf[0..blen].as_str())
+    guard ln_res.err == 0 else {
+        println("FLAGSHIP_OPS_FAIL: Bind {} failed err={}", bind_buf[0..blen].as_str(), ln_res.err)
+        return 1
+    }
+    let ln = ln_res.val
+    defer ln.Close()
+    println("FLAGSHIP_OPS_SERVING http://{}", bind_buf[0..blen].as_str())
+    let pol = kserver.DefaultConnectionPolicy()
+    var req_buf: [16384]u8
+    while true {
+        let fd_res = ln.AcceptClient(1000)
+        if fd_res.err != 0 {
+            continue
+        }
+        let fd = fd_res.val
+        var served: usize = 0
+        while pol.max_requests == 0 || served < pol.max_requests {
+            let req_opt = kserver.Receive(fd, req_buf[..], pol.idle_timeout_ms)
+            guard req_opt.is_some() else {
+                break
+            }
+            let req = req_opt.val
+            let keep = serveHandler(&req)
+            served += 1
+            if !keep || !kserver.ShouldKeepAlive(&req, served, &pol) {
+                break
+            }
+        }
+        net.close(fd)
+    }
+    return 0
+}
+
+func main() -> i32 uses /env:ro, /net:rw, /clock:ro, /io/stdout:wo {
+    if os.argc() >= 2 && text.Equal(str.as_bytes(os.argv(1)), b"--serve") {
+        let port = if os.argc() >= 3 {
+            parsePort(os.argv(2))
+        } else {
+            8080u16
+        }
+        return runServe(port)
+    }
+    return runSmoke()
+}

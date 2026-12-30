@@ -1,0 +1,116 @@
+pkg main
+
+import (
+    std.http
+    std.text
+    shimu.desktop
+    shimu.net.server as kserver
+    shimu.web.kdb
+    shimu.web.stage
+    "github.com/odvcencio/shimu/examples/flagship_ops/pages"
+    "github.com/odvcencio/shimu/examples/flagship_ops/server"
+)
+
+test "overview route is zero-JS and excludes POST and admin from speculation rules" {
+    var html: [16384]u8
+    let n = pages.RenderOverviewPage(2, 1, 1u64, b"in-memory", html[..])
+    assert(n > 0)
+    let doc = html[0..n]
+    assert(text.Find(doc, b"<script type=\"speculationrules\">").is_some())
+    assert(text.Find(doc, b"@view-transition").is_some())
+    assert(text.Find(doc, b"<script src=").is_none())
+    assert(text.Find(doc, b"/api/incidents").is_none())
+    assert(text.Find(doc, b"/admin").is_none())
+    assert(text.Find(doc, b"\"/dashboard\"").is_some())
+    assert(text.Find(doc, b"\"/stage\"").is_some())
+    assert(text.Find(doc, b"\"/slides\"").is_some())
+    assert(text.Find(doc, b"\"/live\"").is_some())
+}
+
+test "dashboard streams slots out of order with resumable ack and filter controls" {
+    var items: [1]pages.IncidentView
+    items[0].id = 7u64
+    items[0].title_len = text.Put(items[0].title[..], 0, b"DB failover <check>")
+    items[0].service_len = text.Put(items[0].service[..], 0, b"deltadb")
+    items[0].severity_len = text.Put(items[0].severity[..], 0, b"critical")
+    items[0].status_len = text.Put(items[0].status[..], 0, b"open")
+    var html: [16384]u8
+    let n = pages.RenderDashboardStream(1, 1, items[..], 3u64, html[..])
+    assert(n > 0)
+    let doc = html[0..n]
+    let s1 = text.Find(doc, b"id=\"shimu-s-1\"")
+    let s0 = text.Find(doc, b"id=\"shimu-s-0\"")
+    assert(s1.is_some() && s0.is_some() && s1.val < s0.val)
+    assert(text.Find(doc, b"data-shimu-on=\"click:filter\"").is_some())
+    assert(text.Find(doc, b"data-shimu-on=\"click:ack\"").is_some())
+    assert(text.Find(doc, b"data-shimu-state=\"id=7&status=open\"").is_some())
+    assert(text.Find(doc, b"DB failover &lt;check&gt;").is_some())
+}
+
+test "ops state composes schema, reactive graph KDB1, ocean KSTG CRC32, and desktop SIPC" uses /net:rw, /clock:ro {
+    var st: server.OpsState
+    assert(server.InitOpsState(&mut st, b"", b""))
+    assert(st.schema_valid && st.ddl_len > 0)
+    assert(st.incident_count == 3)
+    assert(st.last_revision == 1u64)
+    assert(st.last_live_kdb_len > 0)
+    assert(st.last_kstg_len == 128)
+    assert(server.VerifyLatestSipc(&st))
+
+    // Validate KSTG CRC32 and tamper rejection.
+    var pkt: stage.UniformPacket
+    assert(stage.DecodeUniformPacket(st.last_kstg[..], &mut pkt) == stage.PacketError.Ok)
+    var tampered: [128]u8
+    for i in 0..128 {
+        tampered[i] = st.last_kstg[i]
+    }
+    tampered[20] = tampered[20] ^ 0x01u8
+    assert(stage.DecodeUniformPacket(tampered[..], &mut pkt) == stage.PacketError.CrcMismatch)
+
+    // Create incident -> propagates through graph DAG -> KDB1 frame updates.
+    let prev_rev = st.last_revision
+    let created = server.CreateIncident(&mut st, b"Latency spike on edge", b"edge-proxy", b"critical")
+    assert(created.err == 0 && created.val == 4u64)
+    assert(st.last_revision == prev_rev + 1u64)
+    var r: kdb.Reader
+    assert(r.ParseHeader(st.last_live_kdb[0..st.last_live_kdb_len]))
+    assert(r.op_count >= 1u16)
+    assert(server.VerifyLatestSipc(&st))
+
+    // Reject invalid severity fail-closed.
+    let bad = server.CreateIncident(&mut st, b"Bad incident", b"edge", b"urgent")
+    assert(bad.err != 0)
+
+    // Ack transitions status and propagates.
+    assert(server.AckIncident(&mut st, created.val))
+    assert(st.last_revision == prev_rev + 2u64)
+    assert(st.last_sipc_len == desktop.BRIDGE_HEADER_LEN + 128 + desktop.BRIDGE_MAC_LEN)
+}
+
+test "loopback smoke verifies all 5 routes and POST /api/incidents -> KDB1" uses /net:rw, /clock:ro {
+    var st: server.OpsState
+    assert(server.InitOpsState(&mut st, b"", b""))
+    let ln = http.Bind("127.0.0.1:0")?
+    defer ln.Close()
+    let port = ln.LocalPort()?
+    var resp: [32768]u8
+
+    let (s0, b0s, b0e) = smokeExchange(&ln, port, &mut st, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(s0 == 200 && text.Find(resp[b0s..b0e], b"speculationrules").is_some())
+    assert(text.Find(resp[b0s..b0e], b"<script src=").is_none())
+
+    let (sd, bds, bde) = smokeExchange(&ln, port, &mut st, b"GET /dashboard HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(sd == 200 && text.Find(resp[bds..bde], b"data-shimu-on=\"click:ack\"").is_some())
+
+    let (s1, b1s, b1e) = smokeExchange(&ln, port, &mut st, b"GET /stage HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(s1 == 200 && text.Find(resp[b1s..b1e], b"data-shimu-stage=\"ops_ocean\"").is_some())
+
+    let (s2, b2s, b2e) = smokeExchange(&ln, port, &mut st, b"GET /slides HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(s2 == 200 && text.Find(resp[b2s..b2e], b"Operations Incident Review").is_some())
+
+    let (sl, bls, ble) = smokeExchange(&ln, port, &mut st, b"GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(sl == 200 && text.Find(resp[bls..ble], b"Live Reactive Incident Ledger").is_some())
+
+    let (s3, b3s, b3e) = smokeExchange(&ln, port, &mut st, b"POST /api/incidents HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 48\r\nConnection: close\r\n\r\ntitle=Queue+backlog&service=ingest&severity=high", resp[..])
+    assert(s3 == 201 && text.Find(resp[b3s..b3e], b"\"revision\":2").is_some())
+}
