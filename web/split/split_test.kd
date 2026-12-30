@@ -787,3 +787,195 @@ test "Reactive .kdm Round-2 regressions: legacy compat, strict clauses, transiti
     let slash_quote_leak = b"@query LoadVault { initial: \"1\" }\n@action act invalidates(LoadVault) {}\n@optimistic act {\n  target: \"LoadVault\"\n  extra: \"// LoadVault\"\n}\n"
     assert(!SplitSource(b"pages/r3_sqleak.kdm", slash_quote_leak, &mut plan) && plan.has_leaked_symbol && plan.error_code == ERR_SPLIT_SYMBOL_LEAK)
 }
+
+test "DeltaDB persistence metadata, escaping codegen, zero client leaks, and fail-closed validation" {
+    var plan: SplitPlan
+    var buf: [49152]u8
+
+    // 1. File-level @store deltadb table("tasks") wires graph_gen + server_gen cleanly with zero client leaks.
+    let db_kdm = b"package pages\nstream component PersistApp() {\n  @store deltadb table(\"tasks\")\n  <main><h1>Tasks</h1></main>\n  @query tasks_total { initial: \"2\" }\n  @derive open_count reads(tasks_total) { clamp_pos }\n  @action create_task invalidates(tasks_total) role(editor) { update: \"tasks_total\" }\n  @live tasks_view subscribes(tasks_total, open_count) {}\n  @optimistic create_task { target: \"tasks_total\"\n    preview: \"saving...\"\n    rollback: \"previous\" }\n}\n"
+    assert(SplitSource(b"pages/persist.kdm", db_kdm, &mut plan))
+    assert(plan.safe && plan.is_reactive && plan.db_enabled && plan.db_block_count == 2)
+    assert(text.Equal(plan.default_table[0..plan.default_table_len], b"tasks"))
+
+    // Manifest reports db_enabled and db_table.
+    let mres = FormatSplitManifestJSON(&plan, buf[..])
+    assert(mres.err == 0)
+    assert(text.Find(buf[0..mres.val], b"\"db_enabled\":true").is_some())
+    assert(text.Find(buf[0..mres.val], b"\"db_table\":\"tasks\"").is_some())
+
+    // graph_gen.kd imports deltadb, uses WriteSQLEsc + execDbCasBatch + 768B DbSqlOp + env vars + SMT guards.
+    // Assert gsrc IMMEDIATELY after EmitGraphGen before reusing shared buf!
+    let gres = EmitSplitArtifact(&plan, db_kdm, 6, buf[..])
+    assert(gres.err == 0)
+    let gsrc = buf[0..gres.val]
+    assert(text.Find(gsrc, b"\"github.com/odvcencio/deltadb/client\" as deltadb").is_some())
+    assert(text.Find(gsrc, b"deltadb.WriteSQLEsc").is_some())
+    assert(text.Find(gsrc, b"execDbCasBatch").is_some())
+    assert(text.Find(gsrc, b"deltadb.PgOpen").is_some())
+    assert(text.Find(gsrc, b"data: [768]u8").is_some())
+    assert(text.Find(gsrc, b"if r.val != 1").is_some())
+    assert(text.Find(gsrc, b"CanPropagateAfterDbCommit").is_some())
+    assert(text.Find(gsrc, b"DbConflictTriggersRollback").is_some())
+    assert(text.Find(gsrc, b"DELTADB_ADDR").is_some())
+    assert(text.Find(gsrc, b"DELTADB_USER").is_some())
+    assert(text.Find(gsrc, b"DELTADB_DB").is_some())
+    assert(text.Find(gsrc, b"DELTADB_PASSWORD").is_some())
+    assert(text.Find(gsrc, b"ERR_DB_CONFLICT").is_some())
+    assert(text.Find(gsrc, b"gScratchGraph = st.g").is_some())
+    assert(text.Find(gsrc, b"renderSnapshotJSONFromGraph(&gScratchGraph").is_some())
+    assert(text.Find(gsrc, b"' AND v = '").is_some())
+    assert(text.Find(gsrc, b"row.count == 1 && row.next == qr.val").is_some())
+    assert(text.Find(gsrc, b"!row.isNull[0]").is_some())
+    assert(text.Find(gsrc, b"text.FindByte(payload, 0u8).is_none()").is_some())
+    assert(text.Find(gsrc, b"9223372036854775808u64").is_some())
+    assert(text.Find(gsrc, b"classifyDbOutcome(").is_some())
+
+    // server_gen.kd returns 409 on conflict and 503 on unavailable.
+    let sres = EmitSplitArtifact(&plan, db_kdm, 1, buf[..])
+    assert(sres.err == 0)
+    let ssrc = buf[0..sres.val]
+    assert(text.Find(ssrc, b"InitReactiveStateDb").is_some())
+    assert(text.Find(ssrc, b"ApplyActionDb").is_some())
+    assert(text.Find(ssrc, b"return 409").is_some())
+    assert(text.Find(ssrc, b"return 503").is_some())
+
+    // Browser, static, wasm, and stage artifacts NEVER contain deltadb/SQL/credentials.
+    for idx in 0..5 {
+        if idx == 1 {
+            continue
+        }
+        let ares = EmitSplitArtifact(&plan, db_kdm, idx, buf[..])
+        assert(ares.err == 0)
+        let asrc = buf[0..ares.val]
+        assert(text.Find(asrc, b"deltadb").is_none())
+        assert(text.Find(asrc, b"DELTADB_").is_none())
+        assert(text.Find(asrc, b"WriteSQLEsc").is_none())
+        assert(text.Find(asrc, b"GroupCommitBatch").is_none())
+    }
+
+    // 2. Per-block store(deltadb) table("tasks") clause works identically.
+    let blk_kdm = b"@query tasks_total store(deltadb) table(\"tasks\") { initial: \"1\" }\n@action save invalidates(tasks_total) store(deltadb) table(\"tasks\") { update: \"tasks_total\" }\n"
+    assert(SplitSource(b"pages/blk.kdm", blk_kdm, &mut plan))
+    assert(plan.db_enabled && plan.db_block_count == 2)
+
+    // 3. In-memory reactive .kdm stays 100% backward compatible (no deltadb import or env vars).
+    let mem_kdm = b"@query count { initial: \"0\" }\n@action inc invalidates(count) { update: \"count\" }\n"
+    assert(SplitSource(b"pages/mem.kdm", mem_kdm, &mut plan))
+    assert(plan.is_reactive && !plan.db_enabled)
+    let mg = EmitSplitArtifact(&plan, mem_kdm, 6, buf[..])
+    assert(mg.err == 0)
+    assert(text.Find(buf[0..mg.val], b"DB_ENABLED: bool = false").is_some())
+    assert(text.Find(buf[0..mg.val], b"deltadb").is_none())
+    assert(text.Find(buf[0..mg.val], b"DELTADB_").is_none())
+
+    // 4. Fail-closed rejections: unknown backend, SQL injection table name, missing store/table, dup @store.
+    let bad_backend = b"@store postgres table(\"tasks\")\n@query q { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/badb.kdm", bad_backend, &mut plan) && plan.syntax_error)
+    let bad_tbl = b"@query q store(deltadb) table(\"tasks-bad\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/badt.kdm", bad_tbl, &mut plan) && plan.syntax_error)
+    let tbl_no_store = b"@query q table(\"tasks\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/nostore.kdm", tbl_no_store, &mut plan) && plan.syntax_error)
+    let store_no_tbl = b"@query q store(deltadb) { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/notbl.kdm", store_no_tbl, &mut plan) && plan.syntax_error)
+    let dup_store = b"@store deltadb table(\"t1\")\n@store deltadb table(\"t2\")\n@query q { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/dup.kdm", dup_store, &mut plan) && plan.syntax_error)
+    let bad_store_clause = b"@query q store(sqlite) table(\"t\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/badsc.kdm", bad_store_clause, &mut plan) && plan.syntax_error)
+    let non_reactive_db = b"@store deltadb table(\"tasks\")\n@query func Load() -> u32 { return 1u32 }\n"
+    assert(!SplitSource(b"pages/nonreact.kdm", non_reactive_db, &mut plan) && plan.syntax_error)
+
+    // 5. Client-side credential / deltadb import leaks fail closed across ALL client tiers (@island, @wasm, <Stage>).
+    let leak_env = b"@island Bad {\n  func f() -> str { return os.env(\"DELTADB_PASSWORD\") ?? \"\" }\n}\n"
+    assert(!SplitSource(b"pages/leake.kdm", leak_env, &mut plan) && plan.has_cap_escape)
+    let leak_client = b"@island Bad {\n  func f() { let _ = deltadb.WriteSQLEsc }\n}\n"
+    assert(!SplitSource(b"pages/leakc.kdm", leak_client, &mut plan) && plan.has_cap_escape)
+    let leak_iter = b"@island Bad {\n  func f() { let _ = PgIterRows }\n}\n"
+    assert(!SplitSource(b"pages/leaki.kdm", leak_iter, &mut plan) && plan.has_cap_escape)
+    let leak_open = b"@island Bad {\n  func f() { let _ = PgOpen }\n}\n"
+    assert(!SplitSource(b"pages/leako.kdm", leak_open, &mut plan) && plan.has_cap_escape)
+    let leak_wasm = b"@wasm func f() -> u32 {\n  let _ = GroupCommitBatch\n  return 1u32\n}\n"
+    assert(!SplitSource(b"pages/leakw.kdm", leak_wasm, &mut plan) && plan.has_cap_escape)
+    let leak_stage = b"<Stage name=\"s\" shader=\"s.sel\" sim=\"s.kd\">\n  uniform DELTADB_PASSWORD: f32\n</Stage>\n"
+    assert(!SplitSource(b"pages/leaks.kdm", leak_stage, &mut plan) && plan.has_cap_escape)
+
+    // 6. Token-aware leak scan does NOT false-positive on unrelated identifier PgQueryPlan.
+    let benign_pg = b"@island Safe {\n  func PgQueryPlan() -> u32 { return 1u32 }\n}\n"
+    assert(SplitSource(b"pages/benign_pg.kdm", benign_pg, &mut plan) && plan.safe && !plan.has_cap_escape)
+
+    // 7. Astra PR #133 regressions: authoritative table binding, action-only propagation,
+    //    empty persisted action, duplicate root dedup, DeltaDB 32B/reserved-kv, inline component dir,
+    //    per-block manifest metadata, and complete ClassifyDbTxOutcome matrix.
+    // File-level default table("defaults") with query table("counters") -> action uses "counters"!
+    let override_kdm = b"@store deltadb table(\"defaults\")\n@query count table(\"counters\") { initial: \"0\" }\n@action save invalidates(count) {}\n"
+    assert(SplitSource(b"pages/override.kdm", override_kdm, &mut plan) && plan.safe)
+    let og = EmitSplitArtifact(&plan, override_kdm, 6, buf[..])
+    assert(og.err == 0)
+    assert(text.Find(buf[0..og.val], b"buildUpdateSQL(b\"counters\"").is_some())
+    assert(text.Find(buf[0..og.val], b"buildInsertSQL(b\"counters\"").is_some())
+    assert(text.Find(buf[0..og.val], b"b\"defaults\"").is_none())
+
+    // Conflicting explicit action table("defaults") vs query table("counters") rejected!
+    let conflict_tbl = b"@query count store(deltadb) table(\"counters\") { initial: \"0\" }\n@action save invalidates(count) store(deltadb) table(\"defaults\") {}\n"
+    assert(!SplitSource(b"pages/ctbl.kdm", conflict_tbl, &mut plan) && plan.syntax_error)
+
+    // Action-only store(deltadb) propagates binding to target root query so startup hydrates!
+    let act_only = b"@query count { initial: \"0\" }\n@action save invalidates(count) store(deltadb) table(\"tasks\") {}\n"
+    assert(SplitSource(b"pages/actonly.kdm", act_only, &mut plan) && plan.safe)
+    let aog = EmitSplitArtifact(&plan, act_only, 6, buf[..])
+    assert(aog.err == 0)
+    assert(text.Find(buf[0..aog.val], b"hydrateQueryFromDb(cfg, b\"tasks\", b\"count\"").is_some())
+
+    // Persisted action with 0 invalidations rejected (even alongside another valid persisted action)!
+    let empty_act = b"@store deltadb table(\"tasks\")\n@query q { initial: \"0\" }\n@action noop {}\n"
+    assert(!SplitSource(b"pages/emptyact.kdm", empty_act, &mut plan) && plan.syntax_error)
+    let empty_act_mixed = b"@store deltadb table(\"tasks\")\n@query q { initial: \"0\" }\n@action save invalidates(q) {}\n@action noop {}\n"
+    assert(!SplitSource(b"pages/emptyact2.kdm", empty_act_mixed, &mut plan) && plan.syntax_error)
+
+    // Action declared BEFORE a later action that propagates store(deltadb) onto same query still gets cap_db_write!
+    let order_kdm = b"@query q { initial: \"0\" }\n@action first invalidates(q) {}\n@action second invalidates(q) store(deltadb) table(\"tasks\") {}\n"
+    assert(SplitSource(b"pages/order.kdm", order_kdm, &mut plan) && plan.safe)
+    assert(plan.blocks[1].caps.cap_db_write && plan.blocks[2].caps.cap_db_write)
+    assert(plan.blocks[0].caps.cap_db_query)
+
+    // Duplicate resolved root-query invalidations deduplicated to 1 SQL op!
+    let dup_root = b"@store deltadb table(\"tasks\")\n@query count { initial: \"0\" }\n@derive parity reads(count) { mod2 }\n@action bump invalidates(count, parity) {}\n"
+    assert(SplitSource(b"pages/duproot.kdm", dup_root, &mut plan) && plan.safe)
+    let drg = EmitSplitArtifact(&plan, dup_root, 6, buf[..])
+    assert(drg.err == 0)
+    assert(text.Find(buf[0..drg.val], b"var sql_ops: [1]DbSqlOp").is_some())
+    assert(text.Find(buf[0..drg.val], b"var ops: [1]graph.Mutation").is_some())
+
+    // DeltaDB v0.8.0 identifier restrictions: 33B rejected, 32B accepted, "kv"/"KV" rejected!
+    let tbl_33 = b"@query q store(deltadb) table(\"abcdefghijklmnopqrstuvwxyz0123456\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/t33.kdm", tbl_33, &mut plan) && plan.syntax_error)
+    let tbl_32 = b"@query q store(deltadb) table(\"abcdefghijklmnopqrstuvwxyz012345\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(SplitSource(b"pages/t32.kdm", tbl_32, &mut plan) && plan.safe)
+    let tbl_kv = b"@query q store(deltadb) table(\"kv\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/tkv.kdm", tbl_kv, &mut plan) && plan.syntax_error)
+    let tbl_KV = b"@query q store(deltadb) table(\"KV\") { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/tKV.kdm", tbl_KV, &mut plan) && plan.syntax_error)
+
+    // Inline directive after component '{' rejected!
+    let inline_dir = b"component Foo() { @store deltadb table(\"tasks\")\n  @query q { initial: \"0\" }\n  @action a invalidates(q) {}\n}\n"
+    assert(!SplitSource(b"pages/inline.kdm", inline_dir, &mut plan) && plan.syntax_error)
+
+    // Per-block manifest metadata includes "store":"deltadb","table":"..." and db caps!
+    assert(SplitSource(b"pages/blk2.kdm", blk_kdm, &mut plan) && plan.safe)
+    let bm = FormatSplitManifestJSON(&plan, buf[..])
+    assert(bm.err == 0)
+    assert(text.Find(buf[0..bm.val], b"\"store\":\"deltadb\",\"table\":\"tasks\"").is_some())
+    assert(text.Find(buf[0..bm.val], b"\"db:query\"").is_some())
+    assert(text.Find(buf[0..bm.val], b"\"db:write\"").is_some())
+
+    // Complete ClassifyDbTxOutcome matrix!
+    assert(ClassifyDbTxOutcome(true, 0u8, false, false, 1, 1) == 0)
+    assert(ClassifyDbTxOutcome(true, 0u8, false, false, 0, 1) == ERR_DB_STALE)
+    assert(ClassifyDbTxOutcome(true, 0u8, false, false, 2, 1) == ERR_DB_STALE)
+    assert(ClassifyDbTxOutcome(false, 1u8, true, true, 0, 1) == ERR_DB_CONFLICT)
+    assert(ClassifyDbTxOutcome(false, 1u8, true, false, 0, 1) == ERR_DB_UNAVAIL_RB)
+    assert(ClassifyDbTxOutcome(false, 2u8, false, true, 0, 1) == ERR_DB_ROLLBACK_FAIL)
+    assert(ClassifyDbTxOutcome(false, 3u8, false, false, 0, 1) == ERR_DB_UNKNOWN)
+    assert(ClassifyDbTxOutcome(false, 4u8, false, false, 0, 1) == ERR_DB_PROTO_ERR)
+    assert(ClassifyDbTxOutcome(false, 5u8, false, false, 0, 1) == ERR_DB_UNAVAIL)
+}
