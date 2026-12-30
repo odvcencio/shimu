@@ -1,0 +1,600 @@
+// Zero-alloc release packaging & receipt verification CLI handler for:
+//   shimu release [--platform=<os/arch>] [--seal] [--embed-assets]
+//       [--io=uring|poll] [--out <dir>] [--verify <receipt.json>]
+//
+// Reuses `desktopBuild*` bundle helpers and delegates hashing, canonical JSON
+// emission, SOURCE_DATE_EPOCH normalization, and verification to `shimu.web.release`.
+// All scratch buffers are module-level static arrays so cmd/shimu/main.kd keeps
+// `@assert_fact(allocates == none)`.
+pkg main
+
+import (
+    std.json
+    std.text
+    shimu.web.release
+)
+
+const RELEASE_CMD_IO_DEFAULT: u8 = 0u8
+
+const RELEASE_CMD_IO_URING: u8 = 1u8
+
+const RELEASE_CMD_IO_POLL: u8 = 2u8
+
+var gReleaseCmdBuf: [32768]u8
+
+var gReleaseCmdFactsBuf: [65536]u8
+
+var gReleaseCmdProcBuf: [16384]u8
+
+var gReleaseCmdCfg: release.ReleaseConfig
+
+var gReleaseCmdRec: release.ReleaseReceipt
+
+var gReleaseCmdReport: release.VerifyReport
+
+struct ReleaseCmdOpts {
+    hasPlatform: bool,
+    platform: [32]u8,
+    platformLen: usize,
+    seal: bool,
+    embedAssets: bool,
+    ioMode: u8,
+    hasOut: bool,
+    outDir: [128]u8,
+    outDirLen: usize,
+    verifyMode: bool,
+    verifyPath: [256]u8,
+    verifyPathLen: usize,
+}
+
+func releaseCmdValidPath(p: []u8, maxLen: usize) -> bool {
+    guard p.len > 0 && p.len <= maxLen else {
+        return false
+    }
+    for b in p {
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func releaseCmdStartsWith(s: []u8, pref: []u8) -> bool {
+    return s.len >= pref.len && text.Equal(s[0..pref.len], pref)
+}
+
+func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
+    opts.hasPlatform = false
+    opts.platformLen = text.Put(opts.platform[..], 0, b"linux/amd64")
+    opts.seal = false
+    opts.embedAssets = false
+    opts.ioMode = RELEASE_CMD_IO_DEFAULT
+    opts.hasOut = false
+    opts.outDirLen = text.Put(opts.outDir[..], 0, b"dist")
+    opts.verifyMode = false
+    opts.verifyPathLen = 0
+    var i: usize = 0
+    while i < args.len {
+        let a = str.as_bytes(args[i])
+        i += 1
+        if releaseCmdStartsWith(a, b"--platform=") {
+            let p = a[11..a.len]
+            guard release.IsSupportedPlatform(p) && p.len <= opts.platform.len else {
+                return false
+            }
+            opts.platformLen = text.Put(opts.platform[..], 0, p)
+            opts.hasPlatform = true
+        } else if text.Equal(a, b"--seal") {
+            opts.seal = true
+        } else if text.Equal(a, b"--embed-assets") {
+            opts.embedAssets = true
+        } else if text.Equal(a, b"--io=uring") {
+            opts.ioMode = RELEASE_CMD_IO_URING
+        } else if text.Equal(a, b"--io=poll") {
+            opts.ioMode = RELEASE_CMD_IO_POLL
+        } else if text.Equal(a, b"--out") {
+            guard i < args.len else {
+                return false
+            }
+            let d = str.as_bytes(args[i])
+            i += 1
+            guard releaseCmdValidPath(d, opts.outDir.len) else {
+                return false
+            }
+            opts.outDirLen = text.Put(opts.outDir[..], 0, d)
+            opts.hasOut = true
+        } else if text.Equal(a, b"--verify") {
+            guard i < args.len else {
+                return false
+            }
+            let vp = str.as_bytes(args[i])
+            i += 1
+            guard releaseCmdValidPath(vp, opts.verifyPath.len) else {
+                return false
+            }
+            opts.verifyMode = true
+            opts.verifyPathLen = text.Put(opts.verifyPath[..], 0, vp)
+        } else {
+            return false
+        }
+    }
+    if opts.verifyMode {
+        // Fail closed when --verify is mixed with build/seal flags.
+        guard !opts.hasPlatform && !opts.seal && !opts.embedAssets && opts.ioMode == RELEASE_CMD_IO_DEFAULT && !opts.hasOut else {
+            return false
+        }
+        return true
+    }
+    if opts.seal {
+        guard release.PlatformSupportsSeal(opts.platform[0..opts.platformLen]) else {
+            return false
+        }
+    }
+    return true
+}
+
+func releaseCmdHexVal(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8) as i32
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8) as i32
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8) as i32
+    }
+    return -1
+}
+
+func releaseCmdDecodeHex32(raw: []u8, mut dst: []mut u8) -> bool {
+    guard raw.len == 64 && dst.len == 32 else {
+        return false
+    }
+    for i in 0..32 {
+        let hi = releaseCmdHexVal(raw[i * 2])
+        let lo = releaseCmdHexVal(raw[i * 2 + 1])
+        guard hi >= 0 && lo >= 0 else {
+            return false
+        }
+        dst[i] = ((hi << 4) | lo) as u8
+    }
+    return true
+}
+
+func releaseCmdReadStrField(obj: []u8, key: []u8, mut dst: []mut u8, outLen: &mut usize) -> bool {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(v) => v,
+        _ => {
+            return false
+        },
+    }
+    guard sp.end <= obj.len && sp.start + 2 <= sp.end && obj[sp.start] == BYTE_QUOTE && obj[sp.end - 1] == BYTE_QUOTE else {
+        return false
+    }
+    let unesc = json.UnescapeString(obj[sp.start..sp.end], dst)
+    guard unesc.err == 0 && unesc.val.len <= dst.len else {
+        return false
+    }
+    *outLen = unesc.val.len
+    return true
+}
+
+func releaseCmdReadU64Field(obj: []u8, key: []u8, outVal: &mut u64) -> bool {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(v) => v,
+        _ => {
+            return false
+        },
+    }
+    guard sp.end <= obj.len && sp.start < sp.end else {
+        return false
+    }
+    let trimmed = text.TrimAscii(obj[sp.start..sp.end])
+    let r = json.ReadU64(trimmed)
+    guard r.err == 0 else {
+        return false
+    }
+    *outVal = r.val
+    return true
+}
+
+func releaseCmdReadBoolField(obj: []u8, key: []u8, outVal: &mut bool) -> bool {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(v) => v,
+        _ => {
+            return false
+        },
+    }
+    guard sp.end <= obj.len && sp.start < sp.end else {
+        return false
+    }
+    let trimmed = text.TrimAscii(obj[sp.start..sp.end])
+    let r = json.ReadBool(trimmed, 0)
+    guard r.err == 0 && r.val.end == trimmed.len else {
+        return false
+    }
+    *outVal = r.val.val
+    return true
+}
+
+func releaseCmdParseAsset(obj: []u8, out: &mut release.AssetDigest) -> bool {
+    guard obj.len >= 2 && obj[0] == 123u8 else {
+        return false
+    }
+    var pathLen: usize = 0
+    guard releaseCmdReadStrField(obj, b"path", out.path[..], &mut pathLen) && pathLen > 0 else {
+        return false
+    }
+    out.path_len = pathLen
+    guard releaseCmdReadU64Field(obj, b"size", &mut out.size) else {
+        return false
+    }
+    var hexBuf: [80]u8
+    var hexLen: usize = 0
+    guard releaseCmdReadStrField(obj, b"sha256", hexBuf[..], &mut hexLen) else {
+        return false
+    }
+    return releaseCmdDecodeHex32(hexBuf[0..hexLen], out.sha256[..])
+}
+
+// releaseCmdParseReceiptJSON strictly parses a canonical JSON release receipt
+// emitted by `shimu.web.release.EmitReceiptJSON` using zero heap allocation.
+func releaseCmdParseReceiptJSON(raw: []u8, r: &mut release.ReleaseReceipt) -> bool {
+    let data = text.TrimAscii(raw)
+    guard data.len >= 2 && data[0] == 123u8 && data[data.len - 1] == 125u8 else {
+        return false
+    }
+    guard json.SkipValue(data, 0) == data.len else {
+        return false
+    }
+    var schemaVer: u64 = 0u64
+    guard releaseCmdReadU64Field(data, b"schema_version", &mut schemaVer) && schemaVer == (release.SCHEMA_VERSION as u64) else {
+        return false
+    }
+    r.schema_version = release.SCHEMA_VERSION
+    guard releaseCmdReadStrField(data, b"app_name", r.app_name[..], &mut r.app_name_len) && r.app_name_len > 0 else {
+        return false
+    }
+    guard releaseCmdReadStrField(data, b"app_version", r.app_version[..], &mut r.app_version_len) && r.app_version_len > 0 else {
+        return false
+    }
+    guard releaseCmdReadStrField(data, b"platform", r.platform[..], &mut r.platform_len) && release.IsSupportedPlatform(r.platform[0..r.platform_len]) else {
+        return false
+    }
+    guard releaseCmdReadU64Field(data, b"source_date_epoch", &mut r.source_date_epoch) && release.IsValidEpoch(r.source_date_epoch) else {
+        return false
+    }
+    guard releaseCmdReadStrField(data, b"built_at", r.built_at[..], &mut r.built_at_len) && r.built_at_len > 0 else {
+        return false
+    }
+
+    let binSp = match json.Field(data, b"binary") {
+        Result.Ok(v) => v,
+        _ => {
+            return false
+        },
+    }
+    let binObj = text.TrimAscii(data[binSp.start..binSp.end])
+    guard releaseCmdReadStrField(binObj, b"path", r.binary_path[..], &mut r.binary_path_len) && r.binary_path_len > 0 else {
+        return false
+    }
+    guard releaseCmdReadU64Field(binObj, b"size", &mut r.binary_size) else {
+        return false
+    }
+    var binHex: [80]u8
+    var binHexLen: usize = 0
+    guard releaseCmdReadStrField(binObj, b"sha256", binHex[..], &mut binHexLen) else {
+        return false
+    }
+    guard releaseCmdDecodeHex32(binHex[0..binHexLen], r.binary_sha256[..]) else {
+        return false
+    }
+
+    let gatesSp = match json.Field(data, b"gates") {
+        Result.Ok(v) => v,
+        _ => {
+            return false
+        },
+    }
+    let gatesObj = text.TrimAscii(data[gatesSp.start..gatesSp.end])
+    guard releaseCmdReadBoolField(gatesObj, b"verify_passed", &mut r.verify_passed) else {
+        return false
+    }
+    guard releaseCmdReadBoolField(gatesObj, b"facts_passed", &mut r.facts_passed) else {
+        return false
+    }
+    guard releaseCmdReadBoolField(gatesObj, b"zero_alloc_main", &mut r.zero_alloc_main) else {
+        return false
+    }
+
+    let sealSp = match json.Field(data, b"seal") {
+        Result.Ok(v) => v,
+        _ => {
+            return false
+        },
+    }
+    let sealObj = text.TrimAscii(data[sealSp.start..sealSp.end])
+    guard releaseCmdReadBoolField(sealObj, b"requested", &mut r.seal_requested) else {
+        return false
+    }
+    guard releaseCmdReadBoolField(sealObj, b"supported", &mut r.seal_supported) else {
+        return false
+    }
+    guard releaseCmdReadBoolField(sealObj, b"sealed", &mut r.sealed) else {
+        return false
+    }
+
+    let assetsSp = match json.Field(data, b"assets") {
+        Result.Ok(v) => v,
+        _ => {
+            return false
+        },
+    }
+    let assetsArr = text.TrimAscii(data[assetsSp.start..assetsSp.end])
+    var iterRes = json.NewArrIter(assetsArr)
+    guard iterRes.err == 0 else {
+        return false
+    }
+    var iter = iterRes.val
+    r.asset_count = 0
+    while true {
+        let item = iter.Next()
+        if item.err != 0 {
+            break
+        }
+        let elem = text.TrimAscii(item.val)
+        if elem.len == 0 {
+            break
+        }
+        guard r.asset_count < release.MAX_ASSETS else {
+            return false
+        }
+        guard releaseCmdParseAsset(elem, &mut r.assets[r.asset_count]) else {
+            return false
+        }
+        r.asset_count += 1
+    }
+    return true
+}
+
+func releaseCmdReadAll(path: []u8, mut buf: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path.as_str())?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    if sz == 0u64 || sz > (buf.len as u64) {
+        fail ERR_NOSPC
+    }
+    var pos: u64 = 0u64
+    var total: usize = 0
+    while pos < sz {
+        let n = fs.pread(fd, pos, buf[total..buf.len])?
+        if n == 0 {
+            break
+        }
+        total += n
+        pos += n as u64
+    }
+    return total
+}
+
+func releaseCmdVerifyFile(receiptPath: []u8) -> i32 uses /fs:ro, /io/stdout:wo {
+    let rd = releaseCmdReadAll(receiptPath, gReleaseCmdBuf[..])
+    if rd.err != 0 {
+        println("[FAIL] shimu release --verify: cannot read {} (error {})", receiptPath.as_str(), rd.err)
+        return 1
+    }
+    guard releaseCmdParseReceiptJSON(gReleaseCmdBuf[0..rd.val], &mut gReleaseCmdRec) else {
+        println("[FAIL] shimu release --verify: malformed or invalid receipt JSON: {}", receiptPath.as_str())
+        return 1
+    }
+    let ok = release.VerifyReceipt(&gReleaseCmdRec, &mut gReleaseCmdReport)
+    if !ok {
+        println("[FAIL] shimu release --verify: {}", gReleaseCmdReport.reason[0..gReleaseCmdReport.reason_len].as_str())
+        println("  platform_ok={} binary_ok={} assets_ok={} (mismatched={}) gates_ok={} seal_ok={}", gReleaseCmdReport.platform_ok, gReleaseCmdReport.binary_ok, gReleaseCmdReport.assets_ok, gReleaseCmdReport.mismatched_assets, gReleaseCmdReport.gates_ok, gReleaseCmdReport.seal_ok)
+        return 1
+    }
+    println("[PASS] shimu release --verify: {}", receiptPath.as_str())
+    println("  platform={} built_at={} assets={} sealed={}", gReleaseCmdRec.platform[0..gReleaseCmdRec.platform_len].as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed)
+    return 0
+}
+
+func releaseCmdJoin(mut out: []mut u8, base: []u8, rel: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != BYTE_SLASH {
+        n = text.Byte(out, n, BYTE_SLASH)
+    }
+    return text.Put(out, n, rel)
+}
+
+func releaseCmdCollectAssets(dir: []u8, depth: usize, cfg: &mut release.ReleaseConfig) uses /fs:ro {
+    if depth > 4 || cfg.asset_count >= release.MAX_ASSETS {
+        return
+    }
+    var listBuf: [4096]u8
+    let sz = fs.list(dir.as_str(), listBuf)
+    if sz.err != 0 {
+        return
+    }
+    var i: usize = 0
+    while i < sz.val && cfg.asset_count < release.MAX_ASSETS {
+        let ent = dirEntry(listBuf[0..sz.val], i)
+        if ent.err != 0 {
+            break
+        }
+        i = ent.val.next
+        let name = listBuf[ent.val.start..ent.val.end]
+        if name.len == 0 || name[0] == 46u8 {
+            continue
+        }
+        var full: [256]u8
+        let flen = releaseCmdJoin(full[..], dir, name)
+        guard flen <= release.MAX_PATH_LEN else {
+            continue
+        }
+        if ent.val.kind == 4 {
+            releaseCmdCollectAssets(full[0..flen], depth + 1, cfg)
+        } else {
+            let _ = release.AddConfigAsset(cfg, full[0..flen])
+        }
+    }
+}
+
+func releaseCmdCheckFacts(kudaBin: []u8, factsPassed: &mut bool, zeroAllocMain: &mut bool) uses /proc:exec {
+    *factsPassed = false
+    *zeroAllocMain = false
+    var written: usize = 0
+    var args: [3]str = ["facts", "--json", "."]
+    let r = proc.run(kudaBin.as_str(), args[..], b"", gReleaseCmdFactsBuf[..], &mut written, 60000)
+    guard r.err == 0 && r.val == 0 && written > 0 else {
+        return
+    }
+    *factsPassed = true
+    let json = gReleaseCmdFactsBuf[0..written]
+    // Check whether any `main` function entry reports `"allocates": true`.
+    var badFn: [96]u8
+    var badFnLen: usize = 0
+    var maxObs: u64 = 0u64
+    var hasAlloc = false
+    let _ = appVerifyCheckFactsJson(json, true, 1048576u64, &mut maxObs, &mut hasAlloc, &mut badFn, &mut badFnLen)
+    *zeroAllocMain = !hasAlloc
+}
+
+func releaseCmdBuild(opts: &ReleaseCmdOpts) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec {
+    let plat = opts.platform[0..opts.platformLen]
+    let targetOpt = desktopBuildParseTarget(plat)
+    guard targetOpt.is_some() else {
+        println("[FAIL] shimu release: unsupported platform {}", plat.as_str())
+        return 2
+    }
+    let target = targetOpt.val
+    if opts.seal && !release.PlatformSupportsSeal(plat) {
+        println("[FAIL] shimu release: --seal is not supported on {}", plat.as_str())
+        return 2
+    }
+    let epochRes = release.ReadSourceDateEpoch(0u64)
+    guard epochRes.ok else {
+        println("[FAIL] shimu release: invalid SOURCE_DATE_EPOCH")
+        return 2
+    }
+    guard exists(b"main.kd") else {
+        println("[FAIL] shimu release: main.kd not found in current directory")
+        return 1
+    }
+    var exe: [4096]u8
+    let elen = binary(exe[..], b"kuda")
+    guard elen > 0 && elen <= exe.len else {
+        println("[FAIL] shimu release: missing kuda compiler (set KUDA_BIN or PATH)")
+        return 1
+    }
+    let kudaBin = exe[0..elen]
+    let outDir = opts.outDir[0..opts.outDirLen]
+    let specOpt = desktopBuildLayout(target, outDir, b"app")
+    guard specOpt.is_some() else {
+        println("[FAIL] shimu release: invalid output directory {}", outDir.as_str())
+        return 2
+    }
+    let spec = specOpt.val
+    guard fs.mkdir_all(spec.BundleDir().as_str()).err == 0 else {
+        println("[FAIL] shimu release: cannot create {}", spec.BundleDir().as_str())
+        return 1
+    }
+    if spec.extra_dir_len > 0 {
+        guard fs.mkdir_all(spec.ExtraDir().as_str()).err == 0 else {
+            println("[FAIL] shimu release: cannot create {}", spec.ExtraDir().as_str())
+            return 1
+        }
+    }
+    if target == DesktopBuildTarget.DarwinArm64 {
+        var macosDir: [256]u8
+        let mn = text.Put(macosDir[..], text.Put(macosDir[..], 0, spec.BundleDir()), b"/Contents/MacOS")
+        guard mn <= macosDir.len && fs.mkdir_all(macosDir[0..mn].as_str()).err == 0 else {
+            return 1
+        }
+    }
+    var manifestBuf: [2048]u8
+    let mlen = desktopBuildWriteManifest(target, b"app", b"dev.shimu.app", b"0.7.0", manifestBuf[..])
+    guard mlen > 0 && desktopBuildWriteFile(spec.ManifestPath(), manifestBuf[0..mlen]) else {
+        println("[FAIL] shimu release: cannot write manifest {}", spec.ManifestPath().as_str())
+        return 1
+    }
+    if target == DesktopBuildTarget.LinuxAmd64 || target == DesktopBuildTarget.LinuxArm64 {
+        var apprunPath: [256]u8
+        let apn = text.Put(apprunPath[..], text.Put(apprunPath[..], 0, spec.BundleDir()), b"/AppRun")
+        var apprunBody: [256]u8
+        let abn = desktopBuildWriteAppRun(b"app", apprunBody[..])
+        if apn <= apprunPath.len && abn > 0 {
+            let _ = desktopBuildWriteFile(apprunPath[0..apn], apprunBody[0..abn])
+        }
+    }
+    let wantUring = opts.ioMode == RELEASE_CMD_IO_URING
+    var kargs: [12]str
+    let nargs = desktopBuildKudaArgs(&spec, ".", opts.seal, wantUring, false, false, kargs[..])
+    guard nargs <= kargs.len else {
+        return 1
+    }
+    let bres = proc.spawn(kudaBin.as_str(), kargs[0..nargs])
+    guard bres.err == 0 && bres.val == 0 else {
+        println("[FAIL] shimu release: build failed for {}", plat.as_str())
+        return 1
+    }
+    guard desktopBuildVerifyBinaryMagic(target, spec.BinPath()) else {
+        println("[FAIL] shimu release: invalid binary header magic at {}", spec.BinPath().as_str())
+        return 1
+    }
+
+    var verifyWritten: usize = 0
+    var vargs: [2]str = ["verify", "."]
+    let vres = proc.run(kudaBin.as_str(), vargs[..], b"", gReleaseCmdProcBuf[..], &mut verifyWritten, 60000)
+    let verifyPassed = vres.err == 0 && vres.val == 0
+    var factsPassed = false
+    var zeroAllocMain = false
+    releaseCmdCheckFacts(kudaBin, &mut factsPassed, &mut zeroAllocMain)
+
+    guard release.InitConfig(&mut gReleaseCmdCfg, b"app", b"0.7.0", plat, spec.BinPath(), epochRes.epoch) else {
+        println("[FAIL] shimu release: invalid release configuration")
+        return 1
+    }
+    gReleaseCmdCfg.verify_passed = verifyPassed
+    gReleaseCmdCfg.facts_passed = factsPassed
+    gReleaseCmdCfg.zero_alloc_main = zeroAllocMain
+    gReleaseCmdCfg.seal_requested = opts.seal
+    if opts.embedAssets || exists(b"public") {
+        releaseCmdCollectAssets(b"public", 0, &mut gReleaseCmdCfg)
+    }
+
+    guard release.BuildReceipt(&gReleaseCmdCfg, &mut gReleaseCmdRec) else {
+        println("[FAIL] shimu release: BuildReceipt failed")
+        return 1
+    }
+    let jsonLen = release.EmitReceiptJSON(&gReleaseCmdRec, gReleaseCmdBuf[..])
+    guard jsonLen > 0 else {
+        println("[FAIL] shimu release: receipt JSON buffer overflow")
+        return 1
+    }
+    var receiptPath: [256]u8
+    let rpl = releaseCmdJoin(receiptPath[..], outDir, b"release-receipt.json")
+    guard rpl <= receiptPath.len && fs.write_file(receiptPath[0..rpl].as_str(), gReleaseCmdBuf[0..jsonLen]).err == 0 else {
+        println("[FAIL] shimu release: cannot write receipt {}", receiptPath[0..rpl].as_str())
+        return 1
+    }
+    if !release.VerifyReceipt(&gReleaseCmdRec, &mut gReleaseCmdReport) {
+        println("[FAIL] shimu release: receipt failed verification: {}", gReleaseCmdReport.reason[0..gReleaseCmdReport.reason_len].as_str())
+        return 1
+    }
+    println("[PASS] shimu release: {} ({})", receiptPath[0..rpl].as_str(), plat.as_str())
+    println("  binary={} built_at={} assets={} sealed={}", spec.BinPath().as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed)
+    return 0
+}
+
+// releaseCmdRun implements `shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--verify <receipt.json>]`.
+func releaseCmdRun(args: []str) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec {
+    var opts: ReleaseCmdOpts
+    guard releaseCmdParseArgs(args, &mut opts) else {
+        println("usage: shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--verify <receipt.json>]")
+        return 2
+    }
+    if opts.verifyMode {
+        return releaseCmdVerifyFile(opts.verifyPath[0..opts.verifyPathLen])
+    }
+    return releaseCmdBuild(&opts)
+}

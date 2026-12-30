@@ -1,0 +1,299 @@
+// Zero-alloc execution tier planner and capability-escape auditor CLI handler
+// for `shimu plan [--json] [--strict] [--emit-gen] [--root <dir>]`.
+//
+// All scratch buffers are module-level static arrays so cmd/shimu/main.kd keeps
+// `@assert_fact(allocates == none)`.
+pkg main
+
+import (
+    std.text
+    shimu.web.placement
+)
+
+var gPlanCmdManifest: placement.PlacementManifest
+
+var gPlanCmdReport: placement.PlacementReport
+
+var gPlanCmdOutBuf: [32768]u8
+
+var gPlanCmdJsonBuf: [65536]u8
+
+var gPlanCmdGenBuf: [32768]u8
+
+struct PlanCmdOpts {
+    json: bool,
+    strict: bool,
+    emitGen: bool,
+    root: [512]u8,
+    rootLen: usize,
+}
+
+func planCmdValidPath(p: []u8) -> bool {
+    guard p.len > 0 && p.len <= 512 else {
+        return false
+    }
+    for b in p {
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func planCmdParseArgs(args: []str, opts: &mut PlanCmdOpts) -> bool {
+    opts.json = false
+    opts.strict = false
+    opts.emitGen = false
+    opts.rootLen = text.Put(opts.root[..], 0, b".")
+    var i: usize = 0
+    while i < args.len {
+        let a = str.as_bytes(args[i])
+        i += 1
+        if text.Equal(a, b"--json") {
+            opts.json = true
+        } else if text.Equal(a, b"--strict") {
+            opts.strict = true
+        } else if text.Equal(a, b"--emit-gen") {
+            opts.emitGen = true
+        } else if text.Equal(a, b"--root") {
+            guard i < args.len else {
+                return false
+            }
+            let r = str.as_bytes(args[i])
+            i += 1
+            guard planCmdValidPath(r) else {
+                return false
+            }
+            opts.rootLen = text.Put(opts.root[..], 0, r)
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+func planCmdJoin(mut out: []mut u8, base: []u8, rel: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != BYTE_SLASH {
+        n = text.Byte(out, n, BYTE_SLASH)
+    }
+    return text.Put(out, n, rel)
+}
+
+func planCmdDirExists(dir: []u8) -> bool uses /fs:ro {
+    var probe: [4096]u8
+    let r = fs.list(dir.as_str(), probe)
+    if r.err == 0 {
+        return true
+    }
+    // Directory may exist with more entries than probe buffer; treat ENOENT (2)
+    // and ENOTDIR (20) as invalid roots.
+    return r.err != ERR_NOENT && r.err != 20
+}
+
+func planCmdFindingKindName(kind: placement.PlacementFindingKind) -> []u8 {
+    return match kind {
+        placement.PlacementFindingKind.None => b"none",
+        placement.PlacementFindingKind.CapabilityEscape => b"capability_escape",
+        placement.PlacementFindingKind.EagerJsOnStaticRoute => b"eager_js_on_static_route",
+        placement.PlacementFindingKind.ScanTruncated => b"scan_truncated",
+        placement.PlacementFindingKind.UnexpectedClientPayload => b"unexpected_client_payload",
+    }
+}
+
+func planCmdSeverityName(sev: placement.FindingSeverity) -> []u8 {
+    return match sev {
+        placement.FindingSeverity.Warning => b"warning",
+        placement.FindingSeverity.Error => b"error",
+    }
+}
+
+func planCmdPutU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
+    if val == 0u64 {
+        return text.Byte(out, pos, BYTE_DIGIT_0)
+    }
+    var tmp: [20]u8
+    var v = val
+    var k: usize = 0
+    while v > 0u64 {
+        tmp[k] = BYTE_DIGIT_0 + ((v % 10u64) as u8)
+        v /= 10u64
+        k += 1
+    }
+    var n = pos
+    while k > 0 {
+        k -= 1
+        n = text.Byte(out, n, tmp[k])
+    }
+    return n
+}
+
+func planCmdPutJsonStr(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    var n = text.Byte(out, pos, BYTE_QUOTE)
+    for b in s {
+        if b == BYTE_QUOTE {
+            n = text.Put(out, n, b"\\\"")
+        } else if b == BYTE_BACKSLASH {
+            n = text.Put(out, n, b"\\\\")
+        } else if b == 10u8 {
+            n = text.Put(out, n, b"\\n")
+        } else if b == 13u8 {
+            n = text.Put(out, n, b"\\r")
+        } else if b == 9u8 {
+            n = text.Put(out, n, b"\\t")
+        } else if b < 32u8 {
+            n = text.Byte(out, n, 32u8)
+        } else {
+            n = text.Byte(out, n, b)
+        }
+    }
+    return text.Byte(out, n, BYTE_QUOTE)
+}
+
+func planCmdFormatOutput(
+    manifest: &placement.PlacementManifest,
+    report: &placement.PlacementReport,
+    asJson: bool,
+    mut out: []mut u8,
+) -> !usize {
+    if !asJson {
+        return placement.FormatPlacementTable(manifest, out)
+    }
+    let baseLen = placement.FormatPlacementJSON(manifest, out)?
+    if report.ok && report.count == 0 {
+        return baseLen
+    }
+    guard baseLen > 0 && out[baseLen - 1] == 125u8 else {
+        fail ERR_NOSPC
+    }
+    var n = baseLen - 1
+    n = text.Put(out, n, b",\"ok\":")
+    if report.ok {
+        n = text.Put(out, n, b"true")
+    } else {
+        n = text.Put(out, n, b"false")
+    }
+    n = text.Put(out, n, b",\"error_count\":")
+    n = planCmdPutU64(out, n, report.error_count as u64)
+    n = text.Put(out, n, b",\"warning_count\":")
+    n = planCmdPutU64(out, n, report.warning_count as u64)
+    n = text.Put(out, n, b",\"findings\":[")
+    for i in 0..report.count {
+        if i > 0 {
+            n = text.Byte(out, n, 44u8)
+        }
+        let f = &report.findings[i]
+        n = text.Put(out, n, b"{\"kind\":")
+        n = planCmdPutJsonStr(out, n, planCmdFindingKindName(f.kind))
+        n = text.Put(out, n, b",\"severity\":")
+        n = planCmdPutJsonStr(out, n, planCmdSeverityName(f.severity))
+        n = text.Put(out, n, b",\"path\":")
+        n = planCmdPutJsonStr(out, n, f.path[0..f.path_len])
+        n = text.Put(out, n, b",\"message\":")
+        n = planCmdPutJsonStr(out, n, f.message[0..f.msg_len])
+        n = text.Byte(out, n, 125u8)
+    }
+    n = text.Put(out, n, b"]}")
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func planCmdPrintFindings(report: &placement.PlacementReport) uses /io/stdout:wo {
+    for i in 0..report.count {
+        let f = &report.findings[i]
+        let sev = planCmdSeverityName(f.severity).as_str()
+        let kind = planCmdFindingKindName(f.kind).as_str()
+        let path = f.path[0..f.path_len].as_str()
+        let msg = f.message[0..f.msg_len].as_str()
+        if f.path_len > 0 {
+            println("  [{}] {} {}: {}", sev, kind, path, msg)
+        } else {
+            println("  [{}] {}: {}", sev, kind, msg)
+        }
+    }
+}
+
+func planCmdEmitGen(root: []u8, manifest: &placement.PlacementManifest) -> bool uses /fs:rw, /io/stdout:wo {
+    var pagesDir: [512]u8
+    let pdl = planCmdJoin(pagesDir[..], root, b"pages")
+    guard pdl <= pagesDir.len else {
+        println("[FAIL] shimu plan: pages/ path too long")
+        return false
+    }
+    guard fs.mkdir_all(pagesDir[0..pdl].as_str()).err == 0 else {
+        println("[FAIL] shimu plan: cannot create {}", pagesDir[0..pdl].as_str())
+        return false
+    }
+    let genLen = placement.EmitPlacementGen(manifest, gPlanCmdGenBuf[..])
+    if genLen.err != 0 {
+        println("[FAIL] shimu plan: EmitPlacementGen failed (error {})", genLen.err)
+        return false
+    }
+    var outPath: [512]u8
+    let opl = planCmdJoin(outPath[..], pagesDir[0..pdl], b"placement_gen.kd")
+    guard opl <= outPath.len else {
+        println("[FAIL] shimu plan: output path too long")
+        return false
+    }
+    let wr = fs.write_file(outPath[0..opl].as_str(), gPlanCmdGenBuf[0..genLen.val])
+    if wr.err != 0 {
+        println("[FAIL] shimu plan: cannot write {} (error {})", outPath[0..opl].as_str(), wr.err)
+        return false
+    }
+    return true
+}
+
+// planCmdRun implements `shimu plan [--json] [--strict] [--emit-gen] [--root <dir>]`.
+func planCmdRun(args: []str) -> i32 uses /fs:rw, /io/stdout:wo {
+    var opts: PlanCmdOpts
+    guard planCmdParseArgs(args, &mut opts) else {
+        println("usage: shimu plan [--json] [--strict] [--emit-gen] [--root <dir>]")
+        return 2
+    }
+    let root = opts.root[0..opts.rootLen]
+    guard planCmdDirExists(root) else {
+        println("[FAIL] shimu plan: root directory not found: {}", root.as_str())
+        return 2
+    }
+    placement.ScanPlacementRoot(root, &mut gPlanCmdManifest)
+    let auditOk = placement.AuditPlacement(&gPlanCmdManifest, opts.strict, &mut gPlanCmdReport)
+    if opts.json {
+        let jlen = planCmdFormatOutput(&gPlanCmdManifest, &gPlanCmdReport, true, gPlanCmdJsonBuf[..])
+        if jlen.err != 0 {
+            println("{\"ok\":false,\"error\":\"placement output buffer overflow\"}")
+            return 1
+        }
+        println("{}", gPlanCmdJsonBuf[0..jlen.val].as_str())
+    } else {
+        let tlen = planCmdFormatOutput(&gPlanCmdManifest, &gPlanCmdReport, false, gPlanCmdOutBuf[..])
+        if tlen.err != 0 {
+            println("[FAIL] shimu plan: table output buffer overflow")
+            return 1
+        }
+        print("{}", gPlanCmdOutBuf[0..tlen.val].as_str())
+        if gPlanCmdReport.count > 0 {
+            planCmdPrintFindings(&gPlanCmdReport)
+        }
+    }
+    if !auditOk {
+        if !opts.json {
+            println("[FAIL] shimu plan: {} error(s), {} warning(s)", gPlanCmdReport.error_count, gPlanCmdReport.warning_count)
+        }
+        return 1
+    }
+    if opts.emitGen {
+        guard planCmdEmitGen(root, &gPlanCmdManifest) else {
+            return 1
+        }
+        if !opts.json {
+            var genPath: [512]u8
+            let gp = planCmdJoin(genPath[..], root, b"pages/placement_gen.kd")
+            if gp <= genPath.len {
+                println("emitted: {}", genPath[0..gp].as_str())
+            }
+        }
+    }
+    return 0
+}
