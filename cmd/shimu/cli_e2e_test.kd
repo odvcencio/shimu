@@ -1,0 +1,445 @@
+// Pure-Kuda end-to-end CLI test suite for cmd/shimu.
+// Mirrors core coverage of cmd/shimu/{cli,actions,server}.test.mjs using temp
+// project directories cleaned up via defer (existing *.test.mjs stay untouched).
+pkg main
+
+import (
+    std.fs as stdfs
+    std.text
+)
+
+const CLI_E2E_ENV_BIN: str = "/usr/bin/env"
+
+func cliE2eJoin(base: []u8, name: []u8, mut out: []mut u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    n = text.Put(out, n, name)
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+func cliE2eMakeTempDir(mut out: []mut u8) -> usize uses /env:ro, /fs:rw, /rand:ro {
+    var base = (os.env("TMPDIR") ?? "/tmp").bytes()
+    if base.len == 0 {
+        base = b"/tmp"
+    }
+    var randBytes: [4]u8
+    let _ = os.random(randBytes[..])
+    let rval = (randBytes[0] as u64) | ((randBytes[1] as u64) << 8) | ((randBytes[2] as u64) << 16) | ((randBytes[3] as u64) << 24)
+    var digits: [24]u8
+    let ds = text.FormatU64(rval, digits[..]) ?? b"1"
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    n = text.Put(out, n, b"shimu-e2e-kd-")
+    n = text.Put(out, n, ds)
+    guard n <= out.len else {
+        return 0
+    }
+    guard fs.mkdir_all(out[0..n].as_str()).err == 0 else {
+        return 0
+    }
+    return n
+}
+
+func cliE2eRemoveTree(dir: []u8) uses /fs:rw {
+    var entries: [16384]u8
+    let listed = fs.list(dir.as_str(), entries[..])
+    if listed.err == 0 && listed.val > 0 {
+        var pos: usize = 0
+        while pos + 20 <= listed.val {
+            let width = (entries[pos + 16] as usize) + (entries[pos + 17] as usize) * 256
+            guard width >= 20 && width <= listed.val - pos else {
+                break
+            }
+            let kind = entries[pos + 18]
+            let start = pos + 19
+            var end = start
+            while end < pos + width && entries[end] != 0u8 {
+                end += 1
+            }
+            pos += width
+            let name = entries[start..end]
+            if text.Equal(name, b".") || text.Equal(name, b"..") {
+                continue
+            }
+            var child: [4096]u8
+            let cn = cliE2eJoin(dir, name, child[..])
+            if cn == 0 {
+                continue
+            }
+            if kind == 4u8 {
+                cliE2eRemoveTree(child[0..cn])
+            } else {
+                fs.unlink(child[0..cn].as_str())
+            }
+        }
+    }
+    fs.rmdir(dir.as_str())
+}
+
+func cliE2eBuildShimu(tmpDir: []u8, mut binOut: []mut u8) -> usize uses /env:ro, /fs:rw, /proc:exec {
+    var kudaBuf: [4096]u8
+    let kn = binary(kudaBuf[..], b"kuda")
+    guard kn > 0 && kn <= kudaBuf.len else {
+        return 0
+    }
+    let bn = cliE2eJoin(tmpDir, b"shimu", binOut)
+    guard bn > 0 else {
+        return 0
+    }
+    var args: [4]str = ["build", "-o", binOut[0..bn].as_str(), "cmd/shimu"]
+    var out: [8192]u8
+    var written: usize = 0
+    let r = proc.run(kudaBuf[0..kn].as_str(), args[..], b"", out[..], &mut written, 90000)
+    guard r.err == 0 && r.val == 0 else {
+        return 0
+    }
+    return bn
+}
+
+func cliE2eRun(bin: str, args: []str, mut out: []mut u8, written: &mut usize) -> i32 uses /proc:exec {
+    let r = proc.run(bin, args, b"", out, written, 60000)
+    guard r.err == 0 else {
+        return -1
+    }
+    return r.val
+}
+
+func cliE2eRunInDir(cwd: str, bin: str, shimuPath: str, args: []str, mut out: []mut u8, written: &mut usize) -> i32 uses /proc:exec {
+    var spBuf: [4096]u8
+    var spn = text.Put(spBuf[..], 0, b"SHIMU_PATH=")
+    spn = text.Put(spBuf[..], spn, shimuPath.bytes())
+    guard spn <= spBuf.len else {
+        return -1
+    }
+    var full: [20]str
+    full[0] = "-C"
+    full[1] = cwd
+    full[2] = spBuf[0..spn].as_str()
+    full[3] = bin
+    var count: usize = 4
+    for i in 0..args.len {
+        guard count < full.len else {
+            return -1
+        }
+        full[count] = args[i]
+        count += 1
+    }
+    let r = proc.run(CLI_E2E_ENV_BIN, full[0..count], b"", out, written, 90000)
+    guard r.err == 0 else {
+        return -1
+    }
+    return r.val
+}
+
+func cliE2eResolveRepoRoot(mut out: []mut u8) -> usize uses /env:ro {
+    let sp = (os.env("SHIMU_PATH") ?? "").bytes()
+    if sp.len > 0 && sp.len <= out.len {
+        return text.Put(out, 0, sp)
+    }
+    let pwd = (os.env("PWD") ?? "").bytes()
+    if pwd.len > 0 && pwd.len <= out.len {
+        return text.Put(out, 0, pwd)
+    }
+    return text.Put(out, 0, b".")
+}
+
+func cliE2eParsePort(logPath: str) -> u16 uses /fs:ro {
+    var buf: [4096]u8
+    let r = stdfs.ReadFileAll(logPath, buf[..])
+    guard r.err == 0 && r.val > 0 else {
+        return 0u16
+    }
+    let marker = b"port "
+    let hit = text.Find(buf[0..r.val], marker)
+    guard hit.is_some() else {
+        return 0u16
+    }
+    let start = hit.val + marker.len
+    var end = start
+    while end < r.val && buf[end] >= 48u8 && buf[end] <= 57u8 {
+        end += 1
+    }
+    guard end > start else {
+        return 0u16
+    }
+    let parsed = text.ParseUint(buf[start..end])
+    guard parsed.err == 0 && parsed.val > 0u64 && parsed.val <= 65535u64 else {
+        return 0u16
+    }
+    return parsed.val as u16
+}
+
+func cliE2eStopProc(pid: i32) uses /proc:exec {
+    guard pid > 0 else {
+        return
+    }
+    proc.kill(pid, 15)
+    var status: i32 = 0
+    var tries: usize = 0
+    while tries < 40 {
+        let w = proc.wait_nb(pid, &mut status)
+        if w.err == 0 && w.val {
+            return
+        }
+        tries += 1
+    }
+    proc.kill(pid, 9)
+    let _ = proc.wait_nb(pid, &mut status)
+}
+
+func cliE2eHttpRequest(port: u16, method: []u8, path: []u8, body: []u8, mut resp: []mut u8) -> (i32, usize, usize) uses /net:rw {
+    var addrBuf: [64]u8
+    var digits: [10]u8
+    let ds = text.FormatU64(port as u64, digits[..]) ?? b"0"
+    var an = text.Put(addrBuf[..], 0, b"127.0.0.1:")
+    an = text.Put(addrBuf[..], an, ds)
+    guard an <= addrBuf.len else {
+        return (0, 0, 0)
+    }
+    let d = net.dial_timeout(addrBuf[0..an].as_str(), 2000)
+    guard d.err == 0 else {
+        return (0, 0, 0)
+    }
+    let fd = d.val
+    defer net.close(fd)
+
+    var req: [1024]u8
+    var rn = text.Put(req[..], 0, method)
+    rn = text.Byte(req[..], rn, 32u8)
+    rn = text.Put(req[..], rn, path)
+    rn = text.Put(req[..], rn, b" HTTP/1.1\r\nHost: ")
+    rn = text.Put(req[..], rn, addrBuf[0..an])
+    rn = text.Put(req[..], rn, b"\r\nConnection: close\r\n")
+    if body.len > 0 {
+        var bdig: [24]u8
+        let bds = text.FormatU64(body.len as u64, bdig[..]) ?? b"0"
+        rn = text.Put(req[..], rn, b"Content-Type: application/json\r\nContent-Length: ")
+        rn = text.Put(req[..], rn, bds)
+        rn = text.Put(req[..], rn, b"\r\n")
+    }
+    rn = text.Put(req[..], rn, b"\r\n")
+    guard rn <= req.len && net.write_timeout(fd, req[0..rn], 2000).err == 0 else {
+        return (0, 0, 0)
+    }
+    if body.len > 0 && net.write_timeout(fd, body, 2000).err != 0 {
+        return (0, 0, 0)
+    }
+    var have: usize = 0
+    while have < resp.len {
+        let rd = net.read_timeout(fd, resp[have..], 3000)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        have += rd.val
+    }
+    let sp = text.FindByte(resp[0..have], 32u8)
+    var status: i32 = 0
+    if sp.is_some() {
+        let start = sp.val + 1
+        var end = start
+        while end < have && resp[end] >= 48u8 && resp[end] <= 57u8 {
+            end += 1
+        }
+        if end > start {
+            let p = text.ParseUint(resp[start..end])
+            if p.err == 0 {
+                status = p.val as i32
+            }
+        }
+    }
+    let sep = text.Find(resp[0..have], b"\r\n\r\n")
+    let bodyStart = if sep.is_some() { sep.val + 4 } else { have }
+    return (status, bodyStart, have)
+}
+
+test "cli e2e covers version, help, ui list/add/diff/theme, routes, deploy bundle, and export --single-file" {
+    var tmpBuf: [512]u8
+    let tn = cliE2eMakeTempDir(tmpBuf[..])
+    assert(tn > 0)
+    let tmpDir = tmpBuf[0..tn]
+    defer cliE2eRemoveTree(tmpDir)
+
+    var repoBuf: [4096]u8
+    let rn = cliE2eResolveRepoRoot(repoBuf[..])
+    let repoRoot = repoBuf[0..rn].as_str()
+
+    var binBuf: [512]u8
+    let bn = cliE2eBuildShimu(tmpDir, binBuf[..])
+    assert(bn > 0)
+    let bin = binBuf[0..bn].as_str()
+
+    var out: [65536]u8
+    var written: usize = 0
+
+    // version and help
+    var verArgs: [1]str = ["version"]
+    assert(cliE2eRun(bin, verArgs[..], out[..], &mut written) == 0)
+    assert(text.Find(out[0..written], b"shimu 0.7.0").is_some())
+
+    var helpArgs: [1]str = ["help"]
+    assert(cliE2eRun(bin, helpArgs[..], out[..], &mut written) == 0)
+    assert(text.Find(out[0..written], b"shimu version").is_some())
+    assert(text.Find(out[0..written], b"shimu deploy bundle").is_some())
+
+    // ui list
+    var listArgs: [2]str = ["ui", "list"]
+    assert(cliE2eRunInDir(tmpDir.as_str(), bin, repoRoot, listArgs[..], out[..], &mut written) == 0)
+    assert(written > 0)
+
+    // Scaffold a dashboard project and refuse overwriting it.
+    var appBuf: [512]u8
+    let an = cliE2eJoin(tmpDir, b"atlas", appBuf[..])
+    assert(an > 0)
+    let appDir = appBuf[0..an].as_str()
+    var newArgs: [6]str = ["new", appDir, "--template", "dashboard", "--name", "atlas"]
+    assert(cliE2eRunInDir(repoRoot, bin, repoRoot, newArgs[..], out[..], &mut written) == 0)
+    assert(cliE2eRunInDir(repoRoot, bin, repoRoot, newArgs[..], out[..], &mut written) != 0)
+
+    // routes
+    var routesArgs: [1]str = ["routes"]
+    assert(cliE2eRunInDir(appDir, bin, repoRoot, routesArgs[..], out[..], &mut written) == 0)
+    assert(text.Find(out[0..written], b"/guide static").is_some())
+    assert(text.Find(out[0..written], b"/objects/[slug] server").is_some())
+
+    // ui add / diff / overwrite guard
+    var addArgs: [3]str = ["ui", "add", "notice"]
+    assert(cliE2eRunInDir(appDir, bin, repoRoot, addArgs[..], out[..], &mut written) == 0)
+    var diffArgs: [3]str = ["ui", "diff", "notice"]
+    assert(cliE2eRunInDir(appDir, bin, repoRoot, diffArgs[..], out[..], &mut written) == 0)
+
+    var noticeBuf: [512]u8
+    let nn = cliE2eJoin(appBuf[0..an], b"app/ui/notice.html", noticeBuf[..])
+    assert(nn > 0)
+    let noticePath = noticeBuf[0..nn].as_str()
+    assert(fs.write_file(noticePath, b"Local changes").err == 0)
+    assert(cliE2eRunInDir(appDir, bin, repoRoot, diffArgs[..], out[..], &mut written) != 0)
+    assert(cliE2eRunInDir(appDir, bin, repoRoot, addArgs[..], out[..], &mut written) != 0)
+    var readBack: [256]u8
+    let rb = stdfs.ReadFileAll(noticePath, readBack[..])
+    assert(rb.err == 0 && text.Equal(readBack[0..rb.val], b"Local changes"))
+
+    // ui theme emits app/ui/theme.css
+    var themeArgs: [7]str = ["ui", "theme", "editorial", "--mode", "dark", "--density", "compact"]
+    let themeRc = cliE2eRunInDir(appDir, bin, repoRoot, themeArgs[..], out[..], &mut written)
+    assert(themeRc == 0)
+    var themeCssPath: [512]u8
+    let tcn = cliE2eJoin(appBuf[0..an], b"app/ui/theme.css", themeCssPath[..])
+    assert(tcn > 0)
+    var themeBuf: [65536]u8
+    let tRead = stdfs.ReadFileAll(themeCssPath[0..tcn].as_str(), themeBuf[..])
+    assert(tRead.err == 0 && tRead.val > 0)
+    assert(text.Find(themeBuf[0..tRead.val], b"data-shimu-theme=\"editorial\"").is_some())
+    assert(text.Find(themeBuf[0..tRead.val], b"data-theme=\"dark\"").is_some())
+
+    // deploy bundle emits hardened unit, Containerfile, and manifest.json
+    var bundleArgs: [2]str = ["deploy", "bundle"]
+    assert(cliE2eRunInDir(appDir, bin, repoRoot, bundleArgs[..], out[..], &mut written) == 0)
+    var svcPath: [512]u8
+    var cntPath: [512]u8
+    var manPath: [512]u8
+    let sn = cliE2eJoin(appBuf[0..an], b"dist/deploy/app.service", svcPath[..])
+    let cn = cliE2eJoin(appBuf[0..an], b"dist/deploy/Containerfile", cntPath[..])
+    let mn = cliE2eJoin(appBuf[0..an], b"dist/deploy/manifest.json", manPath[..])
+    assert(sn > 0 && cn > 0 && mn > 0)
+    var fbuf: [8192]u8
+    let sr = stdfs.ReadFileAll(svcPath[0..sn].as_str(), fbuf[..])
+    assert(sr.err == 0 && text.Find(fbuf[0..sr.val], b"NoNewPrivileges=true").is_some())
+    let cr = stdfs.ReadFileAll(cntPath[0..cn].as_str(), fbuf[..])
+    assert(cr.err == 0 && text.Find(fbuf[0..cr.val], b"FROM scratch").is_some())
+    let mr = stdfs.ReadFileAll(manPath[0..mn].as_str(), fbuf[..])
+    assert(mr.err == 0 && text.Find(fbuf[0..mr.val], b"\"--seal\"").is_some())
+
+    // export --single-file produces self-contained dist/index.html
+    var singlePage: [512]u8
+    let spn = cliE2eJoin(appBuf[0..an], b"public/index.html", singlePage[..])
+    assert(spn > 0)
+    let _ = fs.mkdir_all(appBuf[0..an].as_str())
+    var pubDir: [512]u8
+    let pdn = cliE2eJoin(appBuf[0..an], b"public", pubDir[..])
+    assert(pdn > 0 && fs.mkdir_all(pubDir[0..pdn].as_str()).err == 0)
+    assert(fs.write_file(singlePage[0..spn].as_str(), b"<!doctype html><html><head><title>Single</title></head><body><h1>OK</h1></body></html>").err == 0)
+    var exportArgs: [2]str = ["export", "--single-file"]
+    assert(cliE2eRunInDir(appDir, bin, repoRoot, exportArgs[..], out[..], &mut written) == 0)
+    var distIndex: [512]u8
+    let din = cliE2eJoin(appBuf[0..an], b"dist/index.html", distIndex[..])
+    assert(din > 0)
+    let dr = stdfs.ReadFileAll(distIndex[0..din].as_str(), fbuf[..])
+    assert(dr.err == 0 && text.Find(fbuf[0..dr.val], b"<h1>OK</h1>").is_some())
+}
+
+test "cli e2e scaffolds API app, builds it, and serves loopback HTTP routes" {
+    var tmpBuf: [512]u8
+    let tn = cliE2eMakeTempDir(tmpBuf[..])
+    assert(tn > 0)
+    let tmpDir = tmpBuf[0..tn]
+    defer cliE2eRemoveTree(tmpDir)
+
+    var repoBuf: [4096]u8
+    let rn = cliE2eResolveRepoRoot(repoBuf[..])
+    let repoRoot = repoBuf[0..rn].as_str()
+
+    var binBuf: [512]u8
+    let bn = cliE2eBuildShimu(tmpDir, binBuf[..])
+    assert(bn > 0)
+    let bin = binBuf[0..bn].as_str()
+
+    var apiBuf: [512]u8
+    let an = cliE2eJoin(tmpDir, b"api-app", apiBuf[..])
+    assert(an > 0)
+    let apiDir = apiBuf[0..an].as_str()
+
+    var out: [65536]u8
+    var written: usize = 0
+    var newArgs: [4]str = ["new", apiDir, "--template", "api"]
+    assert(cliE2eRunInDir(repoRoot, bin, repoRoot, newArgs[..], out[..], &mut written) == 0)
+    var buildArgs: [1]str = ["build"]
+    assert(cliE2eRunInDir(apiDir, bin, repoRoot, buildArgs[..], out[..], &mut written) == 0)
+
+    var appExeBuf: [512]u8
+    let aen = cliE2eJoin(apiBuf[0..an], b"bin/app", appExeBuf[..])
+    assert(aen > 0)
+    var logBuf: [512]u8
+    let ln = cliE2eJoin(tmpDir, b"api.log", logBuf[..])
+    assert(ln > 0)
+    let logPath = logBuf[0..ln].as_str()
+    var srvArgs: [2]str = ["--addr", "127.0.0.1:0"]
+    var env: [0]str
+    let started = proc.start(appExeBuf[0..aen].as_str(), srvArgs[..], env[..], "", "", logPath, logPath)
+    assert(started.err == 0 && started.val > 0)
+    let pid = started.val
+    defer cliE2eStopProc(pid)
+
+    var port: u16 = 0u16
+    var elapsed: i32 = 0
+    while elapsed < 5000 {
+        port = cliE2eParsePort(logPath)
+        if port > 0u16 {
+            break
+        }
+        clock.sleep_ms(50)
+        elapsed += 50
+    }
+    assert(port > 0u16)
+
+    var resp: [16384]u8
+    let (hStatus, hStart, hEnd) = cliE2eHttpRequest(port, b"GET", b"/healthz", b"", resp[..])
+    assert(hStatus == 200)
+    assert(text.Find(resp[hStart..hEnd], b"\"ok\":true").is_some())
+
+    let (rStatus, _, _) = cliE2eHttpRequest(port, b"GET", b"/readyz", b"", resp[..])
+    assert(rStatus == 200)
+
+    let (mStatus, _, _) = cliE2eHttpRequest(port, b"GET", b"/", b"", resp[..])
+    assert(mStatus == 404)
+
+    let (pStatus, pStart, pEnd) = cliE2eHttpRequest(port, b"POST", b"/api/v1/items", b"{\"name\":\"sky\"}", resp[..])
+    assert(pStatus == 200)
+    assert(text.Find(resp[pStart..pEnd], b"\"name\":\"sky\"").is_some())
+}
