@@ -58,6 +58,8 @@ kuda build --target=webgpu --assets dist/flight-assets --motion scene/flight/mot
 
 Drag to rotate the rosette and scroll to zoom. The [Selena guide](pages/content/selena-graph.md) explains the three GPU passes and how to change one motion parameter.
 
+Choose the expand icon next to **Flight** to inspect the piglet up close. Move the wings or rotate the model. Press Escape to return with the pose and camera intact. The rosette waits while the close-up is open.
+
 On the homepage, open **Flight** to change Shimu’s finish, move the wings or toggle the halo. Select **Reset** to restore the original camera, lighting and pose. Drag to orbit or focus the canvas and use the arrow keys. Hover over Shimu to move the light. Tap or press **W** to wink. With reduced motion, both scenes start paused and hover lighting stays off. Each scene has its own playback control. If the installed player lacks transparent embedding, Shimu keeps the vector illustration.
 
 On the homepage, select **Mesh**, **Refract** and **Composite** to explore the material. When the embedded Selena player supports material controls, switching views preserves the camera and playback position. In **Refract**, adjust the refractive index from 1.00 to 2.40. For older compilers the site has three standalone scenes. In that case switching loads a fresh frame with a reset camera and the index stays at 1.56. The player pauses offscreen and starts paused when you request reduced motion. Without a WebGPU adapter the illustration stays visible. **Send signal** uses the same WebAssembly packet writer and KDB decoder as the studio. The trace plots the bytes of the latest packet.
