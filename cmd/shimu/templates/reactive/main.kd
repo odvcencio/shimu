@@ -1,38 +1,404 @@
+// Zero-glue reactive .kdm project entry point.
+//
+// Modes:
+//   --check              Validate pages/app.kdm and emit all 7 split artifacts in memory
+//   --split [out_dir]    Split pages/app.kdm into out_dir (default .split_out)
+//   --build [out_dir]    Split and compile island.js + server_bin into out_dir
+//   --serve [port] | --addr <host:port> | (default)
+//                        Build (if needed) and serve the live reactive HTTP app
 pkg main
 
-import shimu.web.split
+import (
+    std.text
+    shimu.web.split
+)
 
-func main() -> i32 uses /fs:ro, /io/stdout:wo {
-    var src: [8192]u8
-    let fd = fs.open_ro("pages/app.kdm")
-    guard fd.err == 0 else {
-        println("starter: missing pages/app.kdm")
-        return 1
+const (
+    DEFAULT_OUT: str = ".split_out"
+    SRC_CAP: usize = 32768
+    OUT_CAP: usize = 49152
+)
+
+var gSrc: [SRC_CAP]u8
+var gOut: [OUT_CAP]u8
+var gPlan: split.SplitPlan
+
+func joinPath(mut out: []mut u8, base: []u8, rel: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
     }
-    defer fs.close(fd.val)
-    let sz = fs.fsize(fd.val)
-    guard sz.err == 0 && (sz.val as usize) <= src.len else {
-        println("starter: pages/app.kdm exceeds 8 KiB")
-        return 1
+    return text.Put(out, n, rel)
+}
+
+func fileExists(path: str) -> bool uses /fs:ro {
+    let f = fs.open_ro(path)
+    guard f.err == 0 else {
+        return false
     }
-    let rd = fs.pread(fd.val, 0u64, src[0..sz.val as usize])
-    guard rd.err == 0 else {
-        println("starter: failed to read pages/app.kdm")
-        return 1
+    fs.close(f.val)
+    return true
+}
+
+func readAll(path: str, mut out: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    guard sz > 0 && (sz as usize) <= out.len else {
+        fail 28
     }
-    var plan: split.SplitPlan
-    guard split.SplitSource(b"pages/app.kdm", src[0..rd.val], &mut plan) && plan.safe else {
-        println("starter: split failed closed")
-        return 1
+    var got: usize = 0
+    let target = sz as usize
+    while got < target {
+        let n = fs.pread(fd, got as u64, out[got..target])?
+        guard n > 0 else {
+            fail 5
+        }
+        got += n
     }
-    println(
-        "starter: reactive={} static={} server={} island={} optimistic={} edges={}",
-        plan.is_reactive,
-        plan.static_count,
-        plan.server_count,
-        plan.island_count,
-        plan.optimistic_count,
-        plan.dep_edge_count,
-    )
+    return got
+}
+
+func findKuda(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
+    let envBin = os.env("KUDA_BIN") ?? ""
+    if envBin.len > 0 && fileExists(envBin) {
+        return text.Put(out, 0, str.as_bytes(envBin))
+    }
+    let pathEnv = str.as_bytes(os.env("PATH") ?? "")
+    var start: usize = 0
+    while start < pathEnv.len {
+        var end = start
+        while end < pathEnv.len && pathEnv[end] != 58u8 {
+            end += 1
+        }
+        if end > start {
+            let n = joinPath(out, pathEnv[start..end], b"kuda")
+            if n <= out.len && fileExists(out[0..n].as_str()) {
+                return n
+            }
+        }
+        start = end + 1
+    }
     return 0
+}
+
+func findShimuReplace(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
+    var manifest: [4096]u8
+    let got = readAll("kuda.toml", manifest[..])
+    if got.err == 0 {
+        let needle = b"\"github.com/odvcencio/shimu\" = \""
+        let hit = text.Find(manifest[0..got.val], needle)
+        if hit.is_some() {
+            let s = hit.val + needle.len
+            let endQ = text.FindByte(manifest[s..got.val], 34u8)
+            if endQ.is_some() && endQ.val > 0 && endQ.val <= out.len {
+                return text.Put(out, 0, manifest[s..s + endQ.val])
+            }
+        }
+    }
+    let sp = os.env("SHIMU_PATH") ?? ""
+    if sp.len > 0 && sp.len <= out.len {
+        return text.Put(out, 0, str.as_bytes(sp))
+    }
+    return 0
+}
+
+func loadAndValidatePlan(kdmPath: str) -> !usize uses /fs:ro, /io/stdout:wo {
+    let sz = readAll(kdmPath, gSrc[..])?
+    let ok = split.SplitSource(str.as_bytes(kdmPath), gSrc[0..sz], &mut gPlan)
+    guard ok && gPlan.safe &&
+        split.SplitPlanSafe(gPlan.has_cap_escape, gPlan.has_leaked_symbol, gPlan.truncated, gPlan.syntax_error, gPlan.placement_report.ok) &&
+        split.ReactiveSplitSafe(gPlan.has_dangling_invalidation, gPlan.has_dangling_optimistic, gPlan.has_dangling_read) else {
+        println("starter: split validation failed closed")
+        fail 71
+    }
+    for idx in 0..split.SPLIT_ARTIFACT_COUNT {
+        let _ = split.EmitSplitArtifact(&gPlan, gSrc[0..sz], idx, gOut[..])?
+    }
+    return sz
+}
+
+func writeSplitArtifacts(srcLen: usize, outDir: []u8) -> !void uses /fs:rw {
+    var bDir: [560]u8
+    let bn = joinPath(bDir[..], outDir, b"browser")
+    guard bn <= bDir.len else {
+        fail 36
+    }
+    fs.mkdir_all(bDir[0..bn].as_str())?
+    var pBuf: [560]u8
+    for idx in 0..split.SPLIT_ARTIFACT_COUNT {
+        let rel = split.SplitArtifactRelPath(idx)
+        let n = split.EmitSplitArtifact(&gPlan, gSrc[0..srcLen], idx, gOut[..])?
+        let pn = joinPath(pBuf[..], outDir, rel)
+        guard pn <= pBuf.len else {
+            fail 36
+        }
+        let wr = fs.write_file(pBuf[0..pn].as_str(), gOut[0..n])?
+        guard wr == n else {
+            fail 5
+        }
+    }
+}
+
+func writeReactiveManifest(outDir: []u8, shimuPath: []u8) -> !void uses /fs:rw {
+    var buf: [2048]u8
+    var n = text.Put(buf[..], 0, b"[package]\nname = \"starter_reactive\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nshimu = \"github.com/odvcencio/shimu@v0.8.1\"\n\n[replace]\n\"github.com/odvcencio/shimu\" = \"")
+    n = text.Put(buf[..], n, shimuPath)
+    n = text.Put(buf[..], n, b"\"\n\n[targets]\nenabled = [\"bin\"]\n\n[capabilities]\nallow = [\"/env:ro\", \"/fs:ro\", \"/net:rw\", \"/clock:ro\", \"/rand:ro\", \"/io/stdout:wo\"]\n")
+    guard n <= buf.len else {
+        fail 28
+    }
+    var pBuf: [560]u8
+    let pn = joinPath(pBuf[..], outDir, b"kuda.toml")
+    guard pn <= pBuf.len else {
+        fail 36
+    }
+    let wr = fs.write_file(pBuf[0..pn].as_str(), buf[0..n])?
+    guard wr == n else {
+        fail 5
+    }
+}
+
+func buildReactive(outDir: []u8) -> !void uses /env:ro, /fs:rw, /proc:exec, /io/stdout:wo {
+    let srcLen = loadAndValidatePlan("pages/app.kdm")?
+    writeSplitArtifacts(srcLen, outDir)?
+
+    var shimuBuf: [4096]u8
+    let sl = findShimuReplace(shimuBuf[..])
+    guard sl > 0 else {
+        println("starter: missing shimu [replace] path in kuda.toml or SHIMU_PATH")
+        fail 2
+    }
+    writeReactiveManifest(outDir, shimuBuf[0..sl])?
+
+    var kudaBuf: [4096]u8
+    let kn = findKuda(kudaBuf[..])
+    guard kn > 0 else {
+        println("starter: kuda not found in KUDA_BIN or PATH")
+        fail 2
+    }
+    let kudaBin = kudaBuf[0..kn].as_str()
+
+    var iKd: [560]u8
+    let iKdLen = joinPath(iKd[..], outDir, b"browser/island_gen.kd")
+    var iJs: [560]u8
+    let iJsLen = joinPath(iJs[..], outDir, b"island.js")
+    var logBuf: [8192]u8
+    var written: usize = 0
+    var jsArgs: [6]str = ["build", "--target=browser", "--compact", "-o", iJs[0..iJsLen].as_str(), iKd[0..iKdLen].as_str()]
+    let jr = proc.run(kudaBin, jsArgs[..], b"", logBuf[..], &mut written, 60000)?
+    guard jr == 0 else {
+        println("starter: island.js build failed: {}", logBuf[0..written].as_str())
+        fail 71
+    }
+
+    var srvBin: [560]u8
+    let sbLen = joinPath(srvBin[..], outDir, b"server_bin")
+    var sArgs: [4]str = ["build", "-o", srvBin[0..sbLen].as_str(), outDir.as_str()]
+    written = 0
+    let sr = proc.run(kudaBin, sArgs[..], b"", logBuf[..], &mut written, 90000)?
+    guard sr == 0 else {
+        println("starter: server_bin build failed: {}", logBuf[0..written].as_str())
+        fail 71
+    }
+}
+
+func parsePort(raw: []u8) -> ?u16 {
+    guard raw.len > 0 else {
+        return none
+    }
+    let parsed = text.ParseUint(raw)
+    guard parsed.err == 0 && parsed.val <= 65535u64 else {
+        return none
+    }
+    return some(parsed.val as u16)
+}
+
+func parseAddrPort(addr: []u8) -> ?u16 {
+    var i = addr.len
+    while i > 0 {
+        i -= 1
+        if addr[i] == 58u8 {
+            return parsePort(addr[i + 1..addr.len])
+        }
+    }
+    return parsePort(addr)
+}
+
+func serveReactive(outDir: []u8, port: u16) -> i32 uses /env:ro, /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    var srvBin: [560]u8
+    let sbLen = joinPath(srvBin[..], outDir, b"server_bin")
+    var iJs: [560]u8
+    let iJsLen = joinPath(iJs[..], outDir, b"island.js")
+    if !fileExists(srvBin[0..sbLen].as_str()) || !fileExists(iJs[0..iJsLen].as_str()) {
+        let br = buildReactive(outDir)
+        if br.err != 0 {
+            return 1
+        }
+    }
+    var envIsland: [600]u8
+    let e0 = text.Put(envIsland[..], 0, b"SHIMU_ISLAND_JS=")
+    let e1 = text.Put(envIsland[..], e0, iJs[0..iJsLen])
+
+    var envSecret: [512]u8
+    var envEditor: [512]u8
+    var envViewer: [512]u8
+    var envList: [4]str
+    var ec: usize = 0
+    envList[ec] = envIsland[0..e1].as_str()
+    ec += 1
+    let sec = os.env("SHIMU_SECRET") ?? ""
+    if sec.len > 0 && sec.len + 13 <= envSecret.len {
+        let n = text.Put(envSecret[..], text.Put(envSecret[..], 0, b"SHIMU_SECRET="), str.as_bytes(sec))
+        envList[ec] = envSecret[0..n].as_str()
+        ec += 1
+    }
+    let ed = os.env("SHIMU_EDITOR_TOKEN") ?? ""
+    if ed.len > 0 && ed.len + 19 <= envEditor.len {
+        let n = text.Put(envEditor[..], text.Put(envEditor[..], 0, b"SHIMU_EDITOR_TOKEN="), str.as_bytes(ed))
+        envList[ec] = envEditor[0..n].as_str()
+        ec += 1
+    }
+    let vw = os.env("SHIMU_VIEWER_TOKEN") ?? ""
+    if vw.len > 0 && vw.len + 19 <= envViewer.len {
+        let n = text.Put(envViewer[..], text.Put(envViewer[..], 0, b"SHIMU_VIEWER_TOKEN="), str.as_bytes(vw))
+        envList[ec] = envViewer[0..n].as_str()
+        ec += 1
+    }
+
+    var pBuf: [16]u8
+    let pStr = (text.FormatU64(port as u64, pBuf[..]) ?? b"8080").as_str()
+    var runArgs: [3]str = [srvBin[0..sbLen].as_str(), "--port", pStr]
+    var stdinW: i32 = -1
+    var stdoutR: i32 = -1
+    let started = proc.start_pipes(srvBin[0..sbLen].as_str(), runArgs[..], envList[0..ec], "", &mut stdinW, &mut stdoutR)
+    guard started.err == 0 else {
+        println("starter: failed to start reactive server (err={})", started.err)
+        return 1
+    }
+    let childPid = started.val
+    if stdinW >= 0 {
+        fs.close(stdinW)
+    }
+    defer {
+        if stdoutR >= 0 {
+            fs.close(stdoutR)
+        }
+        var st: i32 = 0
+        let _ = proc.kill(childPid, 15)
+        let _ = proc.wait_nb(childPid, &mut st)
+    }
+
+    var line: [256]u8
+    var lpos: usize = 0
+    while lpos < line.len {
+        let r = fs.read_fd(stdoutR, line[lpos..lpos + 1])
+        if r.err != 0 || r.val == 0 {
+            break
+        }
+        if line[lpos] == 10u8 {
+            break
+        }
+        lpos += 1
+    }
+    let ready = line[0..lpos]
+    let ppos = text.Find(ready, b"127.0.0.1:")
+    if ppos.is_some() {
+        let assigned = ready[ppos.val + 10..ready.len]
+        println("Listening on port {}", text.TrimAscii(assigned).as_str())
+    } else {
+        println("starter: unexpected server startup line: {}", ready.as_str())
+        return 1
+    }
+    var status: i32 = 0
+    while true {
+        let w = proc.wait_nb(childPid, &mut status)
+        if w.err != 0 || w.val {
+            return status
+        }
+        clock.sleep_ms(20)
+    }
+    return 0
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    if os.argc() >= 2 && text.Equal(str.as_bytes(os.argv(1)), b"--check") {
+        let r = loadAndValidatePlan("pages/app.kdm")
+        if r.err != 0 {
+            return 1
+        }
+        println(
+            "starter: reactive={} static={} server={} island={} optimistic={} edges={}",
+            gPlan.is_reactive,
+            gPlan.static_count,
+            gPlan.server_count,
+            gPlan.island_count,
+            gPlan.optimistic_count,
+            gPlan.dep_edge_count,
+        )
+        return 0
+    }
+    if os.argc() >= 2 && text.Equal(str.as_bytes(os.argv(1)), b"--split") {
+        let outDir = if os.argc() >= 3 { str.as_bytes(os.argv(2)) } else { str.as_bytes(DEFAULT_OUT) }
+        let srcLen = loadAndValidatePlan("pages/app.kdm")
+        if srcLen.err != 0 {
+            return 1
+        }
+        if writeSplitArtifacts(srcLen.val, outDir).err != 0 {
+            println("starter: failed to write split artifacts")
+            return 1
+        }
+        println(
+            "starter: split ok reactive={} static={} server={} island={} optimistic={} edges={}",
+            gPlan.is_reactive,
+            gPlan.static_count,
+            gPlan.server_count,
+            gPlan.island_count,
+            gPlan.optimistic_count,
+            gPlan.dep_edge_count,
+        )
+        return 0
+    }
+    if os.argc() >= 2 && text.Equal(str.as_bytes(os.argv(1)), b"--build") {
+        let outDir = if os.argc() >= 3 { str.as_bytes(os.argv(2)) } else { str.as_bytes(DEFAULT_OUT) }
+        if buildReactive(outDir).err != 0 {
+            return 1
+        }
+        println("starter: built reactive server and island.js in {}", outDir.as_str())
+        return 0
+    }
+    var port: u16 = 8080u16
+    let envAddr = os.env("SHIMU_ADDR") ?? ""
+    if envAddr.len > 0 {
+        let p = parseAddrPort(str.as_bytes(envAddr))
+        guard p.is_some() else {
+            return 2
+        }
+        port = p.val
+    } else {
+        let envPort = os.env("PORT") ?? ""
+        if envPort.len > 0 {
+            let p = parsePort(str.as_bytes(envPort))
+            guard p.is_some() else {
+                return 2
+            }
+            port = p.val
+        }
+    }
+    if os.argc() >= 3 && text.Equal(str.as_bytes(os.argv(1)), b"--addr") {
+        let p = parseAddrPort(str.as_bytes(os.argv(2)))
+        guard p.is_some() else {
+            return 2
+        }
+        port = p.val
+    } else if os.argc() >= 2 && text.Equal(str.as_bytes(os.argv(1)), b"--serve") {
+        if os.argc() >= 3 {
+            let p = parsePort(str.as_bytes(os.argv(2)))
+            guard p.is_some() else {
+                return 2
+            }
+            port = p.val
+        }
+    }
+    return serveReactive(str.as_bytes(DEFAULT_OUT), port)
 }

@@ -345,7 +345,7 @@ func putU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
     return text.Put(out, pos, text.FormatU64(val, tmp[..]) ?? b"0")
 }
 
-func writeResp(mut out: []mut u8, status: []u8, ctype: []u8, extraHdr: []u8, body: []u8) -> usize {
+func writeResp(mut out: []mut u8, headOnly: bool, status: []u8, ctype: []u8, extraHdr: []u8, body: []u8) -> usize {
     var p = text.Put(out, 0, b"HTTP/1.1 ")
     p = text.Put(out, p, status)
     p = text.Put(out, p, b"\r\nContent-Type: ")
@@ -357,7 +357,13 @@ func writeResp(mut out: []mut u8, status: []u8, ctype: []u8, extraHdr: []u8, bod
         p = text.Put(out, p, extraHdr)
     }
     p = text.Put(out, p, b"\r\nConnection: close\r\n\r\n")
-    guard p <= out.len && body.len <= out.len - p else {
+    guard p <= out.len else {
+        return 0
+    }
+    if headOnly {
+        return p
+    }
+    guard body.len <= out.len - p else {
         return 0
     }
     return text.Put(out, p, body)
@@ -410,31 +416,41 @@ func renderHtml(mut out: []mut u8) -> usize {
     return text.Put(out, p, b"<script type=\"module\">import { mountCgiViewport } from '/cgi_viewport.js'; mountCgiViewport(document.querySelector('[data-cgi-root]'), { apiBase: '/api' });</script></body></html>")
 }
 
-func serveGpuBuf(mut respOut: []mut u8, buf: []u8, size: usize) -> (usize, usize) {
+func serveGpuBuf(mut respOut: []mut u8, headOnly: bool, buf: []u8, size: usize) -> (usize, usize) {
     guard size <= buf.len else {
-        return (500, writeResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"gpu buffer overflow"))
+        return (500, writeResp(respOut, headOnly, b"500 Internal Server Error", b"text/plain", b"", b"gpu buffer overflow"))
     }
-    return (200, writeResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", buf[0..size]))
+    return (200, writeResp(respOut, headOnly, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", buf[0..size]))
 }
 
-func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usize, usize) uses /fs:ro {
+func dispatch(mut app: &mut CgiApp, method: http.Method, target: []u8, mut respOut: []mut u8) -> (usize, usize) uses /fs:ro {
+    let headOnly = method == http.Method.Head
+    guard method == http.Method.Get || headOnly else {
+        return (405, writeResp(respOut, false, b"405 Method Not Allowed", b"text/plain", b"Allow: GET, HEAD", b"method not allowed"))
+    }
     let path = targetPath(target)
     if text.Equal(path, b"/") {
         var html: [4096]u8
         let n = renderHtml(html[..])
-        return (200, writeResp(respOut, b"200 OK", b"text/html; charset=utf-8", b"", html[0..n]))
+        return (200, writeResp(respOut, headOnly, b"200 OK", b"text/html; charset=utf-8", b"", html[0..n]))
     }
     if text.Equal(path, b"/cgi_viewport.js") {
         var jsBuf: [65536]u8
         let (st, nJs) = readExact("public/cgi_viewport.js", jsBuf[..])
         if st == 200 {
-            let rLen = writeResp(respOut, b"200 OK", b"application/javascript; charset=utf-8", b"", jsBuf[0..nJs])
+            let rLen = writeResp(respOut, headOnly, b"200 OK", b"application/javascript; charset=utf-8", b"", jsBuf[0..nJs])
             if rLen > 0 {
                 return (200, rLen)
             }
-            return (500, writeResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"response overflow"))
+            return (500, writeResp(respOut, headOnly, b"500 Internal Server Error", b"text/plain", b"", b"response overflow"))
         }
-        return (404, writeResp(respOut, b"404 Not Found", b"text/plain", b"", b"cgi_viewport.js not found"))
+        if st == 413 {
+            return (413, writeResp(respOut, headOnly, b"413 Payload Too Large", b"text/plain", b"", b"cgi_viewport.js exceeds buffer"))
+        }
+        if st == 500 {
+            return (500, writeResp(respOut, headOnly, b"500 Internal Server Error", b"text/plain", b"", b"cgi_viewport.js read failed"))
+        }
+        return (404, writeResp(respOut, headOnly, b"404 Not Found", b"text/plain", b"", b"cgi_viewport.js not found"))
     }
     if text.Equal(path, b"/api/render/frame") {
         var aov = cgi.AovChannel.Beauty
@@ -442,7 +458,7 @@ func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usi
         if aovQ.has_val {
             let parsed = cgi.ParseAovName(aovQ.val.as_str())
             guard parsed.has_val else {
-                return (400, writeResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid aov"))
+                return (400, writeResp(respOut, headOnly, b"400 Bad Request", b"text/plain", b"", b"invalid aov"))
             }
             aov = parsed.val
         }
@@ -451,7 +467,7 @@ func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usi
         if tmQ.has_val {
             let parsed = cgi.ParseToneMapName(tmQ.val.as_str())
             guard parsed.has_val else {
-                return (400, writeResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid tonemap"))
+                return (400, writeResp(respOut, headOnly, b"400 Bad Request", b"text/plain", b"", b"invalid tonemap"))
             }
             tm = parsed.val
         }
@@ -466,7 +482,7 @@ func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usi
         var aovs = appAovs(app)
         let (n, err) = app.session.EncodeAovRgba8(&aovs, aov, tm, ev, app.cfg.base.useSpectral, app.bloom[..], app.rgba[..])
         guard err == cgi.CgiError.Ok && n == SceneRgba else {
-            return (500, writeResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"frame encode failed"))
+            return (500, writeResp(respOut, headOnly, b"500 Internal Server Error", b"text/plain", b"", b"frame encode failed"))
         }
         var hdr: [160]u8
         var hp = text.Put(hdr[..], 0, b"X-CGI-Width: ")
@@ -477,44 +493,44 @@ func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usi
         hp = text.Put(hdr[..], hp, str.as_bytes(cgi.AovName(aov)))
         hp = text.Put(hdr[..], hp, b"\r\nX-CGI-ToneMap: ")
         hp = text.Put(hdr[..], hp, str.as_bytes(cgi.ToneMapName(tm)))
-        return (200, writeResp(respOut, b"200 OK", b"application/octet-stream", hdr[0..hp], app.rgba[0..n]))
+        return (200, writeResp(respOut, headOnly, b"200 OK", b"application/octet-stream", hdr[0..hp], app.rgba[0..n]))
     }
     if text.Equal(path, b"/api/render/exr") {
         var aovs = appAovs(app)
         let (n, err) = app.session.ExportOpenExr(&aovs, app.exr[..])
         guard err == cgi.CgiError.Ok && n > 0 else {
-            return (500, writeResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"exr export failed"))
+            return (500, writeResp(respOut, headOnly, b"500 Internal Server Error", b"text/plain", b"", b"exr export failed"))
         }
-        return (200, writeResp(respOut, b"200 OK", b"application/octet-stream", b"Content-Disposition: attachment; filename=\"starter.exr\"", app.exr[0..n]))
+        return (200, writeResp(respOut, headOnly, b"200 OK", b"application/octet-stream", b"Content-Disposition: attachment; filename=\"starter.exr\"", app.exr[0..n]))
     }
     if text.Equal(path, b"/api/gpu/descriptor") {
         var dBuf: [1024]u8
         let n = cgi.FormatGpuDescriptorJson(&app.gpuSizes, dBuf[..])
         guard n.has_val else {
-            return (500, writeResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"descriptor failed"))
+            return (500, writeResp(respOut, headOnly, b"500 Internal Server Error", b"text/plain", b"", b"descriptor failed"))
         }
-        return (200, writeResp(respOut, b"200 OK", b"application/json", b"", dBuf[0..n.val]))
+        return (200, writeResp(respOut, headOnly, b"200 OK", b"application/json", b"", dBuf[0..n.val]))
     }
     if text.Equal(path, b"/api/gpu/wgsl") {
-        return (200, writeResp(respOut, b"200 OK", b"text/plain; charset=utf-8", b"", str.as_bytes(cgi.GpuKernelWgsl())))
+        return (200, writeResp(respOut, headOnly, b"200 OK", b"text/plain; charset=utf-8", b"", str.as_bytes(cgi.GpuKernelWgsl())))
     }
     if text.Equal(path, b"/api/gpu/buf/meta") {
-        return serveGpuBuf(respOut, app.metaBuf[..], app.gpuSizes.metaBytes)
+        return serveGpuBuf(respOut, headOnly, app.metaBuf[..], app.gpuSizes.metaBytes)
     }
     if text.Equal(path, b"/api/gpu/buf/bvh") {
-        return serveGpuBuf(respOut, app.bvhBuf[..], app.gpuSizes.bvhBytes)
+        return serveGpuBuf(respOut, headOnly, app.bvhBuf[..], app.gpuSizes.bvhBytes)
     }
     if text.Equal(path, b"/api/gpu/buf/tri") {
-        return serveGpuBuf(respOut, app.triBuf[..], app.gpuSizes.triBytes)
+        return serveGpuBuf(respOut, headOnly, app.triBuf[..], app.gpuSizes.triBytes)
     }
     if text.Equal(path, b"/api/gpu/buf/mat") {
-        return serveGpuBuf(respOut, app.matBuf[..], app.gpuSizes.matBytes)
+        return serveGpuBuf(respOut, headOnly, app.matBuf[..], app.gpuSizes.matBytes)
     }
     if text.Equal(path, b"/api/gpu/buf/light") {
-        return serveGpuBuf(respOut, app.lightBuf[..], app.gpuSizes.lightBytes)
+        return serveGpuBuf(respOut, headOnly, app.lightBuf[..], app.gpuSizes.lightBytes)
     }
     if text.Equal(path, b"/api/gpu/buf/env") {
-        return serveGpuBuf(respOut, app.envDummy[..], cgi.GpuEnvDummyBytes)
+        return serveGpuBuf(respOut, headOnly, app.envDummy[..], cgi.GpuEnvDummyBytes)
     }
     if text.Equal(path, b"/api/pick") {
         let xQ = findParam(target, b"x")
@@ -522,7 +538,7 @@ func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usi
         let pxOpt = if xQ.has_val { parseUsizeDec(xQ.val) } else { some(SceneW / 2) }
         let pyOpt = if yQ.has_val { parseUsizeDec(yQ.val) } else { some(SceneH / 2) }
         guard pxOpt.has_val && pyOpt.has_val else {
-            return (400, writeResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid pixel coords"))
+            return (400, writeResp(respOut, headOnly, b"400 Bad Request", b"text/plain", b"", b"invalid pixel coords"))
         }
         var effCam = app.cam
         let cxQ = findParam(target, b"cx")
@@ -533,7 +549,7 @@ func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usi
         let tzQ = findParam(target, b"tz")
         if cxQ.has_val || cyQ.has_val || czQ.has_val || txQ.has_val || tyQ.has_val || tzQ.has_val {
             guard cxQ.has_val && cyQ.has_val && czQ.has_val && txQ.has_val && tyQ.has_val && tzQ.has_val else {
-                return (400, writeResp(respOut, b"400 Bad Request", b"text/plain", b"", b"incomplete camera pose"))
+                return (400, writeResp(respOut, headOnly, b"400 Bad Request", b"text/plain", b"", b"incomplete camera pose"))
             }
             let cx = parseStrictF64(cxQ.val)
             let cy = parseStrictF64(cyQ.val)
@@ -542,13 +558,13 @@ func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usi
             let ty = parseStrictF64(tyQ.val)
             let tz = parseStrictF64(tzQ.val)
             guard cx.has_val && cy.has_val && cz.has_val && tx.has_val && ty.has_val && tz.has_val else {
-                return (400, writeResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid camera pose"))
+                return (400, writeResp(respOut, headOnly, b"400 Bad Request", b"text/plain", b"", b"invalid camera pose"))
             }
             let dx = tx.val - cx.val
             let dy = ty.val - cy.val
             let dz = tz.val - cz.val
             guard dx * dx + dy * dy + dz * dz > 0.000001 else {
-                return (400, writeResp(respOut, b"400 Bad Request", b"text/plain", b"", b"degenerate camera pose"))
+                return (400, writeResp(respOut, headOnly, b"400 Bad Request", b"text/plain", b"", b"degenerate camera pose"))
             }
             effCam.pos = selena.Vec3.{ x: cx.val, y: cy.val, z: cz.val }
             effCam.target = selena.Vec3.{ x: tx.val, y: ty.val, z: tz.val }
@@ -561,11 +577,11 @@ func dispatch(mut app: &mut CgiApp, target: []u8, mut respOut: []mut u8) -> (usi
         var pickBuf: [1024]u8
         let (n, err) = cgi.PickProvenanceJson(&app.scene, &effCam, &app.cfg.base, &app.flat, pxOpt.val, pyOpt.val, attr, pickBuf[..])
         guard err == cgi.CgiError.Ok && n > 0 else {
-            return (400, writeResp(respOut, b"400 Bad Request", b"text/plain", b"", b"pick failed"))
+            return (400, writeResp(respOut, headOnly, b"400 Bad Request", b"text/plain", b"", b"pick failed"))
         }
-        return (200, writeResp(respOut, b"200 OK", b"application/json", b"", pickBuf[0..n]))
+        return (200, writeResp(respOut, headOnly, b"200 OK", b"application/json", b"", pickBuf[0..n]))
     }
-    return (404, writeResp(respOut, b"404 Not Found", b"text/plain", b"", b"not found"))
+    return (404, writeResp(respOut, headOnly, b"404 Not Found", b"text/plain", b"", b"not found"))
 }
 
 func readU32LE(buf: []u8, off: usize) -> u32 {
@@ -586,44 +602,64 @@ func runSelftest() -> i32 uses /fs:ro, /io/stdout:wo {
         return 1
     }
     var resp: [163840]u8
-    let (sHtml, nHtml) = dispatch(&mut gApp, b"/", resp[..])
+    let (sHtml, nHtml) = dispatch(&mut gApp, http.Method.Get, b"/", resp[..])
     guard sHtml == 200 && text.Find(resp[0..nHtml], b"data-cgi-canvas").has_val else {
         return 1
     }
-    let (sJs, _) = dispatch(&mut gApp, b"/cgi_viewport.js", resp[..])
+    let (sJs, _) = dispatch(&mut gApp, http.Method.Get, b"/cgi_viewport.js", resp[..])
     guard sJs == 200 else {
         return 1
     }
-    let (sFrame, nFrame) = dispatch(&mut gApp, b"/api/render/frame?aov=beauty&tonemap=agx&ev=0.5", resp[..])
+    let (sHead, nHead) = dispatch(&mut gApp, http.Method.Head, b"/api/render/frame", resp[..])
+    guard sHead == 200 && bodyStart(resp[0..nHead]) == nHead else {
+        return 1
+    }
+    let (sPost, nPost) = dispatch(&mut gApp, http.Method.Post, b"/api/render/frame", resp[..])
+    guard sPost == 405 && text.Find(resp[0..nPost], b"Allow: GET, HEAD").has_val else {
+        return 1
+    }
+    let (sFrame, nFrame) = dispatch(&mut gApp, http.Method.Get, b"/api/render/frame?aov=beauty&tonemap=agx&ev=0.5", resp[..])
     guard sFrame == 200 && nFrame - bodyStart(resp[0..nFrame]) == SceneRgba else {
         return 1
     }
-    let (sExr, nExr) = dispatch(&mut gApp, b"/api/render/exr", resp[..])
+    let (sExr, nExr) = dispatch(&mut gApp, http.Method.Get, b"/api/render/exr", resp[..])
     let eb = bodyStart(resp[0..nExr])
-    guard sExr == 200 && nExr - eb > 256 && readU32LE(resp[eb..nExr], 0) == selena.EXR_MAGIC else {
+    guard sExr == 200 && nExr - eb > 256 && readU32LE(resp[eb..nExr], 0) == selena.EXR_MAGIC && (readU32LE(resp[eb..nExr], 4) & selena.EXR_FLAG_MULTIPART) != 0u32 else {
         return 1
     }
-    let (sDesc, nDesc) = dispatch(&mut gApp, b"/api/gpu/descriptor", resp[..])
+    let (sDesc, nDesc) = dispatch(&mut gApp, http.Method.Get, b"/api/gpu/descriptor", resp[..])
     guard sDesc == 200 && text.Find(resp[0..nDesc], b"\"layout\":\"std430\"").has_val else {
         return 1
     }
-    let (sWgsl, nWgsl) = dispatch(&mut gApp, b"/api/gpu/wgsl", resp[..])
+    let (sWgsl, nWgsl) = dispatch(&mut gApp, http.Method.Get, b"/api/gpu/wgsl", resp[..])
     guard sWgsl == 200 && nWgsl - bodyStart(resp[0..nWgsl]) > 1000 else {
         return 1
     }
     let bufs: [6]str = ["/api/gpu/buf/meta", "/api/gpu/buf/bvh", "/api/gpu/buf/tri", "/api/gpu/buf/mat", "/api/gpu/buf/light", "/api/gpu/buf/env"]
     for bPath in bufs {
-        let (st, nr) = dispatch(&mut gApp, str.as_bytes(bPath), resp[..])
+        let (st, nr) = dispatch(&mut gApp, http.Method.Get, str.as_bytes(bPath), resp[..])
         guard st == 200 && text.Find(resp[0..bodyStart(resp[0..nr])], b"X-CGI-Layout: std430").has_val else {
             return 1
         }
     }
-    let (sPick, nPick) = dispatch(&mut gApp, b"/api/pick?x=16&y=16&attr=material", resp[..])
-    guard sPick == 200 && text.Find(resp[0..nPick], b"\"winningLayer\":\"look_override\"").has_val else {
+    let (spLeft, npLeft) = dispatch(&mut gApp, http.Method.Get, b"/api/pick?x=16&y=16&attr=material&cx=1.5&cy=0.0&cz=0.0&tx=-2.0&ty=0.0&tz=0.0", resp[..])
+    guard spLeft == 200 && text.Find(resp[0..npLeft], b"\"primPath\":\"/studio/left_wall\"").has_val else {
         return 1
     }
-    let (sBadPose, _) = dispatch(&mut gApp, b"/api/pick?x=16&y=16&cx=0", resp[..])
+    let (sBadPose, _) = dispatch(&mut gApp, http.Method.Get, b"/api/pick?x=16&y=16&cx=0", resp[..])
     guard sBadPose == 400 else {
+        return 1
+    }
+    let (sNanPose, _) = dispatch(&mut gApp, http.Method.Get, b"/api/pick?x=16&y=16&cx=NaN&cy=0&cz=0&tx=0&ty=0&tz=-1", resp[..])
+    guard sNanPose == 400 else {
+        return 1
+    }
+    let (sDegPose, _) = dispatch(&mut gApp, http.Method.Get, b"/api/pick?x=16&y=16&cx=0&cy=0&cz=0&tx=0&ty=0&tz=0", resp[..])
+    guard sDegPose == 400 else {
+        return 1
+    }
+    let (sPick, nPick) = dispatch(&mut gApp, http.Method.Get, b"/api/pick?x=16&y=16&attr=material", resp[..])
+    guard sPick == 200 && text.Find(resp[0..nPick], b"\"primPath\":\"/studio/back_wall\"").has_val && text.Find(resp[0..nPick], b"\"winningLayer\":\"look_override\"").has_val else {
         return 1
     }
     println("CGI_OK")
@@ -669,7 +705,7 @@ func serve(addr: str) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
         let fd = fdRes.val
         let reqOpt = kserver.Receive(fd, reqBuf[..], pol.idle_timeout_ms)
         if reqOpt.is_some() {
-            let (_, rLen) = dispatch(&mut gApp, reqOpt.val.target, respBuf[..])
+            let (_, rLen) = dispatch(&mut gApp, reqOpt.val.method, reqOpt.val.target, respBuf[..])
             if rLen > 0 {
                 let _ = writeAll(fd, respBuf[0..rLen])
             }

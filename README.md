@@ -58,9 +58,10 @@ You need Linux on x86-64, [Kuda `v0.23.0`](https://github.com/odvcencio/kuda) (v
    DeltaDB is optional for local development.
    ```
 
-3. Scaffold a project with any of the 7 templates (`api|fullstack|dashboard|game|slides|reactive|cgi`):
+3. Leave the Shimu repository checkout (`cd ..` or into your projects directory) and scaffold a project with any of the 7 templates (`api|fullstack|dashboard|game|slides|reactive|cgi`):
 
    ```sh
+   cd /path/to/your/projects
    shimu new nightwatch --template dashboard --name nightwatch
    # Or try the Kuda v0.23.0 zero-glue reactive or CGI viewport starters:
    shimu new taskboard --template reactive --name taskboard
@@ -77,6 +78,8 @@ You need Linux on x86-64, [Kuda `v0.23.0`](https://github.com/odvcencio/kuda) (v
    $ SHIMU_ADDR=127.0.0.1:28120 shimu dev
    Listening on port 28120
    ```
+
+   For `taskboard` (`--template reactive`), `shimu test` validates `pages/app.kdm` and runs `reactive_test.kd`, `shimu build` emits `bin/reactive_server` and `bin/island.js`, and `shimu dev` serves the compiled reactive app. For `studio` (`--template cgi`), `shimu test` runs `cgi_test.kd` and `"${KUDA_BIN:-kuda}" run . -- --selftest` verifies every route in-process.
 
 5. Open <http://127.0.0.1:28120/>, choose Orion and save an observation. The links and forms also work with scripting turned off.
 
