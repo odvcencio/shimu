@@ -1,0 +1,879 @@
+// Live Chrome 156 CDP & WebGPU/Canvas2D end-to-end certification for Shimu's
+// three flagship surfaces over loopback HTTP:
+//   1. examples/cgi_studio   (WebGPU/Canvas2D probe, pixel variance, AOV/tonemap/EV
+//                             switching, /api/pick USD provenance, all 6 /api/gpu/buf/*)
+//   2. examples/reactive_kdm (shimu split -> build -> serve, /island.js bootstrap,
+//                             unauthorized 403 optimistic rollback, POST /api/session
+//                             auth + KDB1 reconciliation to 5/5/odd)
+//   3. examples/html_in_3d   (compiled example server binary, live canvas non-black
+//                             rendered pixels, 0 console/page errors)
+//
+// Gracefully skips with SKIP when no executable Chrome binary is present.
+pkg shimu.web.browsertest
+
+import (
+    shimu.net.ws
+    std.json
+    std.text
+)
+
+const FE2E_CGI_BUF_META: usize = 128
+const FE2E_CGI_BUF_BVH: usize = 160
+const FE2E_CGI_BUF_TRI: usize = 384
+const FE2E_CGI_BUF_MAT: usize = 320
+const FE2E_CGI_BUF_LIGHT: usize = 64
+const FE2E_CGI_BUF_ENV: usize = 4
+
+func fe2eJoin(mut out: []mut u8, base: []u8, rel: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    return text.Put(out, n, rel)
+}
+
+func fe2eFindKuda(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
+    let envBin = os.env("KUDA_BIN") ?? ""
+    if envBin.len > 0 {
+        let p = str.as_bytes(envBin)
+        if p.len <= out.len && fileExists(p) {
+            return copyBytes(out, p)
+        }
+        return 0
+    }
+    let pathEnv = (os.env("PATH") ?? "").bytes()
+    var start: usize = 0
+    while start <= pathEnv.len {
+        var end = start
+        while end < pathEnv.len && pathEnv[end] != 58u8 {
+            end += 1
+        }
+        if end > start {
+            let n = fe2eJoin(out, pathEnv[start..end], b"kuda")
+            if n <= out.len && fileExists(out[0..n]) {
+                return n
+            }
+        }
+        if end >= pathEnv.len {
+            break
+        }
+        start = end + 1
+    }
+    return 0
+}
+
+func fe2eMakeTmpDir(prefix: []u8, mut out: []mut u8) -> usize uses /proc:exec, /clock:ro {
+    var nb: [24]u8
+    var n = text.Put(out, 0, prefix)
+    n = text.Put(out, n, text.FormatU64(os.pid() as u64, nb[..]) ?? b"1")
+    n = text.Byte(out, n, 45u8)
+    n = text.Put(out, n, text.FormatU64(clock.mono_ns() % 1000000u64, nb[..]) ?? b"0")
+    guard n <= out.len else {
+        return 0
+    }
+    var args: [3]str = ["-p", "--", out[0..n].as_str()]
+    var runOut: [256]u8
+    var written: usize = 0
+    let r = proc.run("/bin/mkdir", args[..], b"", runOut[..], &mut written, 5000)
+    guard r.err == 0 && r.val == 0 else {
+        return 0
+    }
+    return n
+}
+
+func fe2eRmTree(path: str) uses /proc:exec {
+    guard path.len > 5 else {
+        return
+    }
+    var args: [3]str = ["-rf", "--", path]
+    var runOut: [256]u8
+    var written: usize = 0
+    let _ = proc.run("/bin/rm", args[..], b"", runOut[..], &mut written, 10000)
+}
+
+func fe2eCleanupCdpDir(port: u16) uses /proc:exec {
+    guard port > 0u16 else {
+        return
+    }
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var dir: [96]u8
+    var n = text.Put(dir[..], 0, b"/tmp/shimu-cdp-")
+    n = text.Put(dir[..], n, d)
+    if n <= dir.len {
+        fe2eRmTree(dir[0..n].as_str())
+    }
+}
+
+func fe2eWriteFileViaSh(path: []u8, content: []u8) -> bool uses /proc:exec {
+    var cmd: [2048]u8
+    var n = text.Put(cmd[..], 0, b"cat > \"")
+    n = text.Put(cmd[..], n, path)
+    n = text.Put(cmd[..], n, b"\"")
+    guard n <= cmd.len else {
+        return false
+    }
+    var args: [2]str = ["-c", cmd[0..n].as_str()]
+    var out: [512]u8
+    var written: usize = 0
+    let r = proc.run("/bin/sh", args[..], content, out[..], &mut written, 5000)
+    return r.err == 0 && r.val == 0
+}
+
+func fe2eParseHttpStatus(raw: []u8) -> usize {
+    if raw.len < 12 || !text.Equal(raw[0..9], b"HTTP/1.1 ") {
+        return 0
+    }
+    var code: usize = 0
+    for i in 9..12 {
+        if raw[i] < 48u8 || raw[i] > 57u8 {
+            return 0
+        }
+        code = code * 10 + ((raw[i] - 48u8) as usize)
+    }
+    return code
+}
+
+func fe2eHttpGet(port: u16, path: []u8, mut resp: []mut u8) -> (usize, usize, usize) uses /net:rw {
+    var addr: [48]u8
+    let alen = formatLoopbackAddr(port, addr[..])
+    guard alen > 0 else {
+        return (0, 0, 0)
+    }
+    let dial = net.dial_timeout(addr[0..alen].as_str(), 1500)
+    guard dial.err == 0 else {
+        return (0, 0, 0)
+    }
+    let fd = dial.val
+    defer net.close(fd)
+    var req: [512]u8
+    var rn = text.Put(req[..], 0, b"GET ")
+    rn = text.Put(req[..], rn, path)
+    rn = text.Put(req[..], rn, b" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    guard rn <= req.len && ws.Send(fd, req[0..rn]) else {
+        return (0, 0, 0)
+    }
+    var have: usize = 0
+    while have < resp.len {
+        let rd = net.read_timeout(fd, resp[have..resp.len], 3000)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        have += rd.val
+    }
+    let hpos = text.Find(resp[0..have], b"\r\n\r\n")
+    guard hpos.is_some() else {
+        return (0, 0, 0)
+    }
+    return (fe2eParseHttpStatus(resp[0..have]), hpos.val + 4, have)
+}
+
+func fe2eWaitForHttp(port: u16, path: []u8, timeout_ms: i32) -> bool uses /net:rw, /clock:ro {
+    var resp: [8192]u8
+    var elapsed: i32 = 0
+    while elapsed < timeout_ms {
+        let (st, _, _) = fe2eHttpGet(port, path, resp[..])
+        if st == 200 {
+            return true
+        }
+        clock.sleep_ms(100)
+        elapsed += 100
+    }
+    return false
+}
+
+func fe2eReadLine(fd: i32, mut out: []mut u8) -> usize uses /fs:ro {
+    var n: usize = 0
+    var b: [1]u8
+    while n < out.len {
+        let rd = fs.read_fd(fd, b[..])
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        if b[0] == 10u8 {
+            return n
+        }
+        out[n] = b[0]
+        n += 1
+    }
+    return n
+}
+
+func fe2eParseU16(s: []u8) -> u16 {
+    var acc: u32 = 0u32
+    for b in s {
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        acc = acc * 10u32 + ((b - 48u8) as u32)
+    }
+    return acc as u16
+}
+
+func fe2eCmdEvalPromise(id: u32, expr: []u8, mut out: []mut u8) -> usize {
+    var pbuf: [6144]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"expression")
+    json.StrVal(&mut pw, pbuf[..], expr)
+    json.Key(&mut pw, pbuf[..], b"awaitPromise")
+    json.BoolVal(&mut pw, pbuf[..], true)
+    json.Key(&mut pw, pbuf[..], b"returnByValue")
+    json.BoolVal(&mut pw, pbuf[..], true)
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Runtime.evaluate", pbuf[0..pw.pos], out)
+}
+
+func fe2eSendLargeCdp(fd: i32, payload: []u8) -> bool uses /net:rw {
+    var frame: [8192]u8
+    let wn = EncodeClientTextFrame(payload, b"shmu", frame[..])
+    guard wn > 0 && wn <= frame.len else {
+        return false
+    }
+    return ws.Send(fd, frame[0..wn])
+}
+
+func fe2eReadUntilId(
+    sess: &mut HeadlessSession,
+    want_id: u32,
+    mut rx_buf: []mut u8,
+    rx_have: &mut usize,
+    mut payload_out: []mut u8,
+    console_errors: &mut i64,
+    page_errors: &mut i64,
+    timeout_ms: i32,
+) -> usize uses /net:rw, /io/stdout:wo {
+    var attempts: usize = 0
+    while attempts < 256 {
+        attempts += 1
+        let n = ReadCdpMessage(sess, rx_buf, rx_have, payload_out, timeout_ms)
+        if n == 0 {
+            return 0
+        }
+        let msg = payload_out[0..n]
+        if text.Find(msg, b"\"method\":\"Runtime.exceptionThrown\"").is_some() {
+            *page_errors += 1
+            let cap = if n < 400 { n } else { 400 }
+            println("CDP_PAGE_ERR: {}", msg[0..cap].as_str())
+            continue
+        }
+        if text.Find(msg, b"\"method\":\"Runtime.consoleAPICalled\"").is_some() && text.Find(msg, b"\"type\":\"error\"").is_some() {
+            *console_errors += 1
+            let cap = if n < 400 { n } else { 400 }
+            println("CDP_CONSOLE_ERR: {}", msg[0..cap].as_str())
+            continue
+        }
+        if MatchResponseID(msg, want_id) {
+            return n
+        }
+    }
+    return 0
+}
+
+func fe2eDrainEvents(
+    sess: &mut HeadlessSession,
+    mut rx_buf: []mut u8,
+    rx_have: &mut usize,
+    mut payload_out: []mut u8,
+    console_errors: &mut i64,
+    page_errors: &mut i64,
+) uses /net:rw, /io/stdout:wo {
+    var spins: usize = 0
+    while spins < 16 {
+        spins += 1
+        let n = ReadCdpMessage(sess, rx_buf, rx_have, payload_out, 50)
+        if n == 0 {
+            break
+        }
+        let msg = payload_out[0..n]
+        if text.Find(msg, b"\"method\":\"Runtime.exceptionThrown\"").is_some() {
+            *page_errors += 1
+            let cap = if n < 400 { n } else { 400 }
+            println("CDP_PAGE_ERR: {}", msg[0..cap].as_str())
+        } else if text.Find(msg, b"\"method\":\"Runtime.consoleAPICalled\"").is_some() && text.Find(msg, b"\"type\":\"error\"").is_some() {
+            *console_errors += 1
+            let cap = if n < 400 { n } else { 400 }
+            println("CDP_CONSOLE_ERR: {}", msg[0..cap].as_str())
+        }
+    }
+}
+
+func fe2eSetupPage(
+    sess: &mut HeadlessSession,
+    url: []u8,
+    width: u32,
+    height: u32,
+    mut rx_buf: []mut u8,
+    rx_have: &mut usize,
+    mut payload: []mut u8,
+    cErr: &mut i64,
+    pErr: &mut i64,
+) -> bool uses /net:rw, /clock:ro, /io/stdout:wo {
+    var cmdBuf: [1024]u8
+    let idVp = sess.next_id
+    sess.next_id += 1u32
+    let vpLen = CmdSetViewport(idVp, width, height, 1u32, false, cmdBuf[..])
+    guard vpLen > 0 && sendCdpRaw(sess, cmdBuf[0..vpLen]) else {
+        return false
+    }
+    guard fe2eReadUntilId(sess, idVp, rx_buf, rx_have, payload, cErr, pErr, 3000) > 0 else {
+        return false
+    }
+    let idPage = SendCdpCommand(sess, b"Page.enable", b"")
+    guard idPage > 0u32 && fe2eReadUntilId(sess, idPage, rx_buf, rx_have, payload, cErr, pErr, 2000) > 0 else {
+        return false
+    }
+    let idRt = SendCdpCommand(sess, b"Runtime.enable", b"")
+    guard idRt > 0u32 && fe2eReadUntilId(sess, idRt, rx_buf, rx_have, payload, cErr, pErr, 2000) > 0 else {
+        return false
+    }
+    let idNav = sess.next_id
+    sess.next_id += 1u32
+    let navLen = CmdNavigate(idNav, url, cmdBuf[..])
+    guard navLen > 0 && sendCdpRaw(sess, cmdBuf[0..navLen]) else {
+        return false
+    }
+    guard fe2eReadUntilId(sess, idNav, rx_buf, rx_have, payload, cErr, pErr, 10000) > 0 else {
+        return false
+    }
+    clock.sleep_ms(300)
+    return true
+}
+
+func fe2eEvalStr(
+    sess: &mut HeadlessSession,
+    expr: []u8,
+    mut rx_buf: []mut u8,
+    rx_have: &mut usize,
+    mut payload: []mut u8,
+    mut out: []mut u8,
+    cErr: &mut i64,
+    pErr: &mut i64,
+) -> usize uses /net:rw, /io/stdout:wo {
+    var cmdBuf: [7168]u8
+    let id = sess.next_id
+    sess.next_id += 1u32
+    let cn = fe2eCmdEvalPromise(id, expr, cmdBuf[..])
+    guard cn > 0 && fe2eSendLargeCdp(sess.ws_fd, cmdBuf[0..cn]) else {
+        return 0
+    }
+    let rn = fe2eReadUntilId(sess, id, rx_buf, rx_have, payload, cErr, pErr, 15000)
+    guard rn > 0 else {
+        return 0
+    }
+    var resp: CdpResponse
+    guard ParseResponse(payload[0..rn], &mut resp) && resp.ok else {
+        return 0
+    }
+    let resObj = payload[resp.result_start..resp.result_end]
+    return match json.Field(resObj, b"result") {
+        Result.Ok(rsp) => extractFieldStr(resObj[rsp.start..rsp.end], b"value", out),
+        _ => 0,
+    }
+}
+
+func fe2eEncodeMouse(id: u32, kind: []u8, x: i32, y: i32, mut out: []mut u8) -> usize {
+    var pbuf: [256]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"type")
+    json.StrVal(&mut pw, pbuf[..], kind)
+    json.Key(&mut pw, pbuf[..], b"x")
+    json.U64Val(&mut pw, pbuf[..], x as u64)
+    json.Key(&mut pw, pbuf[..], b"y")
+    json.U64Val(&mut pw, pbuf[..], y as u64)
+    json.Key(&mut pw, pbuf[..], b"button")
+    json.StrVal(&mut pw, pbuf[..], b"left")
+    json.Key(&mut pw, pbuf[..], b"clickCount")
+    json.U64Val(&mut pw, pbuf[..], 1u64)
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Input.dispatchMouseEvent", pbuf[0..pw.pos], out)
+}
+
+func fe2eClick(
+    sess: &mut HeadlessSession,
+    x: i32,
+    y: i32,
+    mut rx_buf: []mut u8,
+    rx_have: &mut usize,
+    mut payload: []mut u8,
+    cErr: &mut i64,
+    pErr: &mut i64,
+) -> bool uses /net:rw, /io/stdout:wo {
+    var cmd: [512]u8
+    let id1 = sess.next_id
+    sess.next_id += 1u32
+    let c1 = fe2eEncodeMouse(id1, b"mousePressed", x, y, cmd[..])
+    guard c1 > 0 && sendCdpRaw(sess, cmd[0..c1]) && fe2eReadUntilId(sess, id1, rx_buf, rx_have, payload, cErr, pErr, 5000) > 0 else {
+        return false
+    }
+    let id2 = sess.next_id
+    sess.next_id += 1u32
+    let c2 = fe2eEncodeMouse(id2, b"mouseReleased", x, y, cmd[..])
+    guard c2 > 0 && sendCdpRaw(sess, cmd[0..c2]) && fe2eReadUntilId(sess, id2, rx_buf, rx_have, payload, cErr, pErr, 5000) > 0 else {
+        return false
+    }
+    return true
+}
+
+func fe2eParseIntField(obj: []u8, key: []u8) -> (bool, i64) {
+    return match json.Field(obj, key) {
+        Result.Ok(sp) => {
+            if sp.end > obj.len || sp.start > sp.end {
+                return (false, 0)
+            }
+            let r = json.ReadI64(text.TrimAscii(obj[sp.start..sp.end]), 0)
+            if r.err == 0 {
+                return (true, r.val.val)
+            }
+            return (false, 0)
+        },
+        _ => (false, 0),
+    }
+}
+
+func fe2eFormatLoopbackUrl(port: u16, mut out: []mut u8) -> usize {
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b"0"
+    var n = text.Put(out, 0, b"http://127.0.0.1:")
+    n = text.Put(out, n, d)
+    return text.Byte(out, n, 47u8)
+}
+
+func fe2eIsValidPng(png: []u8) -> bool {
+    return png.len > 128 && png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "frontier E2E CDP certifies examples/cgi_studio live in Chrome 156 (WebGPU probe, AOV, tonemap, EV, pick, 6 GPU bufs)" uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    var chromePath: [512]u8
+    if FindChrome(chromePath[..]) == 0 {
+        println("SKIP frontier E2E cgi_studio: no executable Chrome found")
+        return
+    }
+    var kudaBuf: [4096]u8
+    let kn = fe2eFindKuda(kudaBuf[..])
+    assert(kn > 0)
+    let kudaBin = kudaBuf[0..kn].as_str()
+
+    var tmpDir: [128]u8
+    let tlen = fe2eMakeTmpDir(b"/tmp/shimu-fe2e-cgi-", tmpDir[..])
+    assert(tlen > 0)
+    defer fe2eRmTree(tmpDir[0..tlen].as_str())
+
+    var srvBin: [256]u8
+    let sblen = fe2eJoin(srvBin[..], tmpDir[0..tlen], b"cgi_studio")
+    var buildOut: [16384]u8
+    var buildWritten: usize = 0
+    var bArgs: [4]str = ["build", "-o", srvBin[0..sblen].as_str(), "examples/cgi_studio"]
+    let br = proc.run(kudaBin, bArgs[..], b"", buildOut[..], &mut buildWritten, 90000)
+    if br.err != 0 || br.val != 0 {
+        println("FAIL build cgi_studio err={} code={} out={}", br.err, br.val, buildOut[0..buildWritten].as_str())
+    }
+    assert(br.err == 0 && br.val == 0)
+
+    let httpPort = smokePickFreePort()
+    assert(httpPort > 0u16)
+    var pDigits: [10]u8
+    let pStr = (text.FormatU64(httpPort as u64, pDigits[..]) ?? b"0").as_str()
+    var runArgs: [2]str = ["--serve", pStr]
+    var env: [0]str
+    var cgiStdin: i32 = -1
+    var cgiStdout: i32 = -1
+    let srv = proc.start_pipes(srvBin[0..sblen].as_str(), runArgs[..], env[..], "", &mut cgiStdin, &mut cgiStdout)
+    assert(srv.err == 0 && srv.val > 0)
+    defer {
+        let _ = CleanupProcess(srv.val)
+        if cgiStdin >= 0 { fs.close(cgiStdin) }
+        if cgiStdout >= 0 { fs.close(cgiStdout) }
+    }
+    var readyLine: [256]u8
+    let rlen = fe2eReadLine(cgiStdout, readyLine[..])
+    println("CGI_STUDIO_START port={} ready={}", httpPort, readyLine[0..rlen].as_str())
+    assert(rlen > 0 && text.Find(readyLine[0..rlen], b"CGI_STUDIO_SERVING").is_some())
+
+    assert(fe2eWaitForHttp(httpPort, b"/api/status", 8000))
+
+    // Verify all 6 /api/gpu/buf/{meta,bvh,tri,mat,light,env} return HTTP 200 with exact expected byte lengths.
+    var httpResp: [8192]u8
+    let (s0, bs0, te0) = fe2eHttpGet(httpPort, b"/api/gpu/buf/meta", httpResp[..])
+    assert(s0 == 200 && te0 - bs0 == FE2E_CGI_BUF_META)
+    let (s1, bs1, te1) = fe2eHttpGet(httpPort, b"/api/gpu/buf/bvh", httpResp[..])
+    assert(s1 == 200 && te1 - bs1 == FE2E_CGI_BUF_BVH)
+    let (s2, bs2, te2) = fe2eHttpGet(httpPort, b"/api/gpu/buf/tri", httpResp[..])
+    assert(s2 == 200 && te2 - bs2 == FE2E_CGI_BUF_TRI)
+    let (s3, bs3, te3) = fe2eHttpGet(httpPort, b"/api/gpu/buf/mat", httpResp[..])
+    assert(s3 == 200 && te3 - bs3 == FE2E_CGI_BUF_MAT)
+    let (s4, bs4, te4) = fe2eHttpGet(httpPort, b"/api/gpu/buf/light", httpResp[..])
+    assert(s4 == 200 && te4 - bs4 == FE2E_CGI_BUF_LIGHT)
+    let (s5, bs5, te5) = fe2eHttpGet(httpPort, b"/api/gpu/buf/env", httpResp[..])
+    assert(s5 == 200 && te5 - bs5 == FE2E_CGI_BUF_ENV)
+    println("PASS cgi_studio GPU buffers: meta={} bvh={} tri={} mat={} light={} env={}", te0 - bs0, te1 - bs1, te2 - bs2, te3 - bs3, te4 - bs4, te5 - bs5)
+
+    var cfg = DefaultConfig()
+    cfg.debug_port = smokePickFreePort()
+    assert(cfg.debug_port > 0u16)
+    var sess: HeadlessSession
+    assert(LaunchHeadlessWebGPU(cfg, b"about:blank", false, &mut sess))
+    defer {
+        CloseSession(&mut sess)
+        fe2eCleanupCdpDir(cfg.debug_port)
+    }
+
+    var urlBuf: [64]u8
+    let un = fe2eFormatLoopbackUrl(httpPort, urlBuf[..])
+    var rxBuf: [65536]u8
+    var rxHave: usize = 0
+    var payload: [65536]u8
+    var valBuf: [4096]u8
+    var cErr: i64 = 0
+    var pErr: i64 = 0
+    assert(fe2eSetupPage(&mut sess, urlBuf[0..un], 1280u32, 800u32, rxBuf[..], &mut rxHave, payload[..], &mut cErr, &mut pErr))
+
+    // Wait for /cgi_viewport.js to mount and finish initial backend selection + first frame.
+    let waitJs = b"(async()=>{const r=document.querySelector('[data-cgi-root]');if(!r)return 'no-root';const cv=r.querySelector('[data-cgi-canvas]');const cvg=r.querySelector('[data-cgi-canvas-gpu]');const b=r.getAttribute('data-cgi-backend');const wg=r.getAttribute('data-cgi-webgpu');if(!wg)return 'wait';if(b==='webgpu'&&cvg&&cvg.width>0&&Number(r.getAttribute('data-cgi-spp')||'0')>=1)return 'ready';if(b==='canvas2d'&&cv&&cv.width>0){const ctx=cv.getContext('2d');if(ctx){const d=ctx.getImageData(0,0,cv.width,cv.height).data;for(let i=0;i<d.length;i+=4){if(d[i]+d[i+1]+d[i+2]>0)return 'ready';}}}return 'wait';})()"
+    var mounted = false
+    var wTry: usize = 0
+    while wTry < 60 {
+        wTry += 1
+        let vn = fe2eEvalStr(&mut sess, waitJs, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+        if vn > 0 && text.Equal(valBuf[0..vn], b"ready") {
+            mounted = true
+            break
+        }
+        clock.sleep_ms(150)
+    }
+    if !mounted {
+        let diag = b"JSON.stringify({root:!!document.querySelector('[data-cgi-root]'),backend:document.querySelector('[data-cgi-root]')?.getAttribute('data-cgi-backend'),webgpu:document.querySelector('[data-cgi-root]')?.getAttribute('data-cgi-webgpu'),spp:document.querySelector('[data-cgi-root]')?.getAttribute('data-cgi-spp'),w2:document.querySelector('[data-cgi-canvas]')?.width,wg:document.querySelector('[data-cgi-canvas-gpu]')?.width})"
+        let dn = fe2eEvalStr(&mut sess, diag, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+        println("CGI_MOUNT_TIMEOUT diag={} cErr={} pErr={}", valBuf[0..dn].as_str(), cErr, pErr)
+    }
+    assert(mounted)
+
+    // Probe navigator.gpu honestly and inspect active canvas dimensions & rendered pixel variance.
+    let probeJs = b"(async()=>{const r=document.querySelector('[data-cgi-root]');const backend=r.getAttribute('data-cgi-backend');const webgpuAttr=r.getAttribute('data-cgi-webgpu');const spp=Number(r.getAttribute('data-cgi-spp')||'0');const gpu={hasGpu:!!(navigator&&navigator.gpu),adapter:false,vendor:'',arch:'',fallback:null,err:''};if(navigator&&navigator.gpu){try{const ad=await navigator.gpu.requestAdapter();if(ad){gpu.adapter=true;if(ad.info){gpu.vendor=ad.info.vendor||'';gpu.arch=ad.info.architecture||'';gpu.fallback=ad.info.isFallbackAdapter;}}}catch(e){gpu.err=String(e);}}const cv=backend==='webgpu'?r.querySelector('[data-cgi-canvas-gpu]'):r.querySelector('[data-cgi-canvas]');const w=cv.width,h=cv.height;const rect=cv.getBoundingClientRect();let nonBlack=0,minLum=999,maxLum=0;try{let ctx=null;if(backend==='canvas2d'){ctx=cv.getContext('2d');}else{const off=document.createElement('canvas');off.width=w;off.height=h;ctx=off.getContext('2d');ctx.drawImage(cv,0,0,w,h);}const d=ctx.getImageData(0,0,w,h).data;for(let i=0;i<d.length;i+=4){const lum=d[i]+d[i+1]+d[i+2];if(lum>0)nonBlack++;if(lum<minLum)minLum=lum;if(lum>maxLum)maxLum=lum;}}catch(e){gpu.readErr=String(e);}const variance=maxLum>minLum?maxLum-minLum:0;return JSON.stringify({backend,webgpuAttr,spp,gpu,w,h,nonBlack,minLum,maxLum,variance,cx:Math.round(rect.left+rect.width/2),cy:Math.round(rect.top+rect.height/2)});})()"
+    let pn = fe2eEvalStr(&mut sess, probeJs, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+    assert(pn > 0)
+    let probeOut = valBuf[0..pn]
+    println("CGI_STUDIO_PROBE {}", probeOut.as_str())
+    let (okW, cvW) = fe2eParseIntField(probeOut, b"w")
+    let (okH, cvH) = fe2eParseIntField(probeOut, b"h")
+    assert(okW && cvW > 0 && okH && cvH > 0)
+
+    // Verify screenshot PNG is valid (captures real WebGPU or Canvas2D composited frame).
+    var scratch: [262144]u8
+    var pngOut: [131072]u8
+    let pngLen = CaptureScreenshotPNG(&mut sess, scratch[..], pngOut[..])
+    assert(fe2eIsValidPng(pngOut[0..pngLen]))
+    println("CGI_STUDIO_BEAUTY_PNG bytes={}", pngLen)
+
+    // If Canvas2D is active, pixel variance must be strictly > 0 right away.
+    if text.Find(probeOut, b"\"backend\":\"canvas2d\"").is_some() {
+        let (okNb, nb) = fe2eParseIntField(probeOut, b"nonBlack")
+        let (okVar, vr) = fe2eParseIntField(probeOut, b"variance")
+        assert(okNb && nb > 0 && okVar && vr > 0)
+    }
+
+    // Exercise live AOV switching: beauty -> normal -> depth -> beauty.
+    let switchNormal = b"(async()=>{const s=document.querySelector('[data-cgi-aov]');s.value='normal';s.dispatchEvent(new Event('change',{bubbles:true}));await new Promise(r=>setTimeout(r,400));const cv=document.querySelector('[data-cgi-canvas]');const ctx=cv.getContext('2d');const d=ctx.getImageData(0,0,cv.width,cv.height).data;let nb=0,mn=999,mx=0;for(let i=0;i<d.length;i+=4){const l=d[i]+d[i+1]+d[i+2];if(l>0)nb++;if(l<mn)mn=l;if(l>mx)mx=l;}return JSON.stringify({aov:s.value,backend:document.querySelector('[data-cgi-root]').getAttribute('data-cgi-backend'),w:cv.width,h:cv.height,nb,variance:mx-mn});})()"
+    let nn = fe2eEvalStr(&mut sess, switchNormal, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+    assert(nn > 0)
+    println("CGI_STUDIO_AOV_NORMAL {}", valBuf[0..nn].as_str())
+    let (okNnNb, nnNb) = fe2eParseIntField(valBuf[0..nn], b"nb")
+    let (okNnVar, nnVar) = fe2eParseIntField(valBuf[0..nn], b"variance")
+    assert(okNnNb && nnNb > 0 && okNnVar && nnVar > 0)
+
+    let switchDepth = b"(async()=>{const s=document.querySelector('[data-cgi-aov]');s.value='depth';s.dispatchEvent(new Event('change',{bubbles:true}));await new Promise(r=>setTimeout(r,400));const cv=document.querySelector('[data-cgi-canvas]');const ctx=cv.getContext('2d');const d=ctx.getImageData(0,0,cv.width,cv.height).data;let nb=0,mn=999,mx=0;for(let i=0;i<d.length;i+=4){const l=d[i]+d[i+1]+d[i+2];if(l>0)nb++;if(l<mn)mn=l;if(l>mx)mx=l;}return JSON.stringify({aov:s.value,backend:document.querySelector('[data-cgi-root]').getAttribute('data-cgi-backend'),nb,variance:mx-mn});})()"
+    let dn = fe2eEvalStr(&mut sess, switchDepth, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+    assert(dn > 0)
+    println("CGI_STUDIO_AOV_DEPTH {}", valBuf[0..dn].as_str())
+    let (okDnNb, dnNb) = fe2eParseIntField(valBuf[0..dn], b"nb")
+    assert(okDnNb && dnNb > 0)
+
+    // Exercise tonemap (aces2 -> agx -> pbr_neutral) and exposure EV (0 -> 1.5 -> 0).
+    let tmEvJs = b"(async()=>{const tm=document.querySelector('[data-cgi-tonemap]');const ev=document.querySelector('[data-cgi-ev]');const eo=document.querySelector('[data-cgi-ev-out]');tm.value='agx';tm.dispatchEvent(new Event('change',{bubbles:true}));ev.value='1.5';ev.dispatchEvent(new Event('input',{bubbles:true}));await new Promise(r=>setTimeout(r,200));const t1=eo?eo.textContent:'';tm.value='pbr_neutral';tm.dispatchEvent(new Event('change',{bubbles:true}));await new Promise(r=>setTimeout(r,200));tm.value='aces2';tm.dispatchEvent(new Event('change',{bubbles:true}));ev.value='0';ev.dispatchEvent(new Event('input',{bubbles:true}));await new Promise(r=>setTimeout(r,200));const t2=eo?eo.textContent:'';const aov=document.querySelector('[data-cgi-aov]');aov.value='beauty';aov.dispatchEvent(new Event('change',{bubbles:true}));await new Promise(r=>setTimeout(r,400));const r=document.querySelector('[data-cgi-root]');const b=r.getAttribute('data-cgi-backend');const cv=b==='webgpu'?r.querySelector('[data-cgi-canvas-gpu]'):r.querySelector('[data-cgi-canvas]');const rc=cv.getBoundingClientRect();return JSON.stringify({t1,t2,backend:b,cx:Math.round(rc.left+rc.width/2),cy:Math.round(rc.top+rc.height/2)});})()"
+    let tn = fe2eEvalStr(&mut sess, tmEvJs, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+    assert(tn > 0)
+    println("CGI_STUDIO_TM_EV {}", valBuf[0..tn].as_str())
+    assert(text.Find(valBuf[0..tn], b"1.5 EV").is_some())
+    assert(text.Find(valBuf[0..tn], b"0.0 EV").is_some())
+    let (okCx, clickX) = fe2eParseIntField(valBuf[0..tn], b"cx")
+    let (okCy, clickY) = fe2eParseIntField(valBuf[0..tn], b"cy")
+    assert(okCx && okCy && clickX > 0 && clickY > 0)
+
+    // Interactive canvas click -> /api/pick updates HUD with USD provenance (look_override + /studio/back_wall).
+    assert(fe2eClick(&mut sess, clickX as i32, clickY as i32, rxBuf[..], &mut rxHave, payload[..], &mut cErr, &mut pErr))
+    var picked = false
+    var pTry: usize = 0
+    while pTry < 30 {
+        pTry += 1
+        clock.sleep_ms(100)
+        let hn = fe2eEvalStr(&mut sess, b"document.querySelector('[data-cgi-pick-hud]')?.textContent||''", rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+        if hn > 0 && text.Find(valBuf[0..hn], b"look_override").is_some() && text.Find(valBuf[0..hn], b"/studio/back_wall").is_some() {
+            println("CGI_STUDIO_PICK_HUD {}", valBuf[0..hn].as_str())
+            picked = true
+            break
+        }
+    }
+    assert(picked)
+
+    fe2eDrainEvents(&mut sess, rxBuf[..], &mut rxHave, payload[..], &mut cErr, &mut pErr)
+    assert(cErr == 0 && pErr == 0)
+    println("PASS frontier E2E cgi_studio (cErr=0 pErr=0)")
+}
+
+test "frontier E2E CDP certifies examples/reactive_kdm live in Chrome 156 (island.js, auth KDB1 reconcile, 403 rollback)" uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    var chromePath: [512]u8
+    if FindChrome(chromePath[..]) == 0 {
+        println("SKIP frontier E2E reactive_kdm: no executable Chrome found")
+        return
+    }
+    var kudaBuf: [4096]u8
+    let kn = fe2eFindKuda(kudaBuf[..])
+    assert(kn > 0)
+    let kudaBin = kudaBuf[0..kn].as_str()
+
+    var tmpDir: [128]u8
+    let tlen = fe2eMakeTmpDir(b"/tmp/shimu-fe2e-rkdm-", tmpDir[..])
+    assert(tlen > 0)
+    defer fe2eRmTree(tmpDir[0..tlen].as_str())
+
+    var genDir: [256]u8
+    let glen = fe2eJoin(genDir[..], tmpDir[0..tlen], b"gen")
+
+    // 1. Run `shimu split` on examples/reactive_kdm/pages/app.kdm into temp dir.
+    var cmdOut: [16384]u8
+    var written: usize = 0
+    var spArgs: [7]str = ["run", "cmd/shimu", "--", "split", "examples/reactive_kdm/pages/app.kdm", "--out", genDir[0..glen].as_str()]
+    let spr = proc.run(kudaBin, spArgs[..], b"", cmdOut[..], &mut written, 90000)
+    if spr.err != 0 || spr.val != 0 {
+        println("FAIL shimu split err={} code={} out={}", spr.err, spr.val, cmdOut[0..written].as_str())
+    }
+    assert(spr.err == 0 && spr.val == 0)
+
+    // 2. Write kuda.toml into generated dir pointing replace -> repo root.
+    let cwd = os.env("PWD") ?? "."
+    var tomlBuf: [1024]u8
+    var tl = text.Put(tomlBuf[..], 0, b"[package]\nname = \"reactive_fe2e\"\nmodule = \"local/reactive_fe2e\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nshimu = \"github.com/odvcencio/shimu@v0.8.1\"\n\n[replace]\n\"github.com/odvcencio/shimu\" = \"")
+    tl = text.Put(tomlBuf[..], tl, str.as_bytes(cwd))
+    tl = text.Put(tomlBuf[..], tl, b"\"\n\n[targets]\nenabled = [\"bin\"]\n\n[capabilities]\nallow = [\"/env:ro\", \"/fs:ro\", \"/net:rw\", \"/clock:ro\", \"/rand:ro\", \"/io/stdout:wo\"]\n")
+    var tomlPath: [320]u8
+    let tpl = fe2eJoin(tomlPath[..], genDir[0..glen], b"kuda.toml")
+    assert(fe2eWriteFileViaSh(tomlPath[0..tpl], tomlBuf[0..tl]))
+
+    // 3. Compile browser/island_gen.kd -> island.js.
+    var islandKd: [320]u8
+    let ikl = fe2eJoin(islandKd[..], genDir[0..glen], b"browser/island_gen.kd")
+    var islandJs: [320]u8
+    let ijl = fe2eJoin(islandJs[..], genDir[0..glen], b"island.js")
+    var jsArgs: [6]str = ["build", "--target=browser", "--compact", "-o", islandJs[0..ijl].as_str(), islandKd[0..ikl].as_str()]
+    let jr = proc.run(kudaBin, jsArgs[..], b"", cmdOut[..], &mut written, 60000)
+    if jr.err != 0 || jr.val != 0 {
+        println("FAIL build island.js err={} code={} out={}", jr.err, jr.val, cmdOut[0..written].as_str())
+    }
+    assert(jr.err == 0 && jr.val == 0)
+
+    // 4. Compile generated server binary.
+    var srvBin: [320]u8
+    let sbl = fe2eJoin(srvBin[..], genDir[0..glen], b"server_bin")
+    var srvArgs: [4]str = ["build", "-o", srvBin[0..sbl].as_str(), genDir[0..glen].as_str()]
+    let sbr = proc.run(kudaBin, srvArgs[..], b"", cmdOut[..], &mut written, 90000)
+    if sbr.err != 0 || sbr.val != 0 {
+        println("FAIL build reactive server err={} code={} out={}", sbr.err, sbr.val, cmdOut[0..written].as_str())
+    }
+    assert(sbr.err == 0 && sbr.val == 0)
+
+    // 5. Start generated server on ephemeral port 0 with test auth tokens via env.
+    var envIsland: [384]u8
+    var eil = text.Put(envIsland[..], 0, b"SHIMU_ISLAND_JS=")
+    eil = text.Put(envIsland[..], eil, islandJs[0..ijl])
+    var srvEnv: [3]str = [
+        "SHIMU_EDITOR_TOKEN=browser-cert-editor-token-0123456789",
+        "SHIMU_VIEWER_TOKEN=browser-cert-viewer-token-0123456789",
+        envIsland[0..eil].as_str(),
+    ]
+    var runArgs: [2]str = ["--port", "0"]
+    var stdinW: i32 = -1
+    var stdoutR: i32 = -1
+    let started = proc.start_pipes(srvBin[0..sbl].as_str(), runArgs[..], srvEnv[..], "", &mut stdinW, &mut stdoutR)
+    assert(started.err == 0 && started.val > 0)
+    let childPid = started.val
+    defer {
+        let _ = CleanupProcess(childPid)
+        if stdinW >= 0 { fs.close(stdinW) }
+        if stdoutR >= 0 { fs.close(stdoutR) }
+    }
+
+    var readyLine: [256]u8
+    let rlen = fe2eReadLine(stdoutR, readyLine[..])
+    assert(rlen > 0)
+    let ppos = text.Find(readyLine[0..rlen], b"127.0.0.1:")
+    assert(ppos.is_some())
+    let httpPort = fe2eParseU16(readyLine[ppos.val + 10..rlen])
+    assert(httpPort > 0u16)
+
+    // 6. Open "/" in real Chrome 156.
+    var cfg = DefaultConfig()
+    cfg.debug_port = smokePickFreePort()
+    assert(cfg.debug_port > 0u16)
+    var sess: HeadlessSession
+    assert(LaunchHeadless(cfg, b"about:blank", &mut sess))
+    defer {
+        CloseSession(&mut sess)
+        fe2eCleanupCdpDir(cfg.debug_port)
+    }
+
+    var urlBuf: [64]u8
+    let un = fe2eFormatLoopbackUrl(httpPort, urlBuf[..])
+    var rxBuf: [65536]u8
+    var rxHave: usize = 0
+    var payload: [65536]u8
+    var valBuf: [4096]u8
+    var cErr: i64 = 0
+    var pErr: i64 = 0
+    assert(fe2eSetupPage(&mut sess, urlBuf[0..un], 1280u32, 800u32, rxBuf[..], &mut rxHave, payload[..], &mut cErr, &mut pErr))
+
+    // Wait for /island.js bootstrap (window.__shimuClient mounted).
+    var bootstrapped = false
+    var bTry: usize = 0
+    while bTry < 50 {
+        bTry += 1
+        let bn = fe2eEvalStr(&mut sess, b"window.__shimuClient&&document.querySelector('[data-kdb=\"tasks_total\"]')?document.querySelector('[data-kdb=\"tasks_total\"]').textContent+'/'+document.querySelector('[data-kdb=\"open_count\"]').textContent+'/'+document.querySelector('[data-kdb=\"parity\"]').textContent:''", rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+        if bn > 0 && text.Equal(valBuf[0..bn], b"2/2/even") {
+            bootstrapped = true
+            break
+        }
+        clock.sleep_ms(100)
+    }
+    assert(bootstrapped)
+
+    // 7. Trigger unauthorized/missing-CSRF action -> verify optimistic preview rolls back cleanly.
+    let unauthJs = b"(async()=>{const r=await window.__shimuClient.submitAction('create_task','99',{});const t=document.querySelector('[data-kdb=\"tasks_total\"]').textContent;const o=document.querySelector('[data-kdb=\"open_count\"]').textContent;const p=document.querySelector('[data-kdb=\"parity\"]').textContent;return JSON.stringify({ok:r.ok,status:r.status,rolledBack:r.rolledBack,t,o,p});})()"
+    let un2 = fe2eEvalStr(&mut sess, unauthJs, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+    assert(un2 > 0)
+    println("REACTIVE_KDM_UNAUTH_ROLLBACK {}", valBuf[0..un2].as_str())
+    assert(text.Find(valBuf[0..un2], b"\"ok\":false").is_some())
+    assert(text.Find(valBuf[0..un2], b"\"status\":403").is_some())
+    assert(text.Find(valBuf[0..un2], b"\"rolledBack\":true").is_some())
+    assert(text.Find(valBuf[0..un2], b"\"t\":\"2\"").is_some())
+    assert(text.Find(valBuf[0..un2], b"\"o\":\"2\"").is_some())
+    assert(text.Find(valBuf[0..un2], b"\"p\":\"even\"").is_some())
+
+    // 8. Authenticate editor session via POST /api/session, submit real action, verify KDB1 DOM update (5/5/odd).
+    let authJs = b"(async()=>{const sr=await fetch('/api/session',{method:'POST',headers:{Authorization:'Bearer browser-cert-editor-token-0123456789'}});const sd=await sr.json();if(!sr.ok||sd.role!=='editor'||!sd.csrf)return JSON.stringify({stage:'session',status:sr.status,sd});const {createReactiveClient}=await import('/island.js');const ac=createReactiveClient({root:document,csrf:sd.csrf});const r=await ac.submitAction('create_task','5',{});const t=document.querySelector('[data-kdb=\"tasks_total\"]').textContent;const o=document.querySelector('[data-kdb=\"open_count\"]').textContent;const p=document.querySelector('[data-kdb=\"parity\"]').textContent;return JSON.stringify({role:sd.role,ok:r.ok,status:r.status,rolledBack:r.rolledBack,rev:ac.state().rev,t,o,p});})()"
+    let an = fe2eEvalStr(&mut sess, authJs, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+    assert(an > 0)
+    println("REACTIVE_KDM_AUTH_RECONCILE {}", valBuf[0..an].as_str())
+    assert(text.Find(valBuf[0..an], b"\"role\":\"editor\"").is_some())
+    assert(text.Find(valBuf[0..an], b"\"ok\":true").is_some())
+    assert(text.Find(valBuf[0..an], b"\"status\":200").is_some())
+    assert(text.Find(valBuf[0..an], b"\"rolledBack\":false").is_some())
+    assert(text.Find(valBuf[0..an], b"\"t\":\"5\"").is_some())
+    assert(text.Find(valBuf[0..an], b"\"o\":\"5\"").is_some())
+    assert(text.Find(valBuf[0..an], b"\"p\":\"odd\"").is_some())
+
+    fe2eDrainEvents(&mut sess, rxBuf[..], &mut rxHave, payload[..], &mut cErr, &mut pErr)
+    assert(cErr == 0 && pErr == 0)
+    println("PASS frontier E2E reactive_kdm (cErr=0 pErr=0)")
+}
+
+test "frontier E2E CDP certifies examples/html_in_3d live server binary in Chrome 156" uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    var chromePath: [512]u8
+    if FindChrome(chromePath[..]) == 0 {
+        println("SKIP frontier E2E html_in_3d: no executable Chrome found")
+        return
+    }
+    var kudaBuf: [4096]u8
+    let kn = fe2eFindKuda(kudaBuf[..])
+    assert(kn > 0)
+    let kudaBin = kudaBuf[0..kn].as_str()
+
+    var tmpDir: [128]u8
+    let tlen = fe2eMakeTmpDir(b"/tmp/shimu-fe2e-h3d-", tmpDir[..])
+    assert(tlen > 0)
+    defer fe2eRmTree(tmpDir[0..tlen].as_str())
+
+    var srvBin: [256]u8
+    let sbl = fe2eJoin(srvBin[..], tmpDir[0..tlen], b"html_in_3d")
+    var buildOut: [16384]u8
+    var buildWritten: usize = 0
+    var bArgs: [4]str = ["build", "-o", srvBin[0..sbl].as_str(), "examples/html_in_3d"]
+    let br = proc.run(kudaBin, bArgs[..], b"", buildOut[..], &mut buildWritten, 90000)
+    if br.err != 0 || br.val != 0 {
+        println("FAIL build html_in_3d err={} code={} out={}", br.err, br.val, buildOut[0..buildWritten].as_str())
+    }
+    assert(br.err == 0 && br.val == 0)
+
+    let httpPort = smokePickFreePort()
+    assert(httpPort > 0u16)
+    var pDigits: [10]u8
+    let pStr = (text.FormatU64(httpPort as u64, pDigits[..]) ?? b"0").as_str()
+    var runArgs: [2]str = ["--port", pStr]
+    var env: [0]str
+    let srv = proc.start(srvBin[0..sbl].as_str(), runArgs[..], env[..], "", "", "/dev/null", "/dev/null")
+    assert(srv.err == 0 && srv.val > 0)
+    defer {
+        let _ = CleanupProcess(srv.val)
+    }
+
+    assert(fe2eWaitForHttp(httpPort, b"/", 8000))
+
+    var cfg = DefaultConfig()
+    cfg.debug_port = smokePickFreePort()
+    assert(cfg.debug_port > 0u16)
+    var sess: HeadlessSession
+    assert(LaunchHeadlessWebGPU(cfg, b"about:blank", false, &mut sess))
+    defer {
+        CloseSession(&mut sess)
+        fe2eCleanupCdpDir(cfg.debug_port)
+    }
+
+    var urlBuf: [64]u8
+    let un = fe2eFormatLoopbackUrl(httpPort, urlBuf[..])
+    var rxBuf: [65536]u8
+    var rxHave: usize = 0
+    var payload: [65536]u8
+    var valBuf: [2048]u8
+    var cErr: i64 = 0
+    var pErr: i64 = 0
+    assert(fe2eSetupPage(&mut sess, urlBuf[0..un], 1280u32, 800u32, rxBuf[..], &mut rxHave, payload[..], &mut cErr, &mut pErr))
+
+    var ready = false
+    var tries: usize = 0
+    while tries < 60 {
+        tries += 1
+        let rn = fe2eEvalStr(&mut sess, b"window.__shimuHtml3D&&window.__shimuHtml3D.api.paintCount>=1?'ready':'wait'", rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+        if rn > 0 && text.Equal(valBuf[0..rn], b"ready") {
+            ready = true
+            break
+        }
+        clock.sleep_ms(100)
+    }
+    assert(ready)
+
+    let inspectJs = b"(()=>{const h=window.__shimuHtml3D,a=h.api,cv=h.canvas;const bh=a.readHtmlPixel();const bo=a.readOccluderPixel();return JSON.stringify({mode:a.mode,w:cv.width,h:cv.height,paintCount:a.paintCount,e:a.texErrors,g:a.lastGlError,bh,bo,nonBlack:(bh[0]+bh[1]+bh[2])>0&&(bo[0]+bo[1]+bo[2])>0});})()"
+    let in_ = fe2eEvalStr(&mut sess, inspectJs, rxBuf[..], &mut rxHave, payload[..], valBuf[..], &mut cErr, &mut pErr)
+    assert(in_ > 0)
+    println("HTML_IN_3D_LIVE {}", valBuf[0..in_].as_str())
+    assert(text.Find(valBuf[0..in_], b"\"nonBlack\":true").is_some())
+    assert(text.Find(valBuf[0..in_], b"\"e\":0").is_some())
+    assert(text.Find(valBuf[0..in_], b"\"g\":0").is_some())
+    let (okW, cvW) = fe2eParseIntField(valBuf[0..in_], b"w")
+    let (okH, cvH) = fe2eParseIntField(valBuf[0..in_], b"h")
+    assert(okW && cvW > 0 && okH && cvH > 0)
+
+    var scratch: [262144]u8
+    var pngOut: [131072]u8
+    let pngLen = CaptureScreenshotPNG(&mut sess, scratch[..], pngOut[..])
+    assert(fe2eIsValidPng(pngOut[0..pngLen]))
+    println("HTML_IN_3D_PNG bytes={}", pngLen)
+
+    fe2eDrainEvents(&mut sess, rxBuf[..], &mut rxHave, payload[..], &mut cErr, &mut pErr)
+    assert(cErr == 0 && pErr == 0)
+    println("PASS frontier E2E html_in_3d (cErr=0 pErr=0)")
+}
