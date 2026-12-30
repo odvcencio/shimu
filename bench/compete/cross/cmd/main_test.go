@@ -115,6 +115,18 @@ func TestReadHTTPResponseRejectsMalformed(t *testing.T) {
 			wantCT: "text/html; charset=utf-8",
 			body:   []byte("hi"),
 		},
+		{
+			name:   "vertical tab in Content-Length",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length:\v3\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "form feed in Content-Length",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\f\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
 	}
 
 	for _, tc := range cases {

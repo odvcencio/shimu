@@ -406,7 +406,7 @@ func readHTTPResponse(br *bufio.Reader, expectedCT string, expectedBody []byte) 
 			return 0, fmt.Errorf("whitespace in header name: %q", rawName)
 		}
 		k := strings.ToLower(rawName)
-		v := strings.TrimSpace(trimmed[colon+1:])
+		v := strings.Trim(trimmed[colon+1:], " \t")
 		switch k {
 		case "transfer-encoding":
 			return 0, fmt.Errorf("unexpected Transfer-Encoding: %q", v)
@@ -544,10 +544,20 @@ func startServer(ctx context.Context, spec ServerSpec, root, nodeBin string, dea
 	case rr := <-readyCh:
 		if rr.err != nil {
 			rs.Stop()
-			if s := rs.stderr.String(); s != "" {
+			rs.exitMu.Lock()
+			cause := rs.exitErr
+			rs.exitMu.Unlock()
+			s := rs.stderr.String()
+			switch {
+			case cause != nil && s != "":
+				return nil, fmt.Errorf("%w (%v; stderr: %s)", rr.err, cause, s)
+			case cause != nil:
+				return nil, fmt.Errorf("%w (%v)", rr.err, cause)
+			case s != "":
 				return nil, fmt.Errorf("%w (stderr: %s)", rr.err, s)
+			default:
+				return nil, rr.err
 			}
-			return nil, rr.err
 		}
 		rs.port = rr.port
 		rs.addr = fmt.Sprintf("127.0.0.1:%d", rr.port)
