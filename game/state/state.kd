@@ -1,0 +1,495 @@
+// General-purpose actor/entity state machine with timed phases, guarded
+// transitions, per-state cooldown timers, event triggers, and a fixed-capacity
+// ring input buffer. Suitable for platformers, RPGs, RTS, racers, editors, or
+// action games. Freestanding wasm32-safe (0 imports, zero heap allocation).
+pkg shimu.game.state
+
+const (
+    MAX_STATES: usize = 32
+    MAX_STATES_U32: u32 = 32u32
+    MAX_PHASES: usize = 4
+    MAX_PHASES_U32: u32 = 4u32
+    MAX_RULES: usize = 64
+    MAX_RULES_U32: u32 = 64u32
+    MAX_INPUT_BUF: usize = 16
+    MAX_INPUT_BUF_U32: u32 = 16u32
+    STATE_ANY: u32 = 0xffffffffu32
+    EVENT_NONE: u32 = 0u32
+)
+
+struct StateDef {
+    id: u32,
+    phase_count: u32,
+    phase_dur: [4]u32,
+    phase_flags: [4]u32,
+    cooldown: u32,
+    looping: bool,
+    auto_return_state: u32,
+    has_auto_return: bool,
+    enter_tags: u64,
+    exit_tags: u64,
+}
+
+struct TransitionRule {
+    from_state: u32,
+    to_state: u32,
+    event_id: u32,
+    min_phase: u32,
+    max_phase: u32,
+    min_frame: u32,
+    required_tags: u64,
+    forbidden_tags: u64,
+    min_resource: f64,
+    resource_cost: f64,
+    priority: i32,
+    allow_self: bool,
+    consume_buffer: bool,
+}
+
+struct BufferedEvent {
+    event_id: u32,
+    payload: i64,
+    frame: u32,
+    ttl: u32,
+}
+
+struct StepResult {
+    changed: bool,
+    from_state: u32,
+    to_state: u32,
+    state_id: u32,
+    phase: u32,
+    phase_flags: u32,
+    phase_changed: bool,
+    completed: bool,
+    consumed_event: u32,
+    consumed_payload: i64,
+}
+
+struct StateMachine {
+    states: [32]StateDef,
+    state_count: u32,
+    rules: [64]TransitionRule,
+    rule_count: u32,
+    cooldowns: [32]u32,
+    current_slot: usize,
+    has_current: bool,
+    prev_state: u32,
+    state_frame: u32,
+    phase: u32,
+    phase_frame: u32,
+    total_frames: u32,
+    tags: u64,
+    resource: f64,
+    buffer: [16]BufferedEvent,
+    buf_head: u32,
+    buf_len: u32,
+    pending_event: u32,
+    pending_payload: i64,
+    has_pending: bool,
+}
+
+func DefaultRule(from_state: u32, to_state: u32, event_id: u32) -> TransitionRule {
+    return TransitionRule.{
+        from_state: from_state,
+        to_state: to_state,
+        event_id: event_id,
+        min_phase: 0u32,
+        max_phase: 0xffffffffu32,
+        min_frame: 0u32,
+        required_tags: 0u64,
+        forbidden_tags: 0u64,
+        min_resource: 0.0,
+        resource_cost: 0.0,
+        priority: 0,
+        allow_self: false,
+        consume_buffer: true,
+    }
+}
+
+func Init(mut sm: []mut StateMachine) {
+    guard sm.len >= 1 else {
+        return
+    }
+    var empty: StateMachine
+    sm[0] = empty
+}
+
+func findStateSlot(sm: StateMachine, state_id: u32) -> i32 {
+    var i: u32 = 0u32
+    while i < sm.state_count && i < MAX_STATES_U32 {
+        if sm.states[i as usize].id == state_id {
+            return i as i32
+        }
+        i += 1u32
+    }
+    return -1
+}
+
+func RegisterState(mut sm: []mut StateMachine, def: StateDef) -> bool {
+    guard sm.len >= 1 else {
+        return false
+    }
+    var d = def
+    if d.phase_count > MAX_PHASES_U32 {
+        d.phase_count = MAX_PHASES_U32
+    }
+    let existing = findStateSlot(sm[0], d.id)
+    if existing >= 0 {
+        sm[0].states[existing as usize] = d
+        return true
+    }
+    if sm[0].state_count >= MAX_STATES_U32 {
+        return false
+    }
+    let slot = sm[0].state_count as usize
+    sm[0].states[slot] = d
+    sm[0].state_count += 1u32
+    if !sm[0].has_current {
+        sm[0].current_slot = slot
+        sm[0].has_current = true
+        sm[0].prev_state = d.id
+        sm[0].tags |= d.enter_tags
+    }
+    return true
+}
+
+func AddRule(mut sm: []mut StateMachine, rule: TransitionRule) -> bool {
+    guard sm.len >= 1 else {
+        return false
+    }
+    if sm[0].rule_count >= MAX_RULES_U32 {
+        return false
+    }
+    let slot = sm[0].rule_count as usize
+    sm[0].rules[slot] = rule
+    sm[0].rule_count += 1u32
+    return true
+}
+
+func SetTags(mut sm: []mut StateMachine, tags: u64) {
+    guard sm.len >= 1 else {
+        return
+    }
+    sm[0].tags = tags
+}
+
+func SetResource(mut sm: []mut StateMachine, value: f64) {
+    guard sm.len >= 1 else {
+        return
+    }
+    sm[0].resource = value
+}
+
+func CurrentState(sm: StateMachine) -> u32 {
+    if !sm.has_current || sm.current_slot >= (sm.state_count as usize) {
+        return 0u32
+    }
+    return sm.states[sm.current_slot].id
+}
+
+func CurrentPhase(sm: StateMachine) -> u32 {
+    return sm.phase
+}
+
+func CurrentPhaseFlags(sm: StateMachine) -> u32 {
+    if !sm.has_current || sm.current_slot >= (sm.state_count as usize) {
+        return 0u32
+    }
+    let def = sm.states[sm.current_slot]
+    if sm.phase >= def.phase_count || sm.phase >= MAX_PHASES_U32 {
+        return 0u32
+    }
+    return def.phase_flags[sm.phase as usize]
+}
+
+func StateFrame(sm: StateMachine) -> u32 {
+    return sm.state_frame
+}
+
+func CooldownRemaining(sm: StateMachine, state_id: u32) -> u32 {
+    let slot = findStateSlot(sm, state_id)
+    if slot < 0 {
+        return 0u32
+    }
+    return sm.cooldowns[slot as usize]
+}
+
+func IsReady(sm: StateMachine, state_id: u32) -> bool {
+    let slot = findStateSlot(sm, state_id)
+    if slot < 0 {
+        return false
+    }
+    return sm.cooldowns[slot as usize] == 0u32
+}
+
+func BufferedCount(sm: StateMachine) -> u32 {
+    return sm.buf_len
+}
+
+func ClearBuffer(mut sm: []mut StateMachine) {
+    guard sm.len >= 1 else {
+        return
+    }
+    sm[0].buf_head = 0u32
+    sm[0].buf_len = 0u32
+}
+
+func PushInput(mut sm: []mut StateMachine, event_id: u32, payload: i64, ttl: u32) -> bool {
+    guard sm.len >= 1 else {
+        return false
+    }
+    if event_id == EVENT_NONE || ttl == 0u32 {
+        return false
+    }
+    let entry = BufferedEvent.{ event_id: event_id, payload: payload, frame: sm[0].total_frames, ttl: ttl }
+    if sm[0].buf_len < MAX_INPUT_BUF_U32 {
+        let pos = (sm[0].buf_head + sm[0].buf_len) % MAX_INPUT_BUF_U32
+        sm[0].buffer[pos as usize] = entry
+        sm[0].buf_len += 1u32
+    } else {
+        // Ring overwrite: drop oldest entry and append newest.
+        sm[0].buffer[sm[0].buf_head as usize] = entry
+        sm[0].buf_head = (sm[0].buf_head + 1u32) % MAX_INPUT_BUF_U32
+    }
+    return true
+}
+
+func TriggerEvent(mut sm: []mut StateMachine, event_id: u32, payload: i64) {
+    guard sm.len >= 1 else {
+        return
+    }
+    sm[0].pending_event = event_id
+    sm[0].pending_payload = payload
+    sm[0].has_pending = event_id != EVENT_NONE
+}
+
+func enterSlot(mut sm: []mut StateMachine, target_slot: usize) {
+    let old_def = sm[0].states[sm[0].current_slot]
+    let new_def = sm[0].states[target_slot]
+    sm[0].tags = sm[0].tags & (~old_def.exit_tags)
+    sm[0].prev_state = old_def.id
+    sm[0].current_slot = target_slot
+    sm[0].state_frame = 0u32
+    sm[0].phase = 0u32
+    sm[0].phase_frame = 0u32
+    sm[0].tags |= new_def.enter_tags
+    if new_def.cooldown > 0u32 {
+        sm[0].cooldowns[target_slot] = new_def.cooldown
+    }
+}
+
+func ForceState(mut sm: []mut StateMachine, state_id: u32) -> bool {
+    guard sm.len >= 1 else {
+        return false
+    }
+    let slot = findStateSlot(sm[0], state_id)
+    if slot < 0 {
+        return false
+    }
+    if !sm[0].has_current {
+        sm[0].has_current = true
+        sm[0].current_slot = slot as usize
+        sm[0].prev_state = state_id
+        sm[0].state_frame = 0u32
+        sm[0].phase = 0u32
+        sm[0].phase_frame = 0u32
+        sm[0].tags |= sm[0].states[slot as usize].enter_tags
+        return true
+    }
+    enterSlot(sm, slot as usize)
+    return true
+}
+
+func ruleMatches(sm: StateMachine, rule: TransitionRule, cur_id: u32, event_id: u32) -> i32 {
+    if rule.event_id != event_id {
+        return -1
+    }
+    if rule.from_state != STATE_ANY && rule.from_state != cur_id {
+        return -1
+    }
+    if !rule.allow_self && rule.to_state == cur_id {
+        return -1
+    }
+    if sm.phase < rule.min_phase || sm.phase > rule.max_phase {
+        return -1
+    }
+    if sm.state_frame < rule.min_frame {
+        return -1
+    }
+    if (sm.tags & rule.required_tags) != rule.required_tags {
+        return -1
+    }
+    if (sm.tags & rule.forbidden_tags) != 0u64 {
+        return -1
+    }
+    if sm.resource < rule.min_resource || sm.resource < rule.resource_cost {
+        return -1
+    }
+    let dest_slot = findStateSlot(sm, rule.to_state)
+    if dest_slot < 0 {
+        return -1
+    }
+    if sm.cooldowns[dest_slot as usize] > 0u32 {
+        return -1
+    }
+    return dest_slot
+}
+
+func bestRuleForEvent(sm: StateMachine, cur_id: u32, event_id: u32) -> i32 {
+    var best_rule: i32 = -1
+    var best_prio: i32 = -2147483647
+    var i: u32 = 0u32
+    while i < sm.rule_count && i < MAX_RULES_U32 {
+        let r = sm.rules[i as usize]
+        if ruleMatches(sm, r, cur_id, event_id) >= 0 {
+            if best_rule < 0 || r.priority > best_prio {
+                best_rule = i as i32
+                best_prio = r.priority
+            }
+        }
+        i += 1u32
+    }
+    return best_rule
+}
+
+func removeBufferAt(mut sm: []mut StateMachine, logical_idx: u32) {
+    if logical_idx >= sm[0].buf_len {
+        return
+    }
+    var i = logical_idx
+    while i + 1u32 < sm[0].buf_len {
+        let dst = (sm[0].buf_head + i) % MAX_INPUT_BUF_U32
+        let src = (sm[0].buf_head + i + 1u32) % MAX_INPUT_BUF_U32
+        sm[0].buffer[dst as usize] = sm[0].buffer[src as usize]
+        i += 1u32
+    }
+    sm[0].buf_len -= 1u32
+}
+
+func expireBuffer(mut sm: []mut StateMachine) {
+    var i: u32 = 0u32
+    while i < sm[0].buf_len {
+        let pos = (sm[0].buf_head + i) % MAX_INPUT_BUF_U32
+        if sm[0].buffer[pos as usize].ttl <= 1u32 {
+            removeBufferAt(sm, i)
+        } else {
+            sm[0].buffer[pos as usize].ttl -= 1u32
+            i += 1u32
+        }
+    }
+}
+
+func Step(mut sm: []mut StateMachine) -> StepResult {
+    var out: StepResult
+    guard sm.len >= 1 && sm[0].has_current else {
+        return out
+    }
+    let cur_id = sm[0].states[sm[0].current_slot].id
+    out.from_state = cur_id
+    out.to_state = cur_id
+    out.state_id = cur_id
+    out.phase = sm[0].phase
+    out.phase_flags = CurrentPhaseFlags(sm[0])
+    // 1. Tick cooldowns.
+    var s: u32 = 0u32
+    while s < sm[0].state_count && s < MAX_STATES_U32 {
+        if sm[0].cooldowns[s as usize] > 0u32 {
+            sm[0].cooldowns[s as usize] -= 1u32
+        }
+        s += 1u32
+    }
+    // 2. Check immediate trigger event first, then buffered events oldest-first.
+    var matched_rule: i32 = -1
+    var matched_buf_idx: i32 = -1
+    var matched_event: u32 = EVENT_NONE
+    var matched_payload: i64 = 0
+    if sm[0].has_pending {
+        let ev = sm[0].pending_event
+        let pay = sm[0].pending_payload
+        sm[0].has_pending = false
+        sm[0].pending_event = EVENT_NONE
+        let ri = bestRuleForEvent(sm[0], cur_id, ev)
+        if ri >= 0 {
+            matched_rule = ri
+            matched_event = ev
+            matched_payload = pay
+        }
+    }
+    if matched_rule < 0 {
+        var bi: u32 = 0u32
+        while bi < sm[0].buf_len {
+            let pos = (sm[0].buf_head + bi) % MAX_INPUT_BUF_U32
+            let bev = sm[0].buffer[pos as usize]
+            let ri = bestRuleForEvent(sm[0], cur_id, bev.event_id)
+            if ri >= 0 {
+                matched_rule = ri
+                matched_buf_idx = bi as i32
+                matched_event = bev.event_id
+                matched_payload = bev.payload
+                break
+            }
+            bi += 1u32
+        }
+    }
+    // 3. Apply matched transition if found.
+    if matched_rule >= 0 {
+        let rule = sm[0].rules[matched_rule as usize]
+        let dest_slot = findStateSlot(sm[0], rule.to_state)
+        if dest_slot >= 0 {
+            if rule.resource_cost > 0.0 {
+                sm[0].resource -= rule.resource_cost
+            }
+            if matched_buf_idx >= 0 && rule.consume_buffer {
+                removeBufferAt(sm, matched_buf_idx as u32)
+            }
+            enterSlot(sm, dest_slot as usize)
+            out.changed = true
+            out.to_state = rule.to_state
+            out.state_id = rule.to_state
+            out.phase = sm[0].phase
+            out.phase_flags = CurrentPhaseFlags(sm[0])
+            out.consumed_event = matched_event
+            out.consumed_payload = matched_payload
+            expireBuffer(sm)
+            sm[0].total_frames += 1u32
+            return out
+        }
+    }
+    // 4. Advance timed phases in current state.
+    let def = sm[0].states[sm[0].current_slot]
+    sm[0].state_frame += 1u32
+    if def.phase_count > 0u32 {
+        sm[0].phase_frame += 1u32
+        let p = sm[0].phase
+        let dur = def.phase_dur[p as usize]
+        if dur > 0u32 && sm[0].phase_frame >= dur {
+            if p + 1u32 < def.phase_count {
+                sm[0].phase = p + 1u32
+                sm[0].phase_frame = 0u32
+                out.phase_changed = true
+            } else {
+                out.completed = true
+                if def.looping {
+                    sm[0].phase = 0u32
+                    sm[0].phase_frame = 0u32
+                    sm[0].state_frame = 0u32
+                    out.phase_changed = true
+                } else if def.has_auto_return {
+                    let ret_slot = findStateSlot(sm[0], def.auto_return_state)
+                    if ret_slot >= 0 {
+                        enterSlot(sm, ret_slot as usize)
+                        out.changed = true
+                        out.to_state = def.auto_return_state
+                        out.state_id = def.auto_return_state
+                    }
+                }
+            }
+        }
+    }
+    out.phase = sm[0].phase
+    out.phase_flags = CurrentPhaseFlags(sm[0])
+    expireBuffer(sm)
+    sm[0].total_frames += 1u32
+    return out
+}

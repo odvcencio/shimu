@@ -1,0 +1,445 @@
+// General-purpose OrbitCamera supporting single-target or multi-target framing,
+// smooth 360-degree wraparound, boundary/obstacle pull-in, and spring zoom for
+// 3D editors, CAD viewports, and multi-genre games.
+// Freestanding wasm32-safe (0 imports, zero heap allocation).
+pkg shimu.scene3d.camera
+
+// Pure-Kuda atan2 returning radians in (-pi, pi] with zero std.math imports.
+func camAtan2(y: f64, x: f64) -> f64 {
+    if !camFinite(y) || !camFinite(x) {
+        return 0.0
+    }
+    let pi = 3.14159265358979323846
+    let half_pi = 1.57079632679489661923
+    if x == 0.0 {
+        if y > 0.0 {
+            return half_pi
+        }
+        if y < 0.0 {
+            return -half_pi
+        }
+        return 0.0
+    }
+    let ratio = y / x
+    let ar = camAbs(ratio)
+    var ang = 0.0
+    if ar <= 1.0 {
+        let z = ar * ar
+        ang = ar * (0.999866 + z * (-0.3302995 + z * (0.180141 + z * (-0.085133 + z * 0.0208351))))
+    } else {
+        let u = 1.0 / ar
+        let z = u * u
+        ang = half_pi - u * (0.999866 + z * (-0.3302995 + z * (0.180141 + z * (-0.085133 + z * 0.0208351))))
+    }
+    if ratio < 0.0 {
+        ang = -ang
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return ang + pi
+        }
+        return ang - pi
+    }
+    return ang
+}
+
+func camFinite3(v: [3]f64) -> bool {
+    return camFinite(v[0]) && camFinite(v[1]) && camFinite(v[2])
+}
+
+func camHypot2(x: f64, y: f64) -> f64 {
+    let ax = camAbs(x)
+    let ay = camAbs(y)
+    let m = camMax(ax, ay)
+    if !camFinite(m) || m == 0.0 {
+        return 0.0
+    }
+    let nx = x / m
+    let ny = y / m
+    return m * camSqrt(nx * nx + ny * ny)
+}
+
+// Wrap angle difference into (-pi, pi] so SmoothDamp never flips across +-pi.
+func camWrapAnglePi(a: f64) -> f64 {
+    if !camFinite(a) {
+        return 0.0
+    }
+    let pi = 3.14159265358979323846
+    let two_pi = 6.28318530717958647692
+    var x = a
+    let q = (x + pi) / two_pi
+    if !camFinite(q) || camAbs(q) > 1.0e12 {
+        return 0.0
+    }
+    x -= camFloor(q) * two_pi
+    if x <= -pi {
+        x += two_pi
+    }
+    if x > pi {
+        x -= two_pi
+    }
+    return x
+}
+
+struct OrbitConfig {
+    min_dist: f64,
+    max_dist: f64,
+    default_dist: f64,
+    min_pitch: f64,
+    max_pitch: f64,
+    base_fov: f64,
+    dist_per_span: f64,
+    fov_per_span: f64,
+    target_y_offset: f64,
+    // Cylindrical world boundary anti-clipping (disabled when bound_radius <= 0).
+    bound_radius: f64,
+    bound_margin: f64,
+    bound_elevate: f64,
+    // Smoothing times (seconds).
+    angle_smooth: f64,
+    zoom_smooth: f64,
+    target_smooth: f64,
+    fov_smooth: f64,
+    roll_smooth: f64,
+    clip_recover_smooth: f64,
+    max_roll_rad: f64,
+    min_clip_dist: f64,
+}
+
+struct OrbitState {
+    cfg: OrbitConfig,
+    initialized: bool,
+    yaw: f64,
+    yaw_vel: f64,
+    desired_yaw: f64,
+    pitch: f64,
+    pitch_vel: f64,
+    desired_pitch: f64,
+    dist: f64,
+    dist_vel: f64,
+    desired_dist: f64,
+    clip_dist: f64,
+    clip_vel: f64,
+    fov: f64,
+    fov_vel: f64,
+    roll: f64,
+    roll_vel: f64,
+    desired_roll: f64,
+    target: [3]f64,
+    target_vel: [3]f64,
+    desired_target: [3]f64,
+    pose: Pose,
+}
+
+func DefaultOrbitConfig() -> OrbitConfig {
+    return OrbitConfig.{
+        min_dist: 1.5,
+        max_dist: 40.0,
+        default_dist: 8.0,
+        min_pitch: -1.2,
+        max_pitch: 1.35,
+        base_fov: 50.0,
+        dist_per_span: 0.85,
+        fov_per_span: 0.0,
+        target_y_offset: 0.0,
+        bound_radius: 0.0,
+        bound_margin: 0.5,
+        bound_elevate: 0.5,
+        angle_smooth: 0.12,
+        zoom_smooth: 0.14,
+        target_smooth: 0.14,
+        fov_smooth: 0.18,
+        roll_smooth: 0.16,
+        clip_recover_smooth: 0.22,
+        max_roll_rad: 0.25,
+        min_clip_dist: 0.5,
+    }
+}
+
+func normalizeOrbitConfig(cfg: OrbitConfig) -> OrbitConfig {
+    var c = cfg
+    if !camFinite(c.min_dist) || c.min_dist <= 0.1 {
+        c.min_dist = 1.5
+    }
+    if !camFinite(c.max_dist) || c.max_dist < c.min_dist {
+        c.max_dist = c.min_dist
+    }
+    if !camFinite(c.default_dist) {
+        c.default_dist = c.min_dist
+    }
+    c.default_dist = camClamp(c.default_dist, c.min_dist, c.max_dist)
+    if !camFinite(c.min_pitch) {
+        c.min_pitch = -1.2
+    }
+    if !camFinite(c.max_pitch) || c.max_pitch < c.min_pitch {
+        c.max_pitch = 1.35
+    }
+    c.min_pitch = camClamp(c.min_pitch, -1.52, 1.52)
+    c.max_pitch = camClamp(c.max_pitch, c.min_pitch, 1.52)
+    if !camFinite(c.base_fov) || c.base_fov <= 5.0 || c.base_fov >= 175.0 {
+        c.base_fov = 50.0
+    }
+    if !camFinite(c.bound_radius) || c.bound_radius < 0.0 {
+        c.bound_radius = 0.0
+    }
+    if !camFinite(c.bound_margin) || c.bound_margin < 0.0 {
+        c.bound_margin = 0.5
+    }
+    if !camFinite(c.bound_elevate) || c.bound_elevate < 0.0 {
+        c.bound_elevate = 0.5
+    }
+    if !camFinite(c.max_roll_rad) || c.max_roll_rad < 0.0 {
+        c.max_roll_rad = 0.25
+    }
+    if !camFinite(c.min_clip_dist) || c.min_clip_dist < 0.1 {
+        c.min_clip_dist = 0.5
+    }
+    return c
+}
+
+func orbitBuildPose(cfg: OrbitConfig, target: [3]f64, yaw: f64, pitch: f64, dist: f64, fov: f64, roll: f64) -> Pose {
+    let syaw = camWrapAnglePi(yaw)
+    let spitch = camClamp(pitch, cfg.min_pitch, cfg.max_pitch)
+    let dir = Direction(syaw, spitch)
+    var cx = target[0] + dir[0] * dist
+    var cy = target[1] + dir[1] * dist
+    var cz = target[2] + dir[2] * dist
+    // Optional cylindrical boundary pull-in and smooth elevation lift.
+    if cfg.bound_radius > 0.0 {
+        let limit = camMax(0.5, cfg.bound_radius - cfg.bound_margin)
+        let r = camHypot2(cx, cz)
+        if r > limit && r > 0.000001 {
+            let over = r - limit
+            let scale = limit / r
+            cx *= scale
+            cz *= scale
+            cy += over * cfg.bound_elevate
+        }
+    }
+    // Guarantee non-zero horizontal offset so Project always has a valid right vector.
+    let min_horiz = 0.05
+    let hdist = camHypot2(cx - target[0], cz - target[2])
+    if hdist < min_horiz {
+        cx = target[0] + camSin(syaw) * min_horiz
+        cz = target[2] + camCos(syaw) * min_horiz
+    }
+    return Pose.{
+        position: [cx, cy, cz],
+        target: target,
+        fov: camClamp(fov, 15.0, 120.0),
+        roll: camClamp(roll, -cfg.max_roll_rad, cfg.max_roll_rad),
+    }
+}
+
+func OrbitInit(mut st: []mut OrbitState, cfg: OrbitConfig) {
+    guard st.len >= 1 else {
+        return
+    }
+    let c = normalizeOrbitConfig(cfg)
+    let init_pose = orbitBuildPose(c, [0.0, c.target_y_offset, 0.0], 0.0, 0.35, c.default_dist, c.base_fov, 0.0)
+    st[0] = OrbitState.{
+        cfg: c,
+        initialized: false,
+        yaw: 0.0,
+        desired_yaw: 0.0,
+        pitch: 0.35,
+        desired_pitch: 0.35,
+        dist: c.default_dist,
+        desired_dist: c.default_dist,
+        clip_dist: c.default_dist,
+        fov: c.base_fov,
+        target: [0.0, c.target_y_offset, 0.0],
+        desired_target: [0.0, c.target_y_offset, 0.0],
+        pose: init_pose,
+    }
+}
+
+// OrbitApplyDelta applies relative user input (orbit yaw/pitch and zoom delta)
+// with seamless 360-degree yaw wraparound and pitch/zoom clamping.
+func OrbitApplyDelta(mut st: []mut OrbitState, d_yaw: f64, d_pitch: f64, d_zoom: f64) {
+    guard st.len >= 1 else {
+        return
+    }
+    let c = st[0].cfg
+    if camFinite(d_yaw) {
+        st[0].desired_yaw = camWrapAnglePi(st[0].desired_yaw + d_yaw)
+    }
+    if camFinite(d_pitch) {
+        st[0].desired_pitch = camClamp(st[0].desired_pitch + d_pitch, c.min_pitch, c.max_pitch)
+    }
+    if camFinite(d_zoom) {
+        st[0].desired_dist = camClamp(st[0].desired_dist + d_zoom, c.min_dist, c.max_dist)
+    }
+}
+
+func OrbitSetAngles(mut st: []mut OrbitState, yaw: f64, pitch: f64) {
+    guard st.len >= 1 else {
+        return
+    }
+    let c = st[0].cfg
+    if camFinite(yaw) {
+        st[0].desired_yaw = camWrapAnglePi(yaw)
+    }
+    if camFinite(pitch) {
+        st[0].desired_pitch = camClamp(pitch, c.min_pitch, c.max_pitch)
+    }
+}
+
+func OrbitSetZoom(mut st: []mut OrbitState, dist: f64) {
+    guard st.len >= 1 else {
+        return
+    }
+    if camFinite(dist) {
+        st[0].desired_dist = camClamp(dist, st[0].cfg.min_dist, st[0].cfg.max_dist)
+    }
+}
+
+func OrbitSetRoll(mut st: []mut OrbitState, roll: f64) {
+    guard st.len >= 1 else {
+        return
+    }
+    if camFinite(roll) {
+        st[0].desired_roll = camClamp(roll, -st[0].cfg.max_roll_rad, st[0].cfg.max_roll_rad)
+    }
+}
+
+func OrbitSetTarget(mut st: []mut OrbitState, target: [3]f64) {
+    guard st.len >= 1 && camFinite3(target) else {
+        return
+    }
+    st[0].desired_target = [target[0], target[1] + st[0].cfg.target_y_offset, target[2]]
+}
+
+// OrbitFrameTargets computes centroid and bounding span of 1+ targets and sets
+// the desired target and spring zoom distance accordingly.
+func OrbitFrameTargets(mut st: []mut OrbitState, targets: [][3]f64) -> bool {
+    guard st.len >= 1 && targets.len > 0 else {
+        return false
+    }
+    var min_p = targets[0]
+    var max_p = targets[0]
+    var valid_count: usize = 0
+    var i: usize = 0
+    while i < targets.len {
+        let p = targets[i]
+        if camFinite3(p) {
+            if valid_count == 0 {
+                min_p = p
+                max_p = p
+            } else {
+                min_p = [camMin(min_p[0], p[0]), camMin(min_p[1], p[1]), camMin(min_p[2], p[2])]
+                max_p = [camMax(max_p[0], p[0]), camMax(max_p[1], p[1]), camMax(max_p[2], p[2])]
+            }
+            valid_count += 1
+        }
+        i += 1
+    }
+    if valid_count == 0 {
+        return false
+    }
+    let c = st[0].cfg
+    let center = [
+        0.5 * (min_p[0] + max_p[0]),
+        0.5 * (min_p[1] + max_p[1]) + c.target_y_offset,
+        0.5 * (min_p[2] + max_p[2]),
+    ]
+    let span = camVecLen(camVecSub(max_p, min_p))
+    st[0].desired_target = center
+    if valid_count > 1 {
+        st[0].desired_dist = camClamp(c.min_dist + span * c.dist_per_span, c.min_dist, c.max_dist)
+    }
+    return true
+}
+
+func OrbitSnap(mut st: []mut OrbitState) -> Pose {
+    guard st.len >= 1 else {
+        return Pose.{ position: [0.0, 2.0, 8.0], target: [0.0, 0.0, 0.0], fov: 50.0, roll: 0.0 }
+    }
+    let c = st[0].cfg
+    st[0].initialized = true
+    st[0].yaw = camWrapAnglePi(st[0].desired_yaw)
+    st[0].yaw_vel = 0.0
+    st[0].pitch = camClamp(st[0].desired_pitch, c.min_pitch, c.max_pitch)
+    st[0].pitch_vel = 0.0
+    st[0].dist = camClamp(st[0].desired_dist, c.min_dist, c.max_dist)
+    st[0].dist_vel = 0.0
+    st[0].clip_dist = st[0].dist
+    st[0].clip_vel = 0.0
+    st[0].fov = c.base_fov
+    st[0].fov_vel = 0.0
+    st[0].roll = camClamp(st[0].desired_roll, -c.max_roll_rad, c.max_roll_rad)
+    st[0].roll_vel = 0.0
+    st[0].target = st[0].desired_target
+    st[0].target_vel = [0.0, 0.0, 0.0]
+    let p = orbitBuildPose(c, st[0].target, st[0].yaw, st[0].pitch, st[0].clip_dist, st[0].fov, st[0].roll)
+    if PoseValid(p) {
+        st[0].pose = p
+    }
+    return st[0].pose
+}
+
+// OrbitUpdate advances the orbit camera with shortest-arc 360-deg wraparound,
+// spring zoom, optional obstacle pull-in (pass obstacle_max_dist < 0 for none),
+// and cylindrical boundary lift.
+func OrbitUpdate(mut st: []mut OrbitState, dt: f64, obstacle_max_dist: f64) -> Pose {
+    guard st.len >= 1 else {
+        return Pose.{ position: [0.0, 2.0, 8.0], target: [0.0, 0.0, 0.0], fov: 50.0, roll: 0.0 }
+    }
+    if !st[0].initialized {
+        return OrbitSnap(st)
+    }
+    if !camFinite(dt) || dt <= 0.0 {
+        return st[0].pose
+    }
+    let c = st[0].cfg
+    // Shortest-arc yaw wrap ensures zero flip across +-pi.
+    let yaw_delta = camWrapAnglePi(st[0].desired_yaw - st[0].yaw)
+    let y_step = SmoothDamp1(st[0].yaw, st[0].yaw + yaw_delta, st[0].yaw_vel, c.angle_smooth, dt)
+    st[0].yaw = camWrapAnglePi(y_step.value)
+    st[0].yaw_vel = y_step.velocity
+
+    let p_step = SmoothDamp1(st[0].pitch, st[0].desired_pitch, st[0].pitch_vel, c.angle_smooth, dt)
+    st[0].pitch = camClamp(p_step.value, c.min_pitch, c.max_pitch)
+    st[0].pitch_vel = p_step.velocity
+
+    let d_step = SmoothDamp1(st[0].dist, st[0].desired_dist, st[0].dist_vel, c.zoom_smooth, dt)
+    st[0].dist = camClamp(d_step.value, c.min_dist, c.max_dist)
+    st[0].dist_vel = d_step.velocity
+
+    // Obstacle pull-in snaps inward immediately; recovers smoothly when clear.
+    var target_clip = st[0].dist
+    if camFinite(obstacle_max_dist) && obstacle_max_dist >= 0.0 {
+        let clamped_hit = camMax(c.min_clip_dist, obstacle_max_dist)
+        if clamped_hit < target_clip {
+            target_clip = clamped_hit
+        }
+    }
+    if target_clip < st[0].clip_dist {
+        st[0].clip_dist = target_clip
+        st[0].clip_vel = 0.0
+    } else {
+        let c_step = SmoothDamp1(st[0].clip_dist, target_clip, st[0].clip_vel, c.clip_recover_smooth, dt)
+        st[0].clip_dist = camMax(c.min_clip_dist, c_step.value)
+        st[0].clip_vel = c_step.velocity
+    }
+
+    let t_step = SmoothDamp3(st[0].target, st[0].desired_target, st[0].target_vel, c.target_smooth, dt)
+    st[0].target = t_step.value
+    st[0].target_vel = t_step.velocity
+
+    let span_bonus = camMax(0.0, st[0].dist - c.min_dist) * c.fov_per_span
+    let des_fov = camClamp(c.base_fov + span_bonus, 20.0, 100.0)
+    let f_step = SmoothDamp1(st[0].fov, des_fov, st[0].fov_vel, c.fov_smooth, dt)
+    st[0].fov = f_step.value
+    st[0].fov_vel = f_step.velocity
+
+    let r_step = SmoothDamp1(st[0].roll, st[0].desired_roll, st[0].roll_vel, c.roll_smooth, dt)
+    st[0].roll = camClamp(r_step.value, -c.max_roll_rad, c.max_roll_rad)
+    st[0].roll_vel = r_step.velocity
+
+    let p = orbitBuildPose(c, st[0].target, st[0].yaw, st[0].pitch, st[0].clip_dist, st[0].fov, st[0].roll)
+    if PoseValid(p) {
+        st[0].pose = p
+    }
+    return st[0].pose
+}
