@@ -23,53 +23,52 @@ Shimu is a web framework written in [Kuda](https://github.com/odvcencio/kuda). Y
 
 The same language also reaches the browser as WebAssembly, so games, 3D scenes and their servers can share code. Your app needs no Node, npm or Go to build or run. Guides and live demos are at [shimu.m31labs.dev](https://shimu.m31labs.dev).
 
-### Platform highlights (Cycles 1–4)
+### Platform highlights
 
 Built and verified on **Kuda `v0.23.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.8.0`**.
 
-- **Cycle 1 — Reactive DAG, verification & unified stage:** Declarative `@query`, `@derive`, and `@live` DAG directives compiled into `pages/graph_gen.kd` (`web/graph`), whole-app security/budget auditing (`shimu verify --app` with `--facts` zero-alloc enforcement and emitted `pages/capacities_gen.kd` / `.kuda/app_security.protocol`), zero-alloc schema/migration codegen (`web/schema`, `shimu generate`), verified `<Stage>` runtime (`web/stage`), and generalized game primitives (`game/{entity,state,ai}`).
-- **Cycle 2 — Placement, streaming SSR & reproducible releases:** Compiler-directed execution tier analyzer (`shimu plan`), out-of-order streaming SSR, zero-hydration resumable islands, proven speculative prefetch, and reproducible sealed release receipts (`shimu release`).
-- **Cycle 3 — Keep-alive pipeline & flagship showcase:** Par-safe `KeepAliveConn` chunked streaming, live `shimu plan` dev overlay, signed CycloneDX SBOM receipts, and the 4-layer `examples/flagship_ops` showcase.
-- **Cycle 4 (`#122`) — Production distributed runtime, replay & HTML-in-3D:**
-  - **5-tier `.kdm` auto-splitter ([`web/split`](web/split/README.md), `shimu split`):** Splits single-file `.kdm` components into `static_gen.kd`, `server_gen.kd`, `browser/island_gen.kd`, `wasm_gen.kd`, `stage_manifest_gen.kd`, and `split_manifest.json` with SMT-proved capability-escape and symbol-leak gates.
-  - **Atomic PGWire v3 group-commit & reactive DAG ([`web/graph`](web/graph/README.md)):** `GroupCommitBatch` / `CommitBatchAndPropagate` (`6,133 mut/s` vs `312 mut/s` single-op = `19.7×`), 10/10 SMT verify blocks `PROVED`, and 15 protocol states (`graph.protocol`).
-  - **Local-first optimistic KDB1 + CRDT ([`web/optimistic`](web/optimistic/README.md)):** `optimistic.js` (**2,501 / 2,560 B**, Astra 6.3 `VERDICT: APPROVE`, 732/732 JS/DOM matrix) with CSP-free `browser.Try` rollback, raw attribute-level style/class snapshots, and strict leaf-only `textContent` `KDB_PROP`.
-  - **Native TLS 1.3/mTLS, ALPN, HTTP/2 & PQ mesh hub ([`net/tls_server`](net/tls_server/README.md), [`web/mesh_hub`](web/mesh_hub/README.md)):** RFC 7301 ALPN negotiation (fatal alert `120`), RFC 9113 HTTP/2 (128-entry 4,096 B HPACK dynamic table, window replenishment), and PQ-encrypted cross-node KDB replication (12/12 + 12/12 tests).
-  - **`SHRP` deterministic replay ([`web/replay`](web/replay/README.md), `shimu replay`):** SHA-256 chained, CRC-verified binary replay traces and Kuda `--tape` integration (8/8 tests).
-  - **W3C HTML-in-3D-Canvas + pure-Kuda fallback ([`web/canvas_html`](web/canvas_html/README.md), [`examples/html_in_3d`](examples/html_in_3d/README.md)):** `canvas_html.js` (**8,126 / 8,192 B**) using W3C `<canvas content="drawable" layoutsubtree="true">` with depth-tested pure-Kuda RGBA8 rasterization and 3D raycast fallback; live Chrome 156 CDP suite (`web/browsertest`) **21/21**.
-  - **Full-stack benchmark & CI:** `bench/fullstack` (**5/5** tests covering loopback SSE, DeltaDB RESP, PGWire group-commit, and Chrome CDP). Clean-env `scripts/ci.kd`: `verify=34 protocols=15 tests=180 apps=11` (0 failures, 0 `KD7018`, 0 `KD3002`); `cmd/browser -- --check` **48/48**; `cli.test.mjs` **10/10**.
+- **WebGPU CGI viewport chrome ([`web/cgi`](web/cgi/README.md), [`examples/cgi_studio`](examples/cgi_studio/README.md), `--template cgi`):** Thin web delivery layer over Kuda `std.render` serving `/`, `/cgi_viewport.js`, `/api/render/frame` (RGBA8 AOVs, ACES 2.0 / AgX / PBR Neutral, EV), `/api/render/exr` (6-part OpenEXR 2.0+), `/api/gpu/descriptor`, `/api/gpu/wgsl`, binary `std430` buffers (`/api/gpu/buf/{meta,bvh,tri,mat,light,env}`), and pose-aware `std.stage` provenance picks (`/api/pick`).
+- **Zero-glue reactive `.kdm` ([`web/split`](web/split/README.md), [`examples/reactive_kdm`](examples/reactive_kdm/README.md), `--template reactive`):** `shimu split` compiles single-file `.kdm` components (`@query`, `@derive`, `@action`, `@live`, `@optimistic`) into 7 capability-gated artifacts (`static_gen.kd`, `server_gen.kd`, `browser/island_gen.kd`, `wasm_gen.kd`, `stage_manifest_gen.kd`, `split_manifest.json`, `graph_gen.kd`) with SMT-proved capability-escape, symbol-leak, and reactive-binding guards.
+- **Generalized built-in game systems (`game/`, `animation/`, `audio/`, `input/`):** Shared entity/state/AI primitives, secondary motion, mixer/score/synth audio, and input action buffering with genre-specific cruft removed.
+- **Cross-framework HTTP/1.1 loopback benchmark ([`bench/compete/cross`](bench/compete/cross/README.md)):** Equal-body Go load driver comparing native Shimu (`shimu.net.server` + `std.http`), Rust Axum (`axum 0.8` + `tokio`), Go `net/http`, and Node `node:http`. In the committed run (`linux/amd64` 20-CPU WSL2, `kuda 0.22.0`, `rustc 1.90.0`, `go1.25.1`, `node v26.12.1`; 32,128 ok / 0 fail / exact byte match): Shimu `50.4 KiB` binary, `384 µs` cold start p50, `147,021 req/s` `/` (p50 `51 µs`, p95 `95 µs`, p99 `152 µs`), and `148,358 req/s` `/api/json` (p50 `49 µs`, p95 `92 µs`, p99 `166 µs`); Rust Axum `1.37 MiB`, `1,816 µs` cold start, `107,189` / `115,088 req/s`; Go `net/http` `7.74 MiB`, `3,642 µs` cold start, `88,230` / `86,723 req/s`; Node `node:http` `2.6 KiB` (+`143.36 MiB` runtime), `47,024 µs` cold start, `59,326` / `74,003 req/s`. Cold-128 burst results vary across shared-host runs; see [`bench/compete/cross/README.md`](bench/compete/cross/README.md) for methodology and raw counters.
+- **Reactive DAG, verification & unified stage (Cycles 1–4):** `pages/graph_gen.kd` (`web/graph`, atomic PGWire v3 group-commit `6,133 mut/s` vs `312 mut/s` single-op), `shimu verify --app` with `--facts` zero-alloc enforcement, `shimu plan` placement analyzer, `shimu release` reproducible receipts + CycloneDX SBOM, `optimistic.js` (**2,501 / 2,560 B**), native TLS 1.3/mTLS + ALPN + HTTP/2 (`net/tls_server`), PQ mesh hub (`web/mesh_hub`), `SHRP` deterministic replay (`web/replay`, `shimu replay`), and W3C HTML-in-3D-Canvas (`web/canvas_html`, `canvas_html.js` **8,126 / 8,192 B**).
 
-## Build your first app
+## Day-1 Quick Start (Kuda `v0.23.0`)
 
-You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) with [ES module support](https://github.com/odvcencio/kuda/commit/eb62b67bda4fb3b4a4cfee1bfd110a877aa4ef78) on your `PATH`, and a checkout of this repository. The steps take you to Nightwatch, a small observing log with a sky chart, a form and a guide page.
+You need Linux on x86-64, [Kuda `v0.23.0`](https://github.com/odvcencio/kuda) (via `KUDA_BIN` or `PATH`), and a checkout of this repository.
 
-1. In the checkout, fetch the one dependency (the DeltaDB client) and build the `shimu` command.
+1. Fetch the DeltaDB client dependency and build the `shimu` CLI.
 
    ```sh
-   kuda get
+   export KUDA_BIN=/path/to/kuda   # Kuda v0.23.0
+   "$KUDA_BIN" get
    mkdir -p dist
-   kuda build -o dist/shimu cmd/shimu
+   "$KUDA_BIN" build -o dist/shimu cmd/shimu
    export SHIMU_PATH="$PWD"
    export PATH="$SHIMU_PATH/dist:$PATH"
    ```
 
-2. Let `shimu doctor` check the setup. It is fine if it says that `deltadbd` is missing: you only need the database when you want one.
+2. Verify the toolchain and templates with `shimu doctor` (`deltadbd` is optional for local development):
 
    ```text
    $ shimu doctor
-   check passed (18 declarations)
+   Found kuda at /path/to/kuda (kuda 0.23.0 (pure-Kuda native compiler, linux/amd64))
+   Shimu checkout at /path/to/shimu
    Missing deltadbd
    DeltaDB is optional for local development.
    ```
 
-3. Go to the folder where you keep projects, and create the app.
+3. Leave the Shimu repository checkout (`cd ..` or into your projects directory) and scaffold a project with any of the 7 templates (`api|fullstack|dashboard|game|slides|reactive|cgi`):
 
-   ```text
-   $ shimu new nightwatch --template dashboard --name nightwatch
-   Created nightwatch. Run shimu dev inside the project.
+   ```sh
+   cd /path/to/your/projects
+   shimu new nightwatch --template dashboard --name nightwatch
+   # Or try the Kuda v0.23.0 zero-glue reactive or CGI viewport starters:
+   shimu new taskboard --template reactive --name taskboard
+   shimu new studio --template cgi --name studio
    ```
 
-4. Run its tests, then start it.
+4. Inside `nightwatch`, run its tests, then start the server:
 
    ```text
    $ cd nightwatch
@@ -79,6 +78,8 @@ You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) with [ES mod
    $ SHIMU_ADDR=127.0.0.1:28120 shimu dev
    Listening on port 28120
    ```
+
+   For `taskboard` (`--template reactive`), `shimu test` validates `pages/app.kdm` and runs `reactive_test.kd`, `shimu build` emits `bin/reactive_server` and `bin/island.js`, and `shimu dev` serves the compiled reactive app. For `studio` (`--template cgi`), `shimu test` runs `cgi_test.kd` and `"${KUDA_BIN:-kuda}" run . -- --selftest` verifies every route in-process.
 
 5. Open <http://127.0.0.1:28120/>, choose Orion and save an observation. The links and forms also work with scripting turned off.
 
@@ -130,12 +131,17 @@ For data, write `{{name}}` in the HTML and give `Data` in `pages/data.kd` a fiel
 
 ### Pick another template
 
+All `shimu new <dir> --template <name>` choices (`api|fullstack|dashboard|game|slides|reactive|cgi`):
+
 | Command | What you get |
 | --- | --- |
+| `shimu new service --template api` | A JSON API with health and readiness routes, and no pages |
+| `shimu new journal --template fullstack --with-cms --with-3d` | A journal with posts from DeltaDB and a galaxy scene compiled from Kuda (default template) |
 | `shimu new nightwatch --template dashboard` | The app above: file routes, layouts, a signed form and a JSON API |
 | `shimu new airmail --template game` | A one-button browser game: the simulation is Kuda, tested natively and compiled to WebAssembly |
-| `shimu new journal --template fullstack --with-cms --with-3d` | A journal with posts from DeltaDB and a galaxy scene compiled from Kuda |
-| `shimu new service --template api` | A JSON API with health and readiness routes, and no pages |
+| `shimu new deck --template slides` | A `.kdm`-first slide deck starter (`deck.md`, `app/layout.kdm`, `app/page.kdm`) |
+| `shimu new taskboard --template reactive` | A single-file zero-glue reactive `.kdm` app (`@query`, `@derive`, `@action`, `@live`, `@optimistic`) with `shimu split` workflow |
+| `shimu new studio --template cgi` | A CGI viewport web app (`std.render` + `shimu.web.cgi`) serving `/`, `/cgi_viewport.js`, RGBA8 AOV frames, OpenEXR 2.0+, GPU `std430`/WGSL buffers, and pose-aware `/api/pick` |
 
 For `--with-3d`, `shimu build` compiles `scene/galaxy_client.kd` into `public/galaxy.wasm`. Projects that used a prebuilt galaxy can now rebuild the scene from source. Use a native Kuda compiler with `wasm32` package linking and `std.math` support.
 

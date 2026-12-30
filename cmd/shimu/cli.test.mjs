@@ -556,3 +556,242 @@ test("deploy checks local ES module imports and optional raw JS and Wasm budgets
   assert.throws(() => deploy("--max-wasm-bytes", "0"), error => error.stdout.includes("Wasm exceeds"))
   assert.throws(() => deploy("--max-js-bytes", "5KB"), error => error.status === 2)
 })
+
+test("reactive template scaffolds, tests, builds, splits, and serves live reactive HTTP routes", async () => {
+  const help = run(root, "new", "--help")
+  assert.match(help, /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|cgi/)
+  assert.match(run(root, "new", "-h"), /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|cgi/)
+  assert.match(run(root, "doctor"), /Found kuda at /)
+  assert.throws(() => run(root, "new", join(tmp, "dup"), "--template", "reactive", "--template", "cgi"), error => error.status === 2)
+  assert.throws(() => run(root, "new", join(tmp, "flagval"), "--template", "cgi", "--replace", "--with-3d"), error => error.status === 2)
+
+  // Bare "help" is a valid directory name, not the help flag.
+  run(tmp, "new", "help", "--template", "cgi", "--name", "helpapp")
+  assert.ok(existsSync(join(tmp, "help/main.kd")))
+
+  // Mid-install collision leaves existing file untouched and writes no partial files.
+  const coll = join(tmp, "coll reactive")
+  mkdirSync(join(coll, "pages"), { recursive: true })
+  writeFileSync(join(coll, "pages/app.kdm"), "KEEP_ME")
+  assert.throws(() => run(root, "new", coll, "--template", "reactive"))
+  assert.equal(readFileSync(join(coll, "pages/app.kdm"), "utf8"), "KEEP_ME")
+  assert.ok(!existsSync(join(coll, "main.kd")))
+  assert.ok(!existsSync(join(coll, "kuda.toml")))
+
+  const kuda = env.KUDA_BIN || "kuda"
+  const dir = join(tmp, "reactive app")
+  run(root, "new", dir, "--template", "reactive", "--name", "taskboard")
+  assert.throws(() => run(root, "new", dir))
+  assert.ok(existsSync(join(dir, "pages/app.kdm")))
+  assert.ok(existsSync(join(dir, "main.kd")))
+  assert.ok(existsSync(join(dir, "reactive_test.kd")))
+  assert.ok(existsSync(join(dir, "kuda.toml")))
+  assert.ok(existsSync(join(dir, "README.md")))
+  // No unrelated server/dashboard/client/DeltaDB scaffolding leaked.
+  for (const unwanted of ["server", "client", "app"]) {
+    assert.ok(!existsSync(join(dir, unwanted)), "unexpected dir " + unwanted)
+  }
+  assert.doesNotMatch(readFileSync(join(dir, "kuda.toml"), "utf8"), /deltadb/)
+
+  run(dir, "check")
+  const testOut = run(dir, "test")
+  assert.match(testOut, /PASS pages\/app\.kdm splits safely/)
+  assert.match(testOut, /Validating reactive \.kdm in pages/)
+  assert.doesNotMatch(testOut, /tests=0 passed=0/)
+
+  const checkOut = execFileSync(kuda, ["run", ".", "--", "--check"], { cwd: dir, env, stdio: "pipe", encoding: "utf8", timeout: 30000 })
+  assert.match(checkOut, /taskboard: reactive=true static=1 server=4 island=1 optimistic=1 edges=7/)
+
+  // Build emits real bin/reactive_server, bin/island.js, and all 7 .split_out artifacts.
+  // Run twice to verify repeat builds replace existing artifacts cleanly.
+  run(dir, "build")
+  run(dir, "deploy", "check")
+  assert.throws(() => execFileSync(kuda, ["run", ".", "--", "--build", "."], { cwd: dir, env, stdio: "pipe", encoding: "utf8", timeout: 30000 }))
+  assert.ok(existsSync(join(dir, "bin/reactive_server")))
+  assert.ok(existsSync(join(dir, "bin/island.js")))
+  const splitOut = join(dir, ".split_out")
+  for (const rel of [
+    "static_gen.kd",
+    "server_gen.kd",
+    "browser/island_gen.kd",
+    "wasm_gen.kd",
+    "stage_manifest_gen.kd",
+    "split_manifest.json",
+    "graph_gen.kd",
+  ]) {
+    assert.ok(existsSync(join(splitOut, rel)), "missing split artifact " + rel)
+  }
+  const manifest = JSON.parse(readFileSync(join(splitOut, "split_manifest.json"), "utf8"))
+  assert.equal(manifest.safe, true)
+  assert.equal(manifest.is_reactive, true)
+  assert.equal(manifest.counts.static, 1)
+  assert.equal(manifest.counts.server, 4)
+  assert.equal(manifest.counts.island, 1)
+  assert.equal(manifest.counts.optimistic, 1)
+  assert.match(readFileSync(join(dir, "Dockerfile"), "utf8"), /COPY --chown=65532:65532 bin\/reactive_server/)
+
+  // Verify the launcher (./bin/app --serve 0) binds an ephemeral port cleanly (no duplicate argv[0]).
+  const editorToken = "test-editor-token-0123456789"
+  const srv = spawn("./bin/app", ["--serve", "0"], {
+    cwd: dir,
+    env: { ...env, SHIMU_EDITOR_TOKEN: editorToken },
+    detached: true,
+  })
+  try {
+    const port = await Promise.race([
+      once(srv.stdout, "data").then(([data]) => /Listening on port (\d+)/.exec(data.toString())[1]),
+      once(srv, "exit").then(([code]) => { throw new Error("Reactive launcher exited " + code) }),
+    ])
+    const base = "http://127.0.0.1:" + port
+    const home = await fetch(base + "/")
+    assert.equal(home.status, 200)
+    const homeHtml = await home.text()
+    assert.match(homeHtml, /Reactive Task Board/)
+    assert.match(homeHtml, /<span data-kdb="tasks_total">2<\/span>/)
+
+    const island = await fetch(base + "/island.js")
+    assert.equal(island.status, 200)
+    assert.deepEqual(Buffer.from(await island.arrayBuffer()), readFileSync(join(dir, "bin/island.js")))
+
+    // Unauthorized action fails closed with 403.
+    const unauth = await fetch(base + "/api/action/create_task", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value: "5" }),
+    })
+    assert.equal(unauth.status, 403)
+
+    // Authenticated editor session mutates state and returns KDB1 patch.
+    const sessRes = await fetch(base + "/api/session", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + editorToken },
+    })
+    assert.equal(sessRes.status, 200)
+    const cookie = sessRes.headers.get("set-cookie").split(";")[0]
+    const sess = await sessRes.json()
+    assert.equal(sess.role, "editor")
+    const mutRes = await fetch(base + "/api/action/create_task", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "X-CSRF-Token": sess.csrf },
+      body: JSON.stringify({ value: "5", txId: "tx1" }),
+    })
+    assert.equal(mutRes.status, 200)
+    const mut = await mutRes.json()
+    assert.equal(mut.ok, true)
+    assert.equal(mut.txId, "tx1")
+    assert.equal(mut.state.nodes.tasks_total, "5")
+    assert.equal(mut.state.nodes.parity, "odd")
+    assert.ok(mut.kdb_b64.length > 0)
+  } finally {
+    if (srv.exitCode == null && !srv.signalCode) {
+      const exit = once(srv, "exit")
+      process.kill(-srv.pid, "SIGTERM")
+      await exit
+    }
+  }
+
+  // Valid pages/app.kdm + sibling *_test.kd runs the sibling test instead of skipping it.
+  writeFileSync(join(dir, "pages/helper_test.kd"), "pkg pages\ntest \"sibling pages test runs\" { assert(true) }\n")
+  const mixedOut = run(dir, "test")
+  assert.match(mixedOut, /PASS sibling pages test runs/)
+
+  // Dangling reactive dep in a mixed .kd/.kdm pages/ dir MUST fail shimu check & shimu test.
+  writeFileSync(join(dir, "pages/app.kdm"), "package pages\nstream component Bad() {\n  <main><h1>Bad</h1></main>\n  @query tasks_total { initial: \"2\" }\n  @action bump invalidates(missing_node) role(editor) { update: \"missing_node\" }\n}\n")
+  assert.throws(() => run(dir, "check"))
+  assert.throws(() => run(dir, "test"))
+})
+
+test("cgi template scaffolds, passes selftest, and serves all viewport/GPU/pick routes", async () => {
+  const kuda = env.KUDA_BIN || "kuda"
+  const dir = join(tmp, "cgi app")
+  run(root, "new", dir, "--template", "cgi", "--name", "studio")
+  assert.throws(() => run(root, "new", dir))
+  assert.ok(existsSync(join(dir, "main.kd")))
+  assert.ok(existsSync(join(dir, "cgi_test.kd")))
+  assert.ok(existsSync(join(dir, "kuda.toml")))
+  assert.ok(existsSync(join(dir, "README.md")))
+  assert.ok(existsSync(join(dir, "public/cgi_viewport.js")))
+  // No unrelated server/dashboard/client/pages/DeltaDB scaffolding leaked.
+  for (const unwanted of ["server", "client", "pages", "app"]) {
+    assert.ok(!existsSync(join(dir, unwanted)), "unexpected dir " + unwanted)
+  }
+  assert.doesNotMatch(readFileSync(join(dir, "kuda.toml"), "utf8"), /deltadb/)
+
+  run(dir, "check")
+  const testOut = run(dir, "test")
+  assert.match(testOut, /PASS cgi routes enforce HTTP methods/)
+  assert.doesNotMatch(testOut, /tests=0 passed=0/)
+  const selftest = execFileSync(kuda, ["run", ".", "--", "--selftest"], { cwd: dir, env, stdio: "pipe", encoding: "utf8", timeout: 60000 })
+  assert.match(selftest, /CGI_OK/)
+
+  run(dir, "deploy", "check")
+  await serve(dir, async get => {
+    const html = await get("/")
+    assert.equal(html.status, 200)
+    assert.match(await html.text(), /data-cgi-canvas/)
+
+    const js = await get("/cgi_viewport.js")
+    assert.equal(js.status, 200)
+    assert.match(js.headers.get("content-type"), /application\/javascript/)
+    assert.deepEqual(Buffer.from(await js.arrayBuffer()), readFileSync(join(root, "web/cgi/cgi_viewport.js")))
+
+    // HTTP method checks: HEAD omits body, non-GET/HEAD returns 405 with Allow.
+    const head = await get("/api/render/frame", { method: "HEAD" })
+    assert.equal(head.status, 200)
+    assert.equal(head.headers.get("content-length"), String(32 * 32 * 4))
+    assert.equal((await head.arrayBuffer()).byteLength, 0)
+    for (const [m, p] of [["POST", "/api/render/frame"], ["DELETE", "/api/pick"]]) {
+      const r = await get(p, { method: m })
+      assert.equal(r.status, 405, m + " " + p)
+      assert.equal(r.headers.get("allow"), "GET, HEAD")
+    }
+
+    const frame = await get("/api/render/frame?aov=beauty&tonemap=agx&ev=0.5")
+    assert.equal(frame.status, 200)
+    assert.equal(frame.headers.get("x-cgi-tonemap"), "agx")
+    assert.equal((await frame.arrayBuffer()).byteLength, 32 * 32 * 4)
+
+    const exr = await get("/api/render/exr")
+    assert.equal(exr.status, 200)
+    const exrBuf = Buffer.from(await exr.arrayBuffer())
+    assert.ok(exrBuf.length > 256)
+    assert.equal(exrBuf.readUInt32LE(0), 20000630)
+    assert.notEqual(exrBuf.readUInt32LE(4) & 0x1000, 0)
+
+    const desc = await (await get("/api/gpu/descriptor")).json()
+    assert.equal(desc.layout, "std430")
+    assert.equal(desc.counts.triangles, 8)
+
+    const wgsl = await get("/api/gpu/wgsl")
+    assert.equal(wgsl.status, 200)
+    assert.ok((await wgsl.text()).length > 1000)
+
+    const expectedBufSizes = {
+      meta: desc.strides.meta,
+      bvh: desc.counts.bvhNodes * desc.strides.bvhNode,
+      tri: desc.counts.triangles * desc.strides.triangle,
+      mat: desc.counts.materials * desc.strides.material,
+      light: desc.counts.lights * desc.strides.light,
+      env: 4,
+    }
+    for (const [bufName, expBytes] of Object.entries(expectedBufSizes)) {
+      const bResp = await get("/api/gpu/buf/" + bufName)
+      assert.equal(bResp.status, 200, bufName)
+      assert.equal(bResp.headers.get("x-cgi-layout"), "std430", bufName)
+      assert.equal((await bResp.arrayBuffer()).byteLength, expBytes, bufName)
+    }
+
+    // Positive alternate-pose pick hits left_wall; bad poses return 400; default still hits back_wall.
+    const pickLeft = await (await get("/api/pick?x=16&y=16&attr=material&cx=1.5&cy=0.0&cz=0.0&tx=-2.0&ty=0.0&tz=0.0")).json()
+    assert.equal(pickLeft.primPath, "/studio/left_wall")
+    assert.equal((await get("/api/pick?x=16&y=16&cx=0")).status, 400)
+    assert.equal((await get("/api/pick?x=16&y=16&cx=NaN&cy=0&cz=0&tx=0&ty=0&tz=-1")).status, 400)
+    assert.equal((await get("/api/pick?x=16&y=16&cx=0&cy=0&cz=0&tx=0&ty=0&tz=0")).status, 400)
+
+    const pick = await (await get("/api/pick?x=16&y=16&attr=material")).json()
+    assert.equal(pick.primPath, "/studio/back_wall")
+    assert.equal(pick.winningLayer, "look_override")
+
+    assert.equal((await get("/api/render/frame?aov=invalid")).status, 400)
+  })
+})
