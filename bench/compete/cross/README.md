@@ -135,5 +135,5 @@ Two separate considerations apply when interpreting the earlier `1,467 req/s` (`
   - `rust_axum` runs Tokio's multi-threaded async work-stealing runtime (`axum::serve`).
   - `go_http` spawns a goroutine per accepted connection on Go's `net/http` server.
   - `node_ssr` runs Node's single-threaded libuv event loop (`node:http`).
-- **Single-run dispersion**: The table above reflects one fixed-order run on a shared WSL2 host. Cold-connection burst latency in particular showed run-to-run variance on this host due to 25–40 ms VM scheduling stalls affecting all servers. Repeat trials in varied server order before drawing causal conclusions about accept-burst tails.
+- **Single-run dispersion**: The table above reflects one fixed-order run on a shared WSL2 host. Cold-connection burst latency showed substantial run-to-run variance on this host (possibly due to 25–40 ms VM scheduling stalls; treated as a hypothesis, not independently isolated across all runtimes). Repeat trials in varied server order before drawing causal conclusions about accept-burst tails.
 - **Reproducible Rust builds**: `servers/rust_axum/Cargo.lock` is committed and built with `--locked` into an explicit `--target-dir` inside `bench/compete/cross/`. No binaries or `target/` directories are committed.
