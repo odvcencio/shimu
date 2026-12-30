@@ -556,3 +556,99 @@ test("deploy checks local ES module imports and optional raw JS and Wasm budgets
   assert.throws(() => deploy("--max-wasm-bytes", "0"), error => error.stdout.includes("Wasm exceeds"))
   assert.throws(() => deploy("--max-js-bytes", "5KB"), error => error.status === 2)
 })
+
+test("reactive template scaffolds, runs, splits into 7 artifacts, and passes check/test", () => {
+  const help = run(root, "new", "--help")
+  assert.match(help, /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|cgi/)
+  assert.match(run(root, "doctor"), /kuda 0\.23/)
+  assert.throws(() => run(root, "new", join(tmp, "dup"), "--template", "reactive", "--template", "cgi"), error => error.status === 2)
+
+  const kuda = env.KUDA_BIN || "kuda"
+  const dir = join(tmp, "reactive app")
+  run(root, "new", dir, "--template", "reactive", "--name", "taskboard")
+  assert.throws(() => run(root, "new", dir))
+  assert.ok(existsSync(join(dir, "pages/app.kdm")))
+  assert.ok(existsSync(join(dir, "main.kd")))
+  assert.ok(existsSync(join(dir, "kuda.toml")))
+  assert.ok(existsSync(join(dir, "README.md")))
+
+  run(dir, "check")
+  run(dir, "test")
+  const runOut = execFileSync(kuda, ["run", "."], { cwd: dir, env, stdio: "pipe", encoding: "utf8", timeout: 30000 })
+  assert.match(runOut, /taskboard: reactive=true static=1 server=4 island=1 optimistic=1 edges=7/)
+
+  const splitOut = join(dir, ".split_out")
+  run(dir, "split", "pages/app.kdm", "--out", splitOut)
+  for (const rel of [
+    "static_gen.kd",
+    "server_gen.kd",
+    "browser/island_gen.kd",
+    "wasm_gen.kd",
+    "stage_manifest_gen.kd",
+    "split_manifest.json",
+    "graph_gen.kd",
+  ]) {
+    assert.ok(existsSync(join(splitOut, rel)), "missing split artifact " + rel)
+  }
+  run(dir, "deploy", "check")
+})
+
+test("cgi template scaffolds, passes selftest, and serves all viewport/GPU/pick routes", async () => {
+  const kuda = env.KUDA_BIN || "kuda"
+  const dir = join(tmp, "cgi app")
+  run(root, "new", dir, "--template", "cgi", "--name", "studio")
+  assert.throws(() => run(root, "new", dir))
+  assert.ok(existsSync(join(dir, "main.kd")))
+  assert.ok(existsSync(join(dir, "kuda.toml")))
+  assert.ok(existsSync(join(dir, "README.md")))
+  assert.ok(existsSync(join(dir, "public/cgi_viewport.js")))
+
+  run(dir, "check")
+  run(dir, "test")
+  const selftest = execFileSync(kuda, ["run", ".", "--", "--selftest"], { cwd: dir, env, stdio: "pipe", encoding: "utf8", timeout: 60000 })
+  assert.match(selftest, /CGI_OK/)
+
+  run(dir, "deploy", "check")
+  await serve(dir, async get => {
+    const html = await get("/")
+    assert.equal(html.status, 200)
+    assert.match(await html.text(), /data-cgi-canvas/)
+
+    const js = await get("/cgi_viewport.js")
+    assert.equal(js.status, 200)
+    assert.match(js.headers.get("content-type"), /application\/javascript/)
+
+    const frame = await get("/api/render/frame?aov=beauty&tonemap=agx&ev=0.5")
+    assert.equal(frame.status, 200)
+    assert.equal(frame.headers.get("x-cgi-tonemap"), "agx")
+    assert.equal((await frame.arrayBuffer()).byteLength, 32 * 32 * 4)
+
+    const exr = await get("/api/render/exr")
+    assert.equal(exr.status, 200)
+    const exrBuf = Buffer.from(await exr.arrayBuffer())
+    assert.ok(exrBuf.length > 256)
+    assert.equal(exrBuf.readUInt32LE(0), 20000630)
+
+    const desc = await (await get("/api/gpu/descriptor")).json()
+    assert.equal(desc.layout, "std430")
+    assert.equal(desc.counts.triangles, 8)
+
+    const wgsl = await get("/api/gpu/wgsl")
+    assert.equal(wgsl.status, 200)
+    assert.ok((await wgsl.text()).length > 1000)
+
+    for (const bufName of ["meta", "bvh", "tri", "mat", "light", "env"]) {
+      const bResp = await get("/api/gpu/buf/" + bufName)
+      assert.equal(bResp.status, 200, bufName)
+      assert.equal(bResp.headers.get("x-cgi-layout"), "std430", bufName)
+      assert.ok((await bResp.arrayBuffer()).byteLength > 0, bufName)
+    }
+
+    const pick = await (await get("/api/pick?x=16&y=16&attr=material")).json()
+    assert.equal(pick.primPath, "/studio/back_wall")
+    assert.equal(pick.winningLayer, "look_override")
+
+    assert.equal((await get("/api/pick?x=16&y=16&cx=0")).status, 400)
+    assert.equal((await get("/api/render/frame?aov=invalid")).status, 400)
+  })
+})
