@@ -346,3 +346,269 @@ test "SendKeepAliveBytes falls back cleanly for body exceeding 2048B coalesced b
     }
     assert(sentOk)
 }
+
+func fromHexByte(b: u8) -> ?usize {
+    if b >= 48u8 && b <= 57u8 { return some((b - 48u8) as usize) }
+    if b >= 97u8 && b <= 102u8 { return some((b - 87u8) as usize) }
+    if b >= 65u8 && b <= 70u8 { return some((b - 55u8) as usize) }
+    return none
+}
+
+// readOneChunkedResponse reads an HTTP/1.1 chunked response from peer,
+// writes the decoded body into bodyOut, and leaves any trailing bytes (e.g.
+// from a subsequent keep-alive response) in buf. Returns (totalHdrLen, bodyLen).
+func readOneChunkedResponse(peer: i32, mut buf: []mut u8, buffered: &mut usize, mut bodyOut: []mut u8) -> (usize, usize) uses /net:rw {
+    var hdrEnd: i64 = -1
+    var bodyLen: usize = 0
+    var pos: usize = 0
+    while true {
+        if hdrEnd < 0 && *buffered > 0 {
+            hdrEnd = text.IndexOfSub(buf[0..*buffered], b"\r\n\r\n")
+            if hdrEnd >= 0 {
+                pos = (hdrEnd as usize) + 4
+            }
+        }
+        if hdrEnd >= 0 {
+            while true {
+                let lineEndRel = text.IndexOfSub(buf[pos..*buffered], b"\r\n")
+                if lineEndRel < 0 {
+                    break
+                }
+                let lineLen = lineEndRel as usize
+                var chunkSize: usize = 0
+                assert(lineLen > 0)
+                for i in 0..lineLen {
+                    let h = fromHexByte(buf[pos + i])
+                    assert(h.is_some())
+                    chunkSize = (chunkSize << 4) | h.val
+                }
+                let dataStart = pos + lineLen + 2
+                if chunkSize == 0 {
+                    if *buffered >= dataStart + 2 {
+                        assert(buf[dataStart] == 13u8 && buf[dataStart + 1] == 10u8)
+                        let used = dataStart + 2
+                        let hl = hdrEnd as usize
+                        consumeBuffered(buf, buffered, used)
+                        return (hl, bodyLen)
+                    }
+                    break
+                }
+                if *buffered < dataStart + chunkSize + 2 {
+                    break
+                }
+                assert(bodyLen + chunkSize <= bodyOut.len)
+                for i in 0..chunkSize {
+                    bodyOut[bodyLen + i] = buf[dataStart + i]
+                }
+                bodyLen += chunkSize
+                assert(buf[dataStart + chunkSize] == 13u8 && buf[dataStart + chunkSize + 1] == 10u8)
+                pos = dataStart + chunkSize + 2
+            }
+        }
+        assert(*buffered < buf.len)
+        let rd = net.read_timeout(peer, buf[*buffered..buf.len], 2000)
+        assert(rd.err == 0 && rd.val > 0)
+        *buffered += rd.val
+    }
+    return (0, 0)
+}
+
+test "FormatChunkedHeaders emits chunked framing, security headers, and fails closed" {
+    var out: [2048]u8
+    let kaLen = FormatChunkedHeaders(200, b"text/html; charset=utf-8", b"X-Stream: 1\r\n", true, out[..])
+    assert(kaLen > 0)
+    let ka = out[0..kaLen]
+    assert(text.IndexOfSub(ka, b"HTTP/1.1 200 OK\r\n") == 0)
+    assert(text.IndexOfSub(ka, b"X-Content-Type-Options: nosniff\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"Referrer-Policy: strict-origin-when-cross-origin\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"X-Frame-Options: DENY\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"X-Stream: 1\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"Content-Type: text/html; charset=utf-8\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"Transfer-Encoding: chunked\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"Connection: keep-alive\r\n\r\n") >= 0)
+
+    let clLen = FormatChunkedHeaders(200, b"text/html; charset=utf-8", b"", false, out[..])
+    assert(clLen > 0)
+    assert(text.IndexOfSub(out[0..clLen], b"Connection: close\r\n\r\n") >= 0)
+
+    // Reject CR/LF injection, unsafe mime, bad status.
+    assert(FormatChunkedHeaders(200, b"text/html\r\nX-Evil: 1", b"", true, out[..]) == 0)
+    assert(FormatChunkedHeaders(200, b"", b"", true, out[..]) == 0)
+    assert(FormatChunkedHeaders(200, b"text/html", b"X-A: 1\r\n\r\nX-B: 2\r\n", true, out[..]) == 0)
+    assert(FormatChunkedHeaders(200, b"text/html", b"NoColon\r\n", true, out[..]) == 0)
+    assert(FormatChunkedHeaders(99, b"text/html", b"", true, out[..]) == 0)
+}
+
+func serveKeepAliveConnWorker(fd: i32, policy: ConnectionPolicy) -> usize uses /net:rw {
+    var conn = NewKeepAliveConn(fd, policy)
+    var buf: [2048]u8
+    while true {
+        let reqOpt = conn.Next(buf[..])
+        guard reqOpt.is_some() else {
+            break
+        }
+        let req = reqOpt.val
+        if text.Equal(req.path, b"/stream") {
+            if !conn.StartChunkedHTML(&req, 200, b"X-Mode: chunked\r\n") {
+                break
+            }
+            if !conn.WriteChunk(b"<html><body>") {
+                break
+            }
+            // Empty chunk must be a no-op (must NOT emit terminal 0\r\n\r\n).
+            if !conn.WriteChunk(b"") {
+                break
+            }
+            if !conn.WriteChunk(b"<p>hello</p></body></html>") {
+                break
+            }
+            if !conn.EndChunked(&req) {
+                break
+            }
+        } else if text.Equal(req.path, b"/plain") {
+            if !conn.SendPlain(&req, 200, b"X-Mode: plain\r\n", b"reused-ok") {
+                break
+            }
+        } else if text.Equal(req.path, b"/html") {
+            if !conn.SendHTML(&req, 200, b"", b"<h1>hi</h1>") {
+                break
+            }
+        } else {
+            if !conn.SendPlain(&req, 404, b"", b"missing") {
+                break
+            }
+        }
+    }
+    return conn.served
+}
+
+test "KeepAliveConn works in multi-worker par with chunked streaming and socket reuse" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    let peer1 = dialListener(&l)?
+    defer net.close(peer1)
+    let fd1 = l.AcceptClient(1000) ?? -1
+    assert(fd1 >= 0)
+    defer net.close(fd1)
+
+    let peer2 = dialListener(&l)?
+    defer net.close(peer2)
+    let fd2 = l.AcceptClient(1000) ?? -1
+    assert(fd2 >= 0)
+    defer net.close(fd2)
+
+    let pol = ConnectionPolicy.{
+        max_requests: 8,
+        idle_timeout_ms: 2000,
+        allow_http10_keepalive: true,
+    }
+
+    var served1: usize = 0
+    var served2: usize = 0
+    var ok1 = false
+    var ok2 = false
+
+    par {
+        {
+            served1 = serveKeepAliveConnWorker(fd1, pol)
+        }
+        {
+            served2 = serveKeepAliveConnWorker(fd2, pol)
+        }
+        {
+            var cliBuf: [4096]u8
+            var bodyBuf: [2048]u8
+            var buffered: usize = 0
+
+            // Request 1: chunked HTML over keep-alive.
+            let r1 = b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            let w1 = net.write_timeout(peer1, r1, 2000)
+            assert(w1.err == 0 && w1.val == r1.len)
+            let (_, blen) = readOneChunkedResponse(peer1, cliBuf[..], &mut buffered, bodyBuf[..])
+            assert(text.Equal(bodyBuf[0..blen], b"<html><body><p>hello</p></body></html>"))
+
+            // Request 2: plain Content-Length response reused on SAME socket, then close.
+            let r2 = b"GET /plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let w2 = net.write_timeout(peer1, r2, 2000)
+            assert(w2.err == 0 && w2.val == r2.len)
+            let n2 = readOneFramedResponse(peer1, cliBuf[..], &mut buffered)
+            assert(text.IndexOfSub(cliBuf[0..n2], b"X-Mode: plain\r\n") >= 0)
+            assert(text.IndexOfSub(cliBuf[0..n2], b"Connection: close\r\n\r\nreused-ok") >= 0)
+            consumeBuffered(cliBuf[..], &mut buffered, n2)
+            ok1 = true
+        }
+        {
+            var cliBuf: [2048]u8
+            var buffered: usize = 0
+
+            let r1 = b"GET /html HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            let w1 = net.write_timeout(peer2, r1, 2000)
+            assert(w1.err == 0 && w1.val == r1.len)
+            let n1 = readOneFramedResponse(peer2, cliBuf[..], &mut buffered)
+            assert(text.IndexOfSub(cliBuf[0..n1], b"Content-Type: text/html; charset=utf-8\r\n") >= 0)
+            assert(text.IndexOfSub(cliBuf[0..n1], b"Connection: keep-alive\r\n\r\n<h1>hi</h1>") >= 0)
+            consumeBuffered(cliBuf[..], &mut buffered, n1)
+
+            let r2 = b"GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let w2 = net.write_timeout(peer2, r2, 2000)
+            assert(w2.err == 0 && w2.val == r2.len)
+            let n2 = readOneFramedResponse(peer2, cliBuf[..], &mut buffered)
+            assert(text.IndexOfSub(cliBuf[0..n2], b"HTTP/1.1 404 Not Found\r\n") == 0)
+            assert(text.IndexOfSub(cliBuf[0..n2], b"Connection: close\r\n\r\nmissing") >= 0)
+            consumeBuffered(cliBuf[..], &mut buffered, n2)
+            ok2 = true
+        }
+    }
+    assert(ok1 && ok2)
+    assert(served1 == 2)
+    assert(served2 == 2)
+}
+
+test "KeepAliveConn WriteChunk handles payloads larger than 2048B coalesced buffer" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    let peer = dialListener(&l)?
+    defer net.close(peer)
+    let fd = l.AcceptClient(1000) ?? -1
+    assert(fd >= 0)
+    defer net.close(fd)
+
+    let pol = ConnectionPolicy.{
+        max_requests: 2,
+        idle_timeout_ms: 2000,
+        allow_http10_keepalive: true,
+    }
+    var big: [2500]u8
+    for i in 0..big.len {
+        big[i] = (97 + (i % 26)) as u8
+    }
+    var srvOk = false
+    var cliOk = false
+    par {
+        {
+            var conn = NewKeepAliveConn(fd, pol)
+            var rbuf: [1024]u8
+            let reqOpt = conn.Next(rbuf[..])
+            assert(reqOpt.is_some())
+            let req = reqOpt.val
+            assert(conn.StartChunkedHTML(&req, 200, b""))
+            assert(conn.WriteChunk(big[..]))
+            assert(conn.EndChunked(&req))
+            assert(conn.served == 1 && conn.closed)
+            srvOk = true
+        }
+        {
+            let r = b"GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let w = net.write_timeout(peer, r, 2000)
+            assert(w.err == 0 && w.val == r.len)
+            var cbuf: [4096]u8
+            var body: [4096]u8
+            var buffered: usize = 0
+            let (_, blen) = readOneChunkedResponse(peer, cbuf[..], &mut buffered, body[..])
+            assert(blen == 2500)
+            assert(text.Equal(body[0..blen], big[..]))
+            cliOk = true
+        }
+    }
+    assert(srvOk && cliOk)
+}

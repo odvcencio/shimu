@@ -1,6 +1,7 @@
 // Zero-alloc release packaging & receipt verification CLI handler for:
 //   shimu release [--platform=<os/arch>] [--seal] [--embed-assets]
-//       [--io=uring|poll] [--out <dir>] [--verify <receipt.json>]
+//       [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>]
+//       [--verify <receipt.json>]
 //
 // Reuses `desktopBuild*` bundle helpers and delegates hashing, canonical JSON
 // emission, SOURCE_DATE_EPOCH normalization, and verification to `shimu.web.release`.
@@ -22,7 +23,9 @@ const RELEASE_CMD_IO_POLL: u8 = 2u8
 
 var gReleaseCmdBuf: [32768]u8
 
-var gReleaseCmdFactsBuf: [65536]u8
+var gReleaseCmdSbomBuf: [65536]u8
+
+var gReleaseCmdFactsBuf: [1048576]u8
 
 var gReleaseCmdProcBuf: [16384]u8
 
@@ -42,6 +45,12 @@ struct ReleaseCmdOpts {
     hasOut: bool,
     outDir: [128]u8,
     outDirLen: usize,
+    hasSbom: bool,
+    sbomPath: [256]u8,
+    sbomPathLen: usize,
+    hasSignKey: bool,
+    signKey: [256]u8,
+    signKeyLen: usize,
     verifyMode: bool,
     verifyPath: [256]u8,
     verifyPathLen: usize,
@@ -71,6 +80,10 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
     opts.ioMode = RELEASE_CMD_IO_DEFAULT
     opts.hasOut = false
     opts.outDirLen = text.Put(opts.outDir[..], 0, b"dist")
+    opts.hasSbom = false
+    opts.sbomPathLen = 0
+    opts.hasSignKey = false
+    opts.signKeyLen = 0
     opts.verifyMode = false
     opts.verifyPathLen = 0
     var i: usize = 0
@@ -103,6 +116,31 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
             }
             opts.outDirLen = text.Put(opts.outDir[..], 0, d)
             opts.hasOut = true
+        } else if text.Equal(a, b"--sbom") {
+            guard i < args.len else {
+                return false
+            }
+            let sp = str.as_bytes(args[i])
+            i += 1
+            guard releaseCmdValidPath(sp, opts.sbomPath.len) else {
+                return false
+            }
+            opts.sbomPathLen = text.Put(opts.sbomPath[..], 0, sp)
+            opts.hasSbom = true
+        } else if text.Equal(a, b"--sign-key") {
+            guard i < args.len else {
+                return false
+            }
+            let sk = str.as_bytes(args[i])
+            i += 1
+            guard releaseCmdValidPath(sk, opts.signKey.len) else {
+                return false
+            }
+            if sk[0] == 64u8 && sk.len < 2 {
+                return false
+            }
+            opts.signKeyLen = text.Put(opts.signKey[..], 0, sk)
+            opts.hasSignKey = true
         } else if text.Equal(a, b"--verify") {
             guard i < args.len else {
                 return false
@@ -119,8 +157,9 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
         }
     }
     if opts.verifyMode {
-        // Fail closed when --verify is mixed with build/seal flags.
-        guard !opts.hasPlatform && !opts.seal && !opts.embedAssets && opts.ioMode == RELEASE_CMD_IO_DEFAULT && !opts.hasOut else {
+        // Fail closed when --verify is mixed with build/seal/sbom flags.
+        // --sign-key is allowed with --verify to enforce HMAC sidecar verification.
+        guard !opts.hasPlatform && !opts.seal && !opts.embedAssets && opts.ioMode == RELEASE_CMD_IO_DEFAULT && !opts.hasOut && !opts.hasSbom else {
             return false
         }
         return true
@@ -377,13 +416,121 @@ func releaseCmdReadAll(path: []u8, mut buf: []mut u8) -> !usize uses /fs:ro {
     return total
 }
 
-func releaseCmdVerifyFile(receiptPath: []u8) -> i32 uses /fs:ro, /io/stdout:wo {
+func releaseCmdResolveSignKey(spec: []u8, mut out: []mut u8) -> usize uses /env:ro {
+    guard spec.len > 0 else {
+        return 0
+    }
+    if spec[0] == 64u8 {
+        let name = spec[1..spec.len]
+        guard name.len > 0 else {
+            return 0
+        }
+        let val = str.as_bytes(os.env(name.as_str()) ?? "")
+        guard val.len > 0 && val.len <= out.len else {
+            return 0
+        }
+        return text.Put(out, 0, val)
+    }
+    guard spec.len <= out.len else {
+        return 0
+    }
+    return text.Put(out, 0, spec)
+}
+
+func releaseCmdZeroBytes(mut buf: []mut u8) {
+    for i in 0..buf.len {
+        buf[i] = 0u8
+    }
+}
+
+func releaseCmdSigPath(receiptPath: []u8, mut out: []mut u8) -> usize {
+    guard receiptPath.len > 0 && receiptPath.len + 4 <= out.len else {
+        return 0
+    }
+    let n = text.Put(out, 0, receiptPath)
+    return text.Put(out, n, b".sig")
+}
+
+func releaseCmdWriteSignatureSidecar(receiptPath: []u8, payload: []u8, keySpec: []u8) -> bool uses /env:ro, /fs:rw {
+    var keyBuf: [256]u8
+    let keyLen = releaseCmdResolveSignKey(keySpec, keyBuf[..])
+    guard keyLen > 0 else {
+        return false
+    }
+    var sigHex: [65]u8
+    let hexLen = release.SignReceiptHMACHex(keyBuf[0..keyLen], payload, sigHex[0..64])
+    releaseCmdZeroBytes(keyBuf[0..keyLen])
+    guard hexLen == release.HMAC_SHA256_HEX_LEN else {
+        return false
+    }
+    sigHex[64] = 10u8
+    var sigPath: [264]u8
+    let spl = releaseCmdSigPath(receiptPath, sigPath[..])
+    guard spl > 0 else {
+        return false
+    }
+    return fs.write_file(sigPath[0..spl].as_str(), sigHex[0..65]).err == 0
+}
+
+func releaseCmdVerifySignatureSidecar(receiptPath: []u8, payload: []u8, keySpec: []u8) -> bool uses /env:ro, /fs:ro {
+    var keyBuf: [256]u8
+    let keyLen = releaseCmdResolveSignKey(keySpec, keyBuf[..])
+    guard keyLen > 0 else {
+        return false
+    }
+    var sigPath: [264]u8
+    let spl = releaseCmdSigPath(receiptPath, sigPath[..])
+    if spl == 0 {
+        releaseCmdZeroBytes(keyBuf[0..keyLen])
+        return false
+    }
+    var sigRaw: [128]u8
+    let rd = releaseCmdReadAll(sigPath[0..spl], sigRaw[..])
+    if rd.err != 0 {
+        releaseCmdZeroBytes(keyBuf[0..keyLen])
+        return false
+    }
+    let sigHex = text.TrimAscii(sigRaw[0..rd.val])
+    let ok = release.VerifyReceiptHMACHex(keyBuf[0..keyLen], payload, sigHex, true)
+    releaseCmdZeroBytes(keyBuf[0..keyLen])
+    return ok
+}
+
+func releaseCmdEmitSBOMFile(rec: &release.ReleaseReceipt, kudaVersion: []u8, shimuVersion: []u8, sbomPath: []u8) -> bool uses /fs:rw {
+    let slen = release.EmitSBOMJSON(rec, kudaVersion, shimuVersion, gReleaseCmdSbomBuf[..])
+    guard slen > 0 else {
+        return false
+    }
+    return fs.write_file(sbomPath.as_str(), gReleaseCmdSbomBuf[0..slen]).err == 0
+}
+
+func releaseCmdReadKudaVersion(kudaBin: []u8, mut out: []mut u8) -> usize uses /proc:exec {
+    var written: usize = 0
+    var args: [1]str = ["version"]
+    let r = proc.run(kudaBin.as_str(), args[..], b"", gReleaseCmdProcBuf[..], &mut written, 5000)
+    if r.err == 0 && r.val == 0 && written > 0 {
+        let trimmed = text.TrimAscii(gReleaseCmdProcBuf[0..written])
+        if trimmed.len > 0 && trimmed.len <= out.len {
+            return text.Put(out, 0, trimmed)
+        }
+    }
+    return text.Put(out, 0, b"unknown")
+}
+
+func releaseCmdVerifyFile(receiptPath: []u8, hasSignKey: bool, signKeySpec: []u8) -> i32 uses /env:ro, /fs:ro, /io/stdout:wo {
     let rd = releaseCmdReadAll(receiptPath, gReleaseCmdBuf[..])
     if rd.err != 0 {
         println("[FAIL] shimu release --verify: cannot read {} (error {})", receiptPath.as_str(), rd.err)
         return 1
     }
-    guard releaseCmdParseReceiptJSON(gReleaseCmdBuf[0..rd.val], &mut gReleaseCmdRec) else {
+    let payload = gReleaseCmdBuf[0..rd.val]
+    if hasSignKey {
+        guard releaseCmdVerifySignatureSidecar(receiptPath, payload, signKeySpec) else {
+            println("[FAIL] shimu release --verify: invalid or missing HMAC-SHA256 signature sidecar for {}", receiptPath.as_str())
+            return 1
+        }
+    }
+    guard releaseCmdParseReceiptJSON(payload, &mut gReleaseCmdRec) else {
         println("[FAIL] shimu release --verify: malformed or invalid receipt JSON: {}", receiptPath.as_str())
         return 1
     }
@@ -394,7 +541,7 @@ func releaseCmdVerifyFile(receiptPath: []u8) -> i32 uses /fs:ro, /io/stdout:wo {
         return 1
     }
     println("[PASS] shimu release --verify: {}", receiptPath.as_str())
-    println("  platform={} built_at={} assets={} sealed={}", gReleaseCmdRec.platform[0..gReleaseCmdRec.platform_len].as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed)
+    println("  platform={} built_at={} assets={} sealed={} sig_verified={}", gReleaseCmdRec.platform[0..gReleaseCmdRec.platform_len].as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, hasSignKey)
     return 0
 }
 
@@ -581,20 +728,38 @@ func releaseCmdBuild(opts: &ReleaseCmdOpts) -> i32 uses /env:ro, /fs:rw, /io/std
         println("[FAIL] shimu release: receipt failed verification: {}", gReleaseCmdReport.reason[0..gReleaseCmdReport.reason_len].as_str())
         return 1
     }
+    if opts.hasSignKey {
+        guard releaseCmdWriteSignatureSidecar(receiptPath[0..rpl], gReleaseCmdBuf[0..jsonLen], opts.signKey[0..opts.signKeyLen]) else {
+            println("[FAIL] shimu release: failed to sign receipt (missing/empty key or write error)")
+            return 1
+        }
+    }
+    if opts.hasSbom {
+        var kudaVerBuf: [128]u8
+        let kvLen = releaseCmdReadKudaVersion(kudaBin, kudaVerBuf[..])
+        let sbomPath = opts.sbomPath[0..opts.sbomPathLen]
+        guard releaseCmdEmitSBOMFile(&gReleaseCmdRec, kudaVerBuf[0..kvLen], b"0.7.0", sbomPath) else {
+            println("[FAIL] shimu release: failed to write SBOM {}", sbomPath.as_str())
+            return 1
+        }
+    }
     println("[PASS] shimu release: {} ({})", receiptPath[0..rpl].as_str(), plat.as_str())
-    println("  binary={} built_at={} assets={} sealed={}", spec.BinPath().as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed)
+    println("  binary={} built_at={} assets={} sealed={} signed={}", spec.BinPath().as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, opts.hasSignKey)
+    if opts.hasSbom {
+        println("  sbom={}", opts.sbomPath[0..opts.sbomPathLen].as_str())
+    }
     return 0
 }
 
-// releaseCmdRun implements `shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--verify <receipt.json>]`.
+// releaseCmdRun implements `shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--verify <receipt.json>]`.
 func releaseCmdRun(args: []str) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec {
     var opts: ReleaseCmdOpts
     guard releaseCmdParseArgs(args, &mut opts) else {
-        println("usage: shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--verify <receipt.json>]")
+        println("usage: shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--verify <receipt.json>]")
         return 2
     }
     if opts.verifyMode {
-        return releaseCmdVerifyFile(opts.verifyPath[0..opts.verifyPathLen])
+        return releaseCmdVerifyFile(opts.verifyPath[0..opts.verifyPathLen], opts.hasSignKey, opts.signKey[0..opts.signKeyLen])
     }
     return releaseCmdBuild(&opts)
 }

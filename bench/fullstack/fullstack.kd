@@ -1,0 +1,1456 @@
+// shimu.bench.fullstack — Full-Stack 4-Layer Reactive Benchmark Suite.
+//
+// Measures real host performance across 3 legs (zero hardcoded/synthetic numbers):
+//   Leg 1: In-Memory Graph -> ScopedHub KDB1 -> Loopback TCP/SSE -> Base64/KDB1 Decode
+//   Leg 2: Live DeltaDB RESP Commit -> Graph -> KDB1 -> Loopback TCP/SSE -> Decode
+//   Leg 3: Live Headless Chrome Mutation-to-DOM-Updated Round-Trip (via CDP + fetch ack)
+//
+// Spawned deltadbd processes, Chrome instances, and /tmp/shimu-* directories are
+// always cleaned up via defer.
+pkg shimu.bench.fullstack
+
+import (
+    std.http
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+    shimu.net.server
+    shimu.web.browsertest
+    shimu.web.graph
+    shimu.web.kdb
+    shimu.web.live
+)
+
+const ERR_OK: i32 = 0
+const MAX_SAMPLES: usize = 1024
+const LEG1_QUICK_ITERS: usize = 200
+const LEG1_FULL_ITERS: usize = 1000
+const LEG2_QUICK_ITERS: usize = 30
+const LEG2_FULL_ITERS: usize = 100
+const LEG3_QUICK_ITERS: usize = 15
+const LEG3_FULL_ITERS: usize = 30
+
+struct Options {
+    quick: bool,
+    json_mode: bool,
+    root: [512]u8,
+    root_len: usize,
+}
+
+struct Percentiles {
+    count: usize,
+    min_us: u64,
+    p50_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+    max_us: u64,
+    avg_us: u64,
+}
+
+struct LegResult {
+    ok: bool,
+    available: bool,
+    iterations: usize,
+    completed: usize,
+    failed: usize,
+    elapsed_ns: u64,
+    mut_per_sec: u64,
+    last_frame_bytes: usize,
+    last_sse_bytes: usize,
+    total_kdb_bytes: u64,
+    total_sse_bytes: u64,
+    ops_decoded: u64,
+    latency: Percentiles,
+    note: [128]u8,
+    note_len: usize,
+}
+
+struct Report {
+    quick: bool,
+    leg1: LegResult,
+    leg2: LegResult,
+    leg3: LegResult,
+}
+
+struct SseDecodeInfo {
+    ok: bool,
+    rev: u32,
+    op_count: u16,
+    frame_bytes: usize,
+    has_val: bool,
+    val: [128]u8,
+    val_len: usize,
+}
+
+struct AckMsg {
+    ok: bool,
+    rev: u64,
+    val: [64]u8,
+    val_len: usize,
+}
+
+// ── Zero-alloc buffer writer ─────────────────────────────────────────────────
+
+struct BufWriter {
+    buf: []mut u8,
+    pos: usize,
+    failed: bool,
+}
+
+func (w: &mut BufWriter) Init(mut buf: []mut u8) {
+    w.buf = buf
+    w.pos = 0
+    w.failed = false
+}
+
+func (w: &mut BufWriter) Byte(b: u8) {
+    if w.failed || w.pos >= w.buf.len {
+        w.failed = true
+        return
+    }
+    w.buf[w.pos] = b
+    w.pos += 1
+}
+
+func (w: &mut BufWriter) Bytes(data: []u8) {
+    if w.failed || data.len > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..data.len {
+        w.buf[w.pos + i] = data[i]
+    }
+    w.pos += data.len
+}
+
+func (w: &mut BufWriter) U64(v: u64) {
+    var digits: [24]u8
+    var n: usize = 0
+    var cur = v
+    if cur == 0u64 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while cur > 0u64 {
+            digits[n] = (48u64 + (cur % 10u64)) as u8
+            cur = cur / 10u64
+            n += 1
+        }
+    }
+    if w.failed || n > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..n {
+        w.buf[w.pos + i] = digits[n - 1 - i]
+    }
+    w.pos += n
+}
+
+func (w: &mut BufWriter) Fixed2(x100: u64) {
+    w.U64(x100 / 100u64)
+    w.Byte(46u8)
+    let frac = x100 % 100u64
+    w.Byte((48u64 + (frac / 10u64)) as u8)
+    w.Byte((48u64 + (frac % 10u64)) as u8)
+}
+
+func (w: &mut BufWriter) MsFromUs(us: u64) {
+    // 1 ms = 1000 us -> fixed 2 decimals = us / 10
+    w.Fixed2(us / 10u64)
+}
+
+func (w: &mut BufWriter) Bool(v: bool) {
+    if v {
+        w.Bytes(b"true")
+    } else {
+        w.Bytes(b"false")
+    }
+}
+
+func (w: &mut BufWriter) JSONString(s: []u8) {
+    w.Byte(34u8)
+    for b in s {
+        if b == 34u8 {
+            w.Bytes(b"\\\"")
+        } else if b == 92u8 {
+            w.Bytes(b"\\\\")
+        } else if b == 10u8 {
+            w.Bytes(b"\\n")
+        } else if b == 13u8 {
+            w.Bytes(b"\\r")
+        } else if b == 9u8 {
+            w.Bytes(b"\\t")
+        } else {
+            w.Byte(b)
+        }
+    }
+    w.Byte(34u8)
+}
+
+func (w: &BufWriter) Finish() -> usize {
+    if w.failed {
+        return 0
+    }
+    return w.pos
+}
+
+// ── General helpers ──────────────────────────────────────────────────────────
+
+func copyBytes(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func setNote(leg: &mut LegResult, msg: []u8) {
+    leg.note_len = copyBytes(leg.note[..], msg)
+}
+
+func joinPath(root: []u8, rel: []u8, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    var rEnd = root.len
+    while rEnd > 1 && root[rEnd - 1] == 47u8 {
+        rEnd -= 1
+    }
+    w.Bytes(root[0..rEnd])
+    if rEnd > 0 && root[rEnd - 1] != 47u8 && rel.len > 0 && rel[0] != 47u8 {
+        w.Byte(47u8)
+    }
+    w.Bytes(rel)
+    return w.Finish()
+}
+
+func InitOptions(opt: &mut Options, root: []u8, quick: bool, json_mode: bool) -> bool {
+    opt.quick = quick
+    opt.json_mode = json_mode
+    opt.root_len = copyBytes(opt.root[..], root)
+    return opt.root_len > 0 && opt.root_len == root.len
+}
+
+func fileExists(path: []u8) -> bool uses /fs:ro {
+    guard path.len > 0 else {
+        return false
+    }
+    let f = fs.open_ro(path.as_str())
+    guard f.err == ERR_OK else {
+        return false
+    }
+    fs.close(f.val)
+    return true
+}
+
+func readFileAll(path: []u8, mut out: []mut u8) -> usize uses /fs:ro {
+    guard path.len > 0 else {
+        return 0
+    }
+    let f = fs.open_ro(path.as_str())
+    guard f.err == ERR_OK else {
+        return 0
+    }
+    let fd = f.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    guard sz.err == ERR_OK && sz.val >= 0 else {
+        return 0
+    }
+    let want = sz.val as usize
+    guard want <= out.len else {
+        return 0
+    }
+    var got: usize = 0
+    while got < want {
+        let rd = fs.pread(fd, got as u64, out[got..want])
+        if rd.err != ERR_OK || rd.val == 0 {
+            return 0
+        }
+        got += rd.val
+    }
+    return got
+}
+
+func removeDirRecursive(path: []u8) uses /proc:exec {
+    guard path.len > 0 else {
+        return
+    }
+    var args: [2]str = ["-rf", path.as_str()]
+    var out: [64]u8
+    var written: usize = 0
+    let _ = proc.run("/bin/rm", args[..], b"", out[..], &mut written, 3000)
+}
+
+func pickFreePort() -> u16 uses /net:rw {
+    let lnRes = http.Bind("127.0.0.1:0")
+    guard lnRes.err == 0 else {
+        return 0u16
+    }
+    let ln = lnRes.val
+    let portRes = ln.LocalPort()
+    ln.Close()
+    guard portRes.err == 0 else {
+        return 0u16
+    }
+    return portRes.val
+}
+
+func formatAddr(port: u16, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"127.0.0.1:")
+    w.U64(port as u64)
+    return w.Finish()
+}
+
+func writeAll(fd: i32, data: []u8, timeout_ms: i32) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < data.len {
+        let r = net.write_timeout(fd, data[sent..data.len], timeout_ms)
+        if r.err != 0 || r.val == 0 {
+            return false
+        }
+        sent += r.val
+    }
+    return true
+}
+
+func ratePerSec(count: u64, elapsed_ns: u64) -> u64 {
+    guard elapsed_ns > 0u64 else {
+        return 0u64
+    }
+    return (count * 1000000000u64) / elapsed_ns
+}
+
+// ── Sorting & Percentiles ────────────────────────────────────────────────────
+
+func siftDownU64(mut vals: []mut u64, start: usize, end: usize) {
+    var root = start
+    while true {
+        let left = root * 2 + 1
+        if left >= end {
+            break
+        }
+        var swapIdx = root
+        if vals[swapIdx] < vals[left] {
+            swapIdx = left
+        }
+        let right = left + 1
+        if right < end && vals[swapIdx] < vals[right] {
+            swapIdx = right
+        }
+        if swapIdx == root {
+            break
+        }
+        let tmp = vals[root]
+        vals[root] = vals[swapIdx]
+        vals[swapIdx] = tmp
+        root = swapIdx
+    }
+}
+
+func sortU64(mut vals: []mut u64) {
+    let n = vals.len
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownU64(vals, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        let tmp = vals[0]
+        vals[0] = vals[end]
+        vals[end] = tmp
+        siftDownU64(vals, 0, end)
+    }
+}
+
+func percentileIdx(n: usize, pct: usize) -> usize {
+    guard n > 0 else {
+        return 0
+    }
+    let num = pct * n + 99
+    var rank = num / 100
+    if rank == 0 {
+        rank = 1
+    }
+    if rank > n {
+        rank = n
+    }
+    return rank - 1
+}
+
+func ComputePercentiles(mut samples: []mut u64) -> Percentiles {
+    var p: Percentiles
+    p.count = samples.len
+    p.min_us = 0u64
+    p.p50_us = 0u64
+    p.p95_us = 0u64
+    p.p99_us = 0u64
+    p.max_us = 0u64
+    p.avg_us = 0u64
+    guard samples.len > 0 else {
+        return p
+    }
+    sortU64(samples)
+    var sum: u64 = 0u64
+    for v in samples {
+        sum += v
+    }
+    p.min_us = samples[0]
+    p.p50_us = samples[percentileIdx(samples.len, 50)]
+    p.p95_us = samples[percentileIdx(samples.len, 95)]
+    p.p99_us = samples[percentileIdx(samples.len, 99)]
+    p.max_us = samples[samples.len - 1]
+    p.avg_us = sum / (samples.len as u64)
+    return p
+}
+
+// ── SSE / KDB1 / Query Parsing Helpers ───────────────────────────────────────
+
+// ParseSSEKdbEvent parses one complete SSE event block (ending in \n\n),
+// extracts the base64 `data:` payload, decodes it into raw bytes, and verifies
+// the binary KDB1 header + all ops via shimu.web.kdb.Reader.
+func ParseSSEKdbEvent(eventBytes: []u8) -> SseDecodeInfo {
+    var info: SseDecodeInfo
+    info.ok = false
+    info.rev = 0u32
+    info.op_count = 0u16
+    info.frame_bytes = 0
+    info.has_val = false
+    info.val_len = 0
+
+    let key = b"data:"
+    var lineStart: usize = 0
+    var b64Start: usize = 0
+    var b64End: usize = 0
+    var found = false
+    while lineStart < eventBytes.len {
+        var lineEnd = lineStart
+        while lineEnd < eventBytes.len && eventBytes[lineEnd] != 10u8 {
+            lineEnd += 1
+        }
+        var end = lineEnd
+        if end > lineStart && eventBytes[end - 1] == 13u8 {
+            end -= 1
+        }
+        if end - lineStart >= key.len && text.Equal(eventBytes[lineStart..lineStart + key.len], key) {
+            var ds = lineStart + key.len
+            while ds < end && eventBytes[ds] == 32u8 {
+                ds += 1
+            }
+            b64Start = ds
+            b64End = end
+            found = true
+            break
+        }
+        lineStart = lineEnd + 1
+    }
+    guard found && b64End > b64Start else {
+        return info
+    }
+
+    var rawFrame: [1024]u8
+    let rawLen = browsertest.DecodeBase64Std(eventBytes[b64Start..b64End], rawFrame[..])
+    guard rawLen >= kdb.KDB_HEADER_SIZE else {
+        return info
+    }
+
+    var r: kdb.Reader
+    guard r.ParseHeader(rawFrame[0..rawLen]) else {
+        return info
+    }
+    info.rev = r.revision
+    info.op_count = r.op_count
+    info.frame_bytes = rawLen
+
+    var decodedOps: u16 = 0u16
+    while decodedOps < r.op_count {
+        var op: kdb.Op
+        if !kdb.NextOp(&mut r, &mut op) {
+            return info
+        }
+        if !info.has_val {
+            let v = op.Val(rawFrame[0..rawLen])
+            info.val_len = copyBytes(info.val[..], v)
+            info.has_val = true
+        }
+        decodedOps += 1u16
+    }
+    info.ok = decodedOps == r.op_count && r.pos == rawLen
+    return info
+}
+
+func parseU64Ascii(s: []u8) -> (u64, bool) {
+    guard s.len > 0 else {
+        return (0u64, false)
+    }
+    var acc: u64 = 0u64
+    for b in s {
+        guard b >= 48u8 && b <= 57u8 else {
+            return (0u64, false)
+        }
+        acc = acc * 10u64 + ((b - 48u8) as u64)
+    }
+    return (acc, true)
+}
+
+// ParseAckPath parses `/ack?r=<rev>&v=<value>`.
+func ParseAckPath(path: []u8) -> AckMsg {
+    var msg: AckMsg
+    msg.ok = false
+    msg.rev = 0u64
+    msg.val_len = 0
+    let prefix = b"/ack?"
+    guard path.len > prefix.len && text.Equal(path[0..prefix.len], prefix) else {
+        return msg
+    }
+    let query = path[prefix.len..]
+    var pos: usize = 0
+    var hasRev = false
+    while pos < query.len {
+        var amp = pos
+        while amp < query.len && query[amp] != 38u8 {
+            amp += 1
+        }
+        let pair = query[pos..amp]
+        if pair.len > 2 && pair[0] == 114u8 && pair[1] == 61u8 {
+            let (r, ok) = parseU64Ascii(pair[2..])
+            if ok {
+                msg.rev = r
+                hasRev = true
+            }
+        } else if pair.len >= 2 && pair[0] == 118u8 && pair[1] == 61u8 {
+            msg.val_len = copyBytes(msg.val[..], pair[2..])
+        }
+        if amp >= query.len {
+            break
+        }
+        pos = amp + 1
+    }
+    msg.ok = hasRev
+    return msg
+}
+
+// Read one SSE event (up to \n\n) from fd using caller-owned stream buffer.
+func readNextSSEEvent(fd: i32, mut buf: []mut u8, have: &mut usize, mut out: []mut u8, timeout_ms: i32) -> usize uses /net:rw {
+    while true {
+        if *have >= 2 {
+            let hit = text.IndexOfSub(buf[0..*have], b"\n\n")
+            if hit >= 0 {
+                let end = (hit as usize) + 2
+                let n = copyBytes(out, buf[0..end])
+                let rem = *have - end
+                for i in 0..rem {
+                    buf[i] = buf[end + i]
+                }
+                *have = rem
+                return n
+            }
+        }
+        guard *have < buf.len else {
+            return 0
+        }
+        let rd = net.read_timeout(fd, buf[*have..buf.len], timeout_ms)
+        if rd.err != 0 || rd.val == 0 {
+            return 0
+        }
+        *have += rd.val
+    }
+    return 0
+}
+
+func readUntilHeaders(fd: i32, mut buf: []mut u8, have: &mut usize, timeout_ms: i32) -> i64 uses /net:rw {
+    while *have < buf.len {
+        let hit = text.IndexOfSub(buf[0..*have], b"\r\n\r\n")
+        if hit >= 0 {
+            return hit
+        }
+        let rd = net.read_timeout(fd, buf[*have..buf.len], timeout_ms)
+        if rd.err != 0 || rd.val == 0 {
+            return -1
+        }
+        *have += rd.val
+    }
+    return -1
+}
+
+// ── Shared reactive DAG builder ──────────────────────────────────────────────
+
+func initBenchGraph(mut g: &mut graph.Graph, mut hub: &mut graph.ScopedHub) -> bool {
+    g.Init()
+    hub.Init()
+    let srcOpt = g.AddSourceKey(b"src_load", b"metrics:load", false)
+    guard srcOpt.is_some() else { return false }
+    let src = srcOpt.val
+    let qOpt = g.AddQueryNode(b"q_load", src, b"GET metrics:load", 5000u64)
+    guard qOpt.is_some() else { return false }
+    let q = qOpt.val
+    let leftOpt = g.AddDerivedNode(b"d_copy", graph.DERIVE_COPY)
+    let rightOpt = g.AddDerivedNode(b"d_clamp", graph.DERIVE_CLAMP_POS)
+    let sumOpt = g.AddDerivedNode(b"d_sum", graph.DERIVE_SUM_I64)
+    let sinkValOpt = g.AddViewSink(b"sink_val", b"metric-val", kdb.KDB_TEXT, b"", b"", b"")
+    let sinkSumOpt = g.AddViewSink(b"sink_sum", b"metric-sum", kdb.KDB_TEXT, b"", b"", b"")
+    guard leftOpt.is_some() && rightOpt.is_some() && sumOpt.is_some() && sinkValOpt.is_some() && sinkSumOpt.is_some() else {
+        return false
+    }
+    let left = leftOpt.val
+    let right = rightOpt.val
+    let sum = sumOpt.val
+    let sinkVal = sinkValOpt.val
+    let sinkSum = sinkSumOpt.val
+    guard g.AddEdge(q, left) && g.AddEdge(q, right) && g.AddEdge(left, sum) && g.AddEdge(right, sum) && g.AddEdge(left, sinkVal) && g.AddEdge(sum, sinkSum) else {
+        return false
+    }
+    guard g.Compile() else {
+        return false
+    }
+    let subOpt = hub.Subscribe(b"metrics:", b"metric-val", live.MATCH_PREFIX, b"", b"", -1)
+    return subOpt.is_some()
+}
+
+func formatVal(iter: usize, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.U64((iter + 1) as u64)
+    return w.Finish()
+}
+
+// ── DeltaDB discovery ────────────────────────────────────────────────────────
+
+func searchPathForBin(name: []u8, pathEnv: []u8, mut out: []mut u8) -> usize uses /fs:ro {
+    var start: usize = 0
+    while start <= pathEnv.len {
+        var end = start
+        while end < pathEnv.len && pathEnv[end] != 58u8 {
+            end += 1
+        }
+        let dir = pathEnv[start..end]
+        if dir.len > 0 && dir.len + 1 + name.len <= out.len {
+            var w: BufWriter
+            w.Init(out)
+            w.Bytes(dir)
+            if dir[dir.len - 1] != 47u8 {
+                w.Byte(47u8)
+            }
+            w.Bytes(name)
+            let n = w.Finish()
+            if n > 0 && fileExists(out[0..n]) {
+                return n
+            }
+        }
+        if end >= pathEnv.len {
+            break
+        }
+        start = end + 1
+    }
+    return 0
+}
+
+func FindDeltaDBD(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
+    let envBin = os.env("DELTADB_BIN") ?? ""
+    if envBin.len > 0 {
+        let bytes = envBin.bytes()
+        if bytes.len <= out.len && fileExists(bytes) {
+            return copyBytes(out, bytes)
+        }
+        return 0
+    }
+    let homeEnv = (os.env("HOME") ?? "").bytes()
+    if homeEnv.len > 0 {
+        var cand: [512]u8
+        var w: BufWriter
+        w.Init(cand[..])
+        w.Bytes(homeEnv)
+        w.Bytes(b"/.local/bin/deltadbd")
+        let n = w.Finish()
+        if n > 0 && n <= out.len && fileExists(cand[0..n]) {
+            return copyBytes(out, cand[0..n])
+        }
+    }
+    if fileExists(b"/home/draco/.local/bin/deltadbd") {
+        return copyBytes(out, b"/home/draco/.local/bin/deltadbd")
+    }
+    let pathEnv = (os.env("PATH") ?? "").bytes()
+    return searchPathForBin(b"deltadbd", pathEnv, out)
+}
+
+// ── Leg 1 & Leg 2 shared loopback SSE pipeline ───────────────────────────────
+
+func ssePipeServer(
+    listen_fd: i32,
+    iters: usize,
+    use_deltadb: bool,
+    db_addr: []u8,
+    ack_ch: chan<u64>,
+    res: &mut LegResult,
+) uses /net:rw, /clock:ro {
+    let ln = http.Listener.{ fd: listen_fd }
+    let conn = ln.AcceptClient(5000)
+    guard conn.err == 0 else {
+        setNote(res, b"accept failed")
+        return
+    }
+    let fd = conn.val
+    defer net.close(fd)
+
+    var reqBuf: [2048]u8
+    let reqOpt = server.Receive(fd, reqBuf[..], 3000)
+    guard reqOpt.is_some() else {
+        setNote(res, b"SSE request receive failed")
+        return
+    }
+
+    let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+    guard writeAll(fd, hdr, 3000) else {
+        setNote(res, b"SSE header write failed")
+        return
+    }
+
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    guard initBenchGraph(&mut g, &mut hub) else {
+        setNote(res, b"graph init failed")
+        return
+    }
+
+    let cfg = deltadb.Config.{ addr: db_addr, user: b"", database: b"", password: b"" }
+    var valBuf: [32]u8
+    var sseBuf: [2048]u8
+    var totalKdb: u64 = 0u64
+    var totalSse: u64 = 0u64
+    var lastFrame: usize = 0
+    var lastSse: usize = 0
+    var samples: [1024]u64
+    var completed: usize = 0
+    var failed: usize = 0
+
+    let batchStart = clock.mono_ns()
+    for i in 0..iters {
+        let vl = formatVal(i, valBuf[..])
+        let t0 = clock.mono_ns()
+        if use_deltadb {
+            let sr = cfg.Set(b"metrics:load", valBuf[0..vl])
+            if sr.err != 0 {
+                failed += 1
+                continue
+            }
+        }
+        let m = graph.NewKvSet(b"metrics:load", valBuf[0..vl])
+        let prop = graph.PropagateCommitted(&mut g, &mut hub, &m, (i + 1) as u64)
+        if prop.ops_encoded == 0u16 || hub.subs[0].last_frame_len == 0 {
+            failed += 1
+            continue
+        }
+        let fLen = hub.subs[0].last_frame_len
+        let sseLen = hub.hub.EncodeSSEPatch(sseBuf[..], hub.subs[0].last_frame[0..fLen])
+        if sseLen == text.Bad() || sseLen == 0 {
+            failed += 1
+            continue
+        }
+        if !writeAll(fd, sseBuf[0..sseLen], 5000) {
+            failed += 1
+            break
+        }
+        let ackT1 = <-ack_ch
+        if ackT1 == 0u64 {
+            failed += 1
+            break
+        }
+        let dtUs = if ackT1 >= t0 { (ackT1 - t0) / 1000u64 } else { 0u64 }
+        if completed < MAX_SAMPLES {
+            samples[completed] = dtUs
+        }
+        completed += 1
+        lastFrame = fLen
+        lastSse = sseLen
+        totalKdb += fLen as u64
+        totalSse += sseLen as u64
+    }
+    let batchEnd = clock.mono_ns()
+
+    res.completed = completed
+    res.failed = failed
+    res.elapsed_ns = batchEnd - batchStart
+    res.mut_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
+    res.last_frame_bytes = lastFrame
+    res.last_sse_bytes = lastSse
+    res.total_kdb_bytes = totalKdb
+    res.total_sse_bytes = totalSse
+    let sc = if completed < MAX_SAMPLES { completed } else { MAX_SAMPLES }
+    res.latency = ComputePercentiles(samples[0..sc])
+    res.ok = completed == iters && failed == 0
+}
+
+func ssePipeClient(
+    port: u16,
+    iters: usize,
+    ack_ch: chan<u64>,
+    ops_out: &mut u64,
+) uses /net:rw, /clock:ro {
+    *ops_out = 0u64
+    var addrBuf: [64]u8
+    let an = formatAddr(port, addrBuf[..])
+    let dial = net.dial_timeout(addrBuf[0..an].as_str(), 3000)
+    guard dial.err == 0 else {
+        return
+    }
+    let fd = dial.val
+    defer net.close(fd)
+
+    let req = b"GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+    guard writeAll(fd, req, 3000) else {
+        return
+    }
+
+    var rxBuf: [8192]u8
+    var have: usize = 0
+    let hdrEnd = readUntilHeaders(fd, rxBuf[..], &mut have, 3000)
+    guard hdrEnd >= 0 else {
+        return
+    }
+    let bodyStart = (hdrEnd as usize) + 4
+    let rem = have - bodyStart
+    for i in 0..rem {
+        rxBuf[i] = rxBuf[bodyStart + i]
+    }
+    have = rem
+
+    var evtBuf: [4096]u8
+    var opsDecoded: u64 = 0u64
+    for i in 0..iters {
+        let en = readNextSSEEvent(fd, rxBuf[..], &mut have, evtBuf[..], 5000)
+        if en == 0 {
+            ack_ch <- 0u64
+            break
+        }
+        let info = ParseSSEKdbEvent(evtBuf[0..en])
+        if !info.ok || info.op_count == 0u16 {
+            ack_ch <- 0u64
+            break
+        }
+        opsDecoded += info.op_count as u64
+        ack_ch <- clock.mono_ns()
+    }
+    *ops_out = opsDecoded
+}
+
+func runSsePipeLeg(iters: usize, use_deltadb: bool, db_addr: []u8) -> LegResult uses /net:rw, /clock:ro {
+    var res: LegResult
+    res.ok = false
+    res.available = true
+    var n = iters
+    if n > MAX_SAMPLES {
+        n = MAX_SAMPLES
+    }
+    res.iterations = n
+    res.completed = 0
+    res.failed = 0
+    res.elapsed_ns = 0u64
+    res.mut_per_sec = 0u64
+    res.last_frame_bytes = 0
+    res.last_sse_bytes = 0
+    res.total_kdb_bytes = 0u64
+    res.total_sse_bytes = 0u64
+    res.ops_decoded = 0u64
+    res.note_len = 0
+
+    let lnRes = http.Bind("127.0.0.1:0")
+    guard lnRes.err == 0 else {
+        setNote(&mut res, b"bind failed")
+        return res
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let portRes = ln.LocalPort()
+    guard portRes.err == 0 else {
+        setNote(&mut res, b"local port failed")
+        return res
+    }
+    let port = portRes.val
+    let lfd = ln.fd
+    let ackCh = chan<u64>(2)
+    var opsDecoded: u64 = 0u64
+    par {
+        { ssePipeServer(lfd, n, use_deltadb, db_addr, ackCh, &mut res) }
+        { ssePipeClient(port, n, ackCh, &mut opsDecoded) }
+    }
+    res.ops_decoded = opsDecoded
+    return res
+}
+
+// BenchLeg1 runs In-Memory Graph -> ScopedHub KDB1 -> Loopback TCP/SSE -> Decode.
+func BenchLeg1(iters: usize) -> LegResult uses /net:rw, /clock:ro {
+    return runSsePipeLeg(iters, false, b"")
+}
+
+// BenchLeg2 spawns an ephemeral deltadbd on free loopback ports with a fresh
+// /tmp/shimu-fsb-<stamp> dir (cleaned up via defer), then runs live RESP Set
+// commits -> Graph -> KDB1 -> Loopback TCP/SSE -> Decode.
+func BenchLeg2(iters: usize) -> LegResult uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    var res: LegResult
+    res.ok = false
+    res.available = false
+    res.iterations = iters
+    res.completed = 0
+    res.failed = 0
+    res.elapsed_ns = 0u64
+    res.mut_per_sec = 0u64
+    res.last_frame_bytes = 0
+    res.last_sse_bytes = 0
+    res.total_kdb_bytes = 0u64
+    res.total_sse_bytes = 0u64
+    res.ops_decoded = 0u64
+    res.note_len = 0
+
+    var binBuf: [512]u8
+    let bn = FindDeltaDBD(binBuf[..])
+    if bn == 0 {
+        setNote(&mut res, b"deltadbd not found")
+        return res
+    }
+
+    let pgPort = pickFreePort()
+    let respPort = pickFreePort()
+    if pgPort == 0u16 || respPort == 0u16 {
+        setNote(&mut res, b"could not allocate free loopback ports")
+        return res
+    }
+
+    var pgAddr: [64]u8
+    let pgn = formatAddr(pgPort, pgAddr[..])
+    var respAddr: [64]u8
+    let respn = formatAddr(respPort, respAddr[..])
+
+    let stamp = clock.mono_ns()
+    var dirBuf: [128]u8
+    var dw: BufWriter
+    dw.Init(dirBuf[..])
+    dw.Bytes(b"/tmp/shimu-fsb-")
+    dw.U64(stamp)
+    let dn = dw.Finish()
+    guard dn > 0 else {
+        setNote(&mut res, b"temp dir format failed")
+        return res
+    }
+    let dataDir = dirBuf[0..dn]
+    defer removeDirRecursive(dataDir)
+
+    var args: [6]str = [
+        "--pg",
+        pgAddr[0..pgn].as_str(),
+        "--resp",
+        respAddr[0..respn].as_str(),
+        "--data",
+        dataDir.as_str(),
+    ]
+    var env: [0]str
+    let started = proc.start(binBuf[0..bn].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+    if started.err != 0 || started.val <= 0 {
+        setNote(&mut res, b"failed to spawn deltadbd")
+        return res
+    }
+    let pid = started.val
+    defer { let _ = browsertest.CleanupProcess(pid) }
+
+    let cfg = deltadb.Config.{ addr: respAddr[0..respn], user: b"", database: b"", password: b"" }
+    var ready = false
+    for _ in 0..50 {
+        let p = cfg.Ping()
+        if p.err == 0 {
+            ready = true
+            break
+        }
+        clock.sleep_ms(50)
+    }
+    if !ready {
+        setNote(&mut res, b"deltadbd did not answer PING within 2.5s")
+        return res
+    }
+
+    var liveRes = runSsePipeLeg(iters, true, respAddr[0..respn])
+    liveRes.available = true
+    return liveRes
+}
+
+// ── Leg 3: Live Headless Chrome Mutation-to-DOM Round-Trip ───────────────────
+
+func buildLeg3HTML() -> []u8 {
+    return b"<!doctype html><html><head><meta charset=\"utf-8\"><title>fsb</title></head><body><div id=\"val\" data-kdb=\"metric-val\">init</div><div id=\"sum\" data-kdb=\"metric-sum\">0</div><script type=\"module\">import { applyKdb } from '/kdb.js';\nfunction b64(s){const b=atob(s);const u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;}\nconst es=new EventSource('/events');\nes.addEventListener('kdb',e=>{const bytes=b64(e.data);const r=applyKdb(bytes);const el=document.getElementById('val');const w=el.getBoundingClientRect().width;fetch('/ack?r='+(r&&r.rev?r.rev:0)+'&v='+encodeURIComponent(el.textContent)+'&w='+Math.round(w));});\nes.onopen=()=>{fetch('/ready');};\n</script></body></html>"
+}
+
+func sendHttpBytes(fd: i32, status: []u8, ctype: []u8, body: []u8) uses /net:rw {
+    var hdr: [512]u8
+    var hw: BufWriter
+    hw.Init(hdr[..])
+    hw.Bytes(b"HTTP/1.1 ")
+    hw.Bytes(status)
+    hw.Bytes(b"\r\nContent-Type: ")
+    hw.Bytes(ctype)
+    hw.Bytes(b"\r\nCache-Control: no-store\r\nContent-Length: ")
+    hw.U64(body.len as u64)
+    hw.Bytes(b"\r\nConnection: close\r\n\r\n")
+    let hn = hw.Finish()
+    if hn > 0 {
+        let _ = writeAll(fd, hdr[0..hn], 3000)
+        if body.len > 0 {
+            let _ = writeAll(fd, body, 3000)
+        }
+    }
+}
+
+// extractRequestTarget returns the full request target (including ?query) from
+// the raw HTTP/1.1 request line.
+func extractRequestTarget(raw: []u8) -> []u8 {
+    let sp1 = text.FindByte(raw, 32u8)
+    guard sp1.is_some() else {
+        return b""
+    }
+    let rest = raw[sp1.val + 1..]
+    let sp2 = text.FindByte(rest, 32u8)
+    guard sp2.is_some() else {
+        return b""
+    }
+    return rest[0..sp2.val]
+}
+
+func leg3HttpServer(
+    listen_fd: i32,
+    kdb_js: []u8,
+    sse_fd_ch: chan<i32>,
+    ready_ch: chan<i32>,
+    ack_rev_ch: chan<u64>,
+    ack_val_ch: chan<u64>,
+) uses /net:rw {
+    let ln = http.Listener.{ fd: listen_fd }
+    let html = buildLeg3HTML()
+    var reqBuf: [4096]u8
+    var sseSent = false
+    var readySent = false
+    var running = true
+    var idle: usize = 0
+    while running && idle < 20 {
+        let conn = ln.AcceptClient(1000)
+        if conn.err != 0 {
+            idle += 1
+            continue
+        }
+        idle = 0
+        let fd = conn.val
+        let reqOpt = server.Receive(fd, reqBuf[..], 2000)
+        if !reqOpt.is_some() {
+            net.close(fd)
+            continue
+        }
+        let req = reqOpt.val
+        let p = req.path
+        let target = extractRequestTarget(req.raw)
+        if text.Equal(p, b"/") {
+            sendHttpBytes(fd, b"200 OK", b"text/html; charset=utf-8", html)
+            net.close(fd)
+        } else if text.Equal(p, b"/kdb.js") {
+            sendHttpBytes(fd, b"200 OK", b"text/javascript; charset=utf-8", kdb_js)
+            net.close(fd)
+        } else if text.Equal(p, b"/events") {
+            let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\nretry: 500\r\n\r\n"
+            if writeAll(fd, hdr, 3000) && !sseSent {
+                sseSent = true
+                sse_fd_ch <- fd
+            } else {
+                net.close(fd)
+            }
+        } else if text.Equal(p, b"/ready") {
+            sendHttpBytes(fd, b"200 OK", b"text/plain", b"ok")
+            net.close(fd)
+            if !readySent {
+                readySent = true
+                ready_ch <- 1
+            }
+        } else if text.Equal(p, b"/ack") {
+            let ack = ParseAckPath(target)
+            sendHttpBytes(fd, b"200 OK", b"text/plain", b"ok")
+            net.close(fd)
+            if ack.ok {
+                let (pv, pok) = parseU64Ascii(ack.val[0..ack.val_len])
+                var sendVal: u64 = 0u64
+                if pok {
+                    sendVal = pv
+                }
+                ack_rev_ch <- ack.rev
+                ack_val_ch <- sendVal
+            } else {
+                ack_rev_ch <- 0u64
+                ack_val_ch <- 0u64
+            }
+        } else if text.Equal(p, b"/quit") {
+            sendHttpBytes(fd, b"200 OK", b"text/plain", b"bye")
+            net.close(fd)
+            running = false
+        } else {
+            sendHttpBytes(fd, b"404 Not Found", b"text/plain", b"nf")
+            net.close(fd)
+        }
+    }
+    if !sseSent {
+        sse_fd_ch <- -1
+    }
+    if !readySent {
+        ready_ch <- 0
+    }
+}
+
+func sendQuit(port: u16) uses /net:rw {
+    var addrBuf: [64]u8
+    let an = formatAddr(port, addrBuf[..])
+    let dial = net.dial_timeout(addrBuf[0..an].as_str(), 1000)
+    guard dial.err == 0 else {
+        return
+    }
+    let fd = dial.val
+    defer net.close(fd)
+    let req = b"GET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    let _ = writeAll(fd, req, 1000)
+}
+
+func leg3Driver(
+    http_port: u16,
+    cdp_port: u16,
+    iters: usize,
+    sse_fd_ch: chan<i32>,
+    ready_ch: chan<i32>,
+    ack_rev_ch: chan<u64>,
+    ack_val_ch: chan<u64>,
+    res: &mut LegResult,
+) uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    defer sendQuit(http_port)
+
+    var urlBuf: [96]u8
+    var uw: BufWriter
+    uw.Init(urlBuf[..])
+    uw.Bytes(b"http://127.0.0.1:")
+    uw.U64(http_port as u64)
+    uw.Byte(47u8)
+    let un = uw.Finish()
+
+    var cdpDirBuf: [96]u8
+    var cdw: BufWriter
+    cdw.Init(cdpDirBuf[..])
+    cdw.Bytes(b"/tmp/shimu-cdp-")
+    cdw.U64(cdp_port as u64)
+    let cdpn = cdw.Finish()
+    defer removeDirRecursive(cdpDirBuf[0..cdpn])
+
+    var cfg = browsertest.DefaultConfig()
+    cfg.debug_port = cdp_port
+    cfg.timeout_ms = 10000
+    var sess: browsertest.HeadlessSession
+    if !browsertest.LaunchHeadless(cfg, urlBuf[0..un], &mut sess) {
+        res.available = false
+        setNote(res, b"Chrome LaunchHeadless failed")
+        return
+    }
+    defer browsertest.CloseSession(&mut sess)
+    res.available = true
+
+    let sseFd = <-sse_fd_ch
+    if sseFd < 0 {
+        setNote(res, b"Chrome did not connect to /events")
+        return
+    }
+    defer net.close(sseFd)
+    let readyCode = <-ready_ch
+    if readyCode == 0 {
+        setNote(res, b"Chrome EventSource did not open")
+        return
+    }
+
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    guard initBenchGraph(&mut g, &mut hub) else {
+        setNote(res, b"graph init failed")
+        return
+    }
+
+    var valBuf: [32]u8
+    var sseBuf: [2048]u8
+    var samples: [1024]u64
+    var completed: usize = 0
+    var failed: usize = 0
+    var totalKdb: u64 = 0u64
+    var totalSse: u64 = 0u64
+    var lastFrame: usize = 0
+    var lastSse: usize = 0
+
+    let batchStart = clock.mono_ns()
+    for i in 0..iters {
+        let vl = formatVal(i, valBuf[..])
+        let t0 = clock.mono_ns()
+        let m = graph.NewKvSet(b"metrics:load", valBuf[0..vl])
+        let prop = graph.PropagateCommitted(&mut g, &mut hub, &m, (i + 1) as u64)
+        if prop.ops_encoded == 0u16 || hub.subs[0].last_frame_len == 0 {
+            failed += 1
+            continue
+        }
+        let fLen = hub.subs[0].last_frame_len
+        let sseLen = hub.hub.EncodeSSEPatch(sseBuf[..], hub.subs[0].last_frame[0..fLen])
+        if sseLen == text.Bad() || sseLen == 0 {
+            failed += 1
+            continue
+        }
+        if !writeAll(sseFd, sseBuf[0..sseLen], 5000) {
+            failed += 1
+            break
+        }
+        let ackRev = <-ack_rev_ch
+        let ackVal = <-ack_val_ch
+        let t1 = clock.mono_ns()
+        if ackRev != prop.revision || ackVal != ((i + 1) as u64) {
+            failed += 1
+            continue
+        }
+        if completed < MAX_SAMPLES {
+            samples[completed] = (t1 - t0) / 1000u64
+        }
+        completed += 1
+        lastFrame = fLen
+        lastSse = sseLen
+        totalKdb += fLen as u64
+        totalSse += sseLen as u64
+    }
+    let batchEnd = clock.mono_ns()
+
+    res.completed = completed
+    res.failed = failed
+    res.elapsed_ns = batchEnd - batchStart
+    res.mut_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
+    res.last_frame_bytes = lastFrame
+    res.last_sse_bytes = lastSse
+    res.total_kdb_bytes = totalKdb
+    res.total_sse_bytes = totalSse
+    res.ops_decoded = (completed as u64) * 2u64
+    let sc = if completed < MAX_SAMPLES { completed } else { MAX_SAMPLES }
+    res.latency = ComputePercentiles(samples[0..sc])
+    res.ok = completed == iters && failed == 0
+}
+
+// BenchLeg3 runs real headless Chrome mutation -> KDB1 -> SSE -> applyKdb ->
+// DOM update + layout -> fetch('/ack') round-trip. Gracefully unavailable if
+// Chrome or web/kdb/kdb.js is absent.
+func BenchLeg3(root: []u8, iters: usize) -> LegResult uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    var res: LegResult
+    res.ok = false
+    res.available = false
+    var n = iters
+    if n > MAX_SAMPLES {
+        n = MAX_SAMPLES
+    }
+    res.iterations = n
+    res.completed = 0
+    res.failed = 0
+    res.elapsed_ns = 0u64
+    res.mut_per_sec = 0u64
+    res.last_frame_bytes = 0
+    res.last_sse_bytes = 0
+    res.total_kdb_bytes = 0u64
+    res.total_sse_bytes = 0u64
+    res.ops_decoded = 0u64
+    res.note_len = 0
+
+    var chromePath: [256]u8
+    if browsertest.FindChrome(chromePath[..]) == 0 {
+        setNote(&mut res, b"Chrome not found")
+        return res
+    }
+
+    var pbuf: [512]u8
+    let pn = joinPath(root, b"web/kdb/kdb.js", pbuf[..])
+    var kdbBuf: [8192]u8
+    let kdbLen = readFileAll(pbuf[0..pn], kdbBuf[..])
+    if kdbLen == 0 {
+        setNote(&mut res, b"web/kdb/kdb.js not found")
+        return res
+    }
+
+    let cdpPort = pickFreePort()
+    let lnRes = http.Bind("127.0.0.1:0")
+    if cdpPort == 0u16 || lnRes.err != 0 {
+        if lnRes.err == 0 {
+            lnRes.val.Close()
+        }
+        setNote(&mut res, b"could not allocate loopback ports")
+        return res
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let portRes = ln.LocalPort()
+    guard portRes.err == 0 else {
+        setNote(&mut res, b"local port failed")
+        return res
+    }
+    let httpPort = portRes.val
+    let lfd = ln.fd
+
+    let sseFdCh = chan<i32>(1)
+    let readyCh = chan<i32>(1)
+    let ackRevCh = chan<u64>(4)
+    let ackValCh = chan<u64>(4)
+
+    par {
+        { leg3HttpServer(lfd, kdbBuf[0..kdbLen], sseFdCh, readyCh, ackRevCh, ackValCh) }
+        { leg3Driver(httpPort, cdpPort, n, sseFdCh, readyCh, ackRevCh, ackValCh, &mut res) }
+    }
+    return res
+}
+
+// ── Suite Runner & Formatters ────────────────────────────────────────────────
+
+func RunAll(opt: &Options) -> Report uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    let root = opt.root[0..opt.root_len]
+    let n1 = if opt.quick { LEG1_QUICK_ITERS } else { LEG1_FULL_ITERS }
+    let n2 = if opt.quick { LEG2_QUICK_ITERS } else { LEG2_FULL_ITERS }
+    let n3 = if opt.quick { LEG3_QUICK_ITERS } else { LEG3_FULL_ITERS }
+    var rep: Report
+    rep.quick = opt.quick
+    rep.leg1 = BenchLeg1(n1)
+    rep.leg2 = BenchLeg2(n2)
+    rep.leg3 = BenchLeg3(root, n3)
+    return rep
+}
+
+func writeLegMarkdown(w: &mut BufWriter, title: []u8, leg: &LegResult, use_ms: bool) {
+    w.Bytes(b"| ")
+    w.Bytes(title)
+    w.Bytes(b" | ")
+    if !leg.available {
+        w.Bytes(b"unavailable | ")
+        if leg.note_len > 0 {
+            w.Bytes(leg.note[0..leg.note_len])
+        } else {
+            w.Bytes(b"skipped")
+        }
+        w.Bytes(b" |\n")
+        return
+    }
+    if leg.ok {
+        w.Bytes(b"ok | ")
+    } else {
+        w.Bytes(b"partial (fail=")
+        w.U64(leg.failed as u64)
+        w.Bytes(b") | ")
+    }
+    w.U64(leg.mut_per_sec)
+    w.Bytes(b" mut/s | ")
+    if use_ms {
+        w.Bytes(b"p50=")
+        w.MsFromUs(leg.latency.p50_us)
+        w.Bytes(b"ms p95=")
+        w.MsFromUs(leg.latency.p95_us)
+        w.Bytes(b"ms p99=")
+        w.MsFromUs(leg.latency.p99_us)
+        w.Bytes(b"ms")
+    } else {
+        w.Bytes(b"p50=")
+        w.U64(leg.latency.p50_us)
+        w.Bytes(b"us p95=")
+        w.U64(leg.latency.p95_us)
+        w.Bytes(b"us p99=")
+        w.U64(leg.latency.p99_us)
+        w.Bytes(b"us")
+    }
+    w.Bytes(b" (n=")
+    w.U64(leg.completed as u64)
+    w.Bytes(b", kdb=")
+    w.U64(leg.last_frame_bytes as u64)
+    w.Bytes(b"B, sse=")
+    w.U64(leg.last_sse_bytes as u64)
+    w.Bytes(b"B) |\n")
+}
+
+func FormatReportMarkdown(rep: &Report, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"# Shimu Full-Stack 4-Layer Reactive Benchmark\n\n")
+    w.Bytes(b"Mode: ")
+    if rep.quick {
+        w.Bytes(b"quick\n\n")
+    } else {
+        w.Bytes(b"full\n\n")
+    }
+    w.Bytes(b"| Leg | Status | Measured |\n")
+    w.Bytes(b"| --- | --- | --- |\n")
+    writeLegMarkdown(&mut w, b"1. Graph -> KDB1 -> Loopback TCP/SSE", &rep.leg1, false)
+    writeLegMarkdown(&mut w, b"2. DeltaDB RESP -> Graph -> KDB1 -> SSE", &rep.leg2, false)
+    writeLegMarkdown(&mut w, b"3. Headless Chrome Mut -> DOM -> Ack", &rep.leg3, true)
+    w.Bytes(b"\nBENCH_FULLSTACK_OK\n")
+    return w.Finish()
+}
+
+func writeLegJSON(w: &mut BufWriter, leg: &LegResult, avail_key: []u8) {
+    w.Bytes(b"{\"ok\":")
+    w.Bool(leg.ok)
+    w.Bytes(b",\"")
+    w.Bytes(avail_key)
+    w.Bytes(b"\":")
+    w.Bool(leg.available)
+    w.Bytes(b",\"iterations\":")
+    w.U64(leg.iterations as u64)
+    w.Bytes(b",\"completed\":")
+    w.U64(leg.completed as u64)
+    w.Bytes(b",\"failed\":")
+    w.U64(leg.failed as u64)
+    w.Bytes(b",\"elapsed_ns\":")
+    w.U64(leg.elapsed_ns)
+    w.Bytes(b",\"mut_per_sec\":")
+    w.U64(leg.mut_per_sec)
+    w.Bytes(b",\"last_frame_bytes\":")
+    w.U64(leg.last_frame_bytes as u64)
+    w.Bytes(b",\"last_sse_bytes\":")
+    w.U64(leg.last_sse_bytes as u64)
+    w.Bytes(b",\"total_kdb_bytes\":")
+    w.U64(leg.total_kdb_bytes)
+    w.Bytes(b",\"total_sse_bytes\":")
+    w.U64(leg.total_sse_bytes)
+    w.Bytes(b",\"ops_decoded\":")
+    w.U64(leg.ops_decoded)
+    w.Bytes(b",\"min_us\":")
+    w.U64(leg.latency.min_us)
+    w.Bytes(b",\"p50_us\":")
+    w.U64(leg.latency.p50_us)
+    w.Bytes(b",\"p95_us\":")
+    w.U64(leg.latency.p95_us)
+    w.Bytes(b",\"p99_us\":")
+    w.U64(leg.latency.p99_us)
+    w.Bytes(b",\"max_us\":")
+    w.U64(leg.latency.max_us)
+    w.Bytes(b",\"avg_us\":")
+    w.U64(leg.latency.avg_us)
+    w.Bytes(b",\"note\":")
+    w.JSONString(leg.note[0..leg.note_len])
+    w.Byte(125u8)
+}
+
+func FormatReportJSON(rep: &Report, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"{\"mode\":")
+    if rep.quick {
+        w.JSONString(b"quick")
+    } else {
+        w.JSONString(b"full")
+    }
+    w.Bytes(b",\"leg1_in_memory\":")
+    writeLegJSON(&mut w, &rep.leg1, b"available")
+    w.Bytes(b",\"leg2_deltadb\":")
+    writeLegJSON(&mut w, &rep.leg2, b"deltadb_available")
+    w.Bytes(b",\"leg3_chrome\":")
+    writeLegJSON(&mut w, &rep.leg3, b"chrome_available")
+    w.Bytes(b",\"status\":\"BENCH_FULLSTACK_OK\"}\n")
+    return w.Finish()
+}

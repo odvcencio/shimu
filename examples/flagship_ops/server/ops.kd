@@ -1,0 +1,597 @@
+// Operations Command Center server core composing all 4 layers:
+//   - Kuda: fixed-buffer zero-alloc state & capability-scoped I/O
+//   - Selena/Ocean: real Gerstner wave + 128B KSTG IEEE CRC32 packet
+//   - DeltaDB: typed shimu.web.schema Incident model + optional live RESP commit
+//   - Shimu: streaming SSR, resumable controls, reactive graph KDB1, Stage SIPC, Slides
+pkg server
+
+import (
+    std.http
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+    shimu.desktop
+    shimu.net.server as kserver
+    shimu.web.graph
+    shimu.web.kdb
+    shimu.web.live
+    shimu.web.schema
+    shimu.web.stage
+    "github.com/odvcencio/shimu/examples/flagship_ops/pages"
+)
+
+const MAX_INCIDENTS: usize = 16
+
+const STAGE_SECRET: []u8 = b"shimu-flagship-ops-stage-key-2026"
+
+const STAGE_ORIGIN: []u8 = b"app://shimu.flagship_ops"
+
+const STAGE_NONCE: []u8 = b"0123456789abcdef"
+
+struct OpsState {
+    incidents: [16]pages.IncidentView,
+    incident_count: usize,
+    next_id: u64,
+    ddl_len: usize,
+    schema_valid: bool,
+    reactive: graph.Graph,
+    hub: graph.ScopedHub,
+    sub_oncall: usize,
+    stage_hub: stage.SurfaceHub,
+    db_enabled: bool,
+    db_addr: [128]u8,
+    db_addr_len: usize,
+    db_password: [64]u8,
+    db_password_len: usize,
+    last_kstg: [128]u8,
+    last_kstg_len: usize,
+    last_kstg_crc: u32,
+    last_stage_kdb: [2048]u8,
+    last_stage_kdb_len: usize,
+    last_sipc: [512]u8,
+    last_sipc_len: usize,
+    last_svg: [1024]u8,
+    last_svg_len: usize,
+    last_live_kdb: [1024]u8,
+    last_live_kdb_len: usize,
+    last_revision: u64,
+    last_kdb_ops: u16,
+    now_ms: u64,
+    sipc_seq: u64,
+}
+
+// Module-level static response scratch buffer so request handlers stay well
+// within the 64 KiB stack budget with zero heap allocation.
+var gRenderBuf: [32768]u8
+
+var gJsonBuf: [1024]u8
+
+func appendU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
+    var nb: [24]u8
+    let s = text.FormatU64(val, nb[..]) ?? b"0"
+    return text.Put(out, pos, s)
+}
+
+func appendHexU32(mut out: []mut u8, pos: usize, v: u32) -> usize {
+    var p = pos
+    var shift: i32 = 28
+    while shift >= 0 {
+        let nib = ((v >> (shift as u32)) & 0x0fu32) as u8
+        let ch = if nib < 10u8 {
+            48u8 + nib
+        } else {
+            87u8 + nib
+        }
+        p = text.Byte(out, p, ch)
+        shift -= 4
+    }
+    return p
+}
+
+func isValidSeverity(s: []u8) -> bool {
+    return text.Equal(s, b"low") || text.Equal(s, b"medium") || text.Equal(s, b"high") || text.Equal(s, b"critical")
+}
+
+func buildIncidentSchema(mut ddl_out: []mut u8) -> (bool, usize) {
+    var m: schema.ModelDef
+    guard m.Init(b"Incident", b"").err == 0 else {
+        return (false, 0)
+    }
+    guard m.SetRoles(b"oncall", b"admin").err == 0 else {
+        return (false, 0)
+    }
+    let added = schema.ParseFieldSpec(b"title:text:required:min_len=3:max_len=80,service:text:required:max_len=32,severity:enum:low|medium|high|critical:indexed,status:enum:open|acked|resolved:indexed", &mut m)
+    guard added.err == 0 && added.val == 4 else {
+        return (false, 0)
+    }
+    guard m.Validate().Ok() else {
+        return (false, 0)
+    }
+    let ddl = schema.EmitCreateTableSQL(&m, ddl_out, 0)
+    guard ddl.err == 0 && ddl.val > 0 else {
+        return (false, 0)
+    }
+    return (true, ddl.val)
+}
+
+func countStats(s: &OpsState) -> (usize, usize) {
+    var open_n: usize = 0
+    var crit_n: usize = 0
+    for i in 0..s.incident_count {
+        let st = s.incidents[i].status[0..s.incidents[i].status_len]
+        if text.Equal(st, b"open") {
+            open_n += 1
+            let sev = s.incidents[i].severity[0..s.incidents[i].severity_len]
+            if text.Equal(sev, b"critical") {
+                crit_n += 1
+            }
+        }
+    }
+    return (open_n, crit_n)
+}
+
+func dbModeLabel(s: &OpsState) -> []u8 {
+    if s.db_enabled {
+        return b"deltadb-resp"
+    }
+    return b"in-memory"
+}
+
+func pushIncident(s: &mut OpsState, title: []u8, service: []u8, severity: []u8, status: []u8) -> u64 {
+    var idx = s.incident_count
+    if idx >= MAX_INCIDENTS {
+        // Shift oldest out to keep bounded ring without heap growth.
+        for i in 0..MAX_INCIDENTS - 1 {
+            s.incidents[i] = s.incidents[i + 1]
+        }
+        idx = MAX_INCIDENTS - 1
+    } else {
+        s.incident_count += 1
+    }
+    let id = s.next_id
+    s.next_id += 1u64
+    let rec = &mut s.incidents[idx]
+    rec.id = id
+    rec.title_len = text.Put(rec.title[..], 0, title)
+    rec.service_len = text.Put(rec.service[..], 0, service)
+    rec.severity_len = text.Put(rec.severity[..], 0, severity)
+    rec.status_len = text.Put(rec.status[..], 0, status)
+    return id
+}
+
+// SyncStage evaluates the ocean Gerstner wave, emits a 128B KSTG packet with IEEE CRC32,
+// fuses a KDB1 patch, and signs a desktop SIPC parity envelope.
+func SyncStage(s: &mut OpsState) -> bool {
+    let (open_n, crit_n) = countStats(s)
+    let wave_amp = 0.85f32 + (open_n as f32) * 0.25f32 + (crit_n as f32) * 0.40f32
+    let sun_elev = if crit_n > 0 {
+        0.38f32
+    } else {
+        0.65f32
+    }
+    s.stage_hub.time_s += 0.5f32
+    guard s.stage_hub.SetF32(b"wave_amp", wave_amp) && s.stage_hub.SetF32(b"sun_elev", sun_elev) && s.stage_hub.SetBool(b"paused", false) else {
+        return false
+    }
+    let svg_len = pages.BuildOceanSvgPath(wave_amp, s.stage_hub.time_s, s.last_svg[..])
+    guard svg_len > 0 && svg_len <= s.last_svg.len else {
+        return false
+    }
+    s.last_svg_len = svg_len
+    let (kstg_len, kdb_len) = stage.SyncFrame(&mut s.stage_hub, b"wave_amp", wave_amp, b"wave_path", s.last_svg[0..svg_len], s.last_kstg[..], s.last_stage_kdb[..])
+    guard kstg_len == stage.KSTG_PACKET_SIZE && kdb_len > 25 else {
+        return false
+    }
+    var decoded: stage.UniformPacket
+    guard stage.DecodeUniformPacket(s.last_kstg[0..kstg_len], &mut decoded) == stage.PacketError.Ok else {
+        return false
+    }
+    s.last_kstg_len = kstg_len
+    s.last_kstg_crc = decoded.crc32
+    s.last_stage_kdb_len = kdb_len
+    s.sipc_seq += 1u64
+    let ts_ms = 1700000000000u64 + s.now_ms
+    let (ipc_err, sipc_len) = stage.EncodeDesktopFrame(&s.stage_hub, STAGE_SECRET, STAGE_ORIGIN, s.sipc_seq, ts_ms, STAGE_NONCE, s.last_sipc[..])
+    guard ipc_err == desktop.IpcError.Ok && sipc_len > desktop.BRIDGE_HEADER_LEN + desktop.BRIDGE_MAC_LEN else {
+        return false
+    }
+    s.last_sipc_len = sipc_len
+    return true
+}
+
+// VerifyLatestSipc verifies the latest signed desktop SIPC envelope via desktop.HandleIPC.
+func VerifyLatestSipc(s: &OpsState) -> bool {
+    guard s.last_sipc_len == desktop.BRIDGE_HEADER_LEN + stage.KSTG_PACKET_SIZE + desktop.BRIDGE_MAC_LEN else {
+        return false
+    }
+    let b_opt = desktop.NewBridge(STAGE_SECRET, 60000u64)
+    guard b_opt.is_some() else {
+        return false
+    }
+    var bridge = b_opt.val
+    guard bridge.origins.Add(STAGE_ORIGIN) else {
+        return false
+    }
+    var reply: [512]u8
+    let ts_ms = 1700000000000u64 + s.now_ms
+    let (err, rlen) = desktop.HandleIPC(&mut bridge, STAGE_ORIGIN, s.last_sipc[0..s.last_sipc_len], ts_ms, reply[..])
+    return err == desktop.IpcError.Ok && rlen > 0
+}
+
+func propagateIncidentCount(s: &mut OpsState, use_db: bool) -> !bool uses /net:rw, /clock:ro {
+    let (open_n, _) = countStats(s)
+    var val_buf: [24]u8
+    let val = text.FormatU64(open_n as u64, val_buf[..]) ?? b"0"
+    s.now_ms += 100u64
+    let mut_op = graph.NewKvSet(b"incidents:open", val)
+    if use_db && s.db_enabled {
+        let cfg = deltadb.Config.{
+            addr: s.db_addr[0..s.db_addr_len],
+            user: b"",
+            database: b"",
+            password: s.db_password[0..s.db_password_len],
+        }
+        let res_opt = graph.CommitAndPropagate(&cfg, &mut s.reactive, &mut s.hub, &mut_op, s.now_ms)
+        guard res_opt.err == 0 else {
+            fail 5
+        }
+        let res = res_opt.val
+        let frame = s.hub.LastFrame(s.sub_oncall)
+        if frame.len > 0 && frame.len <= s.last_live_kdb.len {
+            s.last_live_kdb_len = text.Put(s.last_live_kdb[..], 0, frame)
+        }
+        s.last_revision = res.revision
+        s.last_kdb_ops = res.ops_encoded
+        return true
+    }
+    let res = graph.PropagateCommitted(&mut s.reactive, &mut s.hub, &mut_op, s.now_ms)
+    let frame = s.hub.LastFrame(s.sub_oncall)
+    if frame.len > 0 && frame.len <= s.last_live_kdb.len {
+        s.last_live_kdb_len = text.Put(s.last_live_kdb[..], 0, frame)
+    }
+    s.last_revision = res.revision
+    s.last_kdb_ops = res.ops_encoded
+    return true
+}
+
+// InitOpsState initializes schema, reactive DAG, ScopedHub, Ocean StageHub,
+// and seeds 3 initial operational incidents.
+func InitOpsState(s: &mut OpsState, db_addr: []u8, db_password: []u8) -> bool uses /net:rw, /clock:ro {
+    s.incident_count = 0
+    s.next_id = 1u64
+    s.now_ms = 0u64
+    s.sipc_seq = 0u64
+    s.last_live_kdb_len = 0
+    s.last_revision = 0u64
+    s.last_kdb_ops = 0u16
+    if db_addr.len > 0 && db_addr.len <= s.db_addr.len {
+        s.db_enabled = true
+        s.db_addr_len = text.Put(s.db_addr[..], 0, db_addr)
+        if db_password.len <= s.db_password.len {
+            s.db_password_len = text.Put(s.db_password[..], 0, db_password)
+        } else {
+            s.db_password_len = 0
+        }
+    } else {
+        s.db_enabled = false
+        s.db_addr_len = 0
+        s.db_password_len = 0
+    }
+    // 1. Validate typed DeltaDB Incident schema and generate DDL.
+    var ddl_buf: [2048]u8
+    let (ok_schema, ddl_len) = buildIncidentSchema(ddl_buf[..])
+    guard ok_schema else {
+        return false
+    }
+    s.schema_valid = true
+    s.ddl_len = ddl_len
+
+    // 2. Compile reactive graph: SourceKey -> QueryNode -> DerivedNode -> ViewSink -> ScopedHub.
+    s.reactive.Init()
+    s.hub.Init()
+    let src_opt = s.reactive.AddSourceKey(b"incidents_src", b"incidents:open", false)
+    guard src_opt.is_some() else {
+        return false
+    }
+    let q_opt = s.reactive.AddQueryNode(b"q_open", src_opt.val, b"GET incidents:open", 5000u64)
+    guard q_opt.is_some() else {
+        return false
+    }
+    let drv_opt = s.reactive.AddDerivedNode(b"open_summary", graph.DERIVE_COPY)
+    guard drv_opt.is_some() else {
+        return false
+    }
+    let sink_txt = s.reactive.AddViewSink(b"sink_open_txt", b"open-count", kdb.KDB_TEXT, b"", b"ops", b"oncall")
+    let sink_sig = s.reactive.AddViewSink(b"sink_open_sig", b"ops-status", kdb.KDB_SIGNAL, b"open", b"ops", b"oncall")
+    guard sink_txt.is_some() && sink_sig.is_some() else {
+        return false
+    }
+    guard s.reactive.AddEdge(q_opt.val, drv_opt.val) else {
+        return false
+    }
+    guard s.reactive.AddEdge(drv_opt.val, sink_txt.val) else {
+        return false
+    }
+    guard s.reactive.AddEdge(drv_opt.val, sink_sig.val) else {
+        return false
+    }
+    guard s.reactive.Compile() else {
+        return false
+    }
+    let sub_opt = s.hub.Subscribe(b"incidents:", b"open-count", live.MATCH_PREFIX, b"ops", b"oncall", -1)
+    guard sub_opt.is_some() else {
+        return false
+    }
+    s.sub_oncall = sub_opt.val
+
+    // 3. Initialize unified SurfaceHub for Ocean <Stage>.
+    s.stage_hub = stage.NewSurfaceHub(b"ops_ocean", stage.SURFACE_ALL)
+    guard s.stage_hub.Mount() && s.stage_hub.Activate() else {
+        return false
+    }
+    s.stage_hub.time_s = 1.5f32
+    s.stage_hub.SetInput(stage.InputFrame.{
+        pointer_x: 320.0f32,
+        pointer_y: 90.0f32,
+        pointer_buttons: 0u8,
+        key_mask: 0u32,
+        gamepad_x: 0.0f32,
+        gamepad_y: 0.0f32,
+        viewport_w: 640.0f32,
+        viewport_h: 180.0f32,
+        dpr: 2.0f32,
+    })
+
+    // 4. Seed initial incidents and compute initial KDB1 + KSTG + SIPC artifacts.
+    let _ = pushIncident(s, b"Elevated p99 latency in us-east", b"api-gateway", b"critical", b"open")
+    let _ = pushIncident(s, b"Wave telemetry burst retrying", b"ocean-ingest", b"high", b"open")
+    let _ = pushIncident(s, b"Edge cache warm-up complete", b"edge-cache", b"medium", b"acked")
+    let prop_res = propagateIncidentCount(s, false)
+    guard prop_res.err == 0 else {
+        return false
+    }
+    return SyncStage(s)
+}
+
+// CreateIncident validates, appends, propagates through the reactive graph -> KDB1,
+// and updates the Ocean Stage KSTG + SIPC packet.
+func CreateIncident(s: &mut OpsState, title: []u8, service: []u8, severity: []u8) -> !u64 uses /net:rw, /clock:ro {
+    guard title.len >= 3 && title.len <= 80 else {
+        fail 22
+    }
+    guard service.len > 0 && service.len <= 32 else {
+        fail 22
+    }
+    guard isValidSeverity(severity) else {
+        fail 22
+    }
+    let id = pushIncident(s, title, service, severity, b"open")
+    let _ = propagateIncidentCount(s, s.db_enabled)?
+    guard SyncStage(s) else {
+        fail 5
+    }
+    return id
+}
+
+// AckIncident transitions an open incident to acked and propagates the reactive update.
+func AckIncident(s: &mut OpsState, id: u64) -> bool uses /net:rw, /clock:ro {
+    var found = false
+    for i in 0..s.incident_count {
+        if s.incidents[i].id == id {
+            s.incidents[i].status_len = text.Put(s.incidents[i].status[..], 0, b"acked")
+            found = true
+            break
+        }
+    }
+    guard found else {
+        return false
+    }
+    let prop = propagateIncidentCount(s, s.db_enabled)
+    guard prop.err == 0 else {
+        return false
+    }
+    return SyncStage(s)
+}
+
+func fromHex(b: u8) -> ?u8 {
+    if b >= 48u8 && b <= 57u8 {
+        return some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return some(b - 87u8)
+    }
+    return none
+}
+
+func decodeFormVal(src: []u8, mut dst: []mut u8) -> usize {
+    var i: usize = 0
+    var n: usize = 0
+    while i < src.len && n < dst.len {
+        let b = src[i]
+        if b == 43u8 { // '+'
+            dst[n] = 32u8
+            n += 1
+            i += 1
+        } else if b == 37u8 && i + 2 < src.len {
+            let hi = fromHex(src[i + 1])
+            let lo = fromHex(src[i + 2])
+            if hi.is_some() && lo.is_some() {
+                dst[n] = ((hi.val << 4) | lo.val) as u8
+                n += 1
+                i += 3
+                continue
+            }
+            dst[n] = b
+            n += 1
+            i += 1
+        } else {
+            dst[n] = b
+            n += 1
+            i += 1
+        }
+    }
+    return n
+}
+
+func parseFormField(body: []u8, key: []u8, mut out: []mut u8) -> usize {
+    var pos: usize = 0
+    while pos < body.len {
+        var end = pos
+        while end < body.len && body[end] != 38u8 {
+            end += 1
+        }
+        let pair = body[pos..end]
+        var eq: usize = pair.len
+        for j in 0..pair.len {
+            if pair[j] == 61u8 {
+                eq = j
+                break
+            }
+        }
+        if eq > 0 && eq < pair.len && text.Equal(pair[0..eq], key) {
+            return decodeFormVal(pair[eq + 1..pair.len], out)
+        }
+        pos = end + 1
+    }
+    return 0
+}
+
+func parseU64Simple(s: []u8) -> ?u64 {
+    guard s.len > 0 else {
+        return none
+    }
+    var acc: u64 = 0u64
+    for b in s {
+        if b < 48u8 || b > 57u8 {
+            return none
+        }
+        acc = acc * 10u64 + ((b - 48u8) as u64)
+    }
+    return some(acc)
+}
+
+func formatMutationJson(s: &OpsState, id: u64, mut out: []mut u8) -> usize {
+    let (open_n, crit_n) = countStats(s)
+    var p: usize = 0
+    p = text.Put(out, p, b"{\"id\":")
+    p = appendU64(out, p, id)
+    p = text.Put(out, p, b",\"revision\":")
+    p = appendU64(out, p, s.last_revision)
+    p = text.Put(out, p, b",\"open_count\":")
+    p = appendU64(out, p, open_n as u64)
+    p = text.Put(out, p, b",\"critical_count\":")
+    p = appendU64(out, p, crit_n as u64)
+    p = text.Put(out, p, b",\"kdb_len\":")
+    p = appendU64(out, p, s.last_live_kdb_len as u64)
+    p = text.Put(out, p, b",\"kdb_ops\":")
+    p = appendU64(out, p, s.last_kdb_ops as u64)
+    p = text.Put(out, p, b",\"kstg_crc\":\"0x")
+    p = appendHexU32(out, p, s.last_kstg_crc)
+    p = text.Put(out, p, b"\",\"sipc_len\":")
+    p = appendU64(out, p, s.last_sipc_len as u64)
+    p = text.Put(out, p, b"}")
+    return p
+}
+
+// HandleHttpRequest dispatches all 5 flagship routes plus binary KDB1/KSTG/SIPC
+// endpoints and incident mutation APIs over HTTP/1.1 keep-alive.
+func HandleHttpRequest(s: &mut OpsState, req: &http.Request, keep_alive: bool) -> bool uses /net:rw, /clock:ro {
+    let (open_n, crit_n) = countStats(s)
+    let is_get = req.method == http.Method.Get
+    let is_post = req.method == http.Method.Post
+
+    if is_get && text.Equal(req.path, b"/") {
+        let n = pages.RenderOverviewPage(open_n, crit_n, s.last_revision, dbModeLabel(s), gRenderBuf[..])
+        if n == 0 {
+            return kserver.SendKeepAlivePlain(req.fd, 500, b"", b"render overflow", keep_alive)
+        }
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"text/html; charset=utf-8", b"", gRenderBuf[0..n], keep_alive)
+    }
+
+    if is_get && text.Equal(req.path, b"/dashboard") {
+        let n = pages.RenderDashboardStream(open_n, crit_n, s.incidents[0..s.incident_count], s.last_revision, gRenderBuf[..])
+        if n == 0 {
+            return kserver.SendKeepAlivePlain(req.fd, 500, b"", b"render overflow", keep_alive)
+        }
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"text/html; charset=utf-8", b"", gRenderBuf[0..n], keep_alive)
+    }
+
+    if is_get && text.Equal(req.path, b"/stage") {
+        let wave_amp = s.stage_hub.GetF32(b"wave_amp") ?? 1.0f32
+        let sun_elev = s.stage_hub.GetF32(b"sun_elev") ?? 0.5f32
+        let paused = s.stage_hub.GetBool(b"paused") ?? false
+        let n = pages.RenderStagePage(wave_amp, sun_elev, paused, s.last_svg[0..s.last_svg_len], s.stage_hub.revision, s.last_kstg_crc, s.last_stage_kdb_len, s.last_sipc_len, gRenderBuf[..])
+        if n == 0 {
+            return kserver.SendKeepAlivePlain(req.fd, 500, b"", b"render overflow", keep_alive)
+        }
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"text/html; charset=utf-8", b"", gRenderBuf[0..n], keep_alive)
+    }
+
+    if is_get && text.Equal(req.path, b"/slides") {
+        let n = pages.RenderSlidesDeck(open_n, crit_n, s.last_revision, gRenderBuf[..])
+        if n == 0 {
+            return kserver.SendKeepAlivePlain(req.fd, 500, b"", b"render overflow", keep_alive)
+        }
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"text/html; charset=utf-8", b"", gRenderBuf[0..n], keep_alive)
+    }
+
+    if is_get && text.Equal(req.path, b"/live") {
+        let n = pages.RenderLivePage(open_n, crit_n, s.incidents[0..s.incident_count], s.last_revision, s.last_live_kdb_len, dbModeLabel(s), gRenderBuf[..])
+        if n == 0 {
+            return kserver.SendKeepAlivePlain(req.fd, 500, b"", b"render overflow", keep_alive)
+        }
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"text/html; charset=utf-8", b"", gRenderBuf[0..n], keep_alive)
+    }
+
+    if is_post && text.Equal(req.path, b"/api/incidents") {
+        var title_buf: [80]u8
+        var svc_buf: [32]u8
+        var sev_buf: [16]u8
+        let tl = parseFormField(req.body, b"title", title_buf[..])
+        var sl = parseFormField(req.body, b"service", svc_buf[..])
+        var vl = parseFormField(req.body, b"severity", sev_buf[..])
+        if vl == 0 {
+            vl = text.Put(sev_buf[..], 0, b"high")
+        }
+        if sl == 0 {
+            sl = text.Put(svc_buf[..], 0, b"api-gateway")
+        }
+        let created = CreateIncident(s, title_buf[0..tl], svc_buf[0..sl], sev_buf[0..vl])
+        if created.err != 0 {
+            return kserver.SendKeepAliveBytes(req.fd, 400, b"application/json", b"Cache-Control: no-store\r\n", b"{\"error\":\"invalid_incident\"}", keep_alive)
+        }
+        let jn = formatMutationJson(s, created.val, gJsonBuf[..])
+        return kserver.SendKeepAliveBytes(req.fd, 201, b"application/json", b"Cache-Control: no-store\r\n", gJsonBuf[0..jn], keep_alive)
+    }
+
+    if is_post && text.Equal(req.path, b"/api/incidents/ack") {
+        var id_buf: [24]u8
+        let il = parseFormField(req.body, b"id", id_buf[..])
+        let id_opt = parseU64Simple(id_buf[0..il])
+        guard id_opt.is_some() && AckIncident(s, id_opt.val) else {
+            return kserver.SendKeepAliveBytes(req.fd, 404, b"application/json", b"Cache-Control: no-store\r\n", b"{\"error\":\"not_found\"}", keep_alive)
+        }
+        let jn = formatMutationJson(s, id_opt.val, gJsonBuf[..])
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"application/json", b"Cache-Control: no-store\r\n", gJsonBuf[0..jn], keep_alive)
+    }
+
+    if is_get && text.Equal(req.path, b"/api/live.kdb") {
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"application/octet-stream", b"Cache-Control: no-store\r\n", s.last_live_kdb[0..s.last_live_kdb_len], keep_alive)
+    }
+
+    if is_get && text.Equal(req.path, b"/api/stage.kstg") {
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"application/octet-stream", b"Cache-Control: no-store\r\n", s.last_kstg[0..s.last_kstg_len], keep_alive)
+    }
+
+    if is_get && text.Equal(req.path, b"/api/stage.sipc") {
+        return kserver.SendKeepAliveBytes(req.fd, 200, b"application/octet-stream", b"Cache-Control: no-store\r\n", s.last_sipc[0..s.last_sipc_len], keep_alive)
+    }
+
+    if is_get && text.Equal(req.path, b"/healthz") {
+        return kserver.SendKeepAlivePlain(req.fd, 200, b"Cache-Control: no-store\r\n", b"ok", keep_alive)
+    }
+
+    return kserver.SendKeepAlivePlain(req.fd, 404, b"Cache-Control: no-store\r\n", b"not found", keep_alive)
+}

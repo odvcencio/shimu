@@ -1,0 +1,293 @@
+// shimu.web.release — Zero-allocation HMAC-SHA256 receipt signing and
+// deterministic CycloneDX-1.5-style SBOM JSON emission.
+pkg shimu.web.release
+
+import (
+    std.crypto
+    std.text
+)
+
+const HMAC_SHA256_LEN: usize = 32
+
+const HMAC_SHA256_HEX_LEN: usize = 64
+
+const SBOM_FORMAT: []u8 = b"CycloneDX"
+
+const SBOM_SPEC_VERSION: []u8 = b"1.5"
+
+// ── Formal policy predicates (reused by runtime logic & SMT verify) ──────────
+
+func CanSignReceipt(key_present: bool, out_len_ok: bool) -> bool {
+    return key_present && out_len_ok
+}
+
+func ReceiptSignaturePolicyOK(
+    sig_present: bool,
+    key_present: bool,
+    sig_len_ok: bool,
+    sig_match: bool,
+    signature_required: bool,
+) -> bool {
+    return (!sig_present && !signature_required) || (sig_present && key_present && sig_len_ok && sig_match)
+}
+
+// ── Constant-time HMAC-SHA256 signing & verification ─────────────────────────
+
+func hexNibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8) as i32
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8) as i32
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8) as i32
+    }
+    return -1
+}
+
+func decodeHex32(src: []u8, mut out: []mut u8) -> bool {
+    guard src.len == HMAC_SHA256_HEX_LEN && out.len == HMAC_SHA256_LEN else {
+        return false
+    }
+    for i in 0..HMAC_SHA256_LEN {
+        let hi = hexNibble(src[i * 2])
+        let lo = hexNibble(src[i * 2 + 1])
+        guard hi >= 0 && lo >= 0 else {
+            return false
+        }
+        out[i] = ((hi << 4) | lo) as u8
+    }
+    return true
+}
+
+// SignReceiptHMAC computes an HMAC-SHA256 tag over `payload` using `key`.
+// Fails closed if `key` is empty or `out_mac` is not exactly 32 bytes.
+func SignReceiptHMAC(key: []u8, payload: []u8, mut out_mac: []mut u8) -> bool {
+    guard CanSignReceipt(key.len > 0, out_mac.len == HMAC_SHA256_LEN) else {
+        return false
+    }
+    return crypto.HmacSha256Into(key, payload, out_mac)
+}
+
+// SignReceiptHMACHex writes the lowercase 64-byte hex HMAC-SHA256 tag into
+// `out_hex`. Returns 64 on success, 0 on failure.
+func SignReceiptHMACHex(key: []u8, payload: []u8, mut out_hex: []mut u8) -> usize {
+    guard CanSignReceipt(key.len > 0, out_hex.len >= HMAC_SHA256_HEX_LEN) else {
+        return 0
+    }
+    var mac: [32]u8
+    guard SignReceiptHMAC(key, payload, mac[..]) else {
+        return 0
+    }
+    for i in 0..HMAC_SHA256_LEN {
+        let b = mac[i]
+        out_hex[i * 2] = hexLowerDigit(b >> 4u8)
+        out_hex[i * 2 + 1] = hexLowerDigit(b)
+    }
+    return HMAC_SHA256_HEX_LEN
+}
+
+// VerifyReceiptHMAC verifies an HMAC-SHA256 tag in constant time.
+// - Unsigned (`sig.len == 0`) fails closed when `signature_required == true`.
+// - Empty key (`key.len == 0`) always fails closed when a signature is present
+//   or required.
+// - Wrong-length or tampered signatures always fail closed.
+func VerifyReceiptHMAC(key: []u8, payload: []u8, sig: []u8, signature_required: bool) -> bool {
+    let sig_present = sig.len > 0
+    let key_present = key.len > 0
+    let sig_len_ok = sig.len == HMAC_SHA256_LEN
+    if !sig_present {
+        return ReceiptSignaturePolicyOK(false, key_present, false, false, signature_required)
+    }
+    if !key_present || !sig_len_ok {
+        return ReceiptSignaturePolicyOK(true, key_present, sig_len_ok, false, signature_required)
+    }
+    var expected: [32]u8
+    guard crypto.HmacSha256Into(key, payload, expected[..]) else {
+        return false
+    }
+    let matched = crypto.ConstantTimeEq(expected[..], sig)
+    return ReceiptSignaturePolicyOK(true, true, true, matched, signature_required)
+}
+
+// VerifyReceiptHMACHex verifies a 64-byte hex-encoded HMAC-SHA256 signature.
+func VerifyReceiptHMACHex(key: []u8, payload: []u8, sig_hex: []u8, signature_required: bool) -> bool {
+    if sig_hex.len == 0 {
+        return ReceiptSignaturePolicyOK(false, key.len > 0, false, false, signature_required)
+    }
+    var mac: [32]u8
+    guard decodeHex32(sig_hex, mac[..]) else {
+        return false
+    }
+    return VerifyReceiptHMAC(key, payload, mac[..], signature_required)
+}
+
+// ── Deterministic CycloneDX-1.5-style SBOM JSON emitter ──────────────────────
+
+func sortReceiptAssetIndices(assets: &[32]AssetDigest, count: usize, mut order: []mut usize) {
+    for i in 0..count {
+        order[i] = i
+    }
+    var i: usize = 1
+    while i < count {
+        let keyIdx = order[i]
+        let keyPath = assets[keyIdx].path[0..assets[keyIdx].path_len]
+        var j = i
+        while j > 0 {
+            let prevIdx = order[j - 1]
+            let prevPath = assets[prevIdx].path[0..assets[prevIdx].path_len]
+            if compareBytes(prevPath, keyPath) <= 0 {
+                break
+            }
+            order[j] = prevIdx
+            j -= 1
+        }
+        order[j] = keyIdx
+        i += 1
+    }
+}
+
+func writeSBOMBoolProp(w: &mut BufWriter, name: []u8, val: bool) {
+    w.Bytes(b"{\"name\":")
+    w.JSONString(name)
+    w.Bytes(b",\"value\":")
+    if val {
+        w.JSONString(b"true")
+    } else {
+        w.JSONString(b"false")
+    }
+    w.Byte(125u8)
+}
+
+func writeSBOMStrProp(w: &mut BufWriter, name: []u8, val: []u8) {
+    w.Bytes(b"{\"name\":")
+    w.JSONString(name)
+    w.Bytes(b",\"value\":")
+    w.JSONString(val)
+    w.Byte(125u8)
+}
+
+func writeSBOMU64Prop(w: &mut BufWriter, name: []u8, val: u64) {
+    w.Bytes(b"{\"name\":")
+    w.JSONString(name)
+    w.Bytes(b",\"value\":\"")
+    w.U64(val)
+    w.Bytes(b"\"}")
+}
+
+// EmitSBOMJSON emits a deterministic, zero-allocation CycloneDX 1.5 JSON SBOM
+// capturing Kuda version, Shimu version, target platform, binary SHA-256,
+// deterministically sorted embedded asset SHA-256s, and verification gates.
+func EmitSBOMJSON(r: &ReleaseReceipt, kuda_version: []u8, shimu_version: []u8, mut out: []mut u8) -> usize {
+    guard kuda_version.len > 0 && shimu_version.len > 0 else {
+        return 0
+    }
+    guard r.app_name_len > 0 && r.app_version_len > 0 && r.platform_len > 0 && r.binary_path_len > 0 else {
+        return 0
+    }
+    guard r.asset_count <= MAX_ASSETS else {
+        return 0
+    }
+    guard IsValidEpoch(r.source_date_epoch) else {
+        return 0
+    }
+
+    var w: BufWriter
+    w.Init(out)
+
+    w.Bytes(b"{\"bomFormat\":")
+    w.JSONString(SBOM_FORMAT)
+    w.Bytes(b",\"specVersion\":")
+    w.JSONString(SBOM_SPEC_VERSION)
+    w.Bytes(b",\"version\":1,\"metadata\":{\"timestamp\":")
+    w.JSONString(r.built_at[0..r.built_at_len])
+
+    w.Bytes(b",\"tools\":[{\"vendor\":\"shimu\",\"name\":\"shimu\",\"version\":")
+    w.JSONString(shimu_version)
+    w.Bytes(b"},{\"vendor\":\"kuda\",\"name\":\"kuda\",\"version\":")
+    w.JSONString(kuda_version)
+    w.Bytes(b"}],\"component\":{\"type\":\"application\",\"name\":")
+    w.JSONString(r.app_name[0..r.app_name_len])
+    w.Bytes(b",\"version\":")
+    w.JSONString(r.app_version[0..r.app_version_len])
+    w.Bytes(b",\"properties\":[")
+    writeSBOMStrProp(&mut w, b"shimu:platform", r.platform[0..r.platform_len])
+    w.Byte(44u8)
+    writeSBOMU64Prop(&mut w, b"shimu:source_date_epoch", r.source_date_epoch)
+    w.Bytes(b"]}},\"components\":[{\"type\":\"application\",\"name\":")
+    w.JSONString(r.binary_path[0..r.binary_path_len])
+    w.Bytes(b",\"version\":")
+    w.JSONString(r.app_version[0..r.app_version_len])
+    w.Bytes(b",\"hashes\":[{\"alg\":\"SHA-256\",\"content\":\"")
+    w.Hex32(r.binary_sha256[..])
+    w.Bytes(b"\"}],\"properties\":[")
+    writeSBOMStrProp(&mut w, b"shimu:role", b"binary")
+    w.Byte(44u8)
+    writeSBOMU64Prop(&mut w, b"shimu:size", r.binary_size)
+    w.Byte(44u8)
+    writeSBOMStrProp(&mut w, b"shimu:platform", r.platform[0..r.platform_len])
+    w.Bytes(b"]}")
+
+    var order: [32]usize
+    sortReceiptAssetIndices(&r.assets, r.asset_count, order[..])
+    for i in 0..r.asset_count {
+        let a = &r.assets[order[i]]
+        w.Bytes(b",{\"type\":\"file\",\"name\":")
+        w.JSONString(a.path[0..a.path_len])
+        w.Bytes(b",\"hashes\":[{\"alg\":\"SHA-256\",\"content\":\"")
+        w.Hex32(a.sha256[..])
+        w.Bytes(b"\"}],\"properties\":[")
+        writeSBOMStrProp(&mut w, b"shimu:role", b"asset")
+        w.Byte(44u8)
+        writeSBOMU64Prop(&mut w, b"shimu:size", a.size)
+        w.Bytes(b"]}")
+    }
+
+    w.Bytes(b"],\"properties\":[")
+    writeSBOMStrProp(&mut w, b"shimu:kuda_version", kuda_version)
+    w.Byte(44u8)
+    writeSBOMStrProp(&mut w, b"shimu:shimu_version", shimu_version)
+    w.Byte(44u8)
+    writeSBOMStrProp(&mut w, b"shimu:platform", r.platform[0..r.platform_len])
+    w.Byte(44u8)
+    writeSBOMBoolProp(&mut w, b"shimu:gate:verify_passed", r.verify_passed)
+    w.Byte(44u8)
+    writeSBOMBoolProp(&mut w, b"shimu:gate:facts_passed", r.facts_passed)
+    w.Byte(44u8)
+    writeSBOMBoolProp(&mut w, b"shimu:gate:zero_alloc_main", r.zero_alloc_main)
+    w.Byte(44u8)
+    writeSBOMBoolProp(&mut w, b"shimu:seal:requested", r.seal_requested)
+    w.Byte(44u8)
+    writeSBOMBoolProp(&mut w, b"shimu:seal:supported", r.seal_supported)
+    w.Byte(44u8)
+    writeSBOMBoolProp(&mut w, b"shimu:seal:sealed", r.sealed)
+    w.Bytes(b"]}\n")
+
+    return w.Finish()
+}
+
+// ── SMT Verification Proofs ──────────────────────────────────────────────────
+
+verify "ReceiptSignaturePolicyOK fails closed on tampered or missing required signature"(
+    sig_present: bool,
+    key_present: bool,
+    sig_len_ok: bool,
+    sig_match: bool,
+    signature_required: bool,
+) {
+    let ok = ReceiptSignaturePolicyOK(sig_present, key_present, sig_len_ok, sig_match, signature_required)
+    verify.invariant(!(signature_required && !sig_present) || !ok, "unsigned receipt rejected when signature required")
+    verify.invariant(!(sig_present && !sig_match) || !ok, "tampered signature always fails closed")
+    verify.invariant(!(sig_present && !key_present) || !ok, "empty key with signature always fails closed")
+    verify.invariant(!(sig_present && !sig_len_ok) || !ok, "wrong signature length always fails closed")
+    verify.invariant(!(signature_required && (!key_present || !sig_len_ok || !sig_match)) || !ok, "required signature without valid key, length, and match always fails closed")
+    verify.invariant(ok == ((!sig_present && !signature_required) || (sig_present && key_present && sig_len_ok && sig_match)), "exact signature policy characterization")
+}
+
+verify "CanSignReceipt rejects empty key and invalid output length"(key_present: bool, out_len_ok: bool) {
+    let ok = CanSignReceipt(key_present, out_len_ok)
+    verify.invariant(key_present || !ok, "empty key rejected for signing")
+    verify.invariant(out_len_ok || !ok, "invalid mac length rejected for signing")
+    verify.invariant(ok == (key_present && out_len_ok), "exact signing precondition")
+}

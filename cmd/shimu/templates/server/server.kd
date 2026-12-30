@@ -90,15 +90,19 @@ func replyJSON(res: &http.Response, status: usize, data: []u8) uses /net:rw {
     res.JSON(status, b"Cache-Control: no-store\r\n", data)
 }
 
-func postList(res: &http.Response, cfg: &cms.Config) uses /net:rw, /clock:ro {
+func replyKeepAliveJSON(conn: &mut runtime.KeepAliveConn, req: &http.Request, status: usize, data: []u8) -> bool uses /net:rw {
+    return conn.SendBytes(req, status, b"application/json", b"Cache-Control: no-store\r\n", data)
+}
+
+func postList(conn: &mut runtime.KeepAliveConn, req: &http.Request, cfg: &cms.Config) uses /net:rw, /clock:ro {
     guard cfg.addr.len > 0 else {
-        replyJSON(res, 200, b"[]")
+        let _ = replyKeepAliveJSON(conn, req, 200, b"[]")
         return
     }
     var posts: [8]cms.Post
     let r = cfg.ListPosts(posts[..])
     guard r.err == 0 else {
-        replyJSON(res, 503, b"{\"error\":\"storage unavailable\"}")
+        let _ = replyKeepAliveJSON(conn, req, 503, b"{\"error\":\"storage unavailable\"}")
         return
     }
     var out: [8192]u8
@@ -114,45 +118,46 @@ func postList(res: &http.Response, cfg: &cms.Config) uses /net:rw, /clock:ro {
     }
     json.ArrEnd(&mut w, out[..])
     guard !w.overflow else {
-        replyJSON(res, 500, b"{}")
+        let _ = replyKeepAliveJSON(conn, req, 500, b"{}")
         return
     }
-    replyJSON(res, 200, out[0..w.pos])
+    let _ = replyKeepAliveJSON(conn, req, 200, out[0..w.pos])
 }
 
 // Read-only endpoints can respond while the owner is busy with a mutation.
-func independent(req: &http.Request, cfg: &Config) -> bool uses /net:rw, /clock:ro {
+func independent(conn: &mut runtime.KeepAliveConn, req: &http.Request, cfg: &Config) -> bool uses /net:rw, /clock:ro {
     let res = http.NewResponse(req.fd, req)
     if traps.Check(&res, req, &cfg.kv) {
+        conn.closed = true
         return true
     }
     let unavailable = b"{\"error\":\"storage unavailable\"}"
     if req.Is(.Get, b"/healthz") {
-        replyJSON(&res, 200, b"{\"ok\":true}")
+        let _ = replyKeepAliveJSON(conn, req, 200, b"{\"ok\":true}")
         return true
     }
     if req.Is(.Get, b"/readyz") {
         if cfg.kv.addr.len > 0 {
             let ping = cfg.kv.Ping()
             guard ping.err == 0 else {
-                replyJSON(&res, 503, unavailable)
+                let _ = replyKeepAliveJSON(conn, req, 503, unavailable)
                 return true
             }
         }
-        replyJSON(&res, 200, b"{\"ok\":true}")
+        let _ = replyKeepAliveJSON(conn, req, 200, b"{\"ok\":true}")
         return true
     }
     if req.Is(.Get, b"/api/v1/status") {
         var id: [16]u8
         if cfg.keys.Session(req.Cookies(), http.NowSeconds(), id[..]) {
-            replyJSON(&res, 200, b"{\"ok\":true,\"session\":true}")
+            let _ = replyKeepAliveJSON(conn, req, 200, b"{\"ok\":true,\"session\":true}")
         } else {
-            replyJSON(&res, 200, b"{\"ok\":true,\"session\":false}")
+            let _ = replyKeepAliveJSON(conn, req, 200, b"{\"ok\":true,\"session\":false}")
         }
         return true
     }
     if req.Is(.Get, b"/api/v1/posts") && WithCMS() {
-        postList(&res, &cfg.posts)
+        postList(conn, req, &cfg.posts)
         return true
     }
     return false
@@ -160,15 +165,27 @@ func independent(req: &http.Request, cfg: &Config) -> bool uses /net:rw, /clock:
 
 func worker(clients: chan<i32>, gate: chan<u8>, queue: chan<u64>, cfg: &Config) uses /net:rw, /clock:ro {
     var buf: [16384]u8
+    var policy = runtime.DefaultConnectionPolicy()
+    policy.idle_timeout_ms = 2500
     while true {
         let fd = <-clients
         if fd < 0 {
             break
         }
-        let req = runtime.Receive(fd, buf[..], 2500)
-        if req.is_some() && !independent(&req.val, cfg) {
-            runtime.Forward(gate, queue, &req.val)
-        } else {
+        var conn = runtime.NewKeepAliveConn(fd, policy)
+        var forwarded = false
+        while true {
+            let req = conn.Next(buf[..])
+            if req.is_none() {
+                break
+            }
+            if !independent(&mut conn, &req.val, cfg) {
+                runtime.Forward(gate, queue, &req.val)
+                forwarded = true
+                break
+            }
+        }
+        if !forwarded {
             net.close(fd)
         }
     }
