@@ -154,8 +154,8 @@ const kd_parts=[];
 if(kd_chord.ctrl){
 kd_parts.push("Control");
 }
-if(kd_chord.alt){
-return kd_parts.push("Alt");
+if((kd_chord?.["alt"])){
+kd_parts.push("Alt");
 }
 if(kd_chord.meta){
 kd_parts.push("Meta");

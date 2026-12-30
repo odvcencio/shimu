@@ -694,8 +694,9 @@ const kd_docEl=(kd_doc?.["documentElement"]);
 const kd_toggles=kd_queryAll(kd_root,"[data-shimu-theme-toggle]");
 for(const kd_btn of kd_toggles){
 kd_btn.addEventListener("click",((kd_ev)=>{
-const kd_curRaw=(kd_docEl?kd_getAttr(kd_docEl,"data-theme"):"light");
-const kd_cur=((kd_curRaw.length>0)?kd_curRaw:"light");
+const kd_docTheme=(kd_docEl?kd_getAttr(kd_docEl,"data-theme"):"");
+const kd_btnState=kd_getAttr(kd_btn,"data-theme-state");
+const kd_cur=((kd_docTheme.length>0)?kd_docTheme:((kd_btnState.length>0)?kd_btnState:"system"));
 const kd_next=kd_NextTheme(kd_cur);
 if(kd_docEl){
 if((kd_next==="system")){
@@ -705,7 +706,9 @@ else {
 kd_setAttr(kd_docEl,"data-theme",kd_next);
 }
 }
-kd_setAttr(kd_btn,"data-theme-state",kd_next);
+for(const kd_t of kd_toggles){
+kd_setAttr(kd_t,"data-theme-state",kd_next);
+}
 return ((run,fail)=>{try{return run()}catch(e){return fail(e)}})(((kd_attempt)=>{
 const kd_ls=(kd_env?.["localStorage"]);
 if(kd_ls){

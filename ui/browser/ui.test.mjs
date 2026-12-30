@@ -247,7 +247,16 @@ test("copy button, theme toggle, input OTP, and split pane keyboard resize work"
 
   themeBtn.dispatch("click");
   assert.equal(docEl.getAttribute("data-theme"), "dark");
+  assert.equal(themeBtn.getAttribute("data-theme-state"), "dark");
   assert.equal(store.get("shimu-theme"), "dark");
+  themeBtn.dispatch("click");
+  assert.equal(docEl.getAttribute("data-theme"), null);
+  assert.equal(themeBtn.getAttribute("data-theme-state"), "system");
+  assert.equal(store.get("shimu-theme"), "system");
+  themeBtn.dispatch("click");
+  assert.equal(docEl.getAttribute("data-theme"), "light");
+  assert.equal(themeBtn.getAttribute("data-theme-state"), "light");
+  assert.equal(store.get("shimu-theme"), "light");
 
   o1.dispatch("paste", { clipboardData: { getData: () => "789" } });
   assert.equal(o1.value, "7");
