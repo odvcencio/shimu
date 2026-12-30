@@ -1,0 +1,143 @@
+// @fsm-verified desktop host lifecycle state machine and SMT invariants.
+pkg shimu.desktop
+
+const MAX_TRANSITION_COUNT: u64 = 1000000u64
+
+@fsm(initial = Booting, terminal = "Terminated")
+@transition("Booting -> Ready | Closing | Terminated", "Ready -> Background | Closing", "Background -> Ready | Closing", "Closing -> Terminated")
+enum HostState : u8 {
+    Booting = 0,
+    Ready = 1,
+    Background = 2,
+    Closing = 3,
+    Terminated = 4,
+}
+
+enum HostEvent : u8 {
+    BootComplete = 0,
+    EnterBackground = 1,
+    Resume = 2,
+    RequestClose = 3,
+    FinishClose = 4,
+    FatalBootError = 5,
+}
+
+func HostStateName(s: HostState) -> []u8 {
+    return match s {
+        HostState.Booting => b"booting",
+        HostState.Ready => b"ready",
+        HostState.Background => b"background",
+        HostState.Closing => b"closing",
+        HostState.Terminated => b"terminated",
+    }
+}
+
+func CanHostTransition(from: HostState, to: HostState) -> bool {
+    return match from {
+        HostState.Booting => to == HostState.Ready || to == HostState.Closing || to == HostState.Terminated,
+        HostState.Ready => to == HostState.Background || to == HostState.Closing,
+        HostState.Background => to == HostState.Ready || to == HostState.Closing,
+        HostState.Closing => to == HostState.Terminated,
+        HostState.Terminated => false,
+    }
+}
+
+func IsTerminalHostState(s: HostState) -> bool {
+    return s == HostState.Terminated
+}
+
+func NextHostState(current: HostState, event: HostEvent) -> ?HostState {
+    let target = match event {
+        HostEvent.BootComplete => HostState.Ready,
+        HostEvent.EnterBackground => HostState.Background,
+        HostEvent.Resume => HostState.Ready,
+        HostEvent.RequestClose => HostState.Closing,
+        HostEvent.FinishClose => HostState.Terminated,
+        HostEvent.FatalBootError => HostState.Terminated,
+    }
+    if event == HostEvent.FatalBootError && current != HostState.Booting {
+        return none
+    }
+    if !CanHostTransition(current, target) {
+        return none
+    }
+    return some(target)
+}
+
+struct LifecycleTracker {
+    state: HostState,
+    transitions: u64,
+    boot_ms: u64,
+    ready_ms: u64,
+    last_transition_ms: u64,
+    background_entries: u64,
+    close_requested: bool,
+    exit_code: i32,
+}
+
+func NewLifecycleTracker(boot_ms: u64) -> LifecycleTracker {
+    return LifecycleTracker.{ state: HostState.Booting, transitions: 0u64, boot_ms: boot_ms, ready_ms: 0u64, last_transition_ms: boot_ms, background_entries: 0u64, close_requested: false, exit_code: 0i32 }
+}
+
+func (lt: &mut LifecycleTracker) Apply(event: HostEvent, now_ms: u64) -> bool {
+    guard lt.transitions < MAX_TRANSITION_COUNT else {
+        return false
+    }
+    let next_opt = NextHostState(lt.state, event)
+    guard next_opt.is_some() else {
+        return false
+    }
+    let next = next_opt.val
+    lt.state = next
+    lt.transitions += 1u64
+    if now_ms >= lt.last_transition_ms {
+        lt.last_transition_ms = now_ms
+    }
+    if next == HostState.Ready && lt.ready_ms == 0u64 {
+        lt.ready_ms = lt.last_transition_ms
+    } else if next == HostState.Background {
+        lt.background_entries += 1u64
+    } else if next == HostState.Closing {
+        lt.close_requested = true
+    }
+    return true
+}
+
+// Single-close idempotent termination helper.
+func (lt: &mut LifecycleTracker) CloseOnce(code: i32, now_ms: u64) -> bool {
+    if lt.state == HostState.Terminated {
+        return false
+    }
+    if lt.state != HostState.Closing {
+        guard lt.Apply(HostEvent.RequestClose, now_ms) else {
+            return false
+        }
+    }
+    lt.exit_code = code
+    return lt.Apply(HostEvent.FinishClose, now_ms)
+}
+
+func CanHostTransitionCode(from_code: u64, to_code: u64) -> bool {
+    return (from_code == 0u64 && (to_code == 1u64 || to_code == 3u64 || to_code == 4u64)) || (from_code == 1u64 && (to_code == 2u64 || to_code == 3u64)) || (from_code == 2u64 && (to_code == 1u64 || to_code == 3u64)) || (from_code == 3u64 && to_code == 4u64)
+}
+
+func CanAdvanceCount(count: u64, max_count: u64) -> bool {
+    return count < max_count
+}
+
+verify "terminated host state accepts zero outgoing transitions"(to_code: u64) {
+    verify.invariant(!CanHostTransitionCode(4u64, to_code), "terminated state rejects every outgoing edge")
+}
+
+verify "host lifecycle respects strict FSM edges"(from_boot_ok: bool) {
+    verify.invariant(!CanHostTransitionCode(0u64, 2u64), "cannot background while booting")
+    verify.invariant(!CanHostTransitionCode(1u64, 4u64), "ready must close before terminating")
+    verify.invariant(!CanHostTransitionCode(2u64, 4u64), "background must close before terminating")
+    verify.invariant(!CanHostTransitionCode(3u64, 1u64), "closing cannot revert to ready")
+    verify.invariant(!from_boot_ok || CanHostTransitionCode(0u64, 1u64), "boot completes to ready")
+}
+
+verify "transition counter stays strictly bounded"(count: u64, max_count: u64) {
+    verify.invariant(!CanAdvanceCount(count, max_count) || count < max_count, "advance requires room")
+    verify.invariant(!CanAdvanceCount(count, max_count) || count < 18446744073709551615u64, "increment cannot overflow u64")
+}

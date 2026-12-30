@@ -1,0 +1,177 @@
+// Native offline presenter adapter bridging shimu.slides.deck and
+// shimu.slides.present to a standalone desktop window (zero browser server).
+pkg shimu.desktop
+
+import (
+    shimu.slides.deck
+    shimu.slides.present
+    std.text
+)
+
+enum PresenterKey : u8 {
+    Unknown = 0,
+    Next = 1,
+    Prev = 2,
+    First = 3,
+    Last = 4,
+    Blackout = 5,
+    Freeze = 6,
+    ToggleNotes = 7,
+    ResetTimer = 8,
+    Quit = 9,
+}
+
+func ParsePresenterKey(key: []u8) -> PresenterKey {
+    if text.Equal(key, b"ArrowRight") || text.Equal(key, b"ArrowDown") || text.Equal(key, b"Space") || text.Equal(key, b"Enter") || text.Equal(key, b"PageDown") || text.Equal(key, b"n") || text.Equal(key, b"j") {
+        return PresenterKey.Next
+    }
+    if text.Equal(key, b"ArrowLeft") || text.Equal(key, b"ArrowUp") || text.Equal(key, b"Backspace") || text.Equal(key, b"PageUp") || text.Equal(key, b"p") || text.Equal(key, b"k") {
+        return PresenterKey.Prev
+    }
+    if text.Equal(key, b"Home") {
+        return PresenterKey.First
+    }
+    if text.Equal(key, b"End") {
+        return PresenterKey.Last
+    }
+    if text.Equal(key, b"b") || text.Equal(key, b".") {
+        return PresenterKey.Blackout
+    }
+    if text.Equal(key, b"f") {
+        return PresenterKey.Freeze
+    }
+    if text.Equal(key, b"s") {
+        return PresenterKey.ToggleNotes
+    }
+    if text.Equal(key, b"r") {
+        return PresenterKey.ResetTimer
+    }
+    if text.Equal(key, b"Escape") || text.Equal(key, b"q") {
+        return PresenterKey.Quit
+    }
+    return PresenterKey.Unknown
+}
+
+struct SlidesPresenter {
+    live: present.LiveState,
+    session: present.SessionState,
+    rehearsal: present.RehearsalRecorder,
+    role: present.Role,
+    show_notes: bool,
+    quit_requested: bool,
+    timer_start_ms: i64,
+    last_sync_rev: u32,
+}
+
+func NewSlidesPresenter(total_slides: u32, role: present.Role, now_ms: i64) -> SlidesPresenter {
+    var p = SlidesPresenter.{ live: present.NewLiveState(total_slides), session: present.SessionState.Idle, rehearsal: present.NewRehearsalRecorder(), role: role, show_notes: present.RoleCanSeeNotes(role), quit_requested: false, timer_start_ms: now_ms, last_sync_rev: 0u32 }
+    p.live.timer_running = true
+    p.session = present.SessionState.Live
+    p.rehearsal.Start(now_ms)
+    return p
+}
+
+func (p: &mut SlidesPresenter) HandleKey(key: PresenterKey, now_ms: i64) -> bool {
+    guard p.session != present.SessionState.Ended else {
+        return false
+    }
+    var changed = false
+    if key == PresenterKey.Next {
+        changed = p.live.ApplyCommand(p.role, b"next", 0u32)
+    } else if key == PresenterKey.Prev {
+        changed = p.live.ApplyCommand(p.role, b"prev", 0u32)
+    } else if key == PresenterKey.First {
+        changed = p.live.ApplyCommand(p.role, b"goto", 0u32)
+    } else if key == PresenterKey.Last {
+        if p.live.total_slides > 0u32 {
+            changed = p.live.ApplyCommand(p.role, b"goto", p.live.total_slides - 1u32)
+        }
+    } else if key == PresenterKey.Blackout {
+        let ok = p.live.ApplyCommand(p.role, b"blackout", 0u32)
+        if ok {
+            p.session = if p.live.blackout {
+                present.SessionState.Blackout
+            } else {
+                present.SessionState.Live
+            }
+        }
+        changed = ok
+    } else if key == PresenterKey.Freeze {
+        let ok = p.live.ApplyCommand(p.role, b"freeze", 0u32)
+        if ok {
+            p.session = if p.live.frozen {
+                present.SessionState.Frozen
+            } else {
+                present.SessionState.Live
+            }
+        }
+        changed = ok
+    } else if key == PresenterKey.ToggleNotes {
+        if present.RoleCanSeeNotes(p.role) {
+            p.show_notes = !p.show_notes
+            changed = true
+        }
+    } else if key == PresenterKey.ResetTimer {
+        if present.RoleCanControl(p.role) {
+            p.timer_start_ms = now_ms
+            p.live.elapsed_ms = 0
+            changed = true
+        }
+    } else if key == PresenterKey.Quit {
+        p.quit_requested = true
+        p.session = present.SessionState.Ended
+        p.rehearsal.Stop()
+        changed = true
+    }
+    if changed {
+        if now_ms >= p.timer_start_ms {
+            p.live.elapsed_ms = now_ms - p.timer_start_ms
+        }
+        if key == PresenterKey.Next || key == PresenterKey.Prev || key == PresenterKey.First || key == PresenterKey.Last {
+            p.rehearsal.Record(p.live.slide_index, p.live.cue_index, now_ms)
+        }
+    }
+    return changed
+}
+
+// Renders synchronized offline audience + speaker-notes buffers directly from
+// a parsed shimu.slides.deck.Deck without any HTTP/SSE/browser server.
+// Notes are gated strictly through present.WriteSpeakerNotesForRole.
+func (p: &mut SlidesPresenter) RenderOfflineFrame(d: &deck.Deck, mut audience_out: []mut u8, mut notes_out: []mut u8) -> (usize, usize) {
+    let idx = p.live.slide_index as usize
+    if idx >= d.slides_len || idx >= 64 {
+        return (0, 0)
+    }
+    let body = deck.SlideBody(d, idx)
+    let raw_notes = deck.SlideNotes(d, idx)
+    let slide_id = d.slides[idx].id
+    if slide_id.len > 0 {
+        p.live.SetSlideID(slide_id)
+    }
+    var ap: usize = 0
+    ap = text.Put(audience_out, ap, b"<section class=\"shimu-offline-slide\" data-slide=\"")
+    ap = putU64(audience_out, ap, idx as u64)
+    ap = text.Put(audience_out, ap, b"\" data-rev=\"")
+    ap = putU64(audience_out, ap, p.live.revision as u64)
+    ap = text.Put(audience_out, ap, b"\"")
+    if p.live.blackout {
+        ap = text.Put(audience_out, ap, b" data-blackout=\"true\"")
+    }
+    if p.live.frozen {
+        ap = text.Put(audience_out, ap, b" data-frozen=\"true\"")
+    }
+    ap = text.Put(audience_out, ap, b">")
+    if !p.live.blackout {
+        ap = text.Put(audience_out, ap, body)
+    }
+    ap = text.Put(audience_out, ap, b"</section>")
+    if ap > audience_out.len {
+        return (0, 0)
+    }
+    var np: usize = 0
+    if p.show_notes {
+        np = present.WriteSpeakerNotesForRole(p.role, raw_notes, notes_out)
+    }
+    p.last_sync_rev = p.live.revision
+    return (ap, np)
+}

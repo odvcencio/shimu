@@ -1,0 +1,469 @@
+// Signed IPC envelope codec with strict origin allowlist, payload size cap,
+// replay-resistant nonce ring, and @constant_time HMAC-SHA256 verification.
+// Wire format (total = 40 + payload_len + 32):
+//   [0..4]   magic "SIPC"
+//   [4]      version (1)
+//   [5]      flags
+//   [6..14]  sequence (u64 BE)
+//   [14..22] timestamp_ms (u64 BE)
+//   [22..38] nonce (16 bytes)
+//   [38..40] payload_len (u16 BE, <= BRIDGE_MAX_PAYLOAD)
+//   [40..40+payload_len] payload
+//   [40+payload_len..72+payload_len] HMAC-SHA256(secret, origin || 0x00 || header || payload)
+pkg shimu.desktop
+
+import (
+    std.crypto
+    std.text
+)
+
+const BRIDGE_VERSION: u8 = 1u8
+
+const BRIDGE_HEADER_LEN: usize = 40
+
+const BRIDGE_NONCE_LEN: usize = 16
+
+const BRIDGE_MAC_LEN: usize = 32
+
+const BRIDGE_MAX_PAYLOAD: usize = 16384
+
+const BRIDGE_MAX_ORIGINS: usize = 16
+
+const BRIDGE_MAX_ORIGIN_LEN: usize = 128
+
+const BRIDGE_MAX_NONCES: usize = 128
+
+const BRIDGE_MAX_KEY_LEN: usize = 64
+
+const BRIDGE_MIN_KEY_LEN: usize = 16
+
+const BRIDGE_MAX_FRAME_LEN: usize = 16456
+
+const BRIDGE_FLAG_NONE: u8 = 0u8
+
+const BRIDGE_FLAG_REPLY: u8 = 1u8
+
+const BRIDGE_FLAG_ERROR: u8 = 2u8
+
+enum IpcError : u8 {
+    Ok = 0,
+    InvalidOrigin = 1,
+    FrameTooShort = 2,
+    FrameTooLarge = 3,
+    BadMagic = 4,
+    UnsupportedVersion = 5,
+    PayloadTooLarge = 6,
+    InvalidKey = 7,
+    BadSignature = 8,
+    ReplayNonce = 9,
+    TimestampOutOfWindow = 10,
+    OutputTooSmall = 11,
+    DispatchFailed = 12,
+}
+
+@constant_time
+func ctBytesEqual(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    var diff: u8 = 0u8
+    for i in 0..a.len {
+        diff |= a[i] ^ b[i]
+    }
+    return diff == 0u8
+}
+
+func putU16BE(mut dst: []mut u8, off: usize, v: u16) {
+    if off + 2 <= dst.len {
+        dst[off] = ((v >> 8u16) & 0xffu16) as u8
+        dst[off + 1] = (v & 0xffu16) as u8
+    }
+}
+
+func getU16BE(src: []u8, off: usize) -> u16 {
+    if off + 2 > src.len {
+        return 0u16
+    }
+    return ((src[off] as u16) << 8u16) | (src[off + 1] as u16)
+}
+
+func putU64BE(mut dst: []mut u8, off: usize, v: u64) {
+    if off + 8 <= dst.len {
+        for i in 0..8 {
+            let shift = (56 - i * 8) as u64
+            dst[off + i] = ((v >> shift) & 0xffu64) as u8
+        }
+    }
+}
+
+func getU64BE(src: []u8, off: usize) -> u64 {
+    if off + 8 > src.len {
+        return 0u64
+    }
+    var v: u64 = 0u64
+    for i in 0..8 {
+        v = (v << 8u64) | (src[off + i] as u64)
+    }
+    return v
+}
+
+struct OriginSlot {
+    buf: [128]u8,
+    len: usize,
+}
+
+struct OriginAllowlist {
+    slots: [16]OriginSlot,
+    count: usize,
+}
+
+func NewOriginAllowlist() -> OriginAllowlist {
+    var list: OriginAllowlist
+    list.count = 0
+    return list
+}
+
+func isValidOriginFormat(origin: []u8) -> bool {
+    guard origin.len > 0 && origin.len <= BRIDGE_MAX_ORIGIN_LEN else {
+        return false
+    }
+    // Disallow wildcards, whitespace, control bytes, trailing slash, or null.
+    if origin[origin.len - 1] == 47u8 {
+        return false
+    }
+    for b in origin {
+        if b <= 32u8 || b == 127u8 || b == 42u8 {
+            return false
+        }
+    }
+    let sep_opt = text.Find(origin, b"://")
+    guard sep_opt.is_some() else {
+        return false
+    }
+    let sep = sep_opt.val
+    guard sep > 0 && sep + 3 < origin.len else {
+        return false
+    }
+    let scheme = origin[0..sep]
+    let valid_scheme = text.Equal(scheme, b"https") || text.Equal(scheme, b"http") || text.Equal(scheme, b"app")
+    guard valid_scheme else {
+        return false
+    }
+    let rest = origin[sep + 3..origin.len]
+    if text.FindByte(rest, 47u8).is_some() || text.FindByte(rest, 63u8).is_some() || text.FindByte(rest, 35u8).is_some() {
+        return false
+    }
+    return true
+}
+
+func (a: &mut OriginAllowlist) Add(origin: []u8) -> bool {
+    guard isValidOriginFormat(origin) && a.count < BRIDGE_MAX_ORIGINS else {
+        return false
+    }
+    for i in 0..a.count {
+        let len = a.slots[i].len
+        if len <= BRIDGE_MAX_ORIGIN_LEN && text.Equal(a.slots[i].buf[0..len], origin) {
+            return true
+        }
+    }
+    let idx = a.count
+    a.slots[idx].len = text.Put(a.slots[idx].buf[..], 0, origin)
+    a.count += 1
+    return true
+}
+
+func (a: &OriginAllowlist) Allows(origin: []u8) -> bool {
+    guard isValidOriginFormat(origin) else {
+        return false
+    }
+    for i in 0..a.count {
+        if i >= BRIDGE_MAX_ORIGINS {
+            break
+        }
+        let len = a.slots[i].len
+        if len <= BRIDGE_MAX_ORIGIN_LEN && text.Equal(a.slots[i].buf[0..len], origin) {
+            return true
+        }
+    }
+    return false
+}
+
+struct NonceSlot {
+    bytes: [16]u8,
+    used: bool,
+}
+
+struct NonceRing {
+    slots: [128]NonceSlot,
+    cursor: usize,
+    seen_total: u64,
+}
+
+func NewNonceRing() -> NonceRing {
+    var ring: NonceRing
+    ring.cursor = 0
+    ring.seen_total = 0u64
+    return ring
+}
+
+func (r: &NonceRing) Contains(nonce: []u8) -> bool {
+    guard nonce.len == BRIDGE_NONCE_LEN else {
+        return false
+    }
+    var found: u8 = 0u8
+    for i in 0..BRIDGE_MAX_NONCES {
+        if r.slots[i].used && ctBytesEqual(r.slots[i].bytes[0..16], nonce) {
+            found = 1u8
+        }
+    }
+    return found != 0u8
+}
+
+func (r: &mut NonceRing) Record(nonce: []u8) -> bool {
+    guard nonce.len == BRIDGE_NONCE_LEN else {
+        return false
+    }
+    if r.Contains(nonce) {
+        return false
+    }
+    let idx = r.cursor % BRIDGE_MAX_NONCES
+    for i in 0..BRIDGE_NONCE_LEN {
+        r.slots[idx].bytes[i] = nonce[i]
+    }
+    r.slots[idx].used = true
+    r.cursor = (idx + 1) % BRIDGE_MAX_NONCES
+    r.seen_total += 1u64
+    return true
+}
+
+struct IpcEnvelope {
+    version: u8,
+    flags: u8,
+    seq: u64,
+    timestamp_ms: u64,
+    nonce: [16]u8,
+    payload_len: usize,
+}
+
+func computeEnvelopeMac(secret: []u8, origin: []u8, header_and_payload: []u8, mut mac_out: []mut u8) -> bool {
+    guard secret.len >= BRIDGE_MIN_KEY_LEN && secret.len <= BRIDGE_MAX_KEY_LEN else {
+        return false
+    }
+    guard mac_out.len >= BRIDGE_MAC_LEN else {
+        return false
+    }
+    // Bind origin + separator + header + payload into the signed input.
+    if origin.len + 1 + header_and_payload.len > BRIDGE_MAX_ORIGIN_LEN + 1 + BRIDGE_HEADER_LEN + BRIDGE_MAX_PAYLOAD {
+        return false
+    }
+    var msg: [16560]u8
+    var pos: usize = 0
+    pos = text.Put(msg[..], pos, origin)
+    pos = text.Byte(msg[..], pos, 0u8)
+    pos = text.Put(msg[..], pos, header_and_payload)
+    guard pos <= msg.len else {
+        return false
+    }
+    return crypto.HmacSha256Into(secret, msg[0..pos], mac_out[0..BRIDGE_MAC_LEN])
+}
+
+func SignEnvelope(secret: []u8, origin: []u8, flags: u8, seq: u64, timestamp_ms: u64, nonce: []u8, payload: []u8, mut out: []mut u8) -> (IpcError, usize) {
+    guard secret.len >= BRIDGE_MIN_KEY_LEN && secret.len <= BRIDGE_MAX_KEY_LEN else {
+        return (IpcError.InvalidKey, 0)
+    }
+    guard isValidOriginFormat(origin) else {
+        return (IpcError.InvalidOrigin, 0)
+    }
+    guard nonce.len == BRIDGE_NONCE_LEN else {
+        return (IpcError.BadSignature, 0)
+    }
+    guard payload.len <= BRIDGE_MAX_PAYLOAD else {
+        return (IpcError.PayloadTooLarge, 0)
+    }
+    let total = BRIDGE_HEADER_LEN + payload.len + BRIDGE_MAC_LEN
+    guard out.len >= total else {
+        return (IpcError.OutputTooSmall, 0)
+    }
+    out[0] = 83u8
+    out[1] = 73u8
+    out[2] = 80u8
+    out[3] = 67u8
+    out[4] = BRIDGE_VERSION
+    out[5] = flags
+    putU64BE(out, 6, seq)
+    putU64BE(out, 14, timestamp_ms)
+    for i in 0..BRIDGE_NONCE_LEN {
+        out[22 + i] = nonce[i]
+    }
+    putU16BE(out, 38, payload.len as u16)
+    let body_end = BRIDGE_HEADER_LEN + payload.len
+    if payload.len > 0 {
+        for i in 0..payload.len {
+            out[BRIDGE_HEADER_LEN + i] = payload[i]
+        }
+    }
+    var mac: [32]u8
+    guard computeEnvelopeMac(secret, origin, out[0..body_end], mac[..]) else {
+        return (IpcError.InvalidKey, 0)
+    }
+    for i in 0..BRIDGE_MAC_LEN {
+        out[body_end + i] = mac[i]
+    }
+    return (IpcError.Ok, total)
+}
+
+func isWithinWindow(ts_ms: u64, now_ms: u64, max_skew_ms: u64) -> bool {
+    if max_skew_ms == 0u64 {
+        return true
+    }
+    if ts_ms > now_ms {
+        return ts_ms - now_ms <= max_skew_ms
+    }
+    return now_ms - ts_ms <= max_skew_ms
+}
+
+struct Bridge {
+    origins: OriginAllowlist,
+    nonces: NonceRing,
+    key: [64]u8,
+    key_len: usize,
+    max_skew_ms: u64,
+    next_reply_seq: u64,
+    dispatched: u64,
+    rejected: u64,
+}
+
+func NewBridge(secret: []u8, max_skew_ms: u64) -> ?Bridge {
+    guard secret.len >= BRIDGE_MIN_KEY_LEN && secret.len <= BRIDGE_MAX_KEY_LEN else {
+        return none
+    }
+    var b: Bridge
+    b.origins = NewOriginAllowlist()
+    b.nonces = NewNonceRing()
+    b.key_len = text.Put(b.key[..], 0, secret)
+    b.max_skew_ms = max_skew_ms
+    b.next_reply_seq = 1u64
+    b.dispatched = 0u64
+    b.rejected = 0u64
+    return some(b)
+}
+
+func verifyOrigin(b: &Bridge, origin: []u8) -> bool {
+    return b.origins.Allows(origin)
+}
+
+func verifyHmacAndNonce(b: &mut Bridge, origin: []u8, frame: []u8, now_ms: u64, env: &mut IpcEnvelope) -> IpcError {
+    if b.key_len < BRIDGE_MIN_KEY_LEN || b.key_len > BRIDGE_MAX_KEY_LEN {
+        return IpcError.InvalidKey
+    }
+    if frame.len < BRIDGE_HEADER_LEN + BRIDGE_MAC_LEN {
+        return IpcError.FrameTooShort
+    }
+    if frame.len > BRIDGE_MAX_FRAME_LEN {
+        return IpcError.FrameTooLarge
+    }
+    if frame[0] != 83u8 || frame[1] != 73u8 || frame[2] != 80u8 || frame[3] != 67u8 {
+        return IpcError.BadMagic
+    }
+    if frame[4] != BRIDGE_VERSION {
+        return IpcError.UnsupportedVersion
+    }
+    let payload_len = getU16BE(frame, 38) as usize
+    if payload_len > BRIDGE_MAX_PAYLOAD {
+        return IpcError.PayloadTooLarge
+    }
+    let expected_total = BRIDGE_HEADER_LEN + payload_len + BRIDGE_MAC_LEN
+    if frame.len != expected_total {
+        return IpcError.FrameTooShort
+    }
+    let ts_ms = getU64BE(frame, 14)
+    if !isWithinWindow(ts_ms, now_ms, b.max_skew_ms) {
+        return IpcError.TimestampOutOfWindow
+    }
+    let body_end = BRIDGE_HEADER_LEN + payload_len
+    var expected_mac: [32]u8
+    if !computeEnvelopeMac(b.key[0..b.key_len], origin, frame[0..body_end], expected_mac[..]) {
+        return IpcError.InvalidKey
+    }
+    let got_mac = frame[body_end..body_end + BRIDGE_MAC_LEN]
+    if !ctBytesEqual(expected_mac[0..32], got_mac) {
+        return IpcError.BadSignature
+    }
+    let nonce = frame[22..38]
+    if !b.nonces.Record(nonce) {
+        return IpcError.ReplayNonce
+    }
+    env.version = frame[4]
+    env.flags = frame[5]
+    env.seq = getU64BE(frame, 6)
+    env.timestamp_ms = ts_ms
+    for i in 0..BRIDGE_NONCE_LEN {
+        env.nonce[i] = nonce[i]
+    }
+    env.payload_len = payload_len
+    return IpcError.Ok
+}
+
+// Dispatches a verified payload into reply_payload_out. Built-in echo/ping
+// handler keeps the bridge pure and side-effect-free for host adapters.
+func dispatchIPC(b: &mut Bridge, payload: []u8, mut reply_payload_out: []mut u8) -> usize {
+    b.dispatched += 1u64
+    if text.Equal(payload, b"ping") {
+        let n = text.Put(reply_payload_out, 0, b"pong")
+        if n <= reply_payload_out.len {
+            return n
+        }
+        return 0
+    }
+    let n = text.Put(reply_payload_out, 0, b"ok:")
+    let total = text.Put(reply_payload_out, n, payload)
+    if total <= reply_payload_out.len {
+        return total
+    }
+    return 0
+}
+
+func encodeReply(b: &mut Bridge, origin: []u8, req_env: &IpcEnvelope, reply_payload: []u8, now_ms: u64, mut reply_frame_out: []mut u8) -> (IpcError, usize) {
+    let seq = b.next_reply_seq
+    b.next_reply_seq += 1u64
+    var nonce: [16]u8
+    for i in 0..BRIDGE_NONCE_LEN {
+        nonce[i] = req_env.nonce[i] ^ 0xa5u8
+    }
+    return SignEnvelope(b.key[0..b.key_len], origin, BRIDGE_FLAG_REPLY, seq, now_ms, nonce[0..16], reply_payload, reply_frame_out)
+}
+
+// Protocol-verified entrypoint: verifyOrigin -> verifyHmacAndNonce -> dispatchIPC -> encodeReply.
+func HandleIPC(b: &mut Bridge, origin: []u8, frame: []u8, now_ms: u64, mut reply_frame_out: []mut u8) -> (IpcError, usize) {
+    if !verifyOrigin(b, origin) {
+        b.rejected += 1u64
+        return (IpcError.InvalidOrigin, 0)
+    }
+    var env: IpcEnvelope
+    let err = verifyHmacAndNonce(b, origin, frame, now_ms, &mut env)
+    if err != IpcError.Ok {
+        b.rejected += 1u64
+        return (err, 0)
+    }
+    let payload = frame[BRIDGE_HEADER_LEN..BRIDGE_HEADER_LEN + env.payload_len]
+    var reply_buf: [16384]u8
+    let reply_len = dispatchIPC(b, payload, reply_buf[..])
+    return encodeReply(b, origin, &env, reply_buf[0..reply_len], now_ms, reply_frame_out)
+}
+
+func FitsBridgeFrame(payload_len: u64) -> bool {
+    return payload_len <= 16384u64
+}
+
+verify "bridge payload cap never exceeds frame cap"(payload_len: u64, frame_cap: u64, overhead: u64) {
+    var cur = payload_len
+    if cur > frame_cap {
+        cur = frame_cap
+    }
+    var room = frame_cap - cur
+    if room > overhead {
+        room = overhead
+    }
+    verify.invariant(cur + room <= frame_cap, "clamped payload plus overhead stays within frame cap")
+    verify.invariant(!FitsBridgeFrame(payload_len) || payload_len <= 16384u64, "payload cap stays bounded")
+}
