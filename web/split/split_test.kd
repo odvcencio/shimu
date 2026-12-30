@@ -54,6 +54,10 @@ func cleanupSplitDir(dir: []u8) uses /fs:rw {
     if n <= p.len {
         fs.unlink(p[0..n].as_str())
     }
+    n = subPath(dir, b"graph_gen.kd", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
     n = subPath(dir, b"split_manifest.json", p[..])
     if n <= p.len {
         fs.unlink(p[0..n].as_str())
@@ -137,6 +141,8 @@ func assertNoArtifacts(dir: []u8) uses /fs:ro {
     assert(!fs.exists(p[0..n].as_str()))
     n = subPath(dir, b"stage_manifest_gen.kd", p[..])
     assert(!fs.exists(p[0..n].as_str()))
+    n = subPath(dir, b"graph_gen.kd", p[..])
+    assert(!fs.exists(p[0..n].as_str()))
     n = subPath(dir, b"split_manifest.json", p[..])
     assert(!fs.exists(p[0..n].as_str()))
 }
@@ -150,7 +156,7 @@ test "SplitToDir splits a 5-tier .kdm file into real compilable Kuda artifacts" 
     defer cleanupSplitDir(out_dir)
     var plan: SplitPlan
     let written = SplitToDir(b"pages/ocean.kdm", kdm, out_dir, &mut plan)
-    assert(written.err == 0 && written.val == 6)
+    assert(written.err == 0 && written.val == 7)
     assert(plan.safe)
     assert(!plan.has_cap_escape)
     assert(!plan.has_leaked_symbol)
@@ -256,7 +262,7 @@ test "SplitToDir handles declarative SQL query, shorthand island, and self-closi
     defer cleanupSplitDir(out_dir)
     var plan: SplitPlan
     let written = SplitToDir(b"pages/catalog.kdm", kdm, out_dir, &mut plan)
-    assert(written.err == 0 && written.val == 6)
+    assert(written.err == 0 && written.val == 7)
     assert(plan.safe)
     assert(plan.static_count == 1)
     assert(plan.server_count == 1)
@@ -560,7 +566,7 @@ test "KDM @wasm block importing std.text compiles via --target=wasm32 and runs i
 
     var plan: SplitPlan
     let written = SplitToDir(b"pages/wasm_text.kdm", kdm, out_dir, &mut plan)
-    assert(written.err == 0 && written.val == 6)
+    assert(written.err == 0 && written.val == 7)
     assert(plan.safe && plan.wasm_count == 1)
 
     var kuda_buf: [4096]u8
@@ -616,4 +622,74 @@ test "KDM @wasm block importing std.text compiles via --target=wasm32 and runs i
     }
     assert(nr_err == 0 && nr_val == 0)
     assert(text.Find(cmd_out[0..cmd_written], b"STDTEXT_WASM_OK").is_some())
+}
+
+test "Reactive .kdm fail-closed checks: dangling invalidation, unbound @optimistic, cap escape, symbol leak" uses /fs:rw {
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-reactive-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+    var plan: SplitPlan
+
+    // 1. Valid reactive .kdm passes with all edges resolved.
+    let valid_kdm = b"@query tasks_total {\n  initial: \"2\"\n}\n@derive open_count reads(tasks_total) {\n  clamp_pos\n}\n@action create_task invalidates(tasks_total) role(editor) {\n  update: \"tasks_total\"\n}\n@live tasks_view subscribes(tasks_total, open_count) {}\n@optimistic create_task {\n  target: \"tasks_total\"\n  preview: \"pending...\"\n  rollback: \"previous\"\n}\n"
+    let ok = SplitToDir(b"pages/reactive.kdm", valid_kdm, out_dir, &mut plan)
+    assert(ok.err == 0 && ok.val == 7)
+    assert(plan.safe && plan.is_reactive)
+    assert(plan.optimistic_count == 1)
+    assert(plan.dep_edge_count == 5)
+    assert(!plan.has_dangling_invalidation && !plan.has_dangling_optimistic && !plan.has_dangling_read)
+    var jbuf: [8192]u8
+    let jn = FormatSplitManifestJSON(&plan, jbuf[..])
+    assert(jn.err == 0)
+    let js = jbuf[0..jn.val]
+    assert(text.Find(js, b"\"is_reactive\":true").is_some())
+    assert(text.Find(js, b"\"graph_gen.kd\"").is_some())
+    assert(text.Find(js, b"\"kind\":\"optimistic\"").is_some())
+    assert(text.Find(js, b"\"role\":\"editor\"").is_some())
+    cleanupSplitDir(out_dir)
+
+    // 2. Dangling @action invalidates() fails closed with ERR_SPLIT_DANGLING_REF and zero files.
+    let dangling_inv = b"@query tasks {\n  initial: \"1\"\n}\n@action create_task invalidates(nonexistent_query) {\n  update: \"tasks\"\n}\n"
+    let r1 = SplitToDir(b"pages/bad_inv.kdm", dangling_inv, out_dir, &mut plan)
+    assert(r1.err == ERR_SPLIT_DANGLING_REF && !plan.safe && plan.has_dangling_invalidation)
+    assertNoArtifacts(out_dir)
+
+    // 3. Unbound @optimistic block (no matching @action) fails closed with zero files.
+    let dangling_opt = b"@query tasks {\n  initial: \"1\"\n}\n@optimistic ghost_action {\n  target: \"tasks\"\n  preview: \"nope\"\n}\n"
+    let r2 = SplitToDir(b"pages/bad_opt.kdm", dangling_opt, out_dir, &mut plan)
+    assert(r2.err == ERR_SPLIT_DANGLING_REF && !plan.safe && plan.has_dangling_optimistic)
+    assertNoArtifacts(out_dir)
+
+    // 4. Dangling @derive reads() fails closed with zero files.
+    let dangling_read = b"@derive bad_count reads(missing_q) {\n  sum\n}\n"
+    let r3 = SplitToDir(b"pages/bad_read.kdm", dangling_read, out_dir, &mut plan)
+    assert(r3.err == ERR_SPLIT_DANGLING_REF && !plan.safe && plan.has_dangling_read)
+    assertNoArtifacts(out_dir)
+
+    // 5. Server-only cap inside @optimistic fails closed with ERR_SPLIT_CAP_ESCAPE.
+    let opt_cap = b"@query tasks {\n  initial: \"1\"\n}\n@action create_task invalidates(tasks) {\n  update: \"tasks\"\n}\n@optimistic create_task {\n  func bad() uses /fs:ro { let _ = fs.open_ro(\"/etc/passwd\") }\n}\n"
+    let r4 = SplitToDir(b"pages/opt_cap.kdm", opt_cap, out_dir, &mut plan)
+    assert(r4.err == ERR_SPLIT_CAP_ESCAPE && !plan.safe && plan.has_cap_escape)
+    assertNoArtifacts(out_dir)
+
+    // 6. Unquoted server symbol leak inside @optimistic fails closed with ERR_SPLIT_SYMBOL_LEAK.
+    let opt_leak = b"@query LoadVault {\n  initial: \"1\"\n}\n@action create_task invalidates(LoadVault) {\n  update: \"LoadVault\"\n}\n@optimistic create_task {\n  func bad() -> u32 { return LoadVault() }\n}\n"
+    let r5 = SplitToDir(b"pages/opt_leak.kdm", opt_leak, out_dir, &mut plan)
+    assert(r5.err == ERR_SPLIT_SYMBOL_LEAK && !plan.safe && plan.has_leaked_symbol)
+    assertNoArtifacts(out_dir)
+
+    // 7. Pure reactive SMT predicate spot checks.
+    assert(ReactiveSplitSafe(false, false, false))
+    assert(!ReactiveSplitSafe(true, false, false))
+    assert(!ReactiveSplitSafe(false, true, false))
+    assert(!ReactiveSplitSafe(false, false, true))
+    assert(OptimisticBindingSafe(true, false, false, false, false, false, false, false))
+    assert(!OptimisticBindingSafe(false, false, false, false, false, false, false, false))
+    assert(!OptimisticBindingSafe(true, true, false, false, false, false, false, false))
+    assert(!OptimisticBindingSafe(true, false, false, false, false, false, true, false))
+    assert(InvalidationTargetValid(true, true))
+    assert(!InvalidationTargetValid(false, true))
+    assert(!InvalidationTargetValid(true, false))
 }

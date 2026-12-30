@@ -4,26 +4,27 @@ Parses a single-file `.kdm` component and emits deterministic, capability-gated 
 
 ## Artifacts
 
-`SplitArtifactRelPath(0..6)` emits six files (default output directory `.split_out`):
+`SplitArtifactRelPath(0..7)` emits seven files (default output directory `.split_out`):
 
 | Index | Output path | Purpose |
 | --- | --- | --- |
 | 0 | `static_gen.kd` | Static markup (zero JS/Wasm budget enforced by `StaticTierZeroBudget`) |
-| 1 | `server_gen.kd` | `@query` / `@action` / server-only logic |
-| 2 | `browser/island_gen.kd` | `@island` client handlers |
+| 1 | `server_gen.kd` | `@query` / `@action` / `@derive` RPC or zero-glue HTTP server (CSRF + RBAC) |
+| 2 | `browser/island_gen.kd` | `@island` / `@live` / `@optimistic` compact client + `KDB1` reconciler |
 | 3 | `wasm_gen.kd` | `@wasm` numeric/compute kernels |
 | 4 | `stage_manifest_gen.kd` | `<Stage>` manifest declarations |
-| 5 | `split_manifest.json` | JSON placement and byte-budget manifest |
+| 5 | `split_manifest.json` | JSON placement, edge graph, and byte-budget manifest |
+| 6 | `graph_gen.kd` | Compiled `shimu.web.graph.Graph` + `ScopedHub` + `KDB1`/SSE engine |
 
 ## Key APIs
 
-- `InitSplitPlan(plan, source_path)` and `SplitSource(source_path, src, plan) -> bool` parse up to `SPLIT_MAX_BLOCKS` (32) blocks across `SplitBlockKind` (`Static`, `Query`, `Action`, `Derive`, `Island`, `Live`, `Wasm`, `Stage`).
-- `EmitSplitArtifact(plan, src, idx, out) -> !usize` enforces `SplitPlanSafe` and per-tier capability gates before invoking `EmitStaticGen`, `EmitServerGen`, `EmitIslandGen`, `EmitWasmGen`, `EmitStageManifestGen`, or `FormatSplitManifestJSON`.
-- Fail-closed guards: `CanEmitClientArtifact`, `SplitPlanSafe`, `MayWriteClientFiles`, `HasServerOnlyCapFlag`, and `StaticTierZeroBudget`.
+- `InitSplitPlan(plan, source_path)` and `SplitSource(source_path, src, plan) -> bool` parse up to `SPLIT_MAX_BLOCKS` (32) blocks across `SplitBlockKind` (`Static`, `Query`, `Action`, `Derive`, `Island`, `Live`, `Wasm`, `Stage`, `Optimistic`) and declarative reactive edges (`reads(...)`, `invalidates(...)`, `subscribes(...)`, `role(...)`, `for(...)`/`action(...)`).
+- `EmitSplitArtifact(plan, src, idx, out) -> !usize` enforces `SplitPlanSafe`, `ReactiveSplitSafe`, and per-tier capability gates before invoking `EmitStaticGen`, `EmitServerGen`, `EmitIslandGen`, `EmitWasmGen`, `EmitStageManifestGen`, `FormatSplitManifestJSON`, or `EmitGraphGen`.
+- Fail-closed guards: `CanEmitClientArtifact`, `SplitPlanSafe`, `ReactiveSplitSafe`, `OptimisticBindingSafe`, `InvalidationTargetValid`, `MayWriteClientFiles`, `HasServerOnlyCapFlag`, and `StaticTierZeroBudget`.
 
 ## Formal proofs and tests
 
-Three SMT `verify` blocks in `split.kd` prove that server-only capabilities, leaked server symbols, truncation, syntax errors, or placement failures block client artifact emission, and that `Static` enforces 0 B JS / 0 B Wasm.
+Five SMT `verify` blocks in `split.kd` prove that server-only capabilities, leaked server symbols, dangling `@action` invalidations, unbound `@optimistic` blocks, dangling `reads`/`subscribes` references, truncation, syntax errors, or placement failures block client artifact emission, and that `Static` enforces 0 B JS / 0 B Wasm.
 
 ```sh
 kuda verify web/split
