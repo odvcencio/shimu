@@ -48,6 +48,8 @@ It accepts only the characters of an IP address, and an expiry from 1 to 86,400 
 | Templates | Escape every `{{name}}` for HTML |
 | Live patches | Never use `innerHTML`, except for the HTML operation with the sanitizer that you pass |
 | Forms | Need a signed session and a token, and stop at your size limit |
+| WebMCP & Slides studio | `shimu.web.webmcp` validates `Origin` headers, enforces SHA-256 revision preconditions on `write_file`, and excludes symlinks and private state |
+| Sealed builds | Compile with `--seal` and verify capabilities with `kuda audit`; record deterministic replays with `--tape` and opt into Linux `--io=uring` when deploying |
 
 ## Finish the setup
 

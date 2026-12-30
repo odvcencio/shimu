@@ -1,0 +1,295 @@
+// shimu.scene3d.splat — Zero-alloc 3D Gaussian splat representation (pos, scale,
+// quat, opacity, SH DC+L1), EWA covariance projection, frustum cull, and 4-pass
+// LSD radix depth sort.
+pkg shimu.scene3d.splat
+
+const (
+    SH_C0: f32 = 0.28209479f32
+    SH_C1: f32 = 0.48860251f32
+)
+
+struct GaussianSplat {
+    px: f32,
+    py: f32,
+    pz: f32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    qw: f32,
+    opacity: f32,
+    sh_dc: [3]f32,
+    sh_l1: [9]f32, // [y.r, y.g, y.b, z.r, z.g, z.b, x.r, x.g, x.b]
+}
+
+struct ProjectedSplat {
+    splat_idx: u32,
+    ndc_x: f32,
+    ndc_y: f32,
+    view_z: f32,
+    cov_xx: f32,
+    cov_xy: f32,
+    cov_yy: f32,
+    radius_px: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    opacity: f32,
+}
+
+func spClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x == x) { return lo }
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+// EvaluateSH evaluates DC + L1 spherical harmonics for a unit view direction.
+func EvaluateSH(s: GaussianSplat, dir_x: f32, dir_y: f32, dir_z: f32) -> [3]f32 {
+    let l2 = dir_x * dir_x + dir_y * dir_y + dir_z * dir_z
+    var dx = dir_x
+    var dy = dir_y
+    var dz = dir_z
+    if l2 > 0.00000001f32 {
+        let inv = 1.0f32 / math.sqrt(l2)
+        dx *= inv
+        dy *= inv
+        dz *= inv
+    }
+    var out: [3]f32
+    for c in 0..3 {
+        let v = SH_C0 * s.sh_dc[c] - SH_C1 * dy * s.sh_l1[c] + SH_C1 * dz * s.sh_l1[3 + c] - SH_C1 * dx * s.sh_l1[6 + c] + 0.5f32
+        out[c] = spClamp(v, 0.0f32, 1.0f32)
+    }
+    return out
+}
+
+// ComputeCov3D returns the upper-triangle symmetric 3D covariance matrix
+// [c00, c01, c02, c11, c12, c22] = R * S * S^T * R^T.
+func ComputeCov3D(s: GaussianSplat) -> [6]f32 {
+    let q2 = s.qx * s.qx + s.qy * s.qy + s.qz * s.qz + s.qw * s.qw
+    var qx = s.qx
+    var qy = s.qy
+    var qz = s.qz
+    var qw = s.qw
+    if q2 > 0.00000001f32 {
+        let inv = 1.0f32 / math.sqrt(q2)
+        qx *= inv
+        qy *= inv
+        qz *= inv
+        qw *= inv
+    } else {
+        qx = 0.0f32
+        qy = 0.0f32
+        qz = 0.0f32
+        qw = 1.0f32
+    }
+    // Rotation matrix R columns scaled by (sx, sy, sz): M = R * S.
+    let xx = qx * qx
+    let yy = qy * qy
+    let zz = qz * qz
+    let xy = qx * qy
+    let xz = qx * qz
+    let yz = qy * qz
+    let wx = qw * qx
+    let wy = qw * qy
+    let wz = qw * qz
+
+    let m00 = (1.0f32 - 2.0f32 * (yy + zz)) * s.sx
+    let m10 = (2.0f32 * (xy + wz)) * s.sx
+    let m20 = (2.0f32 * (xz - wy)) * s.sx
+
+    let m01 = (2.0f32 * (xy - wz)) * s.sy
+    let m11 = (1.0f32 - 2.0f32 * (xx + zz)) * s.sy
+    let m21 = (2.0f32 * (yz + wx)) * s.sy
+
+    let m02 = (2.0f32 * (xz + wy)) * s.sz
+    let m12 = (2.0f32 * (yz - wx)) * s.sz
+    let m22 = (1.0f32 - 2.0f32 * (xx + yy)) * s.sz
+
+    return [
+        m00 * m00 + m01 * m01 + m02 * m02,
+        m00 * m10 + m01 * m11 + m02 * m12,
+        m00 * m20 + m01 * m21 + m02 * m22,
+        m10 * m10 + m11 * m11 + m12 * m12,
+        m10 * m20 + m11 * m21 + m12 * m22,
+        m20 * m20 + m21 * m21 + m22 * m22,
+    ]
+}
+
+// ProjectSplats transforms splats into view/NDC space, culls behind-camera and
+// off-screen splats, projects 3D covariance into 2D screen-space EWA covariance,
+// and computes the 3-sigma bounding radius in pixels.
+func ProjectSplats(
+    splats: []GaussianSplat,
+    count: usize,
+    view: [16]f32,
+    proj: [16]f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    cam_x: f32,
+    cam_y: f32,
+    cam_z: f32,
+    mut out_proj: []mut ProjectedSplat,
+) -> usize {
+    var n = count
+    if n > splats.len { n = splats.len }
+    let fx = proj[0] * viewport_w * 0.5f32
+    let fy = proj[5] * viewport_h * 0.5f32
+    var out_n: usize = 0
+
+    for i in 0..n {
+        let s = splats[i]
+        if s.opacity <= 0.004f32 { continue }
+        // View-space position (column-major view matrix).
+        let vx = view[0] * s.px + view[4] * s.py + view[8] * s.pz + view[12]
+        let vy = view[1] * s.px + view[5] * s.py + view[9] * s.pz + view[13]
+        let vz = view[2] * s.px + view[6] * s.py + view[10] * s.pz + view[14]
+        // Right-handed camera looks along -Z: keep splats with depth > 0.2.
+        let depth = -vz
+        if depth <= 0.2f32 { continue }
+
+        let clip_x = proj[0] * vx + proj[4] * vy + proj[8] * vz + proj[12]
+        let clip_y = proj[1] * vx + proj[5] * vy + proj[9] * vz + proj[13]
+        let clip_z = proj[2] * vx + proj[6] * vy + proj[10] * vz + proj[14]
+        let clip_w = proj[3] * vx + proj[7] * vy + proj[11] * vz + proj[15]
+        if clip_w <= 0.0001f32 { continue }
+        let ndc_x = clip_x / clip_w
+        let ndc_y = clip_y / clip_w
+        let ndc_z = clip_z / clip_w
+        if ndc_x < -1.3f32 || ndc_x > 1.3f32 || ndc_y < -1.3f32 || ndc_y > 1.3f32 || ndc_z < 0.0f32 || ndc_z > 1.0f32 {
+            continue
+        }
+
+        // EWA 2D covariance: T = J * W; cov2d = T * Sigma3D * T^T + lowpass.
+        let c3 = ComputeCov3D(s)
+        let inv_z = 1.0f32 / depth
+        let inv_z2 = inv_z * inv_z
+        let j00 = fx * inv_z
+        let j02 = fx * vx * inv_z2
+        let j11 = fy * inv_z
+        let j12 = fy * vy * inv_z2
+
+        let t00 = j00 * view[0] + j02 * view[2]
+        let t01 = j00 * view[4] + j02 * view[6]
+        let t02 = j00 * view[8] + j02 * view[10]
+        let t10 = j11 * view[1] + j12 * view[2]
+        let t11 = j11 * view[5] + j12 * view[6]
+        let t12 = j11 * view[9] + j12 * view[10]
+
+        // tmp0 = Sigma * t0, tmp1 = Sigma * t1
+        let a0 = c3[0] * t00 + c3[1] * t01 + c3[2] * t02
+        let a1 = c3[1] * t00 + c3[3] * t01 + c3[4] * t02
+        let a2 = c3[2] * t00 + c3[4] * t01 + c3[5] * t02
+
+        let b0 = c3[0] * t10 + c3[1] * t11 + c3[2] * t12
+        let b1 = c3[1] * t10 + c3[3] * t11 + c3[4] * t12
+        let b2 = c3[2] * t10 + c3[4] * t11 + c3[5] * t12
+
+        let cov_xx = t00 * a0 + t01 * a1 + t02 * a2 + 0.3f32
+        let cov_xy = t00 * b0 + t01 * b1 + t02 * b2
+        let cov_yy = t10 * b0 + t11 * b1 + t12 * b2 + 0.3f32
+
+        let mid = 0.5f32 * (cov_xx + cov_yy)
+        let det = cov_xx * cov_yy - cov_xy * cov_xy
+        var disc = mid * mid - det
+        if disc < 0.0f32 { disc = 0.0f32 }
+        let lambda_max = mid + math.sqrt(disc)
+        let radius_px = 3.0f32 * math.sqrt(spClamp(lambda_max, 0.0f32, 1000000.0f32))
+
+        let col = EvaluateSH(s, s.px - cam_x, s.py - cam_y, s.pz - cam_z)
+        if out_n >= out_proj.len { break }
+        out_proj[out_n] = ProjectedSplat.{
+            splat_idx: i as u32,
+            ndc_x: ndc_x,
+            ndc_y: ndc_y,
+            view_z: depth,
+            cov_xx: cov_xx,
+            cov_xy: cov_xy,
+            cov_yy: cov_yy,
+            radius_px: radius_px,
+            r: col[0],
+            g: col[1],
+            b: col[2],
+            opacity: s.opacity,
+        }
+        out_n += 1
+    }
+    return out_n
+}
+
+// DepthToSortKey maps IEEE-754 float32 depth to a monotonically sortable u32 key.
+func DepthToSortKey(view_z: f32, back_to_front: bool) -> u32 {
+    let bits = math.f32_bits(view_z)
+    var mask: u32 = 0x80000000u32
+    if (bits & 0x80000000u32) != 0u32 {
+        mask = 0xFFFFFFFFu32
+    }
+    let key = bits ^ mask
+    if back_to_front {
+        return key ^ 0xFFFFFFFFu32
+    }
+    return key
+}
+
+// RadixSortByDepth sorts keys[0..count] and companion order[0..count] ascending
+// using a zero-alloc 4-pass 8-bit LSD radix sort.
+func RadixSortByDepth(
+    mut keys: []mut u32,
+    mut order: []mut u32,
+    mut tmp_keys: []mut u32,
+    mut tmp_order: []mut u32,
+    count: usize,
+) {
+    if count <= 1 || keys.len < count || order.len < count || tmp_keys.len < count || tmp_order.len < count {
+        return
+    }
+    var counts: [256]usize
+    for pass in 0..4 {
+        let shift = (pass * 8) as u32
+        for b in 0..256 {
+            counts[b] = 0
+        }
+        if (pass & 1) == 0 {
+            for i in 0..count {
+                let bucket = ((keys[i] >> shift) & 0xFFu32) as usize
+                counts[bucket] += 1
+            }
+            var sum: usize = 0
+            for b in 0..256 {
+                let c = counts[b]
+                counts[b] = sum
+                sum += c
+            }
+            for i in 0..count {
+                let k = keys[i]
+                let bucket = ((k >> shift) & 0xFFu32) as usize
+                let dst = counts[bucket]
+                counts[bucket] = dst + 1
+                tmp_keys[dst] = k
+                tmp_order[dst] = order[i]
+            }
+        } else {
+            for i in 0..count {
+                let bucket = ((tmp_keys[i] >> shift) & 0xFFu32) as usize
+                counts[bucket] += 1
+            }
+            var sum: usize = 0
+            for b in 0..256 {
+                let c = counts[b]
+                counts[b] = sum
+                sum += c
+            }
+            for i in 0..count {
+                let k = tmp_keys[i]
+                let bucket = ((k >> shift) & 0xFFu32) as usize
+                let dst = counts[bucket]
+                counts[bucket] = dst + 1
+                keys[dst] = k
+                order[dst] = tmp_order[i]
+            }
+        }
+    }
+}

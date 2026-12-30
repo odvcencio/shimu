@@ -1,0 +1,465 @@
+// shimu.slides.render — single-pass streaming deck renderer (.kdm-compatible
+// HTML + std.http.ChunkWriter), expressive directives, built-in widgets,
+// SVG charts, Mermaid diagrams, expressive code blocks, and pluggable
+// TeX -> MathML hook (ready to wire directly to Kuda's native x.mdpp).
+pkg shimu.slides.render
+
+import (
+    std.http
+    std.text
+    x.mdpp
+    x.web
+    shimu.slides.deck
+    shimu.slides.diagram
+    shimu.slides.motion
+    shimu.slides.theme
+)
+
+// Clean pluggable TeX -> MathML hook. Once Kuda's native x.mdpp lands,
+// callers pass `x.mdpp.TexToMathML` (or a thin wrapper) here with zero
+// subprocess overhead.
+struct RenderOptions {
+    include_notes: bool,
+    audience: []u8,
+    custom_css: []u8,
+    math_fn: func([]u8, bool, mut []mut u8, usize) -> usize,
+    use_custom_math: bool,
+    embed_styles: bool,
+}
+
+func defaultMathML(tex: []u8, display: bool, mut out: []mut u8, at: usize) -> usize {
+    if at >= out.len {
+        return at
+    }
+    let res = mdpp.RenderMath(tex, display, out[at..out.len])
+    if res.reason == "" && at + res.size <= out.len {
+        return at + res.size
+    }
+    // Fail closed: never emit truncated MathML or raw HTML.
+    var n = text.Put(out, at, b"<span class=\"slides-math-error\">")
+    n = web.Escaped(out, n, tex)
+    return text.Put(out, n, b"</span>")
+}
+
+func renderMath(opts: &RenderOptions, tex: []u8, display: bool, mut out: []mut u8, at: usize) -> usize {
+    if opts.use_custom_math {
+        return opts.math_fn(tex, display, out, at)
+    }
+    return defaultMathML(tex, display, out, at)
+}
+
+func lineEndBytes(src: []u8, pos: usize) -> usize {
+    var i = pos
+    while i < src.len && src[i] != 10 {
+        i += 1
+    }
+    return i
+}
+
+func nextLineBytes(src: []u8, pos: usize) -> usize {
+    let e = lineEndBytes(src, pos)
+    if e < src.len {
+        return e + 1
+    }
+    return src.len
+}
+
+func stripCRBytes(s: []u8) -> []u8 {
+    if s.len > 0 && s[s.len - 1] == 13 {
+        return s[0..s.len - 1]
+    }
+    return s
+}
+
+func startsWithBytes(s: []u8, p: []u8) -> bool {
+    return s.len >= p.len && text.Equal(s[0..p.len], p)
+}
+
+// Inline text escaping with `code`, **bold**, *italic*, and $math$ support.
+func WriteInlineHTML(opts: &RenderOptions, raw: []u8, mut out: []mut u8, at: usize) -> usize {
+    var n = at
+    var i: usize = 0
+    while i < raw.len {
+        // Inline math $...$
+        if raw[i] == 36 && i + 1 < raw.len && raw[i + 1] != 36 && raw[i + 1] != 32 {
+            let close = text.FindByte(raw[i + 1..raw.len], 36)
+            if close.is_some() && close.val > 0 {
+                let expr = raw[i + 1..i + 1 + close.val]
+                n = renderMath(opts, expr, false, out, n)
+                i = i + 2 + close.val
+                continue
+            }
+        }
+        // Inline code `...`
+        if raw[i] == 96 {
+            let close = text.FindByte(raw[i + 1..raw.len], 96)
+            if close.is_some() {
+                n = text.Put(out, n, b"<code>")
+                n = web.Escaped(out, n, raw[i + 1..i + 1 + close.val])
+                n = text.Put(out, n, b"</code>")
+                i = i + 2 + close.val
+                continue
+            }
+        }
+        // Bold **...**
+        if i + 3 < raw.len && raw[i] == 42 && raw[i + 1] == 42 {
+            let close = text.Find(raw[i + 2..raw.len], b"**")
+            if close.is_some() && close.val > 0 {
+                n = text.Put(out, n, b"<strong>")
+                n = web.Escaped(out, n, raw[i + 2..i + 2 + close.val])
+                n = text.Put(out, n, b"</strong>")
+                i = i + 4 + close.val
+                continue
+            }
+        }
+        // Italic *...*
+        if raw[i] == 42 && i + 1 < raw.len && raw[i + 1] != 32 && raw[i + 1] != 42 {
+            let close = text.FindByte(raw[i + 1..raw.len], 42)
+            if close.is_some() && close.val > 0 {
+                n = text.Put(out, n, b"<em>")
+                n = web.Escaped(out, n, raw[i + 1..i + 1 + close.val])
+                n = text.Put(out, n, b"</em>")
+                i = i + 2 + close.val
+                continue
+            }
+        }
+        // Safe plain byte escape.
+        n = web.Escaped(out, n, raw[i..i + 1])
+        i += 1
+    }
+    return n
+}
+
+func renderBlockBody(d: &deck.Deck, opts: &RenderOptions, body: []u8, mut out: []mut u8, at: usize) -> usize {
+    var n = at
+    var pos: usize = 0
+    var inList = false
+    while pos < body.len {
+        let le = lineEndBytes(body, pos)
+        let line = stripCRBytes(body[pos..le])
+        let t = text.TrimAscii(line)
+        if t.len == 0 {
+            if inList {
+                n = text.Put(out, n, b"</ul>")
+                inList = false
+            }
+            pos = nextLineBytes(body, pos)
+            continue
+        }
+
+        // Skip <notes> blocks inline (notes emitted only via include_notes flag).
+        if startsWithBytes(t, b"<notes>") {
+            let closeIdx = text.Find(body[pos..body.len], b"</notes>")
+            if closeIdx.is_some() {
+                pos = nextLineBytes(body, pos + closeIdx.val + 8)
+                continue
+            }
+            break
+        }
+        // Skip HTML comments (notes/include).
+        if startsWithBytes(t, b"<!--") {
+            let closeIdx = text.Find(body[pos..body.len], b"-->")
+            if closeIdx.is_some() {
+                pos = nextLineBytes(body, pos + closeIdx.val + 3)
+                continue
+            }
+            pos = nextLineBytes(body, pos)
+            continue
+        }
+
+        // Display math $$...$$
+        if startsWithBytes(t, b"$$") {
+            if inList {
+                n = text.Put(out, n, b"</ul>")
+                inList = false
+            }
+            if t.len > 4 && t[t.len - 2] == 36 && t[t.len - 1] == 36 {
+                n = renderMath(opts, text.TrimAscii(t[2..t.len - 2]), true, out, n)
+                pos = nextLineBytes(body, pos)
+                continue
+            }
+            let mStart = nextLineBytes(body, pos)
+            let closeIdx = text.Find(body[mStart..body.len], b"$$")
+            if closeIdx.is_some() {
+                let mEnd = mStart + closeIdx.val
+                n = renderMath(opts, text.TrimAscii(body[mStart..mEnd]), true, out, n)
+                pos = nextLineBytes(body, mEnd + 2)
+                continue
+            }
+        }
+
+        // Fenced code, chart, or mermaid/diagram block.
+        if startsWithBytes(t, b"```") || startsWithBytes(t, b"~~~") {
+            if inList {
+                n = text.Put(out, n, b"</ul>")
+                inList = false
+            }
+            let fc = t[0]
+            let info = text.TrimAscii(t[3..t.len])
+            let fStart = nextLineBytes(body, pos)
+            var scan = fStart
+            var fEnd = body.len
+            while scan < body.len {
+                let sle = lineEndBytes(body, scan)
+                let sl = text.TrimAscii(stripCRBytes(body[scan..sle]))
+                if sl.len >= 3 && sl[0] == fc && sl[1] == fc && sl[2] == fc {
+                    fEnd = scan
+                    scan = nextLineBytes(body, scan)
+                    break
+                }
+                scan = nextLineBytes(body, scan)
+            }
+            let fBody = body[fStart..fEnd]
+            if startsWithBytes(info, b"mermaid") || startsWithBytes(info, b"diagram") {
+                var diag: diagram.Diagram
+                diagram.ParseMermaid(fBody, &mut diag)
+                n = diagram.RenderSVG(&diag, out, n)
+            } else if startsWithBytes(info, b"chart") {
+                var cData: ChartData
+                let _ok = ParseChartCSV(fBody, &mut cData)
+                let cOpts = ChartOptions.{ chart_type: b"bar", width: 640, height: 340 }
+                n = WriteChartSVG(&cOpts, &cData, out, n)
+            } else {
+                n = WriteCodeBlockHTML(info, fBody, out, n)
+            }
+            pos = scan
+            continue
+        }
+
+        // Headings h1..h6
+        if t[0] == 35 {
+            if inList {
+                n = text.Put(out, n, b"</ul>")
+                inList = false
+            }
+            var lvl: usize = 0
+            while lvl < t.len && lvl < 6 && t[lvl] == 35 {
+                lvl += 1
+            }
+            if lvl < t.len && (t[lvl] == 32 || t[lvl] == 9) {
+                n = text.Put(out, n, b"<h")
+                n = putI64(out, n, lvl as i64)
+                n = text.Put(out, n, b">")
+                n = WriteInlineHTML(opts, text.TrimAscii(t[lvl..t.len]), out, n)
+                n = text.Put(out, n, b"</h")
+                n = putI64(out, n, lvl as i64)
+                n = text.Put(out, n, b">")
+                pos = nextLineBytes(body, pos)
+                continue
+            }
+        }
+
+        // Unordered list items
+        if t.len >= 2 && (t[0] == 45 || t[0] == 42) && (t[1] == 32 || t[1] == 9) {
+            if !inList {
+                n = text.Put(out, n, b"<ul>")
+                inList = true
+            }
+            n = text.Put(out, n, b"<li>")
+            n = WriteInlineHTML(opts, text.TrimAscii(t[2..t.len]), out, n)
+            n = text.Put(out, n, b"</li>")
+            pos = nextLineBytes(body, pos)
+            continue
+        }
+        if inList {
+            n = text.Put(out, n, b"</ul>")
+            inList = false
+        }
+
+        // Blockquote
+        if startsWithBytes(t, b"> ") {
+            n = text.Put(out, n, b"<blockquote>")
+            n = WriteInlineHTML(opts, text.TrimAscii(t[2..t.len]), out, n)
+            n = text.Put(out, n, b"</blockquote>")
+            pos = nextLineBytes(body, pos)
+            continue
+        }
+
+        // Skip raw directive delimiter lines (directives rendered via AST helper below).
+        if startsWithBytes(t, b":::") {
+            pos = nextLineBytes(body, pos)
+            continue
+        }
+
+        // Skip inline PascalCase widget lines (rendered via component AST loop).
+        if t[0] == 60 && t.len >= 2 && t[1] >= 65 && t[1] <= 90 {
+            pos = nextLineBytes(body, pos)
+            continue
+        }
+
+        n = text.Put(out, n, b"<p>")
+        n = WriteInlineHTML(opts, t, out, n)
+        n = text.Put(out, n, b"</p>")
+        pos = nextLineBytes(body, pos)
+    }
+    if inList {
+        n = text.Put(out, n, b"</ul>")
+    }
+    return n
+}
+
+// Renders one slide with an inner `.slide-stage` wrapper so slide transitions
+// never collide with fit-scale transforms on `.slide`.
+func WriteSlideHTML(d: &deck.Deck, slideIdx: usize, active: bool, opts: &RenderOptions, mut out: []mut u8, at: usize) -> usize {
+    if slideIdx >= d.slides_len {
+        return at
+    }
+    let s = d.slides[slideIdx]
+    let layout = theme.NormalizeLayout(s.layout)
+    let trans = motion.NormalizeTransition(s.transition)
+    var n = text.Put(out, at, b"<section class=\"slide layout-")
+    n = text.Put(out, n, layout)
+    if active {
+        n = text.Put(out, n, b" deck-active")
+    }
+    n = text.Put(out, n, b"\" data-slide=\"")
+    n = putI64(out, n, (slideIdx + 1) as i64)
+    n = text.Put(out, n, b"\"")
+    if s.id.len > 0 {
+        n = text.Put(out, n, b" data-slide-id=\"")
+        n = web.Escaped(out, n, s.id)
+        n = text.Put(out, n, b"\"")
+    }
+    n = text.Put(out, n, b" data-transition=\"")
+    n = text.Put(out, n, trans)
+    n = text.Put(out, n, b"\"><div class=\"slide-stage\">")
+
+    // Render slide body.
+    n = renderBlockBody(d, opts, deck.SlideBody(d, slideIdx), out, n)
+
+    // Render top-level directives belonging to this slide.
+    for di in s.directive_start..s.directive_start + s.directive_len {
+        if di >= d.directives_len {
+            break
+        }
+        let dir = d.directives[di]
+        if dir.depth == 0 && IsExpressiveDirective(dir.name) {
+            var innerBuf: [2048]u8
+            let innerLen = renderBlockBody(d, opts, deck.DirectiveBody(d, di), innerBuf[..], 0)
+            n = WriteDirectiveHTML(d, &dir, innerBuf[0..innerLen], out, n)
+        }
+    }
+
+    // Render built-in widgets / chart components belonging to this slide.
+    for ci in s.component_start..s.component_start + s.component_len {
+        if ci >= d.components_len {
+            break
+        }
+        let comp = d.components[ci]
+        if IsBuiltInWidget(comp.tag) {
+            n = WriteWidgetComponent(d, &comp, out, n)
+        } else if text.Equal(comp.tag, b"Chart") {
+            let csvRaw = deck.ComponentBody(d, ci)
+            var cData: ChartData
+            let _ok = ParseChartCSV(csvRaw, &mut cData)
+            let cOpts = ChartOptions.{
+                chart_type: deck.AttrGet(d, comp.attr_start, comp.attr_len, b"type"),
+                title: deck.AttrGet(d, comp.attr_start, comp.attr_len, b"title"),
+                caption: deck.AttrGet(d, comp.attr_start, comp.attr_len, b"caption"),
+                unit: deck.AttrGet(d, comp.attr_start, comp.attr_len, b"unit"),
+                width: parseI64Or(deck.AttrGet(d, comp.attr_start, comp.attr_len, b"width"), 640),
+                height: parseI64Or(deck.AttrGet(d, comp.attr_start, comp.attr_len, b"height"), 340),
+            }
+            n = WriteChartSVG(&cOpts, &cData, out, n)
+        }
+    }
+
+    n = text.Put(out, n, b"</div>")
+    // Speaker notes stripped unless explicitly requested (never leaked to audience exports!).
+    if opts.include_notes && s.notes_len > 0 {
+        n = text.Put(out, n, b"<aside class=\"slides-notes\" data-notes=\"true\">")
+        n = web.Escaped(out, n, deck.SlideNotes(d, slideIdx))
+        n = text.Put(out, n, b"</aside>")
+    }
+    return text.Put(out, n, b"</section>")
+}
+
+// Single-pass complete HTML document renderer.
+func WriteDeckHTML(d: &deck.Deck, opts: &RenderOptions, mut out: []mut u8) -> usize {
+    let tName = theme.NormalizeTheme(d.meta.theme)
+    let trans = motion.NormalizeTransition(d.meta.transition)
+    var n: usize = 0
+    n = text.Put(out, n, b"<!doctype html><html lang=\"")
+    var lang: []u8 = b"en"
+    if d.meta.locale.len > 0 {
+        lang = d.meta.locale
+    }
+    n = web.Escaped(out, n, lang)
+    n = text.Put(out, n, b"\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    var title: []u8 = b"Shimu Slides"
+    if d.meta.title.len > 0 {
+        title = d.meta.title
+    }
+    n = web.Escaped(out, n, title)
+    n = text.Put(out, n, b"</title>")
+    if opts.embed_styles {
+        n = text.Put(out, n, b"<style>")
+        n = theme.WriteStylesheet(tName, &d.meta, opts.custom_css, out, n)
+        n = motion.WriteMotionCSS(out, n)
+        n = text.Put(out, n, b"</style>")
+    }
+    n = text.Put(out, n, b"</head><body><main class=\"deck\" data-theme=\"")
+    n = text.Put(out, n, tName)
+    n = text.Put(out, n, b"\" data-transition=\"")
+    n = text.Put(out, n, trans)
+    n = text.Put(out, n, b"\">")
+
+    var emitted: usize = 0
+    for i in 0..d.slides_len {
+        if !deck.MatchesAudience(d, i, opts.audience) {
+            continue
+        }
+        n = WriteSlideHTML(d, i, emitted == 0, opts, out, n)
+        emitted += 1
+    }
+    if d.meta.show_progress {
+        n = text.Put(out, n, b"<div class=\"slides-progress\" style=\"width:0%\"></div>")
+    }
+    return text.Put(out, n, b"</main></body></html>")
+}
+
+// Streams the rendered deck directly over std.http.ChunkWriter with zero heap allocation.
+func WriteDeckChunks(d: &deck.Deck, opts: &RenderOptions, w: &mut http.ChunkWriter) uses /net:rw {
+    let tName = theme.NormalizeTheme(d.meta.theme)
+    let trans = motion.NormalizeTransition(d.meta.transition)
+    w.Write(b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    var cTitle: []u8 = b"Shimu Slides"
+    if d.meta.title.len > 0 {
+        cTitle = d.meta.title
+    }
+    w.WriteEsc(cTitle)
+    w.Write(b"</title>")
+    if opts.embed_styles {
+        var styleBuf: [16384]u8
+        let sLen = theme.WriteStylesheet(tName, &d.meta, opts.custom_css, styleBuf[..], 0)
+        let mLen = motion.WriteMotionCSS(styleBuf[..], sLen)
+        w.Write(b"<style>")
+        if mLen <= styleBuf.len {
+            w.Write(styleBuf[0..mLen])
+        }
+        w.Write(b"</style>")
+    }
+    w.Write(b"</head><body><main class=\"deck\" data-theme=\"")
+    w.Write(tName)
+    w.Write(b"\" data-transition=\"")
+    w.Write(trans)
+    w.Write(b"\">")
+
+    var slideBuf: [16384]u8
+    var emitted: usize = 0
+    for i in 0..d.slides_len {
+        if !deck.MatchesAudience(d, i, opts.audience) {
+            continue
+        }
+        let sn = WriteSlideHTML(d, i, emitted == 0, opts, slideBuf[..], 0)
+        if sn <= slideBuf.len {
+            w.Write(slideBuf[0..sn])
+        }
+        emitted += 1
+    }
+    if d.meta.show_progress {
+        w.Write(b"<div class=\"slides-progress\" style=\"width:0%\"></div>")
+    }
+    w.Write(b"</main></body></html>")
+    let _ok = w.Flush()
+}

@@ -1,0 +1,1213 @@
+// shimu.web.browsertest — Pure-Kuda raw Chrome DevTools Protocol (CDP) client
+// built on shimu.net.ws, std.http, std.json, and x.web.
+//
+// Provides Chrome/Chromium binary discovery, CDP target list JSON parsing,
+// WebSocket target URL building, JSON-RPC command encoding for Page.navigate,
+// Runtime.evaluate, Page.captureScreenshot, Emulation.setDeviceMetricsOverride,
+// and Page.printToPDF, response/error matching, WebSocket framing, and bounded
+// process-group cleanup.
+pkg shimu.web.browsertest
+
+import (
+    shimu.net.ws
+    std.json
+    std.text
+    x.web
+)
+
+const MAX_TARGETS: usize = 8
+const MAX_URL_LEN: usize = 256
+const MAX_TITLE_LEN: usize = 128
+const MAX_ID_LEN: usize = 64
+const MAX_TYPE_LEN: usize = 32
+const MAX_ERR_LEN: usize = 160
+const DEFAULT_TIMEOUT_MS: i32 = 10000
+
+const ERR_NONE: i64 = 0
+const ERR_INVALID_JSON: i64 = -32700
+const ERR_TIMEOUT: i64 = -32001
+const ERR_IO: i64 = -32002
+
+struct TargetInfo {
+    id: [64]u8,
+    id_len: usize,
+    kind: [32]u8,
+    kind_len: usize,
+    title: [128]u8,
+    title_len: usize,
+    url: [256]u8,
+    url_len: usize,
+    ws_url: [256]u8,
+    ws_url_len: usize,
+}
+
+struct CdpResponse {
+    id: u32,
+    has_id: bool,
+    ok: bool,
+    error_code: i64,
+    error_msg: [160]u8,
+    error_msg_len: usize,
+    result_start: usize,
+    result_end: usize,
+}
+
+struct WsFrame {
+    state: i32,
+    op: u8,
+    used: usize,
+    length: usize,
+}
+
+struct SessionConfig {
+    timeout_ms: i32,
+    debug_port: u16,
+    headless: bool,
+    disable_gpu: bool,
+    no_sandbox: bool,
+}
+
+func DefaultConfig() -> SessionConfig {
+    return SessionConfig.{
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        debug_port: 9222u16,
+        headless: true,
+        disable_gpu: true,
+        no_sandbox: true,
+    }
+}
+
+func copyBytes(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func fileExists(path: []u8) -> bool uses /fs:ro {
+    let f = fs.open_ro(path.as_str())
+    guard f.err == 0 else {
+        return false
+    }
+    fs.close(f.val)
+    return true
+}
+
+struct HeadlessSession {
+    pid: i32,
+    port: u16,
+    ws_fd: i32,
+    next_id: u32,
+    timeout_ms: i32,
+    target_path: [256]u8,
+    target_path_len: usize,
+    chrome_path: [256]u8,
+    chrome_path_len: usize,
+}
+
+struct AuditResult {
+    ok: bool,
+    title: [128]u8,
+    title_len: usize,
+    scroll_width: i64,
+    inner_width: i64,
+    has_overflow: bool,
+    script_count: i64,
+    console_errors: i64,
+    page_errors: i64,
+    error_msg: [160]u8,
+    error_msg_len: usize,
+}
+
+func isExecutableChrome(path: []u8) -> bool uses /fs:ro, /proc:exec {
+    guard path.len > 0 && fileExists(path) else {
+        return false
+    }
+    var args: [1]str = ["--version"]
+    var out: [512]u8
+    var written: usize = 0
+    let r = proc.run(path.as_str(), args[..], b"", out[..], &mut written, 3000)
+    return r.err == 0 && r.val == 0
+}
+
+func dirEntryEnd(buf: []u8, start: usize, limit: usize) -> usize {
+    var i = start
+    while i < limit && buf[i] != 0u8 {
+        i += 1
+    }
+    return i
+}
+
+func startsWithBytes(s: []u8, prefix: []u8) -> bool {
+    return s.len >= prefix.len && text.Equal(s[0..prefix.len], prefix)
+}
+
+func bytesGreater(a: []u8, b: []u8) -> bool {
+    let minLen = if a.len < b.len { a.len } else { b.len }
+    for i in 0..minLen {
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+    }
+    return a.len > b.len
+}
+
+func findPlaywrightCandidate(
+    cacheDir: []u8,
+    prefix: []u8,
+    subPath: []u8,
+    mut out: []mut u8,
+) -> usize uses /fs:ro, /proc:exec {
+    var entries: [16384]u8
+    let listed = fs.list(cacheDir.as_str(), entries[..])
+    guard listed.err == 0 && listed.val > 0 else {
+        return 0
+    }
+    var bestName: [128]u8
+    var bestNameLen: usize = 0
+    var bestPath: [512]u8
+    var bestPathLen: usize = 0
+    var pos: usize = 0
+    while pos + 20 <= listed.val {
+        let width = (entries[pos + 16] as usize) + (entries[pos + 17] as usize) * 256
+        guard width >= 20 && width <= listed.val - pos else {
+            break
+        }
+        let kind = entries[pos + 18]
+        let start = pos + 19
+        let end = dirEntryEnd(entries[0..listed.val], start, pos + width)
+        pos += width
+        if kind != 4u8 { // directory
+            continue
+        }
+        let name = entries[start..end]
+        if !startsWithBytes(name, prefix) || name.len > bestName.len {
+            continue
+        }
+        var cand: [512]u8
+        var n = text.Put(cand[..], 0, cacheDir)
+        n = text.Byte(cand[..], n, 47u8)
+        n = text.Put(cand[..], n, name)
+        n = text.Put(cand[..], n, subPath)
+        if n <= cand.len && n <= out.len && (bestNameLen == 0 || bytesGreater(name, bestName[0..bestNameLen])) {
+            if isExecutableChrome(cand[0..n]) {
+                bestNameLen = copyBytes(bestName[..], name)
+                bestPathLen = copyBytes(bestPath[..], cand[0..n])
+            }
+        }
+    }
+    if bestPathLen > 0 {
+        return copyBytes(out, bestPath[0..bestPathLen])
+    }
+    return 0
+}
+
+func findPlaywrightChrome(homeEnv: []u8, mut out: []mut u8) -> usize uses /fs:ro, /proc:exec {
+    guard homeEnv.len > 0 else {
+        return 0
+    }
+    var cacheDir: [384]u8
+    var cn = text.Put(cacheDir[..], 0, homeEnv)
+    cn = text.Put(cacheDir[..], cn, b"/.cache/ms-playwright")
+    guard cn <= cacheDir.len else {
+        return 0
+    }
+    var hit = findPlaywrightCandidate(cacheDir[0..cn], b"chromium_headless_shell-", b"/chrome-headless-shell-linux64/chrome-headless-shell", out)
+    if hit > 0 {
+        return hit
+    }
+    hit = findPlaywrightCandidate(cacheDir[0..cn], b"chromium_headless_shell-", b"/chrome-headless-shell-linux-arm64/chrome-headless-shell", out)
+    if hit > 0 {
+        return hit
+    }
+    hit = findPlaywrightCandidate(cacheDir[0..cn], b"chromium-", b"/chrome-linux64/chrome", out)
+    if hit > 0 {
+        return hit
+    }
+    return findPlaywrightCandidate(cacheDir[0..cn], b"chromium-", b"/chrome-linux/chrome", out)
+}
+
+func searchPathFor(name: []u8, pathEnv: []u8, mut out: []mut u8) -> usize uses /fs:ro, /proc:exec {
+    var start: usize = 0
+    while start <= pathEnv.len {
+        var end = start
+        while end < pathEnv.len && pathEnv[end] != 58u8 {
+            end += 1
+        }
+        let dir = pathEnv[start..end]
+        if dir.len > 0 && dir.len + 1 + name.len <= out.len {
+            var n = text.Put(out, 0, dir)
+            if out[n - 1] != 47u8 {
+                n = text.Byte(out, n, 47u8)
+            }
+            n = text.Put(out, n, name)
+            if n <= out.len && isExecutableChrome(out[0..n]) {
+                return n
+            }
+        }
+        if end >= pathEnv.len {
+            break
+        }
+        start = end + 1
+    }
+    return 0
+}
+
+// FindChrome discovers a runnable Chrome/Chromium executable via CHROME_PATH,
+// SHIMU_CHROME, Playwright's chrome-headless-shell cache, PATH, and standard
+// Linux install locations. Every candidate is verified executable via --version.
+func FindChrome(mut out: []mut u8) -> usize uses /env:ro, /fs:ro, /proc:exec {
+    let envPath = os.env("CHROME_PATH") ?? ""
+    if envPath.len > 0 {
+        let bytes = envPath.bytes()
+        if bytes.len <= out.len && isExecutableChrome(bytes) {
+            return copyBytes(out, bytes)
+        }
+        return 0
+    }
+    let shimuChrome = os.env("SHIMU_CHROME") ?? ""
+    if shimuChrome.len > 0 {
+        let bytes = shimuChrome.bytes()
+        if bytes.len <= out.len && isExecutableChrome(bytes) {
+            return copyBytes(out, bytes)
+        }
+        return 0
+    }
+    let homeEnv = (os.env("HOME") ?? "").bytes()
+    var hit = findPlaywrightChrome(homeEnv, out)
+    if hit > 0 {
+        return hit
+    }
+    let pathEnv = (os.env("PATH") ?? "").bytes()
+    hit = searchPathFor(b"chrome-headless-shell", pathEnv, out)
+    if hit > 0 {
+        return hit
+    }
+    hit = searchPathFor(b"google-chrome", pathEnv, out)
+    if hit > 0 {
+        return hit
+    }
+    hit = searchPathFor(b"google-chrome-stable", pathEnv, out)
+    if hit > 0 {
+        return hit
+    }
+    hit = searchPathFor(b"chromium", pathEnv, out)
+    if hit > 0 {
+        return hit
+    }
+    hit = searchPathFor(b"chromium-browser", pathEnv, out)
+    if hit > 0 {
+        return hit
+    }
+    if isExecutableChrome(b"/usr/bin/chromium") {
+        return copyBytes(out, b"/usr/bin/chromium")
+    }
+    if isExecutableChrome(b"/usr/bin/chromium-browser") {
+        return copyBytes(out, b"/usr/bin/chromium-browser")
+    }
+    if isExecutableChrome(b"/usr/bin/google-chrome") {
+        return copyBytes(out, b"/usr/bin/google-chrome")
+    }
+    return 0
+}
+
+// FormatRemoteDebugFlag writes "--remote-debugging-port=<port>" into out.
+func FormatRemoteDebugFlag(port: u16, mut out: []mut u8) -> usize {
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var n = text.Put(out, 0, b"--remote-debugging-port=")
+    n = text.Put(out, n, d)
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+// BuildWsURL formats "ws://<host>:<port><path>" into out.
+func BuildWsURL(host: []u8, port: u16, path: []u8, mut out: []mut u8) -> usize {
+    guard host.len > 0 && port > 0u16 else {
+        return 0
+    }
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var n = text.Put(out, 0, b"ws://")
+    n = text.Put(out, n, host)
+    n = text.Byte(out, n, 58u8)
+    n = text.Put(out, n, d)
+    if path.len == 0 {
+        n = text.Byte(out, n, 47u8)
+    } else {
+        if path[0] != 47u8 {
+            n = text.Byte(out, n, 47u8)
+        }
+        n = text.Put(out, n, path)
+    }
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+// ExtractWsPath returns the path component (e.g. "/devtools/page/ABC") from a
+// ws://host:port/path URL.
+func ExtractWsPath(ws_url: []u8) -> []u8 {
+    let prefix = b"ws://"
+    guard ws_url.len > prefix.len && text.Equal(ws_url[0..prefix.len], prefix) else {
+        return b""
+    }
+    let rest = ws_url[prefix.len..]
+    let slash = text.FindByte(rest, 47u8)
+    guard slash.is_some() else {
+        return b"/"
+    }
+    return rest[slash.val..]
+}
+
+func extractFieldStr(obj: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(s) => s,
+        _ => {
+            return 0
+        },
+    }
+    if sp.end > obj.len || sp.start > sp.end {
+        return 0
+    }
+    let slice = obj[sp.start..sp.end]
+    return match json.UnescapeString(slice, dst) {
+        Result.Ok(s) => s.len,
+        _ => 0,
+    }
+}
+
+func jsonValueEnd(data: []u8, pos: usize) -> usize {
+    return match json.ReadValue(data, pos) {
+        Result.Ok(sp) => sp.end,
+        _ => 0,
+    }
+}
+
+func skipWs(src: []u8, start: usize) -> usize {
+    var i = start
+    while i < src.len && (src[i] == 32u8 || src[i] == 9u8 || src[i] == 10u8 || src[i] == 13u8) {
+        i += 1
+    }
+    return i
+}
+
+// ParseTargets parses Chrome's /json/list array into TargetInfo entries.
+// Returns the number of parsed targets.
+func ParseTargets(body: []u8, mut out: []mut TargetInfo) -> usize {
+    var i = skipWs(body, 0)
+    guard i < body.len && body[i] == 91u8 else { // '['
+        return 0
+    }
+    i = skipWs(body, i + 1)
+    var count: usize = 0
+    while i < body.len && body[i] != 93u8 && count < out.len {
+        guard body[i] == 123u8 else { // '{'
+            break
+        }
+        let objEnd = jsonValueEnd(body, i)
+        guard objEnd > i && objEnd <= body.len else {
+            break
+        }
+        let obj = body[i..objEnd]
+        out[count].id_len = extractFieldStr(obj, b"id", out[count].id[..])
+        out[count].kind_len = extractFieldStr(obj, b"type", out[count].kind[..])
+        out[count].title_len = extractFieldStr(obj, b"title", out[count].title[..])
+        out[count].url_len = extractFieldStr(obj, b"url", out[count].url[..])
+        out[count].ws_url_len = extractFieldStr(obj, b"webSocketDebuggerUrl", out[count].ws_url[..])
+        count += 1
+        i = skipWs(body, objEnd)
+        if i < body.len && body[i] == 44u8 { // ','
+            i = skipWs(body, i + 1)
+        }
+    }
+    return count
+}
+
+// FindPageTarget returns the index of the first target with type == "page"
+// and a non-empty webSocketDebuggerUrl.
+func FindPageTarget(targets: []TargetInfo, count: usize) -> ?usize {
+    var i: usize = 0
+    while i < count && i < targets.len {
+        if text.Equal(targets[i].kind[0..targets[i].kind_len], b"page") && targets[i].ws_url_len > 0 {
+            return some(i)
+        }
+        i += 1
+    }
+    return none
+}
+
+// EncodeCommand encodes a CDP JSON-RPC request:
+// {"id":<id>,"method":"<method>","params":<paramsJSON>}
+func EncodeCommand(id: u32, method: []u8, params_json: []u8, mut out: []mut u8) -> usize {
+    guard method.len > 0 else {
+        return 0
+    }
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"id")
+    json.U64Val(&mut w, out, id as u64)
+    json.Key(&mut w, out, b"method")
+    json.StrVal(&mut w, out, method)
+    json.ObjEnd(&mut w, out)
+    guard !w.overflow && w.pos >= 2 else {
+        return 0
+    }
+    if params_json.len == 0 {
+        return w.pos
+    }
+    // Validate params_json is complete JSON before embedding raw bytes.
+    let end = jsonValueEnd(params_json, 0)
+    guard end == params_json.len else {
+        return 0
+    }
+    let keyPrefix = b",\"params\":"
+    let base = w.pos - 1
+    guard base + keyPrefix.len + params_json.len + 1 <= out.len else {
+        return 0
+    }
+    var n = text.Put(out, base, keyPrefix)
+    n = text.Put(out, n, params_json)
+    n = text.Byte(out, n, 125u8) // '}'
+    return n
+}
+
+func CmdNavigate(id: u32, url: []u8, mut out: []mut u8) -> usize {
+    var pbuf: [512]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"url")
+    json.StrVal(&mut pw, pbuf[..], url)
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Page.navigate", pbuf[0..pw.pos], out)
+}
+
+func CmdEvaluate(id: u32, expr: []u8, return_by_value: bool, mut out: []mut u8) -> usize {
+    var pbuf: [1024]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"expression")
+    json.StrVal(&mut pw, pbuf[..], expr)
+    json.Key(&mut pw, pbuf[..], b"returnByValue")
+    json.BoolVal(&mut pw, pbuf[..], return_by_value)
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Runtime.evaluate", pbuf[0..pw.pos], out)
+}
+
+func CmdCaptureScreenshot(id: u32, format: []u8, mut out: []mut u8) -> usize {
+    var fmt: []u8 = format
+    if fmt.len == 0 {
+        fmt = b"png"
+    }
+    var pbuf: [128]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"format")
+    json.StrVal(&mut pw, pbuf[..], fmt)
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Page.captureScreenshot", pbuf[0..pw.pos], out)
+}
+
+func CmdSetViewport(id: u32, width: u32, height: u32, device_scale: u32, mobile: bool, mut out: []mut u8) -> usize {
+    var scale = device_scale
+    if scale == 0u32 {
+        scale = 1u32
+    }
+    var pbuf: [256]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"width")
+    json.U64Val(&mut pw, pbuf[..], width as u64)
+    json.Key(&mut pw, pbuf[..], b"height")
+    json.U64Val(&mut pw, pbuf[..], height as u64)
+    json.Key(&mut pw, pbuf[..], b"deviceScaleFactor")
+    json.U64Val(&mut pw, pbuf[..], scale as u64)
+    json.Key(&mut pw, pbuf[..], b"mobile")
+    json.BoolVal(&mut pw, pbuf[..], mobile)
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Emulation.setDeviceMetricsOverride", pbuf[0..pw.pos], out)
+}
+
+func CmdPrintToPDF(id: u32, landscape: bool, print_background: bool, mut out: []mut u8) -> usize {
+    var pbuf: [160]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"landscape")
+    json.BoolVal(&mut pw, pbuf[..], landscape)
+    json.Key(&mut pw, pbuf[..], b"printBackground")
+    json.BoolVal(&mut pw, pbuf[..], print_background)
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Page.printToPDF", pbuf[0..pw.pos], out)
+}
+
+// ParseResponse decodes a CDP JSON-RPC reply, extracting id, result span, and
+// error.code / error.message when present.
+func ParseResponse(raw: []u8, out: &mut CdpResponse) -> bool {
+    out.id = 0u32
+    out.has_id = false
+    out.ok = false
+    out.error_code = ERR_NONE
+    out.error_msg_len = 0
+    out.result_start = 0
+    out.result_end = 0
+
+    let trimmed = text.TrimAscii(raw)
+    guard trimmed.len >= 2 && trimmed[0] == 123u8 else {
+        out.error_code = ERR_INVALID_JSON
+        out.error_msg_len = copyBytes(out.error_msg[..], b"not a JSON object")
+        return false
+    }
+    let total = jsonValueEnd(trimmed, 0)
+    guard total == trimmed.len else {
+        out.error_code = ERR_INVALID_JSON
+        out.error_msg_len = copyBytes(out.error_msg[..], b"truncated JSON object")
+        return false
+    }
+
+    match json.Field(raw, b"id") {
+        Result.Ok(sp) => {
+            let n = json.ReadI64(text.TrimAscii(raw[sp.start..sp.end]), 0)
+            if n.err == 0 && n.val.val >= 0 {
+                out.id = n.val.val as u32
+                out.has_id = true
+            }
+        },
+        _ => {},
+    }
+
+    match json.Field(raw, b"error") {
+        Result.Ok(esp) => {
+            let eobj = raw[esp.start..esp.end]
+            match json.Field(eobj, b"code") {
+                Result.Ok(csp) => {
+                    let cn = json.ReadI64(text.TrimAscii(eobj[csp.start..csp.end]), 0)
+                    if cn.err == 0 {
+                        out.error_code = cn.val.val
+                    }
+                },
+                _ => {},
+            }
+            out.error_msg_len = extractFieldStr(eobj, b"message", out.error_msg[..])
+            out.ok = false
+            return true
+        },
+        _ => {},
+    }
+
+    match json.Field(raw, b"result") {
+        Result.Ok(rsp) => {
+            out.result_start = rsp.start
+            out.result_end = rsp.end
+            out.ok = true
+            return true
+        },
+        _ => {},
+    }
+    return true
+}
+
+func MatchResponseID(raw: []u8, want_id: u32) -> bool {
+    var resp: CdpResponse
+    guard ParseResponse(raw, &mut resp) else {
+        return false
+    }
+    return resp.has_id && resp.id == want_id
+}
+
+// BuildClientUpgrade formats an RFC 6455 HTTP/1.1 Upgrade request to CDP.
+func BuildClientUpgrade(host: []u8, port: u16, path: []u8, ws_key: []u8, mut out: []mut u8) -> usize {
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var n = text.Put(out, 0, b"GET ")
+    n = text.Put(out, n, path)
+    n = text.Put(out, n, b" HTTP/1.1\r\nHost: ")
+    n = text.Put(out, n, host)
+    n = text.Byte(out, n, 58u8)
+    n = text.Put(out, n, d)
+    n = text.Put(out, n, b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    n = text.Put(out, n, ws_key)
+    n = text.Put(out, n, b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+// EncodeClientTextFrame encodes a masked RFC 6455 text frame (opcode 1) for CDP.
+func EncodeClientTextFrame(payload: []u8, mask: []u8, mut out: []mut u8) -> usize {
+    guard mask.len == 4 else {
+        return 0
+    }
+    return web.WsEncode(out, 1u8, payload, mask)
+}
+
+// DecodeServerFrame decodes an unmasked RFC 6455 server frame from CDP.
+func DecodeServerFrame(raw: []u8, mut payload_out: []mut u8) -> WsFrame {
+    let f = web.WsDecode(raw, false, payload_out)
+    return WsFrame.{ state: f.state, op: f.op, used: f.used, length: f.length }
+}
+
+// SendCdpFrame encodes a masked RFC 6455 text frame and writes it over fd via shimu.net.ws.Send.
+func SendCdpFrame(fd: i32, payload: []u8, mask: []u8) -> bool uses /net:rw {
+    var frame: [2112]u8
+    let wn = EncodeClientTextFrame(payload, mask, frame[..])
+    guard wn > 0 && wn <= frame.len else {
+        return false
+    }
+    return ws.Send(fd, frame[0..wn])
+}
+
+// FetchTargetsHTTP queries http://<host>:<port>/json/list and writes the body
+// into out. Returns body length, or 0 on error.
+func FetchTargetsHTTP(host: []u8, port: u16, timeout_ms: i32, mut out: []mut u8) -> usize uses /net:rw {
+    var addrBuf: [128]u8
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var an = text.Put(addrBuf[..], 0, host)
+    an = text.Byte(addrBuf[..], an, 58u8)
+    an = text.Put(addrBuf[..], an, d)
+    guard an <= addrBuf.len else {
+        return 0
+    }
+    let dialRes = net.dial(addrBuf[0..an].as_str())
+    guard dialRes.err == 0 else {
+        return 0
+    }
+    let fd = dialRes.val
+    defer net.close(fd)
+
+    var reqBuf: [256]u8
+    var rn = text.Put(reqBuf[..], 0, b"GET /json/list HTTP/1.1\r\nHost: ")
+    rn = text.Put(reqBuf[..], rn, addrBuf[0..an])
+    rn = text.Put(reqBuf[..], rn, b"\r\nConnection: close\r\n\r\n")
+    guard rn <= reqBuf.len && ws.Send(fd, reqBuf[0..rn]) else {
+        return 0
+    }
+    var raw: [16384]u8
+    var have: usize = 0
+    while have < raw.len {
+        let rd = net.read_timeout(fd, raw[have..], timeout_ms)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        have += rd.val
+    }
+    let sep = text.Find(raw[0..have], b"\r\n\r\n")
+    guard sep.is_some() else {
+        return 0
+    }
+    let bodyStart = sep.val + 4
+    guard bodyStart <= have else {
+        return 0
+    }
+    return copyBytes(out, raw[bodyStart..have])
+}
+
+// CleanupProcess terminates a spawned browser process cleanly (SIGTERM, wait,
+// then SIGKILL fallback). Returns true once the process is confirmed gone.
+func CleanupProcess(pid: i32) -> bool uses /proc:exec {
+    guard pid > 0 else {
+        return true
+    }
+    var status: i32 = 0
+    if proc.wait_nb(pid, &mut status).err == 0 {
+        // Already exited or still running; check kill(pid, 0) below.
+    }
+    proc.kill(pid, 15)
+    var tries: usize = 0
+    while tries < 20 {
+        let w = proc.wait_nb(pid, &mut status)
+        if w.err == 0 && w.val {
+            return true
+        }
+        tries += 1
+    }
+    proc.kill(pid, 9)
+    let w2 = proc.wait_nb(pid, &mut status)
+    return w2.err == 0 && w2.val
+}
+
+func b64Val(b: u8) -> i32 {
+    if b >= 65u8 && b <= 90u8 {
+        return (b - 65u8) as i32
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return (b - 97u8 + 26u8) as i32
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8 + 52u8) as i32
+    }
+    if b == 43u8 {
+        return 62
+    }
+    if b == 47u8 {
+        return 63
+    }
+    return -1
+}
+
+// DecodeBase64Std decodes standard RFC 4648 base64 bytes into dst (zero alloc).
+func DecodeBase64Std(src: []u8, mut dst: []mut u8) -> usize {
+    var acc: u32 = 0u32
+    var bits: i32 = 0
+    var outLen: usize = 0
+    for b in src {
+        if b == 61u8 { // '='
+            break
+        }
+        if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 || b == 92u8 {
+            continue
+        }
+        let v = b64Val(b)
+        if v < 0 {
+            return 0
+        }
+        acc = (acc << 6) | (v as u32)
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            if outLen >= dst.len {
+                return 0
+            }
+            dst[outLen] = ((acc >> (bits as u32)) & 0xffu32) as u8
+            outLen += 1
+        }
+    }
+    return outLen
+}
+
+// ExtractScreenshotData extracts and base64-decodes result.data from a CDP
+// Page.captureScreenshot JSON response into png_out.
+func ExtractScreenshotData(json_raw: []u8, mut png_out: []mut u8) -> usize {
+    let key = b"\"data\":\""
+    let hit = text.Find(json_raw, key)
+    guard hit.is_some() else {
+        return 0
+    }
+    let start = hit.val + key.len
+    let endOpt = text.FindByte(json_raw[start..], 34u8)
+    guard endOpt.is_some() else {
+        return 0
+    }
+    return DecodeBase64Std(json_raw[start..start + endOpt.val], png_out)
+}
+
+func formatLoopbackAddr(port: u16, mut out: []mut u8) -> usize {
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var n = text.Put(out, 0, b"127.0.0.1:")
+    n = text.Put(out, n, d)
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+func formatUserDataFlag(port: u16, mut out: []mut u8) -> usize {
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var n = text.Put(out, 0, b"--user-data-dir=/tmp/shimu-cdp-")
+    n = text.Put(out, n, d)
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+// CloseSession closes the CDP WebSocket and terminates the Chrome subprocess.
+func CloseSession(sess: &mut HeadlessSession) uses /net:rw, /proc:exec {
+    if sess.ws_fd >= 0 {
+        net.close(sess.ws_fd)
+        sess.ws_fd = -1
+    }
+    if sess.pid > 0 {
+        let _ = CleanupProcess(sess.pid)
+        sess.pid = 0
+    }
+}
+
+// LaunchHeadless spawns a runnable Chrome/Chromium binary with loopback CDP,
+// polls /json/list for a page target, and upgrades a WebSocket via shimu.net.ws.
+func LaunchHeadless(cfg: SessionConfig, start_url: []u8, sess: &mut HeadlessSession) -> bool uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    sess.pid = 0
+    sess.ws_fd = -1
+    sess.port = cfg.debug_port
+    sess.next_id = 1u32
+    sess.timeout_ms = cfg.timeout_ms
+    sess.target_path_len = 0
+    sess.chrome_path_len = 0
+
+    let cn = FindChrome(sess.chrome_path[..])
+    guard cn > 0 && cn <= sess.chrome_path.len else {
+        return false
+    }
+    sess.chrome_path_len = cn
+
+    var portFlag: [64]u8
+    let pfn = FormatRemoteDebugFlag(cfg.debug_port, portFlag[..])
+    var dataFlag: [96]u8
+    let dfn = formatUserDataFlag(cfg.debug_port, dataFlag[..])
+    guard pfn > 0 && dfn > 0 else {
+        return false
+    }
+    let initialUrl = if start_url.len > 0 { start_url.as_str() } else { "about:blank" }
+    var args: [9]str = [
+        "--headless",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--remote-debugging-address=127.0.0.1",
+        portFlag[0..pfn].as_str(),
+        dataFlag[0..dfn].as_str(),
+        initialUrl,
+    ]
+    var env: [0]str
+    let started = proc.start(sess.chrome_path[0..cn].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+    guard started.err == 0 && started.val > 0 else {
+        return false
+    }
+    sess.pid = started.val
+
+    var body: [16384]u8
+    var targets: [8]TargetInfo
+    var elapsed: i32 = 0
+    var pageIdx: ?usize = none
+    var count: usize = 0
+    while elapsed < cfg.timeout_ms {
+        let bn = FetchTargetsHTTP(b"127.0.0.1", cfg.debug_port, 300, body[..])
+        if bn > 0 {
+            count = ParseTargets(body[0..bn], targets[..])
+            pageIdx = FindPageTarget(targets[..], count)
+            if pageIdx.is_some() {
+                break
+            }
+        }
+        clock.sleep_ms(100)
+        elapsed += 100
+    }
+    guard pageIdx.is_some() else {
+        CloseSession(sess)
+        return false
+    }
+    let t = targets[pageIdx.val]
+    let path = ExtractWsPath(t.ws_url[0..t.ws_url_len])
+    guard path.len > 0 && path.len <= sess.target_path.len else {
+        CloseSession(sess)
+        return false
+    }
+    sess.target_path_len = copyBytes(sess.target_path[..], path)
+
+    var addrBuf: [64]u8
+    let an = formatLoopbackAddr(cfg.debug_port, addrBuf[..])
+    let dial = net.dial_timeout(addrBuf[0..an].as_str(), 2000)
+    guard dial.err == 0 else {
+        CloseSession(sess)
+        return false
+    }
+    let fd = dial.val
+    var upgrade: [1024]u8
+    let un = BuildClientUpgrade(b"127.0.0.1", cfg.debug_port, path, b"dGhlIHNhbXBsZSBub25jZQ==", upgrade[..])
+    guard un > 0 && ws.Send(fd, upgrade[0..un]) else {
+        net.close(fd)
+        CloseSession(sess)
+        return false
+    }
+    var resp: [2048]u8
+    var have: usize = 0
+    while have < resp.len {
+        let rd = net.read_timeout(fd, resp[have..], 2000)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        have += rd.val
+        if text.Find(resp[0..have], b"\r\n\r\n").is_some() {
+            break
+        }
+    }
+    guard text.Find(resp[0..have], b" 101 ").is_some() else {
+        net.close(fd)
+        CloseSession(sess)
+        return false
+    }
+    sess.ws_fd = fd
+    return true
+}
+
+func sendCdpRaw(sess: &mut HeadlessSession, payload: []u8) -> bool uses /net:rw {
+    guard sess.ws_fd >= 0 else {
+        return false
+    }
+    return SendCdpFrame(sess.ws_fd, payload, b"shmu")
+}
+
+// SendCdpCommand encodes and sends one CDP JSON-RPC command, returning its assigned id (or 0 on error).
+func SendCdpCommand(sess: &mut HeadlessSession, method: []u8, params_json: []u8) -> u32 uses /net:rw {
+    var buf: [2048]u8
+    let id = sess.next_id
+    sess.next_id += 1u32
+    let n = EncodeCommand(id, method, params_json, buf[..])
+    guard n > 0 && sendCdpRaw(sess, buf[0..n]) else {
+        return 0u32
+    }
+    return id
+}
+
+// ReadCdpMessage reads one complete unmasked RFC 6455 message from the CDP socket,
+// automatically replying to ping frames with pong.
+func ReadCdpMessage(
+    sess: &mut HeadlessSession,
+    mut rx_buf: []mut u8,
+    rx_have: &mut usize,
+    mut payload_out: []mut u8,
+    timeout_ms: i32,
+) -> usize uses /net:rw {
+    guard sess.ws_fd >= 0 else {
+        return 0
+    }
+    while true {
+        if *rx_have > 0 {
+            let f = DecodeServerFrame(rx_buf[0..*rx_have], payload_out)
+            if f.state < 0 {
+                return 0
+            }
+            if f.state > 0 {
+                let rem = *rx_have - f.used
+                for i in 0..rem {
+                    rx_buf[i] = rx_buf[i + f.used]
+                }
+                *rx_have = rem
+                if f.op == 9u8 { // ping -> pong
+                    var pong: [256]u8
+                    let pn = web.WsEncode(pong[..], 10u8, payload_out[0..f.length], b"shmu")
+                    if pn > 0 {
+                        let _ = ws.Send(sess.ws_fd, pong[0..pn])
+                    }
+                    continue
+                }
+                if f.op == 8u8 { // close
+                    return 0
+                }
+                return f.length
+            }
+        }
+        guard *rx_have < rx_buf.len else {
+            return 0
+        }
+        let rd = net.read_timeout(sess.ws_fd, rx_buf[*rx_have..], timeout_ms)
+        if rd.err != 0 || rd.val == 0 {
+            return 0
+        }
+        *rx_have += rd.val
+    }
+    return 0
+}
+
+func readUntilId(
+    sess: &mut HeadlessSession,
+    want_id: u32,
+    mut rx_buf: []mut u8,
+    rx_have: &mut usize,
+    mut payload_out: []mut u8,
+    console_errors: &mut i64,
+    page_errors: &mut i64,
+    timeout_ms: i32,
+) -> usize uses /net:rw {
+    var attempts: usize = 0
+    while attempts < 128 {
+        attempts += 1
+        let n = ReadCdpMessage(sess, rx_buf, rx_have, payload_out, timeout_ms)
+        if n == 0 {
+            return 0
+        }
+        let msg = payload_out[0..n]
+        if text.Find(msg, b"\"method\":\"Runtime.exceptionThrown\"").is_some() {
+            *page_errors += 1
+            continue
+        }
+        if text.Find(msg, b"\"method\":\"Runtime.consoleAPICalled\"").is_some() && text.Find(msg, b"\"type\":\"error\"").is_some() {
+            *console_errors += 1
+            continue
+        }
+        if MatchResponseID(msg, want_id) {
+            return n
+        }
+    }
+    return 0
+}
+
+// ParseAuditJSON parses the JSON string returned by NavigateAndAudit's DOM probe.
+func ParseAuditJSON(raw: []u8, out: &mut AuditResult) -> bool {
+    let trimmed = text.TrimAscii(raw)
+    guard trimmed.len >= 2 && trimmed[0] == 123u8 else {
+        return false
+    }
+    out.title_len = extractFieldStr(trimmed, b"title", out.title[..])
+    match json.Field(trimmed, b"scrollWidth") {
+        Result.Ok(sp) => {
+            let v = json.ReadI64(text.TrimAscii(trimmed[sp.start..sp.end]), 0)
+            if v.err == 0 {
+                out.scroll_width = v.val.val
+            }
+        },
+        _ => {},
+    }
+    match json.Field(trimmed, b"innerWidth") {
+        Result.Ok(sp) => {
+            let v = json.ReadI64(text.TrimAscii(trimmed[sp.start..sp.end]), 0)
+            if v.err == 0 {
+                out.inner_width = v.val.val
+            }
+        },
+        _ => {},
+    }
+    match json.Field(trimmed, b"scripts") {
+        Result.Ok(sp) => {
+            let v = json.ReadI64(text.TrimAscii(trimmed[sp.start..sp.end]), 0)
+            if v.err == 0 {
+                out.script_count = v.val.val
+            }
+        },
+        _ => {},
+    }
+    out.has_overflow = out.scroll_width > out.inner_width
+    return true
+}
+
+// NavigateAndAudit sets the viewport, enables Page+Runtime telemetry, navigates
+// to url, waits for load settle, and records overflow/script/console/page errors.
+func NavigateAndAudit(
+    sess: &mut HeadlessSession,
+    url: []u8,
+    width: u32,
+    height: u32,
+    mobile: bool,
+    out: &mut AuditResult,
+) -> bool uses /net:rw, /clock:ro {
+    out.ok = false
+    out.title_len = 0
+    out.scroll_width = 0
+    out.inner_width = 0
+    out.has_overflow = false
+    out.script_count = 0
+    out.console_errors = 0
+    out.page_errors = 0
+    out.error_msg_len = 0
+
+    var rx_buf: [65536]u8
+    var rx_have: usize = 0
+    var payload: [65536]u8
+    var cmdBuf: [2048]u8
+
+    let idVp = sess.next_id
+    sess.next_id += 1u32
+    let vpLen = CmdSetViewport(idVp, width, height, 1u32, mobile, cmdBuf[..])
+    guard vpLen > 0 && sendCdpRaw(sess, cmdBuf[0..vpLen]) else {
+        out.error_msg_len = copyBytes(out.error_msg[..], b"failed to send viewport command")
+        return false
+    }
+    let _ = readUntilId(sess, idVp, rx_buf[..], &mut rx_have, payload[..], &mut out.console_errors, &mut out.page_errors, 3000)
+
+    let idPage = SendCdpCommand(sess, b"Page.enable", b"")
+    let _ = readUntilId(sess, idPage, rx_buf[..], &mut rx_have, payload[..], &mut out.console_errors, &mut out.page_errors, 2000)
+    let idRt = SendCdpCommand(sess, b"Runtime.enable", b"")
+    let _ = readUntilId(sess, idRt, rx_buf[..], &mut rx_have, payload[..], &mut out.console_errors, &mut out.page_errors, 2000)
+
+    let idNav = sess.next_id
+    sess.next_id += 1u32
+    let navLen = CmdNavigate(idNav, url, cmdBuf[..])
+    guard navLen > 0 && sendCdpRaw(sess, cmdBuf[0..navLen]) else {
+        out.error_msg_len = copyBytes(out.error_msg[..], b"failed to send navigate command")
+        return false
+    }
+    let navRespLen = readUntilId(sess, idNav, rx_buf[..], &mut rx_have, payload[..], &mut out.console_errors, &mut out.page_errors, 8000)
+    guard navRespLen > 0 else {
+        out.error_msg_len = copyBytes(out.error_msg[..], b"navigate timed out")
+        return false
+    }
+
+    clock.sleep_ms(600)
+
+    let probeExpr = b"JSON.stringify({title:document.title||'',scrollWidth:document.documentElement.scrollWidth||0,innerWidth:window.innerWidth||0,scripts:document.querySelectorAll('script').length})"
+    let idEval = sess.next_id
+    sess.next_id += 1u32
+    let evalLen = CmdEvaluate(idEval, probeExpr, true, cmdBuf[..])
+    guard evalLen > 0 && sendCdpRaw(sess, cmdBuf[0..evalLen]) else {
+        out.error_msg_len = copyBytes(out.error_msg[..], b"failed to send evaluate probe")
+        return false
+    }
+    let evalRespLen = readUntilId(sess, idEval, rx_buf[..], &mut rx_have, payload[..], &mut out.console_errors, &mut out.page_errors, 5000)
+    guard evalRespLen > 0 else {
+        out.error_msg_len = copyBytes(out.error_msg[..], b"evaluate probe timed out")
+        return false
+    }
+    var resp: CdpResponse
+    guard ParseResponse(payload[0..evalRespLen], &mut resp) && resp.ok else {
+        out.error_msg_len = copyBytes(out.error_msg[..], b"evaluate probe returned error")
+        return false
+    }
+    let resObj = payload[resp.result_start..resp.result_end]
+    match json.Field(resObj, b"result") {
+        Result.Ok(rsp) => {
+            var valBuf: [1024]u8
+            let vn = extractFieldStr(resObj[rsp.start..rsp.end], b"value", valBuf[..])
+            if vn > 0 && ParseAuditJSON(valBuf[0..vn], out) {
+                out.ok = true
+                return true
+            }
+        },
+        _ => {},
+    }
+    out.error_msg_len = copyBytes(out.error_msg[..], b"failed to parse audit metrics")
+    return false
+}
+
+// CaptureScreenshotPNG sends Page.captureScreenshot and decodes the PNG into out_png.
+// Caller supplies frame_scratch for zero-allocation WebSocket frame assembly.
+func CaptureScreenshotPNG(
+    sess: &mut HeadlessSession,
+    mut frame_scratch: []mut u8,
+    mut out_png: []mut u8,
+) -> usize uses /net:rw {
+    guard sess.ws_fd >= 0 && frame_scratch.len >= 4096 else {
+        return 0
+    }
+    var cmdBuf: [256]u8
+    let idShot = sess.next_id
+    sess.next_id += 1u32
+    let sn = CmdCaptureScreenshot(idShot, b"png", cmdBuf[..])
+    guard sn > 0 && sendCdpRaw(sess, cmdBuf[0..sn]) else {
+        return 0
+    }
+    let half = frame_scratch.len / 2
+    var rx_have: usize = 0
+    var cErr: i64 = 0
+    var pErr: i64 = 0
+    let n = readUntilId(sess, idShot, frame_scratch[0..half], &mut rx_have, frame_scratch[half..], &mut cErr, &mut pErr, 15000)
+    guard n > 0 else {
+        return 0
+    }
+    return ExtractScreenshotData(frame_scratch[half..half + n], out_png)
+}

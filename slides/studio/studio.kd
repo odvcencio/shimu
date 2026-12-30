@@ -1,0 +1,469 @@
+// shimu.slides.studio — Unified --edit + --watch single-server loop pushing
+// surgical KDB slide/DOM patches + Selena shader hot-swap, multi-tab source
+// editor with SHA-256 conflict guards & recovery backups, Background Wizard,
+// and headless preview hook.
+pkg shimu.slides.studio
+
+import (
+    shimu.slides.scene
+    shimu.web.kdb
+    std.crypto
+    std.hex
+    std.text
+)
+
+const MAX_TABS: usize = 8
+
+const MAX_FILE_BYTES: usize = 16384
+
+const MAX_BACKUPS: usize = 8
+
+const MAX_PATH_LEN: usize = 128
+
+const MAX_SHADER_SRC: usize = 8192
+
+const HEX_SHA256_LEN: usize = 64
+
+// Computes lowercase hex SHA-256 digest (64 bytes) for optimistic conflict guards.
+func Sha256Hex(data: []u8, mut out: []mut u8) -> usize {
+    if out.len < HEX_SHA256_LEN {
+        return 0
+    }
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(data, &mut d)
+    let enc = hex.Encode(d.bytes[0..32], out[0..HEX_SHA256_LEN])
+    if enc.err != 0 {
+        return 0
+    }
+    return enc.val
+}
+
+// Validates a deck-local relative source path (no traversal, leading slash,
+// backslashes, control chars, or private .slides-* state files).
+func IsSafeAuthorPath(path: []u8) -> bool {
+    if path.len == 0 || path.len > MAX_PATH_LEN {
+        return false
+    }
+    if path[0] == 47u8 || path[0] == 92u8 {
+        return false
+    }
+    if path.len >= 8 && text.EqIgnoreAsciiCase(path[0..8], b".slides-") {
+        return false
+    }
+    var pos: usize = 0
+    while pos < path.len {
+        let b = path[pos]
+        if b < 32u8 || b == 127u8 || b == 92u8 {
+            return false
+        }
+        var end = pos
+        while end < path.len && path[end] != 47u8 {
+            end += 1
+        }
+        let seg = path[pos..end]
+        if seg.len == 0 || text.Equal(seg, b".") || text.Equal(seg, b"..") {
+            return false
+        }
+        if seg.len >= 1 && seg[0] == 46u8 {
+            return false
+        }
+        pos = end + 1
+    }
+    return true
+}
+
+struct RecoveryBackup {
+    used: bool,
+    path: [128]u8,
+    path_len: usize,
+    sha256: [64]u8,
+    data: [16384]u8,
+    data_len: usize,
+    saved_ms: i64,
+}
+
+struct EditorTab {
+    used: bool,
+    path: [128]u8,
+    path_len: usize,
+    sha256: [64]u8,
+    data: [16384]u8,
+    data_len: usize,
+    revision: u32,
+}
+
+enum SaveStatus {
+    Ok,
+    InvalidPath,
+    TooLarge,
+    NotFound,
+    Conflict,
+    CapacityFull,
+}
+
+struct SaveResult {
+    status: SaveStatus,
+    new_sha256: [64]u8,
+    revision: u32,
+}
+
+// Unified single-server studio workspace driving both --edit and --watch
+// from one authoritative source map (eliminating dual-server proxy hacks).
+struct StudioWorkspace {
+    tabs: [8]EditorTab,
+    tab_count: usize,
+    backups: [8]RecoveryBackup,
+    backup_head: usize,
+    backup_count: usize,
+    context_sha: [64]u8,
+    revision: u32,
+    hot_shader_name: [64]u8,
+    hot_shader_name_len: usize,
+    hot_shader_src: [8192]u8,
+    hot_shader_len: usize,
+    hot_shader_rev: u32,
+    edit_enabled: bool,
+    watch_enabled: bool,
+}
+
+func NewStudioWorkspace(edit_enabled: bool, watch_enabled: bool) -> StudioWorkspace {
+    var ws: StudioWorkspace
+    ws.tab_count = 0
+    ws.backup_head = 0
+    ws.backup_count = 0
+    ws.revision = 1u32
+    ws.hot_shader_name_len = 0
+    ws.hot_shader_len = 0
+    ws.hot_shader_rev = 0u32
+    ws.edit_enabled = edit_enabled
+    ws.watch_enabled = watch_enabled
+    return ws
+}
+
+func copyTo(src: []u8, mut dst: []mut u8) -> usize {
+    let n = if src.len <= dst.len { src.len } else { dst.len }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func (ws: &mut StudioWorkspace) recomputeContextHash() {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    for i in 0..MAX_TABS {
+        if ws.tabs[i].used {
+            crypto.Sha256Update(&mut st, ws.tabs[i].path[0..ws.tabs[i].path_len])
+            crypto.Sha256Update(&mut st, b":")
+            crypto.Sha256Update(&mut st, ws.tabs[i].sha256[0..HEX_SHA256_LEN])
+            crypto.Sha256Update(&mut st, b"\n")
+        }
+    }
+    var d: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut d)
+    let _ = hex.Encode(d.bytes[0..32], ws.context_sha[0..HEX_SHA256_LEN])
+}
+
+func (ws: &StudioWorkspace) FindTab(path: []u8) -> ?usize {
+    for i in 0..MAX_TABS {
+        if ws.tabs[i].used && text.Equal(ws.tabs[i].path[0..ws.tabs[i].path_len], path) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (ws: &mut StudioWorkspace) OpenOrSeedFile(path: []u8, content: []u8) -> bool {
+    if !IsSafeAuthorPath(path) || content.len > MAX_FILE_BYTES {
+        return false
+    }
+    let existing = ws.FindTab(path)
+    var slot: usize = MAX_TABS
+    if existing.is_some() {
+        slot = existing.val
+    } else {
+        for i in 0..MAX_TABS {
+            if !ws.tabs[i].used {
+                slot = i
+                break
+            }
+        }
+    }
+    if slot >= MAX_TABS {
+        return false
+    }
+    let was_used = ws.tabs[slot].used
+    var tab = ws.tabs[slot]
+    tab.used = true
+    tab.path_len = copyTo(path, tab.path[0..MAX_PATH_LEN])
+    tab.data_len = copyTo(content, tab.data[0..MAX_FILE_BYTES])
+    var sha_tmp: [64]u8
+    let _ = Sha256Hex(tab.data[0..tab.data_len], sha_tmp[0..HEX_SHA256_LEN])
+    for i in 0..HEX_SHA256_LEN {
+        tab.sha256[i] = sha_tmp[i]
+    }
+    ws.revision += 1u32
+    tab.revision = ws.revision
+    ws.tabs[slot] = tab
+    if !was_used {
+        ws.tab_count += 1
+    }
+    ws.recomputeContextHash()
+    return true
+}
+
+func (ws: &mut StudioWorkspace) pushBackup(tab: &EditorTab, now_ms: i64) {
+    let idx = (ws.backup_head + ws.backup_count) % MAX_BACKUPS
+    if ws.backup_count < MAX_BACKUPS {
+        ws.backup_count += 1
+    } else {
+        ws.backup_head = (ws.backup_head + 1) % MAX_BACKUPS
+    }
+    var b: RecoveryBackup
+    b.used = true
+    b.path_len = copyTo(tab.path[0..tab.path_len], b.path[0..MAX_PATH_LEN])
+    for i in 0..HEX_SHA256_LEN {
+        b.sha256[i] = tab.sha256[i]
+    }
+    b.data_len = copyTo(tab.data[0..tab.data_len], b.data[0..MAX_FILE_BYTES])
+    b.saved_ms = now_ms
+    ws.backups[idx] = b
+}
+
+// Saves a file only if both file SHA-256 and project context SHA-256 match
+// (optimistic concurrency control + automatic prior-version recovery backup).
+func (ws: &mut StudioWorkspace) SaveFileGuarded(
+    path: []u8,
+    content: []u8,
+    expected_file_sha: []u8,
+    expected_ctx_sha: []u8,
+    now_ms: i64,
+) -> SaveResult {
+    var res: SaveResult
+    res.status = SaveStatus.InvalidPath
+    res.revision = ws.revision
+    if !IsSafeAuthorPath(path) {
+        return res
+    }
+    if content.len > MAX_FILE_BYTES {
+        res.status = SaveStatus.TooLarge
+        return res
+    }
+    let idx_opt = ws.FindTab(path)
+    if !idx_opt.is_some() {
+        res.status = SaveStatus.NotFound
+        return res
+    }
+    let idx = idx_opt.val
+    if !crypto.ConstantTimeEq(ws.tabs[idx].sha256[0..HEX_SHA256_LEN], expected_file_sha) ||
+        !crypto.ConstantTimeEq(ws.context_sha[0..HEX_SHA256_LEN], expected_ctx_sha) {
+        res.status = SaveStatus.Conflict
+        return res
+    }
+    let prev = ws.tabs[idx]
+    ws.pushBackup(&prev, now_ms)
+    var next = prev
+    next.data_len = copyTo(content, next.data[0..MAX_FILE_BYTES])
+    var sha_tmp: [64]u8
+    let _ = Sha256Hex(next.data[0..next.data_len], sha_tmp[0..HEX_SHA256_LEN])
+    for i in 0..HEX_SHA256_LEN {
+        next.sha256[i] = sha_tmp[i]
+    }
+    ws.revision += 1u32
+    next.revision = ws.revision
+    ws.tabs[idx] = next
+    ws.recomputeContextHash()
+    res.status = SaveStatus.Ok
+    res.revision = ws.revision
+    for i in 0..HEX_SHA256_LEN {
+        res.new_sha256[i] = next.sha256[i]
+    }
+    return res
+}
+
+// Restores the most recent backup for path (non-destructive rollback).
+func (ws: &mut StudioWorkspace) RestoreLatestBackup(path: []u8) -> bool {
+    let idx_opt = ws.FindTab(path)
+    if !idx_opt.is_some() || ws.backup_count == 0 {
+        return false
+    }
+    var step: usize = ws.backup_count
+    while step > 0 {
+        step -= 1
+        let bi = (ws.backup_head + step) % MAX_BACKUPS
+        if ws.backups[bi].used && text.Equal(ws.backups[bi].path[0..ws.backups[bi].path_len], path) {
+            let idx = idx_opt.val
+            var copy_buf: [16384]u8
+            let blen = copyTo(ws.backups[bi].data[0..ws.backups[bi].data_len], copy_buf[0..MAX_FILE_BYTES])
+            ws.tabs[idx].data_len = copyTo(copy_buf[0..blen], ws.tabs[idx].data[0..MAX_FILE_BYTES])
+            var sha_tmp: [64]u8
+            let _ = Sha256Hex(copy_buf[0..blen], sha_tmp[0..HEX_SHA256_LEN])
+            for i in 0..HEX_SHA256_LEN {
+                ws.tabs[idx].sha256[i] = sha_tmp[i]
+            }
+            ws.revision += 1u32
+            ws.tabs[idx].revision = ws.revision
+            ws.recomputeContextHash()
+            return true
+        }
+    }
+    return false
+}
+
+// Hot-swaps a Selena shader in-process inside the single studio server loop.
+func (ws: &mut StudioWorkspace) HotSwapShader(material_name: []u8, source: []u8) -> bool {
+    if material_name.len == 0 || material_name.len > 64 || source.len == 0 || source.len > MAX_SHADER_SRC {
+        return false
+    }
+    // Reject CR/LF/NUL in material identifier
+    for i in 0..material_name.len {
+        let b = material_name[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return false
+        }
+    }
+    // Basic structural check: require `material` and `surface` tokens in Selena source
+    if !text.Find(source, b"material ").is_some() || !text.Find(source, b"surface(").is_some() {
+        return false
+    }
+    ws.hot_shader_name_len = copyTo(material_name, ws.hot_shader_name[0..64])
+    ws.hot_shader_len = copyTo(source, ws.hot_shader_src[0..MAX_SHADER_SRC])
+    ws.hot_shader_rev += 1u32
+    ws.revision += 1u32
+    return true
+}
+
+// Emits a surgical KDB1 slide/DOM patch frame for unified --edit + --watch updates.
+func (ws: &StudioWorkspace) EncodeSlidePatchKDB(slide_target_id: u32, html_fragment: []u8, mut out: []mut u8) -> usize {
+    var w: kdb.Writer
+    w.Init(out)
+    w.SetRevision(ws.revision)
+    if !w.Html(slide_target_id, html_fragment) {
+        return 0
+    }
+    var rev_buf: [24]u8
+    let rev_opt = text.FormatU64(ws.revision as u64, rev_buf[0..24])
+    if rev_opt.is_some() {
+        let _ = w.Attr(slide_target_id, b"data-rev", rev_opt.val)
+    }
+    return w.Finish()
+}
+
+// Emits a KDB1 shader hot-swap signal so connected browsers swap materials without reload.
+func (ws: &StudioWorkspace) EncodeShaderHotSwapKDB(mut out: []mut u8) -> usize {
+    if ws.hot_shader_name_len == 0 {
+        return 0
+    }
+    var w: kdb.Writer
+    w.Init(out)
+    w.SetRevision(ws.revision)
+    let target = kdb.HashID(b"slides-shader")
+    if !w.Signal(target, ws.hot_shader_name[0..ws.hot_shader_name_len], ws.hot_shader_src[0..ws.hot_shader_len]) {
+        return 0
+    }
+    return w.Finish()
+}
+
+// Background Wizard: generates a Selena material shader from preset + user overrides.
+struct WizardOptions {
+    preset_name: []u8,
+    material_name: []u8,
+    speed: f32,
+    strength: f32,
+    scale: f32,
+    frozen: bool,
+}
+
+func appendRaw(mut dst: []mut u8, pos: usize, s: []u8) -> usize {
+    if pos + s.len > dst.len {
+        return dst.len + 1
+    }
+    for i in 0..s.len {
+        dst[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+func appendF32(mut dst: []mut u8, pos: usize, v: f32) -> usize {
+    var tmp: [32]u8
+    let opt = text.FormatF64(v as f64, 3, false, 0, 48u8, tmp[0..32])
+    guard opt.is_some() else {
+        return dst.len + 1
+    }
+    return appendRaw(dst, pos, opt.val)
+}
+
+func GenerateWizardShader(opts: WizardOptions, mut out: []mut u8) -> usize {
+    let preset_opt = scene.FindShader(opts.preset_name)
+    guard preset_opt.is_some() else {
+        return 0
+    }
+    var p = preset_opt.val
+    if opts.speed >= 0.0 {
+        p.speed = opts.speed
+    }
+    if opts.frozen {
+        p.speed = 0.0 as f32
+    }
+    if opts.strength >= 0.0 {
+        p.strength = opts.strength
+    }
+    if opts.scale > 0.0 {
+        p.scale = opts.scale
+    }
+    p = scene.ClampShaderPreset(p)
+    let mat = if opts.material_name.len > 0 { opts.material_name } else { p.material }
+    var pos: usize = 0
+    pos = appendRaw(out, pos, b"// Generated by Shimu Slides Background Wizard (preset: ")
+    pos = appendRaw(out, pos, p.name)
+    pos = appendRaw(out, pos, b")\nmaterial ")
+    pos = appendRaw(out, pos, mat)
+    pos = appendRaw(out, pos, b" {\n    param ink : color = rgb(")
+    pos = appendF32(out, pos, p.ink_r)
+    pos = appendRaw(out, pos, b", ")
+    pos = appendF32(out, pos, p.ink_g)
+    pos = appendRaw(out, pos, b", ")
+    pos = appendF32(out, pos, p.ink_b)
+    pos = appendRaw(out, pos, b")\n    param glow : color = rgb(")
+    pos = appendF32(out, pos, p.glow_r)
+    pos = appendRaw(out, pos, b", ")
+    pos = appendF32(out, pos, p.glow_g)
+    pos = appendRaw(out, pos, b", ")
+    pos = appendF32(out, pos, p.glow_b)
+    pos = appendRaw(out, pos, b")\n    param speed : float = ")
+    pos = appendF32(out, pos, p.speed)
+    pos = appendRaw(out, pos, b"\n    param strength : float = ")
+    pos = appendF32(out, pos, p.strength)
+    pos = appendRaw(out, pos, b"\n    param scale : float = ")
+    pos = appendF32(out, pos, p.scale)
+    pos = appendRaw(out, pos, b"\n    context { time : float }\n    surface(geo) -> color {\n        let coord = geo.uv * scale\n        let drift = time * speed\n        let wave = sin(coord.x * 8.0 + drift) * 0.5 + 0.5\n        return mix(ink, glow, clamp(wave * strength, 0.0, 1.0))\n    }\n}\n")
+    if pos > out.len {
+        return 0
+    }
+    return pos
+}
+
+// Deterministic headless preview request descriptor & frame-hash hook.
+struct PreviewRequest {
+    slide_index: u32,
+    width: u32,
+    height: u32,
+    shader: []u8,
+    time_sec: f32,
+}
+
+func ComputePreviewHash(req: PreviewRequest) -> u64 {
+    var h = crypto.Fnv64aInit()
+    h = crypto.Fnv64aUpdate(h, req.shader)
+    var meta: [16]u8
+    meta[0] = (req.slide_index & 0xffu32) as u8
+    meta[1] = ((req.slide_index >> 8) & 0xffu32) as u8
+    meta[2] = (req.width & 0xffu32) as u8
+    meta[3] = ((req.width >> 8) & 0xffu32) as u8
+    meta[4] = (req.height & 0xffu32) as u8
+    meta[5] = ((req.height >> 8) & 0xffu32) as u8
+    let ms = (req.time_sec * 1000.0) as u32
+    meta[6] = (ms & 0xffu32) as u8
+    meta[7] = ((ms >> 8) & 0xffu32) as u8
+    return crypto.Fnv64aUpdate(h, meta[0..8])
+}

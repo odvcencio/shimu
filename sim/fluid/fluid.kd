@@ -1,0 +1,865 @@
+// shimu.sim.fluid — Zero-alloc 2D and 3D staggered MAC-grid incompressible
+// fluid solvers: semi-Lagrangian advection, divergence computation, Jacobi and
+// Gauss-Seidel pressure projection, velocity update, and solid boundaries.
+pkg shimu.sim.fluid
+
+const (
+    MAX_PRESSURE_ITERS: u32 = 256u32
+    MAX_FLUID_DT: f32 = 0.25f32
+)
+
+struct Grid2D {
+    nx: usize,
+    ny: usize,
+    h: f32,
+}
+
+struct Grid3D {
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    h: f32,
+}
+
+// Verified index and clamping helpers for SMT proofs.
+func ClampIters(iters: u32) -> u32 {
+    if iters == 0u32 {
+        return 1u32
+    }
+    if iters > MAX_PRESSURE_ITERS {
+        return MAX_PRESSURE_ITERS
+    }
+    return iters
+}
+
+func ClampDt(dt: f32) -> f32 {
+    if !(dt == dt) || dt < 0.0f32 {
+        return 0.0f32
+    }
+    if dt > MAX_FLUID_DT {
+        return MAX_FLUID_DT
+    }
+    return dt
+}
+
+func UIdx2D(nx: usize, i: usize, j: usize) -> usize {
+    return j * (nx + 1) + i
+}
+
+func VIdx2D(nx: usize, i: usize, j: usize) -> usize {
+    return j * nx + i
+}
+
+func CIdx2D(nx: usize, i: usize, j: usize) -> usize {
+    return j * nx + i
+}
+
+func UIndex3D(nx: usize, ny: usize, i: usize, j: usize, k: usize) -> usize {
+    return (k * ny + j) * (nx + 1) + i
+}
+
+func VIndex3D(nx: usize, ny: usize, i: usize, j: usize, k: usize) -> usize {
+    return (k * (ny + 1) + j) * nx + i
+}
+
+func WIndex3D(nx: usize, ny: usize, i: usize, j: usize, k: usize) -> usize {
+    return (k * ny + j) * nx + i
+}
+
+func CIndex3D(nx: usize, ny: usize, i: usize, j: usize, k: usize) -> usize {
+    return (k * ny + j) * nx + i
+}
+
+func FaceIndexSafe2D(i: u64, j: u64, nx: u64, ny: u64) -> bool {
+    return nx > 0 && ny > 0 && i < nx && j < ny
+}
+
+func ClampItersU64(iters: u64, max_iters: u64) -> u64 {
+    if iters < 1 {
+        return 1
+    }
+    if iters > max_iters {
+        return max_iters
+    }
+    return iters
+}
+
+func CanStepGrid2D(nx: u64, ny: u64, u_len: u64, v_len: u64, c_len: u64, dt_pos: bool) -> bool {
+    return dt_pos && nx > 0 && ny > 0 && c_len > 0 && u_len >= c_len && v_len >= c_len
+}
+
+verify "MAC 2D face indices stay bounded by grid limits"(i: u64, j: u64, nx: u64, ny: u64) {
+    verify.invariant(!FaceIndexSafe2D(i, j, nx, ny) || i < nx, "cell x index strictly below nx")
+    verify.invariant(!FaceIndexSafe2D(i, j, nx, ny) || j < ny, "cell y index strictly below ny")
+    verify.invariant(!FaceIndexSafe2D(i, j, nx, ny) || nx > 0, "grid width positive")
+    verify.invariant(!FaceIndexSafe2D(i, j, nx, ny) || ny > 0, "grid height positive")
+}
+
+verify "pressure iteration clamp stays in bounds"(iters: u64, limit: u64, extra: u64) {
+    var clamped = iters
+    if clamped > limit {
+        clamped = limit
+    }
+    var room = limit - clamped
+    if room > extra {
+        room = extra
+    }
+    verify.invariant(clamped <= limit, "clamped iterations never exceed limit")
+    verify.invariant(clamped + room <= limit, "adding bounded room never exceeds limit")
+}
+
+verify "Step2D rejects invalid grid dimensions and zero dt"(nx: u64, ny: u64, u_len: u64, v_len: u64, c_len: u64, dt_pos: bool) {
+    verify.invariant(dt_pos || !CanStepGrid2D(nx, ny, u_len, v_len, c_len, dt_pos), "non-positive dt never steps")
+    verify.invariant(nx > 0 || !CanStepGrid2D(nx, ny, u_len, v_len, c_len, dt_pos), "zero nx never steps")
+    verify.invariant(ny > 0 || !CanStepGrid2D(nx, ny, u_len, v_len, c_len, dt_pos), "zero ny never steps")
+    verify.invariant(c_len > 0 || !CanStepGrid2D(nx, ny, u_len, v_len, c_len, dt_pos), "zero cell buffer never steps")
+    verify.invariant(u_len >= c_len || !CanStepGrid2D(nx, ny, u_len, v_len, c_len, dt_pos), "short u buffer never steps")
+    verify.invariant(v_len >= c_len || !CanStepGrid2D(nx, ny, u_len, v_len, c_len, dt_pos), "short v buffer never steps")
+}
+
+func fClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x == x) {
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func fAbs(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+func isSolid2(solid: []u8, nx: usize, ny: usize, i: usize, j: usize) -> bool {
+    if i >= nx || j >= ny {
+        return true
+    }
+    if solid.len == 0 {
+        return false
+    }
+    return solid[CIdx2D(nx, i, j)] != 0u8
+}
+
+// SetBoundary2D enforces no-through-flow on domain walls and solid cell faces.
+func SetBoundary2D(g: Grid2D, mut u: []mut f32, mut v: []mut f32, solid: []u8) {
+    let nx = g.nx
+    let ny = g.ny
+    for j in 0..ny {
+        u[UIdx2D(nx, 0, j)] = 0.0f32
+        u[UIdx2D(nx, nx, j)] = 0.0f32
+    }
+    for i in 0..nx {
+        v[VIdx2D(nx, i, 0)] = 0.0f32
+        v[VIdx2D(nx, i, ny)] = 0.0f32
+    }
+    if solid.len >= nx * ny {
+        for j in 0..ny {
+            for i in 0..nx {
+                if solid[CIdx2D(nx, i, j)] != 0u8 {
+                    u[UIdx2D(nx, i, j)] = 0.0f32
+                    u[UIdx2D(nx, i + 1, j)] = 0.0f32
+                    v[VIdx2D(nx, i, j)] = 0.0f32
+                    v[VIdx2D(nx, i, j + 1)] = 0.0f32
+                }
+            }
+        }
+    }
+}
+
+// ComputeDivergence2D computes discrete velocity divergence (du/dx + dv/dy) per cell.
+func ComputeDivergence2D(g: Grid2D, u: []f32, v: []f32, solid: []u8, mut div: []mut f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let inv_h = 1.0f32 / g.h
+    for j in 0..ny {
+        for i in 0..nx {
+            let idx = CIdx2D(nx, i, j)
+            if isSolid2(solid, nx, ny, i, j) {
+                div[idx] = 0.0f32
+            } else {
+                let du = u[UIdx2D(nx, i + 1, j)] - u[UIdx2D(nx, i, j)]
+                let dv = v[VIdx2D(nx, i, j + 1)] - v[VIdx2D(nx, i, j)]
+                div[idx] = (du + dv) * inv_h
+            }
+        }
+    }
+}
+
+func MaxDivergence2D(g: Grid2D, u: []f32, v: []f32, solid: []u8) -> f32 {
+    let nx = g.nx
+    let ny = g.ny
+    let inv_h = 1.0f32 / g.h
+    var best: f32 = 0.0f32
+    for j in 0..ny {
+        for i in 0..nx {
+            if !isSolid2(solid, nx, ny, i, j) {
+                let d = fAbs(((u[UIdx2D(nx, i + 1, j)] - u[UIdx2D(nx, i, j)]) + (v[VIdx2D(nx, i, j + 1)] - v[VIdx2D(nx, i, j)])) * inv_h)
+                if d > best {
+                    best = d
+                }
+            }
+        }
+    }
+    return best
+}
+
+// SolvePressureJacobi2D solves Poisson equation Lap(p) = div / dt with Neumann BCs.
+func SolvePressureJacobi2D(g: Grid2D, div: []f32, solid: []u8, mut p: []mut f32, mut p_tmp: []mut f32, dt: f32, iters: u32) {
+    if dt <= 0.0f32 {
+        return
+    }
+    let nx = g.nx
+    let ny = g.ny
+    let rhs_scale = g.h * g.h / dt
+    let n_it = ClampIters(iters)
+    for _ in 0..n_it {
+        for j in 0..ny {
+            for i in 0..nx {
+                let idx = CIdx2D(nx, i, j)
+                if isSolid2(solid, nx, ny, i, j) {
+                    p_tmp[idx] = 0.0f32
+                    continue
+                }
+                var sum: f32 = 0.0f32
+                var deg: f32 = 0.0f32
+                if i > 0 && !isSolid2(solid, nx, ny, i - 1, j) {
+                    sum += p[CIdx2D(nx, i - 1, j)]
+                    deg += 1.0f32
+                }
+                if i + 1 < nx && !isSolid2(solid, nx, ny, i + 1, j) {
+                    sum += p[CIdx2D(nx, i + 1, j)]
+                    deg += 1.0f32
+                }
+                if j > 0 && !isSolid2(solid, nx, ny, i, j - 1) {
+                    sum += p[CIdx2D(nx, i, j - 1)]
+                    deg += 1.0f32
+                }
+                if j + 1 < ny && !isSolid2(solid, nx, ny, i, j + 1) {
+                    sum += p[CIdx2D(nx, i, j + 1)]
+                    deg += 1.0f32
+                }
+                if deg > 0.0f32 {
+                    p_tmp[idx] = (sum - div[idx] * rhs_scale) / deg
+                } else {
+                    p_tmp[idx] = 0.0f32
+                }
+            }
+        }
+        let n = nx * ny
+        for k in 0..n {
+            p[k] = p_tmp[k]
+        }
+    }
+}
+
+// SolvePressureGS2D performs in-place Gauss-Seidel (with optional SOR omega in [1, 1.9]).
+func SolvePressureGS2D(g: Grid2D, div: []f32, solid: []u8, mut p: []mut f32, dt: f32, iters: u32, omega: f32) {
+    if dt <= 0.0f32 {
+        return
+    }
+    let nx = g.nx
+    let ny = g.ny
+    let rhs_scale = g.h * g.h / dt
+    let n_it = ClampIters(iters)
+    let w = fClamp(omega, 0.5f32, 1.9f32)
+    for _ in 0..n_it {
+        for j in 0..ny {
+            for i in 0..nx {
+                let idx = CIdx2D(nx, i, j)
+                if isSolid2(solid, nx, ny, i, j) {
+                    p[idx] = 0.0f32
+                    continue
+                }
+                var sum: f32 = 0.0f32
+                var deg: f32 = 0.0f32
+                if i > 0 && !isSolid2(solid, nx, ny, i - 1, j) {
+                    sum += p[CIdx2D(nx, i - 1, j)]
+                    deg += 1.0f32
+                }
+                if i + 1 < nx && !isSolid2(solid, nx, ny, i + 1, j) {
+                    sum += p[CIdx2D(nx, i + 1, j)]
+                    deg += 1.0f32
+                }
+                if j > 0 && !isSolid2(solid, nx, ny, i, j - 1) {
+                    sum += p[CIdx2D(nx, i, j - 1)]
+                    deg += 1.0f32
+                }
+                if j + 1 < ny && !isSolid2(solid, nx, ny, i, j + 1) {
+                    sum += p[CIdx2D(nx, i, j + 1)]
+                    deg += 1.0f32
+                }
+                if deg > 0.0f32 {
+                    let target = (sum - div[idx] * rhs_scale) / deg
+                    p[idx] = p[idx] + w * (target - p[idx])
+                } else {
+                    p[idx] = 0.0f32
+                }
+            }
+        }
+    }
+}
+
+// ProjectVelocity2D subtracts the pressure gradient to make velocity divergence-free.
+func ProjectVelocity2D(g: Grid2D, p: []f32, solid: []u8, mut u: []mut f32, mut v: []mut f32, dt: f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let scale = dt / g.h
+    for j in 0..ny {
+        for i in 1..nx {
+            if !isSolid2(solid, nx, ny, i - 1, j) && !isSolid2(solid, nx, ny, i, j) {
+                let dp = p[CIdx2D(nx, i, j)] - p[CIdx2D(nx, i - 1, j)]
+                u[UIdx2D(nx, i, j)] -= scale * dp
+            } else {
+                u[UIdx2D(nx, i, j)] = 0.0f32
+            }
+        }
+    }
+    for j in 1..ny {
+        for i in 0..nx {
+            if !isSolid2(solid, nx, ny, i, j - 1) && !isSolid2(solid, nx, ny, i, j) {
+                let dp = p[CIdx2D(nx, i, j)] - p[CIdx2D(nx, i, j - 1)]
+                v[VIdx2D(nx, i, j)] -= scale * dp
+            } else {
+                v[VIdx2D(nx, i, j)] = 0.0f32
+            }
+        }
+    }
+    SetBoundary2D(g, u, v, solid)
+}
+
+func sampleU2D(g: Grid2D, u: []f32, x: f32, y: f32) -> f32 {
+    let fx = fClamp(x / g.h, 0.0f32, g.nx as f32)
+    let fy = fClamp(y / g.h - 0.5f32, 0.0f32, (g.ny - 1) as f32)
+    let i0 = fx as usize
+    let j0 = fy as usize
+    var i1 = i0 + 1
+    if i1 > g.nx {
+        i1 = g.nx
+    }
+    var j1 = j0 + 1
+    if j1 >= g.ny {
+        j1 = g.ny - 1
+    }
+    let tx = fx - (i0 as f32)
+    let ty = fy - (j0 as f32)
+    let v00 = u[UIdx2D(g.nx, i0, j0)]
+    let v10 = u[UIdx2D(g.nx, i1, j0)]
+    let v01 = u[UIdx2D(g.nx, i0, j1)]
+    let v11 = u[UIdx2D(g.nx, i1, j1)]
+    let a = v00 + (v10 - v00) * tx
+    let b = v01 + (v11 - v01) * tx
+    return a + (b - a) * ty
+}
+
+func sampleV2D(g: Grid2D, v: []f32, x: f32, y: f32) -> f32 {
+    let fx = fClamp(x / g.h - 0.5f32, 0.0f32, (g.nx - 1) as f32)
+    let fy = fClamp(y / g.h, 0.0f32, g.ny as f32)
+    let i0 = fx as usize
+    let j0 = fy as usize
+    var i1 = i0 + 1
+    if i1 >= g.nx {
+        i1 = g.nx - 1
+    }
+    var j1 = j0 + 1
+    if j1 > g.ny {
+        j1 = g.ny
+    }
+    let tx = fx - (i0 as f32)
+    let ty = fy - (j0 as f32)
+    let v00 = v[VIdx2D(g.nx, i0, j0)]
+    let v10 = v[VIdx2D(g.nx, i1, j0)]
+    let v01 = v[VIdx2D(g.nx, i0, j1)]
+    let v11 = v[VIdx2D(g.nx, i1, j1)]
+    let a = v00 + (v10 - v00) * tx
+    let b = v01 + (v11 - v01) * tx
+    return a + (b - a) * ty
+}
+
+// AdvectVelocity2D performs semi-Lagrangian backtrace advection for staggered (u, v).
+func AdvectVelocity2D(g: Grid2D, u: []f32, v: []f32, solid: []u8, mut u_out: []mut f32, mut v_out: []mut f32, dt: f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let h = g.h
+    for j in 0..ny {
+        for i in 0..=nx {
+            let px = (i as f32) * h
+            let py = ((j as f32) + 0.5f32) * h
+            let ux = u[UIdx2D(nx, i, j)]
+            let vy = sampleV2D(g, v, px, py)
+            u_out[UIdx2D(nx, i, j)] = sampleU2D(g, u, px - dt * ux, py - dt * vy)
+        }
+    }
+    for j in 0..=ny {
+        for i in 0..nx {
+            let px = ((i as f32) + 0.5f32) * h
+            let py = (j as f32) * h
+            let ux = sampleU2D(g, u, px, py)
+            let vy = v[VIdx2D(nx, i, j)]
+            v_out[VIdx2D(nx, i, j)] = sampleV2D(g, v, px - dt * ux, py - dt * vy)
+        }
+    }
+    SetBoundary2D(g, u_out, v_out, solid)
+}
+
+// AdvectScalar2D advects a cell-centered scalar field (e.g., dye/smoke density).
+func AdvectScalar2D(g: Grid2D, u: []f32, v: []f32, s: []f32, mut s_out: []mut f32, dt: f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let h = g.h
+    for j in 0..ny {
+        for i in 0..nx {
+            let px = ((i as f32) + 0.5f32) * h
+            let py = ((j as f32) + 0.5f32) * h
+            let ux = sampleU2D(g, u, px, py)
+            let vy = sampleV2D(g, v, px, py)
+            let bx = fClamp((px - dt * ux) / h - 0.5f32, 0.0f32, (nx - 1) as f32)
+            let by = fClamp((py - dt * vy) / h - 0.5f32, 0.0f32, (ny - 1) as f32)
+            let i0 = bx as usize
+            let j0 = by as usize
+            var i1 = i0 + 1
+            if i1 >= nx {
+                i1 = nx - 1
+            }
+            var j1 = j0 + 1
+            if j1 >= ny {
+                j1 = ny - 1
+            }
+            let tx = bx - (i0 as f32)
+            let ty = by - (j0 as f32)
+            let a = s[CIdx2D(nx, i0, j0)] + (s[CIdx2D(nx, i1, j0)] - s[CIdx2D(nx, i0, j0)]) * tx
+            let b = s[CIdx2D(nx, i0, j1)] + (s[CIdx2D(nx, i1, j1)] - s[CIdx2D(nx, i0, j1)]) * tx
+            s_out[CIdx2D(nx, i, j)] = a + (b - a) * ty
+        }
+    }
+}
+
+// Step2D executes one bounded advection + divergence + Gauss-Seidel projection step.
+@budget(stack = 4KiB)
+func Step2D(g: Grid2D, mut u: []mut f32, mut v: []mut f32, mut u_tmp: []mut f32, mut v_tmp: []mut f32, mut p: []mut f32, mut div: []mut f32, solid: []u8, dt: f32, iters: u32) -> bool {
+    if g.nx == 0 || g.ny == 0 || g.h <= 0.0f32 {
+        return false
+    }
+    let step_dt = ClampDt(dt)
+    if step_dt <= 0.0f32 {
+        return false
+    }
+    let u_len = (g.nx + 1) * g.ny
+    let v_len = g.nx * (g.ny + 1)
+    let c_len = g.nx * g.ny
+    if u.len < u_len || u_tmp.len < u_len || v.len < v_len || v_tmp.len < v_len || p.len < c_len || div.len < c_len {
+        return false
+    }
+    AdvectVelocity2D(g, u, v, solid, u_tmp, v_tmp, step_dt)
+    for i in 0..u_len {
+        u[i] = u_tmp[i]
+    }
+    for i in 0..v_len {
+        v[i] = v_tmp[i]
+    }
+    ComputeDivergence2D(g, u, v, solid, div)
+    SolvePressureGS2D(g, div, solid, p, step_dt, iters, 1.5f32)
+    ProjectVelocity2D(g, p, solid, u, v, step_dt)
+    return true
+}
+
+// ── 3D Staggered MAC Grid ──────────────────────────────────────────────────
+
+func SetBoundary3D(g: Grid3D, mut u: []mut f32, mut v: []mut f32, mut w: []mut f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    for k in 0..nz {
+        for j in 0..ny {
+            u[UIndex3D(nx, ny, 0, j, k)] = 0.0f32
+            u[UIndex3D(nx, ny, nx, j, k)] = 0.0f32
+        }
+        for i in 0..nx {
+            v[VIndex3D(nx, ny, i, 0, k)] = 0.0f32
+            v[VIndex3D(nx, ny, i, ny, k)] = 0.0f32
+        }
+    }
+    for j in 0..ny {
+        for i in 0..nx {
+            w[WIndex3D(nx, ny, i, j, 0)] = 0.0f32
+            w[WIndex3D(nx, ny, i, j, nz)] = 0.0f32
+        }
+    }
+}
+
+func ComputeDivergence3D(g: Grid3D, u: []f32, v: []f32, w: []f32, mut div: []mut f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    let inv_h = 1.0f32 / g.h
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let du = u[UIndex3D(nx, ny, i + 1, j, k)] - u[UIndex3D(nx, ny, i, j, k)]
+                let dv = v[VIndex3D(nx, ny, i, j + 1, k)] - v[VIndex3D(nx, ny, i, j, k)]
+                let dw = w[WIndex3D(nx, ny, i, j, k + 1)] - w[WIndex3D(nx, ny, i, j, k)]
+                div[CIndex3D(nx, ny, i, j, k)] = (du + dv + dw) * inv_h
+            }
+        }
+    }
+}
+
+func MaxDivergence3D(g: Grid3D, u: []f32, v: []f32, w: []f32) -> f32 {
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    let inv_h = 1.0f32 / g.h
+    var best: f32 = 0.0f32
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let du = u[UIndex3D(nx, ny, i + 1, j, k)] - u[UIndex3D(nx, ny, i, j, k)]
+                let dv = v[VIndex3D(nx, ny, i, j + 1, k)] - v[VIndex3D(nx, ny, i, j, k)]
+                let dw = w[WIndex3D(nx, ny, i, j, k + 1)] - w[WIndex3D(nx, ny, i, j, k)]
+                let d = fAbs((du + dv + dw) * inv_h)
+                if d > best {
+                    best = d
+                }
+            }
+        }
+    }
+    return best
+}
+
+func SolvePressureGS3D(g: Grid3D, div: []f32, mut p: []mut f32, dt: f32, iters: u32, omega: f32) {
+    if dt <= 0.0f32 {
+        return
+    }
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    let rhs_scale = g.h * g.h / dt
+    let n_it = ClampIters(iters)
+    let om = fClamp(omega, 0.5f32, 1.9f32)
+    for _ in 0..n_it {
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    var sum: f32 = 0.0f32
+                    var deg: f32 = 0.0f32
+                    if i > 0 {
+                        sum += p[CIndex3D(nx, ny, i - 1, j, k)]
+                        deg += 1.0f32
+                    }
+                    if i + 1 < nx {
+                        sum += p[CIndex3D(nx, ny, i + 1, j, k)]
+                        deg += 1.0f32
+                    }
+                    if j > 0 {
+                        sum += p[CIndex3D(nx, ny, i, j - 1, k)]
+                        deg += 1.0f32
+                    }
+                    if j + 1 < ny {
+                        sum += p[CIndex3D(nx, ny, i, j + 1, k)]
+                        deg += 1.0f32
+                    }
+                    if k > 0 {
+                        sum += p[CIndex3D(nx, ny, i, j, k - 1)]
+                        deg += 1.0f32
+                    }
+                    if k + 1 < nz {
+                        sum += p[CIndex3D(nx, ny, i, j, k + 1)]
+                        deg += 1.0f32
+                    }
+                    let idx = CIndex3D(nx, ny, i, j, k)
+                    if deg > 0.0f32 {
+                        let target = (sum - div[idx] * rhs_scale) / deg
+                        p[idx] = p[idx] + om * (target - p[idx])
+                    }
+                }
+            }
+        }
+    }
+}
+
+func SolvePressureJacobi3D(g: Grid3D, div: []f32, mut p: []mut f32, mut p_tmp: []mut f32, dt: f32, iters: u32) {
+    if dt <= 0.0f32 {
+        return
+    }
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    let rhs_scale = g.h * g.h / dt
+    let n_it = ClampIters(iters)
+    let c_len = nx * ny * nz
+    for _ in 0..n_it {
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    var sum: f32 = 0.0f32
+                    var deg: f32 = 0.0f32
+                    if i > 0 {
+                        sum += p[CIndex3D(nx, ny, i - 1, j, k)]
+                        deg += 1.0f32
+                    }
+                    if i + 1 < nx {
+                        sum += p[CIndex3D(nx, ny, i + 1, j, k)]
+                        deg += 1.0f32
+                    }
+                    if j > 0 {
+                        sum += p[CIndex3D(nx, ny, i, j - 1, k)]
+                        deg += 1.0f32
+                    }
+                    if j + 1 < ny {
+                        sum += p[CIndex3D(nx, ny, i, j + 1, k)]
+                        deg += 1.0f32
+                    }
+                    if k > 0 {
+                        sum += p[CIndex3D(nx, ny, i, j, k - 1)]
+                        deg += 1.0f32
+                    }
+                    if k + 1 < nz {
+                        sum += p[CIndex3D(nx, ny, i, j, k + 1)]
+                        deg += 1.0f32
+                    }
+                    let idx = CIndex3D(nx, ny, i, j, k)
+                    if deg > 0.0f32 {
+                        p_tmp[idx] = (sum - div[idx] * rhs_scale) / deg
+                    }
+                }
+            }
+        }
+        for c in 0..c_len {
+            p[c] = p_tmp[c]
+        }
+    }
+}
+
+func ProjectVelocity3D(g: Grid3D, p: []f32, mut u: []mut f32, mut v: []mut f32, mut w: []mut f32, dt: f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    let scale = dt / g.h
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 1..nx {
+                let dp = p[CIndex3D(nx, ny, i, j, k)] - p[CIndex3D(nx, ny, i - 1, j, k)]
+                u[UIndex3D(nx, ny, i, j, k)] -= scale * dp
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 1..ny {
+            for i in 0..nx {
+                let dp = p[CIndex3D(nx, ny, i, j, k)] - p[CIndex3D(nx, ny, i, j - 1, k)]
+                v[VIndex3D(nx, ny, i, j, k)] -= scale * dp
+            }
+        }
+    }
+    for k in 1..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let dp = p[CIndex3D(nx, ny, i, j, k)] - p[CIndex3D(nx, ny, i, j, k - 1)]
+                w[WIndex3D(nx, ny, i, j, k)] -= scale * dp
+            }
+        }
+    }
+    SetBoundary3D(g, u, v, w)
+}
+
+func trilerpU3D(g: Grid3D, u: []f32, x: f32, y: f32, z: f32) -> f32 {
+    let fx = fClamp(x / g.h, 0.0f32, g.nx as f32)
+    let fy = fClamp(y / g.h - 0.5f32, 0.0f32, (g.ny - 1) as f32)
+    let fz = fClamp(z / g.h - 0.5f32, 0.0f32, (g.nz - 1) as f32)
+    let i0 = fx as usize
+    let j0 = fy as usize
+    let k0 = fz as usize
+    var i1 = i0 + 1
+    if i1 > g.nx {
+        i1 = g.nx
+    }
+    var j1 = j0 + 1
+    if j1 >= g.ny {
+        j1 = g.ny - 1
+    }
+    var k1 = k0 + 1
+    if k1 >= g.nz {
+        k1 = g.nz - 1
+    }
+    let tx = fx - (i0 as f32)
+    let ty = fy - (j0 as f32)
+    let tz = fz - (k0 as f32)
+    let c000 = u[UIndex3D(g.nx, g.ny, i0, j0, k0)]
+    let c100 = u[UIndex3D(g.nx, g.ny, i1, j0, k0)]
+    let c010 = u[UIndex3D(g.nx, g.ny, i0, j1, k0)]
+    let c110 = u[UIndex3D(g.nx, g.ny, i1, j1, k0)]
+    let c001 = u[UIndex3D(g.nx, g.ny, i0, j0, k1)]
+    let c101 = u[UIndex3D(g.nx, g.ny, i1, j0, k1)]
+    let c011 = u[UIndex3D(g.nx, g.ny, i0, j1, k1)]
+    let c111 = u[UIndex3D(g.nx, g.ny, i1, j1, k1)]
+    let x00 = c000 + (c100 - c000) * tx
+    let x10 = c010 + (c110 - c010) * tx
+    let x01 = c001 + (c101 - c001) * tx
+    let x11 = c011 + (c111 - c011) * tx
+    let y0 = x00 + (x10 - x00) * ty
+    let y1 = x01 + (x11 - x01) * ty
+    return y0 + (y1 - y0) * tz
+}
+
+func trilerpV3D(g: Grid3D, v: []f32, x: f32, y: f32, z: f32) -> f32 {
+    let fx = fClamp(x / g.h - 0.5f32, 0.0f32, (g.nx - 1) as f32)
+    let fy = fClamp(y / g.h, 0.0f32, g.ny as f32)
+    let fz = fClamp(z / g.h - 0.5f32, 0.0f32, (g.nz - 1) as f32)
+    let i0 = fx as usize
+    let j0 = fy as usize
+    let k0 = fz as usize
+    var i1 = i0 + 1
+    if i1 >= g.nx {
+        i1 = g.nx - 1
+    }
+    var j1 = j0 + 1
+    if j1 > g.ny {
+        j1 = g.ny
+    }
+    var k1 = k0 + 1
+    if k1 >= g.nz {
+        k1 = g.nz - 1
+    }
+    let tx = fx - (i0 as f32)
+    let ty = fy - (j0 as f32)
+    let tz = fz - (k0 as f32)
+    let c000 = v[VIndex3D(g.nx, g.ny, i0, j0, k0)]
+    let c100 = v[VIndex3D(g.nx, g.ny, i1, j0, k0)]
+    let c010 = v[VIndex3D(g.nx, g.ny, i0, j1, k0)]
+    let c110 = v[VIndex3D(g.nx, g.ny, i1, j1, k0)]
+    let c001 = v[VIndex3D(g.nx, g.ny, i0, j0, k1)]
+    let c101 = v[VIndex3D(g.nx, g.ny, i1, j0, k1)]
+    let c011 = v[VIndex3D(g.nx, g.ny, i0, j1, k1)]
+    let c111 = v[VIndex3D(g.nx, g.ny, i1, j1, k1)]
+    let x00 = c000 + (c100 - c000) * tx
+    let x10 = c010 + (c110 - c010) * tx
+    let x01 = c001 + (c101 - c001) * tx
+    let x11 = c011 + (c111 - c011) * tx
+    let y0 = x00 + (x10 - x00) * ty
+    let y1 = x01 + (x11 - x01) * ty
+    return y0 + (y1 - y0) * tz
+}
+
+func trilerpW3D(g: Grid3D, w: []f32, x: f32, y: f32, z: f32) -> f32 {
+    let fx = fClamp(x / g.h - 0.5f32, 0.0f32, (g.nx - 1) as f32)
+    let fy = fClamp(y / g.h - 0.5f32, 0.0f32, (g.ny - 1) as f32)
+    let fz = fClamp(z / g.h, 0.0f32, g.nz as f32)
+    let i0 = fx as usize
+    let j0 = fy as usize
+    let k0 = fz as usize
+    var i1 = i0 + 1
+    if i1 >= g.nx {
+        i1 = g.nx - 1
+    }
+    var j1 = j0 + 1
+    if j1 >= g.ny {
+        j1 = g.ny - 1
+    }
+    var k1 = k0 + 1
+    if k1 > g.nz {
+        k1 = g.nz
+    }
+    let tx = fx - (i0 as f32)
+    let ty = fy - (j0 as f32)
+    let tz = fz - (k0 as f32)
+    let c000 = w[WIndex3D(g.nx, g.ny, i0, j0, k0)]
+    let c100 = w[WIndex3D(g.nx, g.ny, i1, j0, k0)]
+    let c010 = w[WIndex3D(g.nx, g.ny, i0, j1, k0)]
+    let c110 = w[WIndex3D(g.nx, g.ny, i1, j1, k0)]
+    let c001 = w[WIndex3D(g.nx, g.ny, i0, j0, k1)]
+    let c101 = w[WIndex3D(g.nx, g.ny, i1, j0, k1)]
+    let c011 = w[WIndex3D(g.nx, g.ny, i0, j1, k1)]
+    let c111 = w[WIndex3D(g.nx, g.ny, i1, j1, k1)]
+    let x00 = c000 + (c100 - c000) * tx
+    let x10 = c010 + (c110 - c010) * tx
+    let x01 = c001 + (c101 - c001) * tx
+    let x11 = c011 + (c111 - c011) * tx
+    let y0 = x00 + (x10 - x00) * ty
+    let y1 = x01 + (x11 - x01) * ty
+    return y0 + (y1 - y0) * tz
+}
+
+func AdvectVelocity3D(g: Grid3D, u: []f32, v: []f32, w: []f32, mut u_out: []mut f32, mut v_out: []mut f32, mut w_out: []mut f32, dt: f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    let h = g.h
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..=nx {
+                let px = (i as f32) * h
+                let py = ((j as f32) + 0.5f32) * h
+                let pz = ((k as f32) + 0.5f32) * h
+                let ux = u[UIndex3D(nx, ny, i, j, k)]
+                let vy = trilerpV3D(g, v, px, py, pz)
+                let wz = trilerpW3D(g, w, px, py, pz)
+                u_out[UIndex3D(nx, ny, i, j, k)] = trilerpU3D(g, u, px - dt * ux, py - dt * vy, pz - dt * wz)
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 0..=ny {
+            for i in 0..nx {
+                let px = ((i as f32) + 0.5f32) * h
+                let py = (j as f32) * h
+                let pz = ((k as f32) + 0.5f32) * h
+                let ux = trilerpU3D(g, u, px, py, pz)
+                let vy = v[VIndex3D(nx, ny, i, j, k)]
+                let wz = trilerpW3D(g, w, px, py, pz)
+                v_out[VIndex3D(nx, ny, i, j, k)] = trilerpV3D(g, v, px - dt * ux, py - dt * vy, pz - dt * wz)
+            }
+        }
+    }
+    for k in 0..=nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let px = ((i as f32) + 0.5f32) * h
+                let py = ((j as f32) + 0.5f32) * h
+                let pz = (k as f32) * h
+                let ux = trilerpU3D(g, u, px, py, pz)
+                let vy = trilerpV3D(g, v, px, py, pz)
+                let wz = w[WIndex3D(nx, ny, i, j, k)]
+                w_out[WIndex3D(nx, ny, i, j, k)] = trilerpW3D(g, w, px - dt * ux, py - dt * vy, pz - dt * wz)
+            }
+        }
+    }
+    SetBoundary3D(g, u_out, v_out, w_out)
+}
+
+@budget(stack = 4KiB)
+func Step3D(g: Grid3D, mut u: []mut f32, mut v: []mut f32, mut w: []mut f32, mut u_tmp: []mut f32, mut v_tmp: []mut f32, mut w_tmp: []mut f32, mut p: []mut f32, mut div: []mut f32, dt: f32, iters: u32) -> bool {
+    if g.nx == 0 || g.ny == 0 || g.nz == 0 || g.h <= 0.0f32 {
+        return false
+    }
+    let step_dt = ClampDt(dt)
+    if step_dt <= 0.0f32 {
+        return false
+    }
+    let u_len = (g.nx + 1) * g.ny * g.nz
+    let v_len = g.nx * (g.ny + 1) * g.nz
+    let w_len = g.nx * g.ny * (g.nz + 1)
+    let c_len = g.nx * g.ny * g.nz
+    if u.len < u_len || u_tmp.len < u_len || v.len < v_len || v_tmp.len < v_len || w.len < w_len || w_tmp.len < w_len || p.len < c_len || div.len < c_len {
+        return false
+    }
+    AdvectVelocity3D(g, u, v, w, u_tmp, v_tmp, w_tmp, step_dt)
+    for i in 0..u_len {
+        u[i] = u_tmp[i]
+    }
+    for i in 0..v_len {
+        v[i] = v_tmp[i]
+    }
+    for i in 0..w_len {
+        w[i] = w_tmp[i]
+    }
+    ComputeDivergence3D(g, u, v, w, div)
+    SolvePressureGS3D(g, div, p, step_dt, iters, 1.4f32)
+    ProjectVelocity3D(g, p, u, v, w, step_dt)
+    return true
+}

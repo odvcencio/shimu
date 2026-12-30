@@ -1,0 +1,1376 @@
+pkg monitor
+
+import x.browser
+
+// Schedule one continuous 48 kHz stream on the existing monitor graph.
+// A generation owns its fetch, clock anchor, timer and pending sources.
+// Late completions from a prior seek or lane cannot affect the next one.
+func audition_stop(bank: browser.Value) {
+    let job = bank.job
+    if !job {
+        return
+    }
+    bank.job = null
+    job.abort.abort()
+    browser.Global().clearTimeout(job.timer)
+    while job.nodes.length > 0 {
+        let node = job.nodes.pop()
+        node.onended = null
+        node.stop()
+        node.disconnect()
+    }
+    let now = bank.ctx.currentTime
+    bank.dry.gain.cancelScheduledValues(now)
+    bank.dry.gain.setValueAtTime(1, now)
+}
+
+func audition_clear(bank: browser.Value, reason: browser.Value) {
+    audition_stop(bank)
+    let choice = bank.choice
+    if choice && bank.ui.player.preload == "auto" {
+        bank.ui.player.preload = choice.preload
+    }
+    bank.choice = null
+    bank.key = null
+    bank.level = 201
+    if choice {
+        choice.notify(reason)
+    }
+}
+
+func audition_allowed(ui: browser.Value) -> bool {
+    return !ui.pending && !ui.blocked && !ui.recording && !ui.other && (!ui.main || ui.main.url == ui.player.src) && ui.player.playbackRate == 1
+}
+
+func audition_volume(bank: browser.Value) {
+    let player = bank.ui.player
+    var level = player.volume
+    if player.muted {
+        level = 0
+    }
+    bank.wet.gain.value = level
+}
+
+// Each successful page mutes the original for exactly its own duration.
+// Adjacent pages cancel the scheduled return to dry at the same frame.
+// A stalled request or suspended tab therefore cannot leave a silent bus.
+func audition_queue(bank: browser.Value, job: browser.Value, buffer: browser.Value, start: browser.Value) {
+    let ctx = bank.ctx
+    let env = browser.Global()
+    let deadline = job.origin + start
+    let ahead = deadline - env.Math.round(ctx.currentTime * 48000)
+    // Include a late timer as well as the fetch and decode time. A loss
+    // of 12 ms can precede a longer stall while an export is running.
+    // Refill to 64 ms immediately, then return to 40 ms over 96 good
+    // blocks. Keep the original playhead and fader sampling clock.
+    if job.active {
+        if job.lead - ahead >= 576 {
+            job.lead = 3072
+        } else {
+            job.lead = env.Math.max(1920, job.lead - 12)
+        }
+    }
+    // Preserve the rest of a late block. The original signal continues
+    // until the first schedulable frame, one render quantum from now.
+    let skip = env.Math.max(0, 128 - ahead)
+    // At startup keep the saved signal until there is enough lead for
+    // the next pull. Do not switch for an isolated tail while priming.
+    if skip >= buffer.length || (!job.active && ahead < 576) {
+        let late = -ahead
+        // Retire elapsed audio in order, keeping native filter state.
+        // Give a cold first render a chance to catch up, but give up if
+        // successive pulls are persistently slower than playback.
+        if late >= job.lag {
+            job.misses += 1
+        } else {
+            job.misses = 0
+        }
+        job.lag = late
+        if job.misses >= 12 {
+            audition_clear(bank, "failed")
+        }
+        return
+    }
+    job.lag = 0
+    job.misses = 0
+    if job.nodes.length >= 8 {
+        audition_clear(bank, "failed")
+        return
+    }
+    let node = ctx.createBufferSource()
+    node.buffer = buffer
+    node.connect(bank.wet)
+    job.nodes.push(node)
+    node.onended = | event: browser.Value | {
+        node.disconnect()
+        let index = job.nodes.indexOf(node)
+        if index >= 0 {
+            job.nodes.splice(index, 1)
+        }
+    }
+    let when = (deadline + skip) / 48000
+    node.start(when, skip / 48000)
+    let gain = bank.dry.gain
+    gain.cancelScheduledValues(when)
+    gain.setValueAtTime(0, when)
+    gain.setValueAtTime(1, (deadline + buffer.length) / 48000)
+    if !job.active {
+        job.active = true
+        bank.choice.notify("active")
+    }
+}
+
+func audition_decode(ctx: browser.Value, bytes: browser.Value, frames: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    if bytes.byteLength != frames * 8 {
+        return null
+    }
+    let data = browser.New(env.DataView, bytes)
+    let buffer = ctx.createBuffer(2, frames, 48000)
+    let l = buffer.getChannelData(0)
+    let r = buffer.getChannelData(1)
+    var i = 0
+    while i < frames {
+        l[i] = data.getFloat32(8 * i, true)
+        r[i] = data.getFloat32(8 * i + 4, true)
+        if !env.Number.isFinite(l[i]) || !env.Number.isFinite(r[i]) {
+            return null
+        }
+        i += 1
+    }
+    return buffer
+}
+
+// Preserve the original callback arity unless the caller opted in.
+func audition_request(choice: browser.Value, job: browser.Value, start: browser.Value, end: browser.Value, level: browser.Value, advance: browser.Value) -> browser.Value {
+    if choice.catchUp {
+        return choice.request(start, end, level, job.id, job.first, advance)
+    }
+    return choice.request(start, end, level, job.id, job.first)
+}
+
+// Keep a single pull in flight. Sample the control on dispatch so
+// even a delayed timer sends the current fader position.
+func audition_pull(bank: browser.Value, job: browser.Value) {
+    if bank.job != job || job.fetching {
+        return
+    }
+    if !audition_allowed(bank.ui) {
+        audition_clear(bank, "failed")
+        return
+    }
+    let env = browser.Global()
+    let choice = bank.choice
+    let pending = job.next
+    if pending >= choice.limit {
+        return
+    }
+    let delay = (job.origin + pending - job.lead) / 48 - bank.ctx.currentTime * 1000
+    if delay > 1 {
+        job.timer = env.setTimeout(| event: browser.Value | {
+            audition_pull(bank, job)
+        }, delay)
+        return
+    }
+    // Only a producer that advances its state with this pull's gain can
+    // retire elapsed pages without sending them. Keep the first request,
+    // every partially audible page and at least one frame in the reply.
+    var advance = 0
+    if choice.catchUp && !job.active && job.first == 0 {
+        let elapsed = env.Math.round(bank.ctx.currentTime * 48000) - (job.origin + pending)
+        let available = env.Math.min(elapsed, choice.limit - pending - 1)
+        advance = 1024 * env.Math.min(7, env.Math.max(0, env.Math.floor(available / 1024)))
+    }
+    let start = pending + advance
+    let end = env.Math.min(start + 1024, choice.limit)
+    let url = audition_request(choice, job, start, end, bank.level, advance)
+    let options = browser.Object.{ mode: "same-origin", redirect: "error", cache: "no-store", priority: "high", signal: job.abort.signal }
+    job.fetching = true
+    var timeout = 3000
+    if job.first == 1 {
+        // A deep seek needs native pre-roll before the first page.
+        timeout = 60000
+    }
+    job.timer = env.setTimeout(| event: browser.Value | {
+        if bank.job == job {
+            audition_clear(bank, "failed")
+        }
+    }, timeout)
+    env.fetch(url, options).then(| response: browser.Value | {
+        // The ordinary player can refill its media cache mid-stream.
+        // Reopen at its current frame just once, never replay a page.
+        if response.status == 409 && bank.job == job && job.first == 0 && !bank.retried {
+            bank.retried = true
+            audition_stop(bank)
+            audition_start(bank)
+            return env.Promise.reject()
+        }
+        let length = env.Number(response.headers.get("Content-Length"))
+        if bank.job != job || response.status != 200 || response.headers.get("Content-Type") != "application/octet-stream" || length != (end - start) * 8 {
+            return env.Promise.reject()
+        }
+        return response.arrayBuffer()
+    }).then(| bytes: browser.Value | {
+        if bank.job != job {
+            return
+        }
+        env.clearTimeout(job.timer)
+        let buffer = audition_decode(bank.ctx, bytes, end - start)
+        if !buffer || !audition_allowed(bank.ui) {
+            audition_clear(bank, "failed")
+            return
+        }
+        job.fetching = false
+        job.first = 0
+        job.next = end
+        audition_queue(bank, job, buffer, start)
+        audition_pull(bank, job)
+    }).catch(| error: browser.Value | {
+        if bank.job == job {
+            audition_clear(bank, "failed")
+        }
+    })
+}
+
+func audition_start(bank: browser.Value) {
+    let choice = bank.choice
+    let player = bank.ui.player
+    if !choice || player.seeking {
+        return
+    }
+    if !audition_allowed(bank.ui) {
+        audition_clear(bank, "failed")
+        return
+    }
+    // Preload may fetch more media on Play and invalidate a paused
+    // server cursor. Open only after playback can actually advance.
+    if bank.job {
+        return
+    }
+    let env = browser.Global()
+    let frame = choice.first + env.Math.round(player.currentTime * 48000)
+    if player.paused || player.readyState < 3 || frame >= choice.limit {
+        choice.notify("ready")
+        return
+    }
+    let id = 1 + env.Math.floor(env.Math.random() * 4294967295)
+    let origin = env.Math.round(bank.ctx.currentTime * 48000) - frame
+    // Start with 53 ms of lead while the media clock and UI
+    // settle after Play or a seek. Keep the first audible frame anchored
+    // to the player. Only the time of the next fetch moves earlier.
+    bank.job = browser.Object.{ id: id, next: frame, first: 1, origin: origin, lead: 2560, abort: browser.New(env.AbortController), nodes: env.Array(), misses: 0, lag: 0 }
+    choice.notify("loading")
+    audition_pull(bank, bank.job)
+}
+
+func audition_bind(ui: browser.Value, ctx: browser.Value, output: browser.Value, dry: browser.Value) {
+    let env = browser.Global()
+    let player = ui.player
+    let wet = ctx.createGain()
+    wet.connect(output)
+    let bank = browser.Object.{ ui: ui, ctx: ctx, wet: wet, dry: dry, key: null, level: 201 }
+    audition_volume(bank)
+    bank.clear = | event: browser.Value | {
+        audition_clear(bank, "off")
+    }
+    bank.resume = | event: browser.Value | {
+        let choice = bank.choice
+        ctx.resume().catch(| error: browser.Value | {
+            if choice && bank.choice == choice {
+                audition_clear(bank, "failed")
+            }
+        })
+    }
+    bank.load = | key: browser.Value, first: browser.Value, limit: browser.Value, request: browser.Value, notify: browser.Value, catchUp: browser.Value | {
+        audition_clear(bank, "off")
+        if !audition_allowed(ui) || !env.Number.isSafeInteger(first) || !env.Number.isSafeInteger(limit) || first < 0 || first >= limit {
+            notify("failed")
+            return
+        }
+        bank.retried = false
+        bank.key = key
+        bank.choice = browser.Object.{ first: first, limit: limit, request: request, notify: notify, catchUp: catchUp == true, preload: player.preload }
+        // Give the media clock a chance to refill before a deep seek.
+        player.preload = "auto"
+        bank.resume()
+        audition_start(bank)
+    }
+    bank.listen = | value: browser.Value | {
+        if env.Number.isInteger(value) && value >= 0 && value <= 200 {
+            bank.level = value
+        }
+    }
+    bank.rest = | event: browser.Value | {
+        // The server evaluates the saved automation without resetting DSP.
+        bank.level = 201
+    }
+    let sync = | event: browser.Value | {
+        audition_start(bank)
+    }
+    let stop = | event: browser.Value | {
+        audition_stop(bank)
+        bank.retried = false
+        if bank.choice {
+            bank.choice.notify("ready")
+        }
+    }
+    player.addEventListener("playing", sync)
+    player.addEventListener("seeked", sync)
+    player.addEventListener("ratechange", sync)
+    player.addEventListener("pause", stop)
+    player.addEventListener("waiting", stop)
+    player.addEventListener("seeking", stop)
+    player.addEventListener("ended", stop)
+    player.addEventListener("error", bank.clear)
+    player.addEventListener("emptied", bank.clear)
+    player.addEventListener("volumechange", | event: browser.Value | {
+        audition_volume(bank)
+    })
+    player.addEventListener("shimu-record-lock", | event: browser.Value | {
+        if event.detail {
+            bank.clear()
+        }
+    })
+    player.shimuAudition = bank
+    player.dispatchEvent(browser.New(env.Event, "shimu-monitor-ready"))
+}
+
+// AudioContext reports independent estimates in seconds. Zero is a
+// valid value, and a browser may expose only one of the two estimates.
+func latency(field: browser.Value, seconds: browser.Value) {
+    if field {
+        let env = browser.Global()
+        if env.Number.isFinite(seconds) && seconds >= 0 {
+            field.textContent = (seconds * 1000).toFixed(1) + " ms"
+        } else {
+            field.textContent = "Unknown"
+        }
+    }
+}
+
+// Count only underruns reported by the audio device's playback context.
+// Seeks, network buffering and silent passages are separate events.
+func underruns(field: browser.Value, ctx: browser.Value) {
+    if !field {
+        return
+    }
+    let env = browser.Global()
+    var label = "Unknown"
+    if ctx && ctx.playbackStats {
+        let n = ctx.playbackStats.underrunEvents
+        if env.Number.isSafeInteger(n) && n >= 0 {
+            label = env.String(n)
+        }
+    }
+    if field.textContent != label {
+        field.textContent = label
+    }
+}
+
+// A cue source shares the player's clock and range but leaves the main
+// URL intact. No device selection or input access takes place on load.
+func cue_lock(ui: browser.Value) {
+    let busy = ui.pending || ui.recording
+    ui.controls.disabled = busy
+    ui.start.disabled = busy
+    let env = browser.Global()
+    ui.player.dataset.shimuSwitching = env.String(ui.pending || !!ui.blocked)
+}
+
+func cue_show_point(editor: browser.Value, points: browser.Value) {
+    let pos = editor.points.selectedIndex
+    if pos >= 0 && pos < points.length {
+        editor.frame.value = points[pos].frame
+        editor.gain.value = points[pos].gain
+    } else {
+        editor.frame.value = editor.frame.defaultValue
+        editor.gain.value = 100
+    }
+}
+
+func cue_draw(ui: browser.Value, selected: browser.Value) {
+    let editor = ui.editor
+    if !editor {
+        return
+    }
+    let env = browser.Global()
+    let points = ui.bank.curves[editor.track.selectedIndex]
+    editor.points.textContent = ""
+    var line = "0,0 1000,0"
+    if points.length > 0 {
+        line = "0," + (100 - points[0].gain)
+        var i = 0
+        while i < points.length {
+            let p = points[i]
+            let option = env.document.createElement("option")
+            option.textContent = p.frame + " · " + p.gain + "%"
+            editor.points.appendChild(option)
+            line += " " + (p.frame * 1000 / editor.frames) + "," + (100 - p.gain)
+            i += 1
+        }
+        line += " 1000," + (100 - points[points.length - 1].gain)
+        editor.points.selectedIndex = env.Math.min(selected, points.length - 1)
+    }
+    editor.line.setAttribute("points", line)
+    editor.points.disabled = points.length == 0
+    editor.remove.disabled = points.length == 0
+    editor.clear.disabled = points.length == 0
+    cue_show_point(editor, points)
+    editor.note.textContent = "Cue " + ui.bank.name + " · " + points.length + " of 128 points on this track · " + ui.bank.used + " of 256 in this mix"
+}
+
+func cue_change(ui: browser.Value, button: browser.Value) {
+    let editor = ui.editor
+    let lane = editor.track.selectedIndex
+    let points = ui.bank.curves[lane]
+    let env = browser.Global()
+    var pos = 0
+    if button == editor.clear {
+        ui.bank.used -= points.length
+        points.length = 0
+    } else if button == editor.remove {
+        pos = editor.points.selectedIndex
+        if pos < 0 || pos >= points.length {
+            return
+        }
+        points.splice(pos, 1)
+        ui.bank.used -= 1
+    } else {
+        let frame = editor.frame.valueAsNumber
+        let gain = editor.gain.valueAsNumber
+        if !env.Number.isSafeInteger(frame) || frame < 0 || frame > editor.frames || !env.Number.isSafeInteger(gain) || gain < 0 || gain > 100 {
+            editor.note.textContent = "Enter a whole project frame from 0 to " + editor.frames + " and a whole percent from 0 to 100."
+            return
+        }
+        while pos < points.length && points[pos].frame < frame {
+            pos += 1
+        }
+        if pos < points.length && points[pos].frame == frame {
+            points[pos].gain = gain
+        } else {
+            if points.length >= 128 || ui.bank.used >= 256 {
+                editor.note.textContent = "Remove a point first. Each track can have 128 points and each cue can have 256."
+                return
+            }
+            points.splice(pos, 0, browser.Object.{ frame: frame, gain: gain })
+            ui.bank.used += 1
+        }
+    }
+    cue_draw(ui, pos)
+    cue_changed(ui)
+}
+
+func cue_editor(ui: browser.Value, root: browser.Value) {
+    let panel = root.querySelector("[data-cue-editor]")
+    if !panel {
+        return
+    }
+    let editor = browser.Object.{  }
+    editor.track = panel.querySelector("[data-cue-track]")
+    editor.points = panel.querySelector("[data-cue-points]")
+    editor.frame = panel.querySelector("[data-cue-frame]")
+    editor.gain = panel.querySelector("[data-cue-gain]")
+    editor.line = panel.querySelector("[data-cue-line]")
+    editor.write = panel.querySelector("[data-cue-set]")
+    editor.remove = panel.querySelector("[data-cue-remove]")
+    editor.clear = panel.querySelector("[data-cue-clear]")
+    editor.note = panel.querySelector("[data-cue-note]")
+    if !editor.track || !editor.points || !editor.frame || !editor.gain || !editor.line || !editor.note || !editor.write || !editor.remove || !editor.clear {
+        return
+    }
+    let env = browser.Global()
+    editor.frames = env.Number(editor.frame.max)
+    if !env.Number.isSafeInteger(editor.frames) || editor.frames <= 0 || editor.frames > 4294967295 || editor.track.options.length != ui.faders.length || editor.track.selectedIndex < 0 {
+        return
+    }
+    ui.editor = editor
+    editor.track.onchange = | event: browser.Value | {
+        cue_draw(ui, 0)
+    }
+    editor.points.onchange = | event: browser.Value | {
+        cue_show_point(editor, ui.bank.curves[editor.track.selectedIndex])
+    }
+    let edit = | click: browser.Value | {
+        if click.isTrusted && !ui.pending && !ui.recording {
+            cue_change(ui, click.currentTarget)
+        }
+    }
+    editor.write.onclick = edit
+    editor.remove.onclick = edit
+    editor.clear.onclick = edit
+    cue_draw(ui, 0)
+    panel.hidden = false
+}
+
+// Each bank owns its draft. Only levels, mutes and envelope points go into
+// the two wire formats. Destinations and active playback are page state.
+func cue_snapshot(ui: browser.Value, bank: browser.Value) {
+    let lanes = browser.Array()
+    let rows = browser.Array()
+    var mask = 0
+    var bit = 1
+    var i = 0
+    while i < ui.faders.length {
+        var row = bank.levels[i] + ":"
+        if bank.muted[i] {
+            row += "1"
+        } else {
+            row += "0"
+        }
+        if bank.muted[i] || ui.mutes[i].disabled {
+            mask += bit
+        }
+        let points = bank.curves[i]
+        var j = 0
+        while j < points.length {
+            let p = points[j]
+            lanes.push(i + ":" + p.frame + ":" + p.gain)
+            row += ":" + p.frame + ":" + p.gain
+            j += 1
+        }
+        rows.push(row)
+        bit += bit
+        i += 1
+    }
+    bank.rows = rows.join(",")
+    bank.url = ui.panel.dataset.cueSrc + "&levels=" + bank.levels.join(",") + "&mutes=" + mask
+    if lanes.length > 0 {
+        bank.url += "&lanes=" + lanes.join(",")
+    }
+}
+
+func cue_save(ui: browser.Value) -> bool {
+    let env = browser.Global()
+    var i = 0
+    while i < ui.faders.length {
+        let level = ui.faders[i].valueAsNumber
+        if !env.Number.isSafeInteger(level) || level < 0 || level > 100 {
+            return false
+        }
+        ui.bank.levels[i] = level
+        if !ui.mutes[i].disabled {
+            ui.bank.muted[i] = ui.mutes[i].checked
+        }
+        i += 1
+    }
+    cue_snapshot(ui, ui.bank)
+    return true
+}
+
+func cue_restore(ui: browser.Value, bank: browser.Value, reset: bool) {
+    let env = browser.Global()
+    bank.levels = browser.Array()
+    bank.muted = browser.Array()
+    bank.curves = browser.Array()
+    bank.used = 0
+    var i = 0
+    while i < ui.faders.length {
+        let fader = ui.faders[i]
+        var row = fader.dataset.cueA
+        if bank == ui.b {
+            row = fader.dataset.cueB
+        }
+        let points = browser.Array()
+        if reset {
+            bank.levels.push(100)
+            bank.muted.push(false)
+        } else if row {
+            // Rows were validated against this score before the page was sent.
+            let values = row.split(":")
+            bank.levels.push(env.Number(values[0]))
+            bank.muted.push(values[1] == "1")
+            var j = 2
+            while j + 1 < values.length {
+                points.push(browser.Object.{ frame: env.Number(values[j]), gain: env.Number(values[j + 1]) })
+                bank.used += 1
+                j += 2
+            }
+        } else {
+            bank.levels.push(fader.valueAsNumber)
+            bank.muted.push(!ui.mutes[i].disabled && ui.mutes[i].checked)
+        }
+        bank.curves.push(points)
+        i += 1
+    }
+    cue_snapshot(ui, bank)
+}
+
+// Serialize writes from one page. Changes made while a save is underway
+// replace the pending snapshot. A stale tab must reload before writing.
+func cue_publish(ui: browser.Value) {
+    let env = browser.Global()
+    let panel = ui.panel.dataset
+    if !ui.storage || !panel.cueSave || !panel.cueVersion || ui.saving {
+        return
+    }
+    ui.saving = true
+    let rows = ui.draft
+    ui.storage.textContent = "Saving headphone mixes…"
+    let body = "revision=" + panel.cueRevision + "&version=" + panel.cueVersion + rows
+    let headers = browser.New(env.Headers)
+    headers.set("Content-Type", "application/x-www-form-urlencoded")
+    let options = browser.Object.{ method: "POST", headers: headers, mode: "same-origin", redirect: "error", keepalive: true, body: body }
+    env.fetch(panel.cueSave, options).then(| response: browser.Value | {
+        if !response.ok {
+            if response.status == 409 || response.status == 403 {
+                panel.cueVersion = ""
+            }
+            return env.Promise.reject()
+        }
+        return response.text()
+    }).then(| version: browser.Value | {
+        if version.length != 64 {
+            return env.Promise.reject()
+        }
+        panel.cueVersion = version
+        ui.saving = false
+        ui.storage.textContent = "Both cues saved. Apply a cue to hear your changes."
+        if rows != ui.draft {
+            cue_publish(ui)
+        }
+        return null
+    }).catch(| error: browser.Value | {
+        ui.saving = false
+        if !panel.cueVersion {
+            ui.storage.textContent = "Cues changed or unavailable. Edits stay here. Reopen Studio before saving again."
+        } else {
+            ui.storage.textContent = "Cue save failed. Check the project folder and edit a cue to retry."
+        }
+    })
+}
+
+func cue_changed(ui: browser.Value) {
+    ui.state.textContent = "Changes pending · " + ui.label
+    if ui.panel.dataset.cueVersion && cue_save(ui) {
+        ui.draft = "&a=" + ui.a.rows + "&b=" + ui.b.rows
+        cue_publish(ui)
+    }
+}
+
+func cue_edit(ui: browser.Value, bank: browser.Value) {
+    if bank != ui.bank && !cue_save(ui) {
+        return
+    }
+    ui.bank = bank
+    var i = 0
+    while i < ui.faders.length {
+        let field = ui.faders[i]
+        field.value = bank.levels[i]
+        if field.nextElementSibling {
+            field.nextElementSibling.textContent = field.value + "%"
+        }
+        ui.mutes[i].checked = bank.muted[i] || ui.mutes[i].disabled
+        i += 1
+    }
+    ui.a.button.setAttribute("aria-pressed", ui.a == bank)
+    ui.b.button.setAttribute("aria-pressed", ui.b == bank)
+    ui.apply.textContent = "Use cue " + bank.name
+    if ui.reset {
+        ui.reset.textContent = "Reset cue " + bank.name
+    }
+    cue_draw(ui, 0)
+    if ui.list {
+        ui.list.hidden = true
+    }
+    if ui.outputs {
+        ui.status.textContent = bank.device
+    }
+}
+
+func cue_close(path: browser.Value) {
+    if path.audio {
+        path.audio.onerror = null
+        path.audio.onloadedmetadata = null
+        path.audio.pause()
+        path.audio.removeAttribute("src")
+        path.audio.load()
+    }
+    if path.source {
+        path.source.disconnect()
+        path.gain.disconnect()
+    }
+    if path.context && path.context.state != "closed" {
+        path.context.close()
+    }
+}
+
+func cue_unpair(ui: browser.Value) {
+    let path = ui.other
+    ui.other = null
+    ui.player.shimuCompanion = null
+    if path {
+        cue_close(path)
+    }
+}
+
+// A disconnected sink must never silently move the backing to the
+// system speakers. Keep selection available, but block play and capture
+// until the user explicitly reapplies an available route.
+func cue_lost(ui: browser.Value) {
+    ui.player.pause()
+    cue_unpair(ui)
+    ui.blocked = true
+    cue_lock(ui)
+    ui.state.textContent = "Output unavailable. Check the outputs and apply again."
+}
+
+func cue_volume(ui: browser.Value) {
+    if ui.other {
+        ui.other.audio.volume = ui.player.volume
+        ui.other.audio.muted = ui.player.muted
+        var level = ui.gain.valueAsNumber / 100
+        if ui.mute.checked {
+            level = 0
+        }
+        ui.other.gain.gain.value = level
+    }
+}
+
+// Streaming audition follows the main media clock, including loops,
+// stalls and seeks. Scheduled recording uses two buffers on one clock.
+func cue_follow(ui: browser.Value) {
+    let player = ui.player
+    let path = ui.other
+    if !path {
+        return
+    }
+    let audio = path.audio
+    if path.context.sinkId != player.shimuCompanion.sink {
+        cue_lost(ui)
+        return
+    }
+    cue_volume(ui)
+    audio.playbackRate = player.playbackRate
+    audio.loop = player.loop
+    let env = browser.Global()
+    let delta = player.currentTime - audio.currentTime
+    let distance = env.Math.abs(delta)
+    if player.paused || player.seeking || player.readyState < 3 || ui.stalled {
+        audio.pause()
+        if audio.readyState >= 1 && distance > 0.001 {
+            audio.currentTime = player.currentTime
+        }
+        return
+    }
+    // A seek restarts the media pipeline. React to a real discontinuity,
+    // not a small difference in the devices' reported playback times.
+    if distance < 0.1 {
+        path.resynced = false
+    } else if audio.readyState >= 1 && !audio.seeking && !path.resynced {
+        audio.currentTime = player.currentTime
+        path.resynced = true
+    }
+    if audio.paused && !audio.ended {
+        env.Promise.all(browser.Array(path.context.resume(), audio.play())).catch(| error: browser.Value | {
+            if ui.other == path && error.name != "AbortError" {
+                cue_lost(ui)
+            }
+        })
+    }
+}
+
+func cue_pair_controls(ui: browser.Value) {
+    let player = ui.player
+    let watch = | event: browser.Value | {
+        if event.type == "waiting" || event.type == "seeking" {
+            ui.stalled = true
+        } else if event.type == "playing" {
+            ui.stalled = false
+        }
+        cue_follow(ui)
+    }
+    let events = browser.Array("play", "playing", "waiting", "pause", "timeupdate", "seeking", "seeked", "ratechange", "ended", "volumechange")
+    var i = 0
+    while i < events.length {
+        player.addEventListener(events[i], watch)
+        i += 1
+    }
+    ui.a.button.onclick = | click: browser.Value | {
+        if click.isTrusted && !ui.pending && !ui.recording {
+            cue_edit(ui, ui.a)
+        }
+    }
+    ui.b.button.onclick = | click: browser.Value | {
+        if click.isTrusted && !ui.pending && !ui.recording {
+            cue_edit(ui, ui.b)
+        }
+    }
+    ui.both.onclick = | click: browser.Value | {
+        if click.isTrusted && cue_save(ui) {
+            cue_route(ui, ui.a, ui.b)
+        }
+    }
+}
+
+func cue_ready(ui: browser.Value) {
+    let player = ui.player
+    ui.switching = false
+    ui.pending = false
+    cue_lock(ui)
+    ui.state.textContent = ui.label
+    if ui.time > 0 && ui.time < player.duration && player.currentTime != ui.time {
+        player.currentTime = ui.time
+    }
+    if ui.resume {
+        player.play().catch(| error: browser.Value | {
+            ui.state.textContent = ui.label + " · press Play"
+        })
+    }
+}
+
+func cue_route(ui: browser.Value, primary: browser.Value, partner: browser.Value) {
+    let player = ui.player
+    let env = browser.Global()
+    let next = browser.New(env.URL, primary.url, env.location.href)
+    if next.origin != env.location.origin || ui.pending || ui.recording {
+        return
+    }
+    if partner && (!primary.sink || !partner.sink || primary.sink == partner.sink) {
+        ui.state.textContent = "Choose two different headphone outputs first."
+        return
+    }
+    ui.resume = !player.paused
+    ui.time = player.currentTime
+    ui.state.textContent = "Loading…"
+    ui.pending = true
+    cue_lock(ui)
+    player.pause()
+    if ui.other {
+        ui.other.audio.pause()
+    }
+    // Check the secondary before switching the primary. Never start
+    // either stream on the system output as a fallback for a failed pair.
+    let plan = browser.Object.{  }
+    let route = browser.New(env.Promise, | resolve: browser.Value, reject: browser.Value | {
+        if !partner {
+            resolve()
+            return
+        }
+        let url = browser.New(env.URL, partner.url, env.location.href)
+        if url.origin != env.location.origin {
+            reject()
+            return
+        }
+        plan.url = url.href
+        // Match A's interactive Web Audio path. Only give the media
+        // element a URL after verifying B and connecting its source.
+        let rate = ui.context.sampleRate
+        let ctx = browser.New(env.AudioContext, browser.Object.{ latencyHint: "interactive", sampleRate: rate, sinkId: partner.sink })
+        plan.context = ctx
+        if ctx.sinkId != partner.sink || ctx.sampleRate != rate {
+            reject()
+            return
+        }
+        plan.audio = browser.New(env.Audio)
+        plan.gain = ctx.createGain()
+        plan.source = ctx.createMediaElementSource(plan.audio)
+        plan.source.connect(plan.gain)
+        plan.gain.connect(ctx.destination)
+        plan.timer = env.setTimeout(reject, 5000)
+        ctx.resume().then(resolve, reject)
+    })
+    route.then(| result: browser.Value | {
+        env.clearTimeout(plan.timer)
+        if ui.context && ui.context.sinkId != primary.sink {
+            ui.routing = true
+            return ui.context.setSinkId(primary.sink)
+        }
+        return null
+    }).then(| done: browser.Value | {
+        ui.routing = false
+        if (ui.context && ui.context.sinkId != primary.sink) || (!ui.context && primary.sink) {
+            return env.Promise.reject()
+        }
+        if partner && plan.context.sinkId != partner.sink {
+            return env.Promise.reject()
+        }
+        cue_unpair(ui)
+        ui.blocked = false
+        player.dataset.shimuSink = primary.sink
+        ui.label = primary.label
+        if partner {
+            ui.label = "Cues A + B"
+            ui.other = plan
+            plan.context.addEventListener("sinkchange", | event: browser.Value | {
+                if ui.other == plan && plan.context.sinkId != partner.sink {
+                    cue_lost(ui)
+                }
+            })
+            player.shimuCompanion = browser.Object.{ url: plan.url, sink: partner.sink }
+            plan.audio.onerror = | event: browser.Value | {
+                if ui.other == plan {
+                    cue_lost(ui)
+                }
+            }
+            plan.audio.onloadedmetadata = | event: browser.Value | {
+                cue_follow(ui)
+            }
+            plan.audio.src = plan.url
+            cue_volume(ui)
+        }
+        if next.href == player.src && !player.error {
+            cue_ready(ui)
+        } else {
+            ui.switching = true
+            player.src = next.href
+            player.load()
+        }
+        return null
+    }).catch(| error: browser.Value | {
+        env.clearTimeout(plan.timer)
+        if ui.other == plan {
+            cue_unpair(ui)
+        } else {
+            cue_close(plan)
+        }
+        ui.routing = false
+        ui.pending = false
+        if ui.context && ui.context.sinkId != (player.dataset.shimuSink || "") {
+            cue_lost(ui)
+            return
+        }
+        cue_lock(ui)
+        ui.state.textContent = "Could not switch outputs. Check permissions and choose again."
+    })
+}
+
+func cue_panel(ui: browser.Value, root: browser.Value) {
+    let player = ui.player
+    ui.panel = root
+    ui.controls = root.querySelector("[data-cue-controls]")
+    ui.state = root.querySelector("[data-cue-state]")
+    ui.faders = root.querySelectorAll("[data-cue-level]")
+    ui.mutes = root.querySelectorAll("[data-cue-mute]")
+    ui.apply = root.querySelector("[data-cue-apply]")
+    let main_mix = root.querySelector("[data-cue-main]")
+    if !ui.controls || !ui.state || !ui.apply || !main_mix || ui.faders.length == 0 || ui.faders.length > 32 || ui.faders.length != ui.mutes.length {
+        return
+    }
+    ui.main = browser.Object.{ url: player.src, label: "Main mix", sink: "" }
+    ui.a = browser.Object.{ button: root.querySelector("[data-cue-bank=A]"), name: "A", label: "Cue mix", sink: "", device: "System output" }
+    ui.b = browser.Object.{ button: root.querySelector("[data-cue-bank=B]"), name: "B", label: "Cue B", sink: "", device: "System output" }
+    ui.both = root.querySelector("[data-cue-both]")
+    ui.dual = ui.a.button && ui.b.button && ui.both
+    ui.storage = root.querySelector("[data-cue-storage]")
+    ui.reset = root.querySelector("[data-cue-reset]")
+    cue_restore(ui, ui.a, false)
+    cue_restore(ui, ui.b, false)
+    ui.bank = ui.a
+    if ui.dual {
+        ui.a.label = "Cue A"
+        cue_pair_controls(ui)
+        cue_edit(ui, ui.a)
+    }
+    if ui.reset && ui.dual {
+        ui.reset.onclick = | click: browser.Value | {
+            if click.isTrusted && !ui.pending && !ui.recording {
+                cue_restore(ui, ui.bank, true)
+                cue_edit(ui, ui.bank)
+                cue_changed(ui)
+            }
+        }
+    }
+    ui.controls.addEventListener("change", | event: browser.Value | {
+        if event.isTrusted && !ui.pending && !ui.recording && event.target.matches("[data-cue-level],[data-cue-mute]") {
+            cue_changed(ui)
+        }
+    })
+    cue_editor(ui, root)
+    root.hidden = false
+    player.addEventListener("shimu-record-lock", | event: browser.Value | {
+        ui.recording = event.detail
+        cue_lock(ui)
+    })
+    player.addEventListener("play", | event: browser.Value | {
+        if ui.pending || ui.blocked {
+            player.pause()
+        }
+    })
+    player.addEventListener("loadedmetadata", | event: browser.Value | {
+        if ui.switching {
+            cue_ready(ui)
+        }
+    })
+    player.addEventListener("error", | event: browser.Value | {
+        if ui.switching {
+            ui.switching = false
+            ui.pending = false
+            cue_unpair(ui)
+            cue_lock(ui)
+            ui.state.textContent = "Mix unavailable. Choose another mix."
+        }
+    })
+    ui.controls.addEventListener("input", | event: browser.Value | {
+        let control = event.target
+        if control.matches("[data-cue-level]") && control.nextElementSibling {
+            control.nextElementSibling.textContent = control.value + "%"
+        }
+        if control.matches("[data-cue-level],[data-cue-mute]") {
+            ui.state.textContent = "Changes pending · " + ui.label
+        }
+    })
+    ui.apply.onclick = | click: browser.Value | {
+        if click.isTrusted && cue_save(ui) {
+            cue_route(ui, ui.bank, null)
+        }
+    }
+    main_mix.onclick = | click: browser.Value | {
+        if click.isTrusted {
+            cue_route(ui, ui.main, null)
+        }
+    }
+}
+
+// Apply a sink only after explicit selection. The recorder reads the same
+// id when opening its own clock. Keep the old destination if a change fails.
+func cue_failed(ui: browser.Value) {
+    ui.routing = false
+    ui.pending = false
+    cue_lock(ui)
+    ui.status.textContent = "Output unchanged. Check browser permissions or use the system output."
+}
+
+func cue_sink(ui: browser.Value, id: browser.Value, label: browser.Value) {
+    if ui.dual {
+        // Browser aliases can refer to the same physical output.
+        if id == "default" || id == "communications" {
+            cue_failed(ui)
+            return
+        }
+        ui.bank.sink = id
+        ui.bank.device = label
+        ui.list.hidden = true
+        ui.status.textContent = label + " · apply to listen"
+        ui.pending = false
+        cue_lock(ui)
+        return
+    }
+    ui.routing = true
+    ui.context.setSinkId(id).then(| result: browser.Value | {
+        ui.routing = false
+        ui.blocked = false
+        ui.player.dataset.shimuSink = id
+        ui.a.sink = id
+        ui.main.sink = id
+        ui.status.textContent = label
+        ui.list.hidden = true
+        ui.pending = false
+        cue_lock(ui)
+    }).catch(| error: browser.Value | {
+        cue_failed(ui)
+    })
+}
+
+func cue_output(ui: browser.Value, ctx: browser.Value) {
+    let env = browser.Global()
+    let devices = env.navigator.mediaDevices
+    let choose = ui.panel.querySelector("[data-cue-output]")
+    let reset = ui.panel.querySelector("[data-cue-default]")
+    ui.status = ui.panel.querySelector("[data-cue-device]")
+    ui.list = ui.panel.querySelector("[data-cue-list]")
+    if !choose || !reset || !ui.status || !ui.list {
+        return
+    }
+    if !ctx.setSinkId || !env.Reflect.has(ctx, "sinkId") || !devices || (!devices.selectAudioOutput && !devices.enumerateDevices) {
+        ui.status.textContent = "Choose headphones in your system sound settings."
+        return
+    }
+    ui.context = ctx
+    ui.outputs = true
+    if ui.dual && env.HTMLMediaElement.prototype.setSinkId && ctx.createMediaStreamDestination {
+        ui.both.hidden = false
+    }
+    // A disconnected destination must not remain selected in the recorder.
+    ctx.addEventListener("sinkchange", | event: browser.Value | {
+        let sink = ui.player.dataset.shimuSink
+        if !ui.routing && sink && ctx.sinkId != sink {
+            cue_lost(ui)
+            ui.status.textContent = "Output changed. Choose headphones again."
+        }
+    })
+    ui.status.textContent = "System output"
+    choose.hidden = false
+    reset.hidden = false
+    reset.onclick = | click: browser.Value | {
+        if click.isTrusted && !ui.pending && !ui.recording {
+            ui.pending = true
+            cue_lock(ui)
+            cue_sink(ui, "", "System output")
+        }
+    }
+    ui.list.onchange = | event: browser.Value | {
+        if event.isTrusted && ui.list.value && !ui.pending && !ui.recording {
+            ui.pending = true
+            cue_lock(ui)
+            cue_sink(ui, ui.list.value, ui.list.selectedOptions[0].textContent)
+        }
+    }
+    choose.onclick = | click: browser.Value | {
+        if !click.isTrusted || ui.pending || ui.recording {
+            return
+        }
+        ui.pending = true
+        cue_lock(ui)
+        if devices.selectAudioOutput {
+            devices.selectAudioOutput().then(| pick: browser.Value | {
+                cue_sink(ui, pick.deviceId, pick.label || "Selected output")
+            }).catch(| error: browser.Value | {
+                cue_failed(ui)
+            })
+            return
+        }
+        // Some browsers can list permitted outputs but have no native picker.
+        devices.enumerateDevices().then(| all: browser.Value | {
+            ui.list.length = 1
+            var i = 0
+            while i < all.length {
+                let pick = all[i]
+                if pick.kind == "audiooutput" && pick.deviceId && pick.deviceId != "default" && pick.deviceId != "communications" {
+                    let option = env.document.createElement("option")
+                    option.value = pick.deviceId
+                    option.textContent = pick.label || "Output " + ui.list.length
+                    ui.list.add(option)
+                }
+                i += 1
+            }
+            ui.list.hidden = ui.list.length < 2
+            if ui.list.hidden {
+                ui.status.textContent = "No other permitted outputs. Use system sound settings."
+            }
+            ui.pending = false
+            cue_lock(ui)
+        }).catch(| error: browser.Value | {
+            cue_failed(ui)
+        })
+    }
+}
+
+// Delay the irreversible media-element connection until the processor has
+// acknowledged its module. A failed or timed-out attempt can be retried.
+func attach(panel: browser.Value, player: browser.Value) {
+    let env = browser.Global()
+    let start = panel.querySelector("button")
+    let status = panel.querySelector("[role=status]")
+    let controls = panel.querySelector("fieldset")
+    if !start || !status || !controls {
+        return
+    }
+    let gain = controls.querySelector("[type=range]")
+    let mute = controls.querySelector("[type=checkbox]")
+    let levels = controls.querySelectorAll("meter")
+    let value = controls.querySelector("output:not([data-base-latency]):not([data-output-latency]):not([data-underruns])")
+    if !gain || !mute || !value || levels.length != 4 {
+        return
+    }
+    let base = panel.querySelector("[data-base-latency]")
+    let output = panel.querySelector("[data-output-latency]")
+    let gaps = panel.querySelector("[data-underruns]")
+    underruns(gaps, null)
+    latency(base, null)
+    latency(output, null)
+    let ui = browser.Object.{ player: player, start: start, gain: gain, mute: mute, label: "Main mix", pending: false, recording: false }
+    let root = panel.dataset.shimuCue && env.document.getElementById(panel.dataset.shimuCue)
+    if root {
+        cue_panel(ui, root)
+    }
+    if !env.AudioContext || !env.AudioWorkletNode || !env.WebAssembly {
+        return
+    }
+    panel.hidden = false
+    start.onclick = | click: browser.Value | {
+        if ui.pending || ui.recording {
+            return
+        }
+        ui.pending = true
+        start.disabled = true
+        if root && !root.hidden {
+            cue_lock(ui)
+        }
+        status.textContent = panel.dataset.loading
+        let session = browser.Object.{ pending: true }
+        let ready = browser.New(env.Promise, | resolve: browser.Value, reject: browser.Value | {
+            session.timer = env.setTimeout(reject, 5000)
+            // At 48 kHz a native block lands on exact sample boundaries.
+            // Keep the ordinary player available on other hardware rates.
+            let setup = browser.New(env.Promise, | done: browser.Value, fail: browser.Value | {
+                done(browser.New(env.AudioContext, browser.Object.{ latencyHint: "interactive", sampleRate: 48000 }))
+            })
+            setup.catch(| error: browser.Value | {
+                return browser.New(env.AudioContext, browser.Object.{ latencyHint: "interactive" })
+            }).then(| ctx: browser.Value | {
+                session.context = ctx
+                let module = env.WebAssembly.compileStreaming(env.fetch(panel.dataset.kernel))
+                let worklet = ctx.audioWorklet.addModule(panel.dataset.worklet)
+                let loading = env.Promise.all(browser.Array(module, worklet, ctx.resume()))
+                loading.then(| results: browser.Value | {
+                    if !session.pending {
+                        return
+                    }
+                    let options = browser.Object.{ channelCount: 2, channelCountMode: "explicit", outputChannelCount: browser.Array(2), processorOptions: browser.Object.{ module: results[0] } }
+                    let node = browser.New(env.AudioWorkletNode, ctx, "shimu-playback", options)
+                    node.onprocessorerror = reject
+                    node.port.onmessage = | event: browser.Value | {
+                        if event.data == "ready" {
+                            resolve(node)
+                        }
+                    }
+                }).catch(reject)
+            }).catch(reject)
+        })
+        ready.then(| node: browser.Value | {
+            let ctx = session.context
+            node.port.onmessage = | event: browser.Value | {
+                var i = 0
+                while i < levels.length {
+                    levels[i].value = event.data[i]
+                    i += 1
+                }
+            }
+            node.onprocessorerror = | fault: browser.Value | {
+                player.pause()
+                controls.disabled = true
+                status.textContent = panel.dataset.stopped
+            }
+            let update = | change: browser.Value | {
+                value.value = gain.value + "%"
+                cue_volume(ui)
+                node.port.postMessage(browser.Array(gain.valueAsNumber / 100, mute.checked))
+            }
+            update(click)
+            node.connect(ctx.destination)
+            let dry = ctx.createGain()
+            ctx.createMediaElementSource(player).connect(dry)
+            dry.connect(node)
+            if env.AbortController && root && ctx.sampleRate == 48000 {
+                audition_bind(ui, ctx, node, dry)
+            }
+            let refresh = | event: browser.Value | {
+                latency(base, ctx.baseLatency)
+                latency(output, ctx.outputLatency)
+                underruns(gaps, ctx)
+            }
+            if gaps {
+                player.addEventListener("timeupdate", | event: browser.Value | {
+                    underruns(gaps, ctx)
+                })
+            }
+            refresh(click)
+            ctx.addEventListener("statechange", refresh)
+            ctx.addEventListener("sinkchange", | event: browser.Value | {
+                refresh(event)
+                // Only the player routed through this monitor changed outputs.
+                player.dispatchEvent(browser.New(env.Event, "shimu-sinkchange"))
+            })
+            player.addEventListener("play", | play: browser.Value | {
+                ctx.resume()
+                refresh(play)
+            })
+            ui.pending = false
+            if root && !root.hidden {
+                cue_lock(ui)
+                cue_output(ui, ctx)
+            }
+            controls.oninput = update
+            controls.disabled = false
+            start.hidden = true
+            status.textContent = panel.dataset.active
+            session.pending = false
+            env.clearTimeout(session.timer)
+        }).catch(| problem: browser.Value | {
+            session.pending = false
+            env.clearTimeout(session.timer)
+            if session.context {
+                session.context.close()
+            }
+            ui.pending = false
+            start.disabled = false
+            if root && !root.hidden {
+                cue_lock(ui)
+            }
+            status.textContent = panel.dataset.failed
+        })
+    }
+}
+
+// Map a selection's media time onto its position in the full timeline.
+// All lanes share one CSS property and one pending paint per player.
+func follow(surface: browser.Value, player: browser.Value) {
+    let env = browser.Global()
+    let frames = env.Number(surface.dataset.frames)
+    let start = env.Number(surface.dataset.start)
+    let stop = env.Number(surface.dataset.stop)
+    if !env.Number.isSafeInteger(frames) || !env.Number.isSafeInteger(start) || !env.Number.isSafeInteger(stop) || start < 0 || stop <= start || stop > frames {
+        return
+    }
+    let span = stop - start
+    let clock = browser.Object.{ queued: false, last: -1 }
+    clock.paint = | stamp: browser.Value | {
+        clock.queued = false
+        let length = player.duration
+        if !env.Number.isFinite(length) || length <= 0 {
+            return
+        }
+        let ratio = env.Math.min(1, env.Math.max(0, player.currentTime / length))
+        let position = 100 * (start + ratio * span) / frames
+        if position != clock.last {
+            surface.style.setProperty("--shimu-position", position + "%")
+            if clock.last < 0 {
+                surface.dataset.shimuReady = "true"
+            }
+            clock.last = position
+        }
+        if !player.paused && !player.ended {
+            clock.queued = true
+            env.requestAnimationFrame(clock.paint)
+        }
+    }
+    let refresh = | event: browser.Value | {
+        if !clock.queued {
+            clock.queued = true
+            env.requestAnimationFrame(clock.paint)
+        }
+    }
+    player.addEventListener("durationchange", refresh)
+    player.addEventListener("playing", refresh)
+    player.addEventListener("pause", refresh)
+    player.addEventListener("seeked", refresh)
+    player.addEventListener("ended", refresh)
+    refresh(player)
+    surface.addEventListener("click", | event: browser.Value | {
+        let lane = event.target.closest("[data-shimu-seek]")
+        if !lane || !surface.contains(lane) || !env.Number.isFinite(player.duration) || player.duration <= 0 {
+            return
+        }
+        let rect = lane.getBoundingClientRect()
+        if rect.width <= 0 {
+            return
+        }
+        let frame = (event.clientX - rect.left) * frames / rect.width
+        let fraction = env.Math.min(1, env.Math.max(0, (frame - start) / span))
+        player.currentTime = fraction * player.duration
+    })
+}
+
+func main() {
+    let env = browser.Global()
+    let timelines = env.document.querySelectorAll("[data-shimu-timeline]")
+    var t = 0
+    while t < timelines.length {
+        let surface = timelines[t]
+        let media = env.document.getElementById(surface.dataset.shimuTimeline)
+        if media {
+            follow(surface, media)
+        }
+        t += 1
+    }
+    let panels = env.document.querySelectorAll("[data-shimu-audio]")
+    var i = 0
+    while i < panels.length {
+        let panel = panels[i]
+        let player = env.document.getElementById(panel.dataset.shimuAudio)
+        if player {
+            attach(panel, player)
+        }
+        i += 1
+    }
+}

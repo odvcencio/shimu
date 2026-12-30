@@ -1,0 +1,1185 @@
+// shimu.assetpipe.bcn — Pure-Kuda zero-alloc block texture codecs:
+// BC1 (DXT1), BC3 (DXT5), BC4, BC5 (normal XY + Z reconstruct),
+// BC7 (Mode 6 RGBA), and ETC2 RGB8.
+pkg shimu.assetpipe.bcn
+
+func clampI32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func clampU8(x: i32) -> u8 {
+    return clampI32(x, 0, 255) as u8
+}
+
+func clampF32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x == x) {
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func putU16LE(mut out: []mut u8, off: usize, v: u16) {
+    out[off] = (v & 0xFFu16) as u8
+    out[off + 1] = ((v >> 8u16) & 0xFFu16) as u8
+}
+
+func getU16LE(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func putU32LE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = (v & 0xFFu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 3] = ((v >> 24u32) & 0xFFu32) as u8
+}
+
+func getU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func rgbTo565(r: u8, g: u8, b: u8) -> u16 {
+    let r5 = (((r as u32) * 31u32 + 127u32) / 255u32) as u16
+    let g6 = (((g as u32) * 63u32 + 127u32) / 255u32) as u16
+    let b5 = (((b as u32) * 31u32 + 127u32) / 255u32) as u16
+    return (r5 << 11u16) | (g6 << 5u16) | b5
+}
+
+func rgb565To888(c: u16) -> [3]u8 {
+    let r5 = ((c >> 11u16) & 31u16) as u32
+    let g6 = ((c >> 5u16) & 63u16) as u32
+    let b5 = (c & 31u16) as u32
+    let r = ((r5 << 3u32) | (r5 >> 2u32)) as u8
+    let g = ((g6 << 2u32) | (g6 >> 4u32)) as u8
+    let b = ((b5 << 3u32) | (b5 >> 2u32)) as u8
+    return [r, g, b]
+}
+
+func colorDistSq(r0: i32, g0: i32, b0: i32, r1: i32, g1: i32, b1: i32) -> i32 {
+    let dr = r0 - r1
+    let dg = g0 - g1
+    let db = b0 - b1
+    return dr * dr + dg * dg + db * db
+}
+
+// ── BC1 (DXT1) ──────────────────────────────────────────────────────────────
+
+func EncodeBC1Block(rgba: []u8, mut out: []mut u8) {
+    if rgba.len < 64 || out.len < 8 {
+        return
+    }
+    var min_r: i32 = 255
+    var min_g: i32 = 255
+    var min_b: i32 = 255
+    var max_r: i32 = 0
+    var max_g: i32 = 0
+    var max_b: i32 = 0
+    for i in 0..16 {
+        let r = rgba[i * 4] as i32
+        let g = rgba[i * 4 + 1] as i32
+        let b = rgba[i * 4 + 2] as i32
+        if r < min_r { min_r = r }
+        if g < min_g { min_g = g }
+        if b < min_b { min_b = b }
+        if r > max_r { max_r = r }
+        if g > max_g { max_g = g }
+        if b > max_b { max_b = b }
+    }
+
+    // Refine endpoints using bounding-box diagonal projection to handle
+    // anti-correlated color ramps cleanly.
+    let dr = (max_r - min_r) as f32
+    let dg = (max_g - min_g) as f32
+    let db = (max_b - min_b) as f32
+    var best_lo_idx: usize = 0
+    var best_hi_idx: usize = 0
+    var min_proj: f32 = 1000000000.0f32
+    var max_proj: f32 = -1000000000.0f32
+    if dr * dr + dg * dg + db * db > 0.0f32 {
+        // Compute centroid + dominant axis via 2 power-iteration steps.
+        var mr: f32 = 0.0f32
+        var mg: f32 = 0.0f32
+        var mb: f32 = 0.0f32
+        for i in 0..16 {
+            mr += rgba[i * 4] as f32
+            mg += rgba[i * 4 + 1] as f32
+            mb += rgba[i * 4 + 2] as f32
+        }
+        mr /= 16.0f32
+        mg /= 16.0f32
+        mb /= 16.0f32
+        var ax = dr
+        var ay = dg
+        var az = db
+        for _ in 0..3 {
+            var nx: f32 = 0.0f32
+            var ny: f32 = 0.0f32
+            var nz: f32 = 0.0f32
+            for i in 0..16 {
+                let pr = (rgba[i * 4] as f32) - mr
+                let pg = (rgba[i * 4 + 1] as f32) - mg
+                let pb = (rgba[i * 4 + 2] as f32) - mb
+                let dot = pr * ax + pg * ay + pb * az
+                nx += pr * dot
+                ny += pg * dot
+                nz += pb * dot
+            }
+            if nx * nx + ny * ny + nz * nz > 0.0001f32 {
+                ax = nx
+                ay = ny
+                az = nz
+            }
+        }
+        for i in 0..16 {
+            let p = ((rgba[i * 4] as f32) - mr) * ax + ((rgba[i * 4 + 1] as f32) - mg) * ay + ((rgba[i * 4 + 2] as f32) - mb) * az
+            if p < min_proj {
+                min_proj = p
+                best_lo_idx = i
+            }
+            if p > max_proj {
+                max_proj = p
+                best_hi_idx = i
+            }
+        }
+    }
+    var c0 = rgbTo565(rgba[best_hi_idx * 4], rgba[best_hi_idx * 4 + 1], rgba[best_hi_idx * 4 + 2])
+    var c1 = rgbTo565(rgba[best_lo_idx * 4], rgba[best_lo_idx * 4 + 1], rgba[best_lo_idx * 4 + 2])
+    if c0 < c1 {
+        let tmp = c0
+        c0 = c1
+        c1 = tmp
+    }
+    var pal_r: [4]i32
+    var pal_g: [4]i32
+    var pal_b: [4]i32
+    let p0 = rgb565To888(c0)
+    let p1 = rgb565To888(c1)
+    pal_r[0] = p0[0] as i32
+    pal_g[0] = p0[1] as i32
+    pal_b[0] = p0[2] as i32
+    pal_r[1] = p1[0] as i32
+    pal_g[1] = p1[1] as i32
+    pal_b[1] = p1[2] as i32
+    if c0 > c1 {
+        pal_r[2] = (2 * pal_r[0] + pal_r[1]) / 3
+        pal_g[2] = (2 * pal_g[0] + pal_g[1]) / 3
+        pal_b[2] = (2 * pal_b[0] + pal_b[1]) / 3
+        pal_r[3] = (pal_r[0] + 2 * pal_r[1]) / 3
+        pal_g[3] = (pal_g[0] + 2 * pal_g[1]) / 3
+        pal_b[3] = (pal_b[0] + 2 * pal_b[1]) / 3
+    } else {
+        pal_r[2] = (pal_r[0] + pal_r[1]) / 2
+        pal_g[2] = (pal_g[0] + pal_g[1]) / 2
+        pal_b[2] = (pal_b[0] + pal_b[1]) / 2
+        pal_r[3] = 0
+        pal_g[3] = 0
+        pal_b[3] = 0
+    }
+    var indices: u32 = 0u32
+    var pal_count: usize = 1
+    if c0 > c1 {
+        pal_count = 4
+    }
+    for i in 0..16 {
+        let r = rgba[i * 4] as i32
+        let g = rgba[i * 4 + 1] as i32
+        let b = rgba[i * 4 + 2] as i32
+        var best_k: u32 = 0u32
+        var best_d = colorDistSq(r, g, b, pal_r[0], pal_g[0], pal_b[0])
+        for k in 1..pal_count {
+            let d = colorDistSq(r, g, b, pal_r[k], pal_g[k], pal_b[k])
+            if d < best_d {
+                best_d = d
+                best_k = k as u32
+            }
+        }
+        indices |= best_k << ((i * 2) as u32)
+    }
+    putU16LE(out, 0, c0)
+    putU16LE(out, 2, c1)
+    putU32LE(out, 4, indices)
+}
+
+func DecodeBC1Block(block: []u8, mut out_rgba: []mut u8) {
+    if block.len < 8 || out_rgba.len < 64 {
+        return
+    }
+    let c0 = getU16LE(block, 0)
+    let c1 = getU16LE(block, 2)
+    let indices = getU32LE(block, 4)
+    let p0 = rgb565To888(c0)
+    let p1 = rgb565To888(c1)
+    var pr: [4]u8
+    var pg: [4]u8
+    var pb: [4]u8
+    var pa: [4]u8
+    pr[0] = p0[0]
+    pg[0] = p0[1]
+    pb[0] = p0[2]
+    pa[0] = 255u8
+    pr[1] = p1[0]
+    pg[1] = p1[1]
+    pb[1] = p1[2]
+    pa[1] = 255u8
+    if c0 > c1 {
+        pr[2] = ((2 * (p0[0] as u32) + (p1[0] as u32)) / 3u32) as u8
+        pg[2] = ((2 * (p0[1] as u32) + (p1[1] as u32)) / 3u32) as u8
+        pb[2] = ((2 * (p0[2] as u32) + (p1[2] as u32)) / 3u32) as u8
+        pa[2] = 255u8
+        pr[3] = (((p0[0] as u32) + 2 * (p1[0] as u32)) / 3u32) as u8
+        pg[3] = (((p0[1] as u32) + 2 * (p1[1] as u32)) / 3u32) as u8
+        pb[3] = (((p0[2] as u32) + 2 * (p1[2] as u32)) / 3u32) as u8
+        pa[3] = 255u8
+    } else {
+        pr[2] = (((p0[0] as u32) + (p1[0] as u32)) / 2u32) as u8
+        pg[2] = (((p0[1] as u32) + (p1[1] as u32)) / 2u32) as u8
+        pb[2] = (((p0[2] as u32) + (p1[2] as u32)) / 2u32) as u8
+        pa[2] = 255u8
+        pr[3] = 0u8
+        pg[3] = 0u8
+        pb[3] = 0u8
+        pa[3] = 0u8
+    }
+    for i in 0..16 {
+        let k = ((indices >> ((i * 2) as u32)) & 3u32) as usize
+        out_rgba[i * 4] = pr[k]
+        out_rgba[i * 4 + 1] = pg[k]
+        out_rgba[i * 4 + 2] = pb[k]
+        out_rgba[i * 4 + 3] = pa[k]
+    }
+}
+
+// ── BC4 (single-channel) ────────────────────────────────────────────────────
+
+func EncodeBC4Block(values: []u8, mut out: []mut u8) {
+    if values.len < 16 || out.len < 8 {
+        return
+    }
+    var mn: u8 = 255u8
+    var mx: u8 = 0u8
+    for i in 0..16 {
+        if values[i] < mn { mn = values[i] }
+        if values[i] > mx { mx = values[i] }
+    }
+    // Use 8-value mode (e0 > e1) whenever there's any spread.
+    let e0 = mx
+    let e1 = mn
+    var pal: [8]i32
+    pal[0] = e0 as i32
+    pal[1] = e1 as i32
+    if e0 > e1 {
+        for k in 1..7 {
+            pal[k + 1] = ((7 - k) * (e0 as i32) + k * (e1 as i32)) / 7
+        }
+    } else {
+        for k in 2..8 {
+            pal[k] = e0 as i32
+        }
+    }
+    var bits: u64 = 0u64
+    var count: usize = 1
+    if e0 > e1 {
+        count = 8
+    }
+    for i in 0..16 {
+        let v = values[i] as i32
+        var best_k: u64 = 0u64
+        var best_d = v - pal[0]
+        if best_d < 0 { best_d = -best_d }
+        for k in 1..count {
+            var d = v - pal[k]
+            if d < 0 { d = -d }
+            if d < best_d {
+                best_d = d
+                best_k = k as u64
+            }
+        }
+        bits |= best_k << ((i * 3) as u64)
+    }
+    out[0] = e0
+    out[1] = e1
+    for b in 0..6 {
+        out[2 + b] = ((bits >> ((b * 8) as u64)) & 0xFFu64) as u8
+    }
+}
+
+func DecodeBC4Block(block: []u8, mut out_chan: []mut u8) {
+    if block.len < 8 || out_chan.len < 16 {
+        return
+    }
+    let e0 = block[0] as u32
+    let e1 = block[1] as u32
+    var pal: [8]u8
+    pal[0] = e0 as u8
+    pal[1] = e1 as u8
+    if e0 > e1 {
+        pal[2] = ((6u32 * e0 + 1u32 * e1) / 7u32) as u8
+        pal[3] = ((5u32 * e0 + 2u32 * e1) / 7u32) as u8
+        pal[4] = ((4u32 * e0 + 3u32 * e1) / 7u32) as u8
+        pal[5] = ((3u32 * e0 + 4u32 * e1) / 7u32) as u8
+        pal[6] = ((2u32 * e0 + 5u32 * e1) / 7u32) as u8
+        pal[7] = ((1u32 * e0 + 6u32 * e1) / 7u32) as u8
+    } else {
+        pal[2] = ((4u32 * e0 + 1u32 * e1) / 5u32) as u8
+        pal[3] = ((3u32 * e0 + 2u32 * e1) / 5u32) as u8
+        pal[4] = ((2u32 * e0 + 3u32 * e1) / 5u32) as u8
+        pal[5] = ((1u32 * e0 + 4u32 * e1) / 5u32) as u8
+        pal[6] = 0u8
+        pal[7] = 255u8
+    }
+    var bits: u64 = 0u64
+    for b in 0..6 {
+        bits |= (block[2 + b] as u64) << ((b * 8) as u64)
+    }
+    for i in 0..16 {
+        let idx = ((bits >> ((i * 3) as u64)) & 7u64) as usize
+        out_chan[i] = pal[idx]
+    }
+}
+
+// ── BC3 (DXT5) ──────────────────────────────────────────────────────────────
+
+func EncodeBC3Block(rgba: []u8, mut out: []mut u8) {
+    if rgba.len < 64 || out.len < 16 {
+        return
+    }
+    var alpha: [16]u8
+    for i in 0..16 {
+        alpha[i] = rgba[i * 4 + 3]
+    }
+    EncodeBC4Block(alpha[..], out[0..8])
+    EncodeBC1Block(rgba, out[8..16])
+}
+
+func DecodeBC3Block(block: []u8, mut out_rgba: []mut u8) {
+    if block.len < 16 || out_rgba.len < 64 {
+        return
+    }
+    var alpha: [16]u8
+    DecodeBC4Block(block[0..8], alpha[..])
+    DecodeBC1Block(block[8..16], out_rgba)
+    for i in 0..16 {
+        out_rgba[i * 4 + 3] = alpha[i]
+    }
+}
+
+// ── BC5 (Normal Map XY with unit-Z reconstruction) ──────────────────────────
+
+func EncodeBC5Block(rgba: []u8, mut out: []mut u8) {
+    if rgba.len < 64 || out.len < 16 {
+        return
+    }
+    var r: [16]u8
+    var g: [16]u8
+    for i in 0..16 {
+        r[i] = rgba[i * 4]
+        g[i] = rgba[i * 4 + 1]
+    }
+    EncodeBC4Block(r[..], out[0..8])
+    EncodeBC4Block(g[..], out[8..16])
+}
+
+func DecodeBC5Block(block: []u8, mut out_rgba: []mut u8) {
+    if block.len < 16 || out_rgba.len < 64 {
+        return
+    }
+    var r: [16]u8
+    var g: [16]u8
+    DecodeBC4Block(block[0..8], r[..])
+    DecodeBC4Block(block[8..16], g[..])
+    for i in 0..16 {
+        let nx = (r[i] as f32) / 127.5f32 - 1.0f32
+        let ny = (g[i] as f32) / 127.5f32 - 1.0f32
+        var z2 = 1.0f32 - nx * nx - ny * ny
+        if z2 < 0.0f32 {
+            z2 = 0.0f32
+        }
+        let nz = clampF32(math.sqrt(z2), 0.0f32, 1.0f32)
+        out_rgba[i * 4] = r[i]
+        out_rgba[i * 4 + 1] = g[i]
+        out_rgba[i * 4 + 2] = clampU8(((nz * 0.5f32 + 0.5f32) * 255.0f32 + 0.5f32) as i32)
+        out_rgba[i * 4 + 3] = 255u8
+    }
+}
+
+// ── BC7 (Mode 6 RGBA: 1 subset, 7.7.7.7 + shared P-bit, 4-bit indices) ──────
+
+func bc7WriteBits(mut out: []mut u8, bit_pos: &mut usize, val: u32, count: usize) {
+    var pos = *bit_pos
+    for b in 0..count {
+        let byte_idx = pos / 8
+        let bit_idx = (pos % 8) as u8
+        let bit = ((val >> (b as u32)) & 1u32) as u8
+        if bit != 0u8 {
+            out[byte_idx] = out[byte_idx] | (1u8 << bit_idx)
+        }
+        pos += 1
+    }
+    *bit_pos = pos
+}
+
+func bc7ReadBits(src: []u8, bit_pos: &mut usize, count: usize) -> u32 {
+    var pos = *bit_pos
+    var val: u32 = 0u32
+    for b in 0..count {
+        let byte_idx = pos / 8
+        let bit_idx = (pos % 8) as u8
+        let bit = ((src[byte_idx] >> bit_idx) & 1u8) as u32
+        val |= bit << (b as u32)
+        pos += 1
+    }
+    *bit_pos = pos
+    return val
+}
+
+func bc7Weight4(idx: usize) -> u32 {
+    let w: [16]u32 = [0u32, 4u32, 9u32, 13u32, 17u32, 21u32, 26u32, 30u32, 34u32, 38u32, 43u32, 47u32, 51u32, 55u32, 60u32, 64u32]
+    return w[idx & 15]
+}
+
+func bc7Interp(e0: u32, e1: u32, w: u32) -> u8 {
+    return (((64u32 - w) * e0 + w * e1 + 32u32) >> 6u32) as u8
+}
+
+func EncodeBC7Mode6Block(rgba: []u8, mut out: []mut u8) {
+    if rgba.len < 64 || out.len < 16 {
+        return
+    }
+    for i in 0..16 {
+        out[i] = 0u8
+    }
+    // Find dominant RGBA axis via centroid + power iteration.
+    var mean: [4]f32
+    for i in 0..16 {
+        for c in 0..4 {
+            mean[c] += rgba[i * 4 + c] as f32
+        }
+    }
+    for c in 0..4 {
+        mean[c] /= 16.0f32
+    }
+    var axis: [4]f32 = [1.0f32, 1.0f32, 1.0f32, 0.5f32]
+    for _ in 0..4 {
+        var next: [4]f32
+        for i in 0..16 {
+            var d: [4]f32
+            var dot: f32 = 0.0f32
+            for c in 0..4 {
+                d[c] = (rgba[i * 4 + c] as f32) - mean[c]
+                dot += d[c] * axis[c]
+            }
+            for c in 0..4 {
+                next[c] += d[c] * dot
+            }
+        }
+        let l2 = next[0] * next[0] + next[1] * next[1] + next[2] * next[2] + next[3] * next[3]
+        if l2 > 0.0001f32 {
+            let inv = 1.0f32 / math.sqrt(l2)
+            for c in 0..4 {
+                axis[c] = next[c] * inv
+            }
+        }
+    }
+    var lo_i: usize = 0
+    var hi_i: usize = 0
+    var lo_p: f32 = 1000000000.0f32
+    var hi_p: f32 = -1000000000.0f32
+    for i in 0..16 {
+        var dot: f32 = 0.0f32
+        for c in 0..4 {
+            dot += ((rgba[i * 4 + c] as f32) - mean[c]) * axis[c]
+        }
+        if dot < lo_p {
+            lo_p = dot
+            lo_i = i
+        }
+        if dot > hi_p {
+            hi_p = dot
+            hi_i = i
+        }
+    }
+    var e0: [4]u32
+    var e1: [4]u32
+    for c in 0..4 {
+        e0[c] = rgba[lo_i * 4 + c] as u32
+        e1[c] = rgba[hi_i * 4 + c] as u32
+    }
+    // Derive shared P-bit per endpoint from majority LSB of RGBA.
+    var lsb0: u32 = 0u32
+    var lsb1: u32 = 0u32
+    for c in 0..4 {
+        lsb0 += e0[c] & 1u32
+        lsb1 += e1[c] & 1u32
+    }
+    var p0: u32 = 0u32
+    if lsb0 >= 2u32 {
+        p0 = 1u32
+    }
+    var p1: u32 = 0u32
+    if lsb1 >= 2u32 {
+        p1 = 1u32
+    }
+    var ep0_7: [4]u32
+    var ep1_7: [4]u32
+    var eff0: [4]u32
+    var eff1: [4]u32
+    for c in 0..4 {
+        ep0_7[c] = e0[c] >> 1u32
+        ep1_7[c] = e1[c] >> 1u32
+        eff0[c] = (ep0_7[c] << 1u32) | p0
+        eff1[c] = (ep1_7[c] << 1u32) | p1
+    }
+
+    var idx: [16]usize
+    for i in 0..16 {
+        var best_k: usize = 0
+        var best_err: i32 = 2000000000
+        for k in 0..16 {
+            let w = bc7Weight4(k)
+            var err: i32 = 0
+            for c in 0..4 {
+                let pred = bc7Interp(eff0[c], eff1[c], w) as i32
+                let d = (rgba[i * 4 + c] as i32) - pred
+                err += d * d
+            }
+            if err < best_err {
+                best_err = err
+                best_k = k
+            }
+        }
+        idx[i] = best_k
+    }
+
+    // BC7 anchor fix: index 0 MSB must be 0 (< 8). Swap endpoints & invert if needed.
+    if idx[0] >= 8 {
+        for c in 0..4 {
+            let t = ep0_7[c]
+            ep0_7[c] = ep1_7[c]
+            ep1_7[c] = t
+        }
+        let tp = p0
+        p0 = p1
+        p1 = tp
+        for i in 0..16 {
+            idx[i] = 15 - idx[i]
+        }
+    }
+
+    var bit_pos: usize = 0
+    // Mode 6: 0b1000000 (7 bits, bit 6 set).
+    bc7WriteBits(out, &mut bit_pos, 0x40u32, 7)
+    for c in 0..4 {
+        bc7WriteBits(out, &mut bit_pos, ep0_7[c], 7)
+        bc7WriteBits(out, &mut bit_pos, ep1_7[c], 7)
+    }
+    bc7WriteBits(out, &mut bit_pos, p0, 1)
+    bc7WriteBits(out, &mut bit_pos, p1, 1)
+    bc7WriteBits(out, &mut bit_pos, idx[0] as u32, 3)
+    for i in 1..16 {
+        bc7WriteBits(out, &mut bit_pos, idx[i] as u32, 4)
+    }
+}
+
+func DecodeBC7Block(block: []u8, mut out_rgba: []mut u8) {
+    if block.len < 16 || out_rgba.len < 64 {
+        return
+    }
+    // Check mode 6 (LSB-first: bits 0..5 == 0, bit 6 == 1).
+    if (block[0] & 0x7Fu8) != 0x40u8 {
+        for i in 0..64 {
+            out_rgba[i] = 0u8
+        }
+        return
+    }
+    var bit_pos: usize = 7
+    var ep0_7: [4]u32
+    var ep1_7: [4]u32
+    for c in 0..4 {
+        ep0_7[c] = bc7ReadBits(block, &mut bit_pos, 7)
+        ep1_7[c] = bc7ReadBits(block, &mut bit_pos, 7)
+    }
+    let p0 = bc7ReadBits(block, &mut bit_pos, 1)
+    let p1 = bc7ReadBits(block, &mut bit_pos, 1)
+    var eff0: [4]u32
+    var eff1: [4]u32
+    for c in 0..4 {
+        eff0[c] = (ep0_7[c] << 1u32) | p0
+        eff1[c] = (ep1_7[c] << 1u32) | p1
+    }
+    let idx0 = bc7ReadBits(block, &mut bit_pos, 3) as usize
+    let w0 = bc7Weight4(idx0)
+    for c in 0..4 {
+        out_rgba[c] = bc7Interp(eff0[c], eff1[c], w0)
+    }
+    for i in 1..16 {
+        let idx = bc7ReadBits(block, &mut bit_pos, 4) as usize
+        let w = bc7Weight4(idx)
+        for c in 0..4 {
+            out_rgba[i * 4 + c] = bc7Interp(eff0[c], eff1[c], w)
+        }
+    }
+}
+
+// ── ETC2 RGB8 ───────────────────────────────────────────────────────────────
+
+func etc2Modifier(table: usize, sel: usize) -> i32 {
+    // Khronos ETC2 modifier table: 8 codewords x 4 pixel indices.
+    let mod_tbl: [32]i32 = [
+        2, 8, -2, -8,
+        5, 17, -5, -17,
+        9, 29, -9, -29,
+        13, 42, -13, -42,
+        18, 60, -18, -60,
+        24, 80, -24, -80,
+        33, 106, -33, -106,
+        47, 183, -47, -183,
+    ]
+    return mod_tbl[table * 4 + (sel & 3)]
+}
+
+func etc2SubblockPixel(sub: usize, k: usize, flip: bool) -> [2]usize {
+    if !flip {
+        // Vertical split: sub 0 is x in 0..1, sub 1 is x in 2..3.
+        let x = sub * 2 + (k / 4)
+        let y = k % 4
+        return [x, y]
+    }
+    // Horizontal split: sub 0 is y in 0..1, sub 1 is y in 2..3.
+    let x = k / 2
+    let y = sub * 2 + (k % 2)
+    return [x, y]
+}
+
+func etc2FitSubblock(rgba: []u8, sub: usize, flip: bool, base_r: i32, base_g: i32, base_b: i32) -> [3]i32 {
+    // Returns [best_table, best_err, packed_sel_mask].
+    var best_tbl: i32 = 0
+    var best_err: i32 = 2000000000
+    var best_sels: i32 = 0
+    for tbl in 0..8 {
+        var total_err: i32 = 0
+        var packed: i32 = 0
+        for k in 0..8 {
+            let xy = etc2SubblockPixel(sub, k, flip)
+            let p = (xy[1] * 4 + xy[0]) * 4
+            let r = rgba[p] as i32
+            let g = rgba[p + 1] as i32
+            let b = rgba[p + 2] as i32
+            var min_e: i32 = 2000000000
+            var min_s: i32 = 0
+            for s in 0..4 {
+                let m = etc2Modifier(tbl, s)
+                let pr = clampI32(base_r + m, 0, 255)
+                let pg = clampI32(base_g + m, 0, 255)
+                let pb = clampI32(base_b + m, 0, 255)
+                let e = colorDistSq(r, g, b, pr, pg, pb)
+                if e < min_e {
+                    min_e = e
+                    min_s = s as i32
+                }
+            }
+            total_err += min_e
+            packed |= min_s << ((k * 2) as u32)
+        }
+        if total_err < best_err {
+            best_err = total_err
+            best_tbl = tbl as i32
+            best_sels = packed
+        }
+    }
+    return [best_tbl, best_err, best_sels]
+}
+
+func etc2AvgSubblock(rgba: []u8, sub: usize, flip: bool) -> [3]i32 {
+    var sr: i32 = 0
+    var sg: i32 = 0
+    var sb: i32 = 0
+    for k in 0..8 {
+        let xy = etc2SubblockPixel(sub, k, flip)
+        let p = (xy[1] * 4 + xy[0]) * 4
+        sr += rgba[p] as i32
+        sg += rgba[p + 1] as i32
+        sb += rgba[p + 2] as i32
+    }
+    return [(sr + 4) / 8, (sg + 4) / 8, (sb + 4) / 8]
+}
+
+func signExtend3(v: u32) -> i32 {
+    if (v & 4u32) != 0u32 {
+        return (v as i32) - 8
+    }
+    return v as i32
+}
+
+func expand4(v: i32) -> i32 {
+    return (v << 4) | v
+}
+
+func expand5(v: i32) -> i32 {
+    return (v << 3) | (v >> 2)
+}
+
+func writeETC2Selectors(mut out: []mut u8, flip: bool, sel0: i32, sel1: i32) {
+    var msb_bits: u16 = 0u16
+    var lsb_bits: u16 = 0u16
+    for sub in 0..2 {
+        var packed = sel1
+        if sub == 0 {
+            packed = sel0
+        }
+        for k in 0..8 {
+            let xy = etc2SubblockPixel(sub, k, flip)
+            let p_idx = xy[0] * 4 + xy[1] // column-major index required by ETC2
+            let s = (packed >> ((k * 2) as u32)) & 3
+            let lsb = (s & 1) as u16
+            let msb = ((s >> 1) & 1) as u16
+            // ETC2 modifier pixel index bit mapping: 0=pos(+,small), 1=pos(+,large), 2=neg(-,small), 3=neg(-,large)
+            var enc_lsb: u16 = lsb
+            var enc_msb: u16 = msb
+            if msb != 0u16 {
+                enc_lsb = lsb
+            }
+            lsb_bits |= enc_lsb << (p_idx as u16)
+            msb_bits |= enc_msb << (p_idx as u16)
+        }
+    }
+    out[4] = ((msb_bits >> 8u16) & 0xFFu16) as u8
+    out[5] = (msb_bits & 0xFFu16) as u8
+    out[6] = ((lsb_bits >> 8u16) & 0xFFu16) as u8
+    out[7] = (lsb_bits & 0xFFu16) as u8
+}
+
+func EncodeETC2Block(rgba: []u8, mut out: []mut u8) {
+    if rgba.len < 64 || out.len < 8 {
+        return
+    }
+    var best_err: i32 = 2000000000
+    var best_flip: bool = false
+    var best_diff: bool = false
+    var best_b0: u8 = 0u8
+    var best_b1: u8 = 0u8
+    var best_b2: u8 = 0u8
+    var best_t0: i32 = 0
+    var best_t1: i32 = 0
+    var best_s0: i32 = 0
+    var best_s1: i32 = 0
+
+    for fi in 0..2 {
+        let flip = fi == 1
+        let a0 = etc2AvgSubblock(rgba, 0, flip)
+        let a1 = etc2AvgSubblock(rgba, 1, flip)
+
+        // Try Differential mode (5-bit base + 3-bit signed delta in [-4, 3]).
+        let r0_5 = clampI32((a0[0] * 31 + 127) / 255, 0, 31)
+        let g0_5 = clampI32((a0[1] * 31 + 127) / 255, 0, 31)
+        let b0_5 = clampI32((a0[2] * 31 + 127) / 255, 0, 31)
+        let r1_5 = clampI32((a1[0] * 31 + 127) / 255, 0, 31)
+        let g1_5 = clampI32((a1[1] * 31 + 127) / 255, 0, 31)
+        let b1_5 = clampI32((a1[2] * 31 + 127) / 255, 0, 31)
+        let dr = r1_5 - r0_5
+        let dg = g1_5 - g0_5
+        let db = b1_5 - b0_5
+        if dr >= -4 && dr <= 3 && dg >= -4 && dg <= 3 && db >= -4 && db <= 3 {
+            let f0 = etc2FitSubblock(rgba, 0, flip, expand5(r0_5), expand5(g0_5), expand5(b0_5))
+            let f1 = etc2FitSubblock(rgba, 1, flip, expand5(r1_5), expand5(g1_5), expand5(b1_5))
+            let err = f0[1] + f1[1]
+            if err < best_err {
+                best_err = err
+                best_flip = flip
+                best_diff = true
+                best_b0 = ((r0_5 << 3) | (dr & 7)) as u8
+                best_b1 = ((g0_5 << 3) | (dg & 7)) as u8
+                best_b2 = ((b0_5 << 3) | (db & 7)) as u8
+                best_t0 = f0[0]
+                best_t1 = f1[0]
+                best_s0 = f0[2]
+                best_s1 = f1[2]
+            }
+        }
+
+        // Try Individual mode (4-bit + 4-bit).
+        let r0_4 = clampI32((a0[0] * 15 + 127) / 255, 0, 15)
+        let g0_4 = clampI32((a0[1] * 15 + 127) / 255, 0, 15)
+        let b0_4 = clampI32((a0[2] * 15 + 127) / 255, 0, 15)
+        let r1_4 = clampI32((a1[0] * 15 + 127) / 255, 0, 15)
+        let g1_4 = clampI32((a1[1] * 15 + 127) / 255, 0, 15)
+        let b1_4 = clampI32((a1[2] * 15 + 127) / 255, 0, 15)
+        let fi0 = etc2FitSubblock(rgba, 0, flip, expand4(r0_4), expand4(g0_4), expand4(b0_4))
+        let fi1 = etc2FitSubblock(rgba, 1, flip, expand4(r1_4), expand4(g1_4), expand4(b1_4))
+        let err_i = fi0[1] + fi1[1]
+        if err_i < best_err {
+            best_err = err_i
+            best_flip = flip
+            best_diff = false
+            best_b0 = ((r0_4 << 4) | r1_4) as u8
+            best_b1 = ((g0_4 << 4) | g1_4) as u8
+            best_b2 = ((b0_4 << 4) | b1_4) as u8
+            best_t0 = fi0[0]
+            best_t1 = fi1[0]
+            best_s0 = fi0[2]
+            best_s1 = fi1[2]
+        }
+    }
+
+    out[0] = best_b0
+    out[1] = best_b1
+    out[2] = best_b2
+    var b3 = ((best_t0 << 5) | (best_t1 << 2)) as u8
+    if best_diff {
+        b3 = b3 | 2u8
+    }
+    if best_flip {
+        b3 = b3 | 1u8
+    }
+    out[3] = b3
+    writeETC2Selectors(out, best_flip, best_s0, best_s1)
+}
+
+func etc2Distance(idx: usize) -> i32 {
+    let dist: [8]i32 = [3, 6, 11, 16, 23, 32, 41, 64]
+    return dist[idx & 7]
+}
+
+func etc2PixelSel(block: []u8, x: usize, y: usize) -> usize {
+    let p_idx = x * 4 + y
+    let msb_all = ((block[4] as u16) << 8u16) | (block[5] as u16)
+    let lsb_all = ((block[6] as u16) << 8u16) | (block[7] as u16)
+    let msb = ((msb_all >> (p_idx as u16)) & 1u16) as usize
+    let lsb = ((lsb_all >> (p_idx as u16)) & 1u16) as usize
+    return (msb << 1) | lsb
+}
+
+func DecodeETC2Block(block: []u8, mut out_rgba: []mut u8) {
+    if block.len < 8 || out_rgba.len < 64 {
+        return
+    }
+    let b0 = block[0] as u32
+    let b1 = block[1] as u32
+    let b2 = block[2] as u32
+    let b3 = block[3] as u32
+    let diff = (b3 & 2u32) != 0u32
+    let flip = (b3 & 1u32) != 0u32
+
+    if diff {
+        let r0 = (b0 >> 3u32) as i32
+        let dr = signExtend3(b0 & 7u32)
+        let g0 = (b1 >> 3u32) as i32
+        let dg = signExtend3(b1 & 7u32)
+        let b0_5 = (b2 >> 3u32) as i32
+        let db = signExtend3(b2 & 7u32)
+        let r1 = r0 + dr
+        let g1 = g0 + dg
+        let b1_5 = b0_5 + db
+
+        // Overflow selects T, H, or Planar mode per Khronos ETC2 spec.
+        if r1 < 0 || r1 > 31 {
+            // T-mode
+            let r1a = (((b0 >> 3u32) & 3u32) << 2u32) | (b0 & 3u32)
+            let g1t = (b1 >> 4u32)
+            let b1t = (b1 & 0xFu32)
+            let r2t = (b2 >> 4u32)
+            let g2t = (b2 & 0xFu32)
+            let b2t = (b3 >> 4u32)
+            let d_idx = (((b3 >> 2u32) & 3u32) << 1u32) | (b3 & 1u32)
+            let d = etc2Distance(d_idx as usize)
+            let c0r = expand4(r1a as i32)
+            let c0g = expand4(g1t as i32)
+            let c0b = expand4(b1t as i32)
+            let c2r = expand4(r2t as i32)
+            let c2g = expand4(g2t as i32)
+            let c2b = expand4(b2t as i32)
+            for y in 0..4 {
+                for x in 0..4 {
+                    let s = etc2PixelSel(block, x, y)
+                    let o = (y * 4 + x) * 4
+                    if s == 0 {
+                        out_rgba[o] = c0r as u8
+                        out_rgba[o + 1] = c0g as u8
+                        out_rgba[o + 2] = c0b as u8
+                    } else if s == 1 {
+                        out_rgba[o] = clampU8(c2r + d)
+                        out_rgba[o + 1] = clampU8(c2g + d)
+                        out_rgba[o + 2] = clampU8(c2b + d)
+                    } else if s == 2 {
+                        out_rgba[o] = c2r as u8
+                        out_rgba[o + 1] = c2g as u8
+                        out_rgba[o + 2] = c2b as u8
+                    } else {
+                        out_rgba[o] = clampU8(c2r - d)
+                        out_rgba[o + 1] = clampU8(c2g - d)
+                        out_rgba[o + 2] = clampU8(c2b - d)
+                    }
+                    out_rgba[o + 3] = 255u8
+                }
+            }
+            return
+        }
+        if g1 < 0 || g1 > 31 {
+            // H-mode
+            let r1h = (b0 >> 3u32) & 0xFu32
+            let g1h = ((b0 & 7u32) << 1u32) | ((b1 >> 4u32) & 1u32)
+            let b1h = (b1 & 8u32) | ((b1 & 3u32) << 1u32) | ((b2 >> 7u32) & 1u32)
+            let r2h = (b2 >> 3u32) & 0xFu32
+            let g2h = ((b2 & 7u32) << 1u32) | ((b3 >> 7u32) & 1u32)
+            let b2h = (b3 >> 3u32) & 0xFu32
+            let c1 = (r1h << 16u32) | (g1h << 8u32) | b1h
+            let c2 = (r2h << 16u32) | (g2h << 8u32) | b2h
+            let da = ((b3 >> 2u32) & 1u32)
+            let db_bit = (b3 & 1u32)
+            var hi_flag: u32 = 0u32
+            if c1 >= c2 {
+                hi_flag = 4u32
+            }
+            let d_idx = (da << 1u32) | db_bit | hi_flag
+            let d = etc2Distance(d_idx as usize)
+            let c0r = expand4(r1h as i32)
+            let c0g = expand4(g1h as i32)
+            let c0b = expand4(b1h as i32)
+            let c2r = expand4(r2h as i32)
+            let c2g = expand4(g2h as i32)
+            let c2b = expand4(b2h as i32)
+            for y in 0..4 {
+                for x in 0..4 {
+                    let s = etc2PixelSel(block, x, y)
+                    let o = (y * 4 + x) * 4
+                    if s == 0 {
+                        out_rgba[o] = clampU8(c0r + d)
+                        out_rgba[o + 1] = clampU8(c0g + d)
+                        out_rgba[o + 2] = clampU8(c0b + d)
+                    } else if s == 1 {
+                        out_rgba[o] = clampU8(c0r - d)
+                        out_rgba[o + 1] = clampU8(c0g - d)
+                        out_rgba[o + 2] = clampU8(c0b - d)
+                    } else if s == 2 {
+                        out_rgba[o] = clampU8(c2r + d)
+                        out_rgba[o + 1] = clampU8(c2g + d)
+                        out_rgba[o + 2] = clampU8(c2b + d)
+                    } else {
+                        out_rgba[o] = clampU8(c2r - d)
+                        out_rgba[o + 1] = clampU8(c2g - d)
+                        out_rgba[o + 2] = clampU8(c2b - d)
+                    }
+                    out_rgba[o + 3] = 255u8
+                }
+            }
+            return
+        }
+        if b1_5 < 0 || b1_5 > 31 {
+            // Planar mode
+            let b4 = block[4] as u32
+            let b5 = block[5] as u32
+            let b6 = block[6] as u32
+            let b7 = block[7] as u32
+            let ro = ((b0 >> 1u32) & 0x3Fu32) as i32
+            let go = (((b0 & 1u32) << 6u32) | ((b1 >> 1u32) & 0x3Fu32)) as i32
+            let bo = (((b1 & 1u32) << 5u32) | (b2 & 0x18u32) | ((b2 & 0x03u32) << 1u32) | ((b3 >> 7u32) & 1u32)) as i32
+            let rh = (((b3 & 0x7Cu32) >> 1u32) | (b3 & 1u32)) as i32
+            let gh = ((b4 >> 1u32) & 0x7Fu32) as i32
+            let bh = (((b4 & 1u32) << 5u32) | ((b5 >> 3u32) & 0x1Fu32)) as i32
+            let rv = (((b5 & 0x07u32) << 3u32) | ((b6 >> 5u32) & 0x07u32)) as i32
+            let gv = (((b6 & 0x1Fu32) << 2u32) | ((b7 >> 6u32) & 0x03u32)) as i32
+            let bv = (b7 & 0x3Fu32) as i32
+            let ro8 = (ro << 2) | (ro >> 4)
+            let go8 = (go << 1) | (go >> 6)
+            let bo8 = (bo << 2) | (bo >> 4)
+            let rh8 = (rh << 2) | (rh >> 4)
+            let gh8 = (gh << 1) | (gh >> 6)
+            let bh8 = (bh << 2) | (bh >> 4)
+            let rv8 = (rv << 2) | (rv >> 4)
+            let gv8 = (gv << 1) | (gv >> 6)
+            let bv8 = (bv << 2) | (bv >> 4)
+            for y in 0..4 {
+                for x in 0..4 {
+                    let xi = x as i32
+                    let yi = y as i32
+                    let o = (y * 4 + x) * 4
+                    out_rgba[o] = clampU8((xi * (rh8 - ro8) + yi * (rv8 - ro8) + 4 * ro8 + 2) >> 2)
+                    out_rgba[o + 1] = clampU8((xi * (gh8 - go8) + yi * (gv8 - go8) + 4 * go8 + 2) >> 2)
+                    out_rgba[o + 2] = clampU8((xi * (bh8 - bo8) + yi * (bv8 - bo8) + 4 * bo8 + 2) >> 2)
+                    out_rgba[o + 3] = 255u8
+                }
+            }
+            return
+        }
+
+        let t0 = ((b3 >> 5u32) & 7u32) as usize
+        let t1 = ((b3 >> 2u32) & 7u32) as usize
+        let br0 = expand5(r0)
+        let bg0 = expand5(g0)
+        let bb0 = expand5(b0_5)
+        let br1 = expand5(r1)
+        let bg1 = expand5(g1)
+        let bb1 = expand5(b1_5)
+        for y in 0..4 {
+            for x in 0..4 {
+                var in_sub1 = x >= 2
+                if flip {
+                    in_sub1 = y >= 2
+                }
+                let s = etc2PixelSel(block, x, y)
+                let o = (y * 4 + x) * 4
+                if !in_sub1 {
+                    let m = etc2Modifier(t0, s)
+                    out_rgba[o] = clampU8(br0 + m)
+                    out_rgba[o + 1] = clampU8(bg0 + m)
+                    out_rgba[o + 2] = clampU8(bb0 + m)
+                } else {
+                    let m = etc2Modifier(t1, s)
+                    out_rgba[o] = clampU8(br1 + m)
+                    out_rgba[o + 1] = clampU8(bg1 + m)
+                    out_rgba[o + 2] = clampU8(bb1 + m)
+                }
+                out_rgba[o + 3] = 255u8
+            }
+        }
+        return
+    }
+
+    // Individual mode.
+    let br0 = expand4((b0 >> 4u32) as i32)
+    let bg0 = expand4((b1 >> 4u32) as i32)
+    let bb0 = expand4((b2 >> 4u32) as i32)
+    let br1 = expand4((b0 & 0xFu32) as i32)
+    let bg1 = expand4((b1 & 0xFu32) as i32)
+    let bb1 = expand4((b2 & 0xFu32) as i32)
+    let t0 = ((b3 >> 5u32) & 7u32) as usize
+    let t1 = ((b3 >> 2u32) & 7u32) as usize
+    for y in 0..4 {
+        for x in 0..4 {
+            var in_sub1 = x >= 2
+            if flip {
+                in_sub1 = y >= 2
+            }
+            let s = etc2PixelSel(block, x, y)
+            let o = (y * 4 + x) * 4
+            if !in_sub1 {
+                let m = etc2Modifier(t0, s)
+                out_rgba[o] = clampU8(br0 + m)
+                out_rgba[o + 1] = clampU8(bg0 + m)
+                out_rgba[o + 2] = clampU8(bb0 + m)
+            } else {
+                let m = etc2Modifier(t1, s)
+                out_rgba[o] = clampU8(br1 + m)
+                out_rgba[o + 1] = clampU8(bg1 + m)
+                out_rgba[o + 2] = clampU8(bb1 + m)
+            }
+            out_rgba[o + 3] = 255u8
+        }
+    }
+}
+
+// ── Image & Quality Helpers ─────────────────────────────────────────────────
+
+func ComputeBlockMSE(a: []u8, b: []u8, channels: usize) -> f32 {
+    if a.len < 64 || b.len < 64 || channels == 0 || channels > 4 {
+        return 0.0f32
+    }
+    var sum: f32 = 0.0f32
+    for i in 0..16 {
+        for c in 0..channels {
+            let d = (a[i * 4 + c] as f32) - (b[i * 4 + c] as f32)
+            sum += d * d
+        }
+    }
+    return sum / ((16 * channels) as f32)
+}
+
+func ComputePSNR(mse: f32) -> f32 {
+    if mse <= 0.000001f32 {
+        return 99.0f32
+    }
+    // 10 * log10(255^2 / mse) via ln approximation using stdlib-free log.
+    let ratio = 65025.0f32 / mse
+    var x = ratio
+    var exp2: f32 = 0.0f32
+    while x >= 2.0f32 {
+        x *= 0.5f32
+        exp2 += 1.0f32
+    }
+    while x < 1.0f32 {
+        x *= 2.0f32
+        exp2 -= 1.0f32
+    }
+    // atanh series for ln(x) on [1, 2).
+    let y = (x - 1.0f32) / (x + 1.0f32)
+    let y2 = y * y
+    let ln_x = 2.0f32 * y * (1.0f32 + y2 / 3.0f32 + y2 * y2 / 5.0f32 + y2 * y2 * y2 / 7.0f32)
+    let log10_r = (ln_x + exp2 * 0.6931472f32) / 2.3025851f32
+    return 10.0f32 * log10_r
+}
+
+func EncodeBC1Image(rgba: []u8, width: usize, height: usize, mut out: []mut u8) -> usize {
+    let bx = (width + 3) / 4
+    let by = (height + 3) / 4
+    let needed = bx * by * 8
+    if out.len < needed || rgba.len < width * height * 4 {
+        return 0
+    }
+    var blk: [64]u8
+    var pos: usize = 0
+    for j in 0..by {
+        for i in 0..bx {
+            for py in 0..4 {
+                var sy = j * 4 + py
+                if sy >= height { sy = height - 1 }
+                for px in 0..4 {
+                    var sx = i * 4 + px
+                    if sx >= width { sx = width - 1 }
+                    let src_off = (sy * width + sx) * 4
+                    let dst_off = (py * 4 + px) * 4
+                    blk[dst_off] = rgba[src_off]
+                    blk[dst_off + 1] = rgba[src_off + 1]
+                    blk[dst_off + 2] = rgba[src_off + 2]
+                    blk[dst_off + 3] = rgba[src_off + 3]
+                }
+            }
+            EncodeBC1Block(blk[..], out[pos..pos + 8])
+            pos += 8
+        }
+    }
+    return needed
+}
+
+func DecodeBC1Image(src: []u8, width: usize, height: usize, mut out_rgba: []mut u8) -> bool {
+    let bx = (width + 3) / 4
+    let by = (height + 3) / 4
+    if src.len < bx * by * 8 || out_rgba.len < width * height * 4 {
+        return false
+    }
+    var blk: [64]u8
+    var pos: usize = 0
+    for j in 0..by {
+        for i in 0..bx {
+            DecodeBC1Block(src[pos..pos + 8], blk[..])
+            pos += 8
+            for py in 0..4 {
+                let sy = j * 4 + py
+                if sy < height {
+                    for px in 0..4 {
+                        let sx = i * 4 + px
+                        if sx < width {
+                            let src_off = (py * 4 + px) * 4
+                            let dst_off = (sy * width + sx) * 4
+                            out_rgba[dst_off] = blk[src_off]
+                            out_rgba[dst_off + 1] = blk[src_off + 1]
+                            out_rgba[dst_off + 2] = blk[src_off + 2]
+                            out_rgba[dst_off + 3] = blk[src_off + 3]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true
+}

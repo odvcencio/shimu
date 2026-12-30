@@ -1,0 +1,493 @@
+// shimu.slides.present — Same-DOM ?present console, /remote phone controller,
+// SSE+KDB live sync broker, speaker-notes stripping, rehearsal recorder,
+// and revocable presentation session grants (paired with web/auth + web/session).
+pkg shimu.slides.present
+
+import (
+    shimu.web.kdb
+    std.crypto
+    std.text
+)
+
+const MAX_REHEARSAL_MARKS: usize = 128
+
+const MAX_GRANTS: usize = 64
+
+const MAX_SUBSCRIBERS: usize = 16
+
+const GRANT_ID_LEN: usize = 32
+
+const PRESENTATION_SESSION_AGE_SEC: i64 = 28800
+
+// SessionState models the live presentation session lifecycle.
+@fsm(initial = Idle, terminal = "Ended")
+@transition("Idle -> Live | Ended", "Live -> Blackout | Frozen | Ended", "Blackout -> Live | Frozen | Ended", "Frozen -> Live | Blackout | Ended")
+enum SessionState : u8 {
+    Idle = 0,
+    Live = 1,
+    Blackout = 2,
+    Frozen = 3,
+    Ended = 4,
+}
+
+enum Role {
+    Audience,
+    Remote,
+    Presenter,
+    Editor,
+}
+
+func RoleName(r: Role) -> []u8 {
+    return match r {
+        Role.Remote => b"remote",
+        Role.Presenter => b"presenter",
+        Role.Editor => b"editor",
+        _ => b"audience",
+    }
+}
+
+func ParseRole(s: []u8) -> ?Role {
+    if text.EqIgnoreAsciiCase(s, b"audience") {
+        return some(Role.Audience)
+    }
+    if text.EqIgnoreAsciiCase(s, b"remote") {
+        return some(Role.Remote)
+    }
+    if text.EqIgnoreAsciiCase(s, b"presenter") {
+        return some(Role.Presenter)
+    }
+    if text.EqIgnoreAsciiCase(s, b"editor") {
+        return some(Role.Editor)
+    }
+    return none
+}
+
+func RoleCanControl(r: Role) -> bool {
+    return match r {
+        Role.Remote | Role.Presenter | Role.Editor => true,
+        _ => false,
+    }
+}
+
+func RoleCanSeeNotes(r: Role) -> bool {
+    return match r {
+        Role.Presenter | Role.Editor => true,
+        _ => false,
+    }
+}
+
+// Revocable session grant table (positive allowlist layered on web/auth cookies).
+struct Grant {
+    used: bool,
+    revoked: bool,
+    id_hash: [32]u8,
+    role: Role,
+    expires_at: i64,
+}
+
+struct GrantStore {
+    slots: [64]Grant,
+    count: usize,
+}
+
+func NewGrantStore() -> GrantStore {
+    var s: GrantStore
+    s.count = 0
+    return s
+}
+
+func hashToken(token: []u8, mut out: []mut u8) {
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(token, &mut d)
+    for i in 0..32 {
+        out[i] = d.bytes[i]
+    }
+}
+
+@constant_time
+func grantHashEqual(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    var diff: u8 = 0u8
+    for i in 0..a.len {
+        diff |= a[i] ^ b[i]
+    }
+    return diff == 0u8
+}
+
+func (s: &mut GrantStore) Issue(token: []u8, role: Role, now_sec: i64, ttl_sec: i64) -> bool {
+    if token.len < 16 || ttl_sec <= 0 {
+        return false
+    }
+    var h: [32]u8
+    hashToken(token, h[0..32])
+    var slot: usize = MAX_GRANTS
+    for i in 0..MAX_GRANTS {
+        if s.slots[i].used && grantHashEqual(s.slots[i].id_hash[0..32], h[0..32]) {
+            slot = i
+            break
+        }
+        if slot == MAX_GRANTS && (!s.slots[i].used || s.slots[i].revoked || s.slots[i].expires_at <= now_sec) {
+            slot = i
+        }
+    }
+    if slot >= MAX_GRANTS {
+        return false
+    }
+    let was_used = s.slots[slot].used
+    s.slots[slot] = Grant.{
+        used: true,
+        revoked: false,
+        id_hash: h,
+        role: role,
+        expires_at: now_sec + ttl_sec,
+    }
+    if !was_used {
+        s.count += 1
+    }
+    return true
+}
+
+func (s: &GrantStore) Check(token: []u8, now_sec: i64) -> ?Role {
+    if token.len < 16 {
+        return none
+    }
+    var h: [32]u8
+    hashToken(token, h[0..32])
+    for i in 0..MAX_GRANTS {
+        if s.slots[i].used && !s.slots[i].revoked && s.slots[i].expires_at > now_sec {
+            if grantHashEqual(s.slots[i].id_hash[0..32], h[0..32]) {
+                return some(s.slots[i].role)
+            }
+        }
+    }
+    return none
+}
+
+func (s: &mut GrantStore) Revoke(token: []u8) -> bool {
+    if token.len < 16 {
+        return false
+    }
+    var h: [32]u8
+    hashToken(token, h[0..32])
+    for i in 0..MAX_GRANTS {
+        if s.slots[i].used && !s.slots[i].revoked {
+            if grantHashEqual(s.slots[i].id_hash[0..32], h[0..32]) {
+                s.slots[i].revoked = true
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func (s: &mut GrantStore) PruneExpired(now_sec: i64) -> usize {
+    var removed: usize = 0
+    for i in 0..MAX_GRANTS {
+        if s.slots[i].used && (s.slots[i].revoked || s.slots[i].expires_at <= now_sec) {
+            s.slots[i].used = false
+            s.slots[i].revoked = false
+            if s.count > 0 {
+                s.count -= 1
+            }
+            removed += 1
+        }
+    }
+    return removed
+}
+
+// Rehearsal recorder capturing slide/cue dwell marks.
+struct RehearsalMark {
+    slide_index: u32,
+    cue_index: u32,
+    at_ms: i64,
+}
+
+struct RehearsalRecorder {
+    running: bool,
+    started_ms: i64,
+    marks: [128]RehearsalMark,
+    len: usize,
+}
+
+func NewRehearsalRecorder() -> RehearsalRecorder {
+    var r: RehearsalRecorder
+    r.running = false
+    r.started_ms = 0
+    r.len = 0
+    return r
+}
+
+func (r: &mut RehearsalRecorder) Start(now_ms: i64) {
+    r.running = true
+    r.started_ms = now_ms
+    r.len = 0
+}
+
+func (r: &mut RehearsalRecorder) Record(slide_index: u32, cue_index: u32, now_ms: i64) -> bool {
+    if !r.running || r.len >= MAX_REHEARSAL_MARKS {
+        return false
+    }
+    let elapsed = if now_ms >= r.started_ms { now_ms - r.started_ms } else { 0 }
+    r.marks[r.len] = RehearsalMark.{
+        slide_index: slide_index,
+        cue_index: cue_index,
+        at_ms: elapsed,
+    }
+    r.len += 1
+    return true
+}
+
+func (r: &mut RehearsalRecorder) Stop() {
+    r.running = false
+}
+
+// Live presentation broker coordinating ?present, audience, and /remote over SSE + KDB1.
+struct LiveState {
+    slide_index: u32,
+    cue_index: u32,
+    total_slides: u32,
+    revision: u32,
+    blackout: bool,
+    frozen: bool,
+    timer_running: bool,
+    elapsed_ms: i64,
+    slide_id_buf: [64]u8,
+    slide_id_len: usize,
+}
+
+func NewLiveState(total_slides: u32) -> LiveState {
+    var st: LiveState
+    st.slide_index = 0u32
+    st.cue_index = 0u32
+    st.total_slides = total_slides
+    st.revision = 1u32
+    st.blackout = false
+    st.frozen = false
+    st.timer_running = false
+    st.elapsed_ms = 0
+    st.slide_id_len = 0
+    return st
+}
+
+func (st: &mut LiveState) SetSlideID(id: []u8) {
+    let n = if id.len <= 64 { id.len } else { 64 }
+    for i in 0..n {
+        st.slide_id_buf[i] = id[i]
+    }
+    st.slide_id_len = n
+}
+
+func (st: &mut LiveState) ApplyCommand(role: Role, cmd: []u8, arg: u32) -> bool {
+    if !RoleCanControl(role) {
+        return false
+    }
+    if text.Equal(cmd, b"next") {
+        if st.total_slides > 0u32 && st.slide_index + 1u32 < st.total_slides {
+            st.slide_index += 1u32
+            st.cue_index = 0u32
+        }
+    } else if text.Equal(cmd, b"prev") {
+        if st.slide_index > 0u32 {
+            st.slide_index -= 1u32
+            st.cue_index = 0u32
+        }
+    } else if text.Equal(cmd, b"goto") {
+        if st.total_slides > 0u32 && arg < st.total_slides {
+            st.slide_index = arg
+            st.cue_index = 0u32
+        } else {
+            return false
+        }
+    } else if text.Equal(cmd, b"cue") {
+        st.cue_index = arg
+    } else if text.Equal(cmd, b"blackout") {
+        st.blackout = !st.blackout
+    } else if text.Equal(cmd, b"freeze") {
+        st.frozen = !st.frozen
+    } else if text.Equal(cmd, b"timer-toggle") {
+        st.timer_running = !st.timer_running
+    } else {
+        return false
+    }
+    st.revision += 1u32
+    return true
+}
+
+func writeRaw(mut dst: []mut u8, mut pos: usize, s: []u8) -> usize {
+    if pos + s.len > dst.len {
+        return dst.len + 1
+    }
+    for i in 0..s.len {
+        dst[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+func writeU32(mut dst: []mut u8, pos: usize, v: u32) -> usize {
+    var tmp: [24]u8
+    let opt = text.FormatU64(v as u64, tmp[0..24])
+    guard opt.is_some() else {
+        return dst.len + 1
+    }
+    return writeRaw(dst, pos, opt.val)
+}
+
+func writeEscaped(mut dst: []mut u8, pos: usize, s: []u8) -> usize {
+    var p = pos
+    for i in 0..s.len {
+        let b = s[i]
+        if b == 38u8 {
+            p = writeRaw(dst, p, b"&amp;")
+        } else if b == 60u8 {
+            p = writeRaw(dst, p, b"&lt;")
+        } else if b == 62u8 {
+            p = writeRaw(dst, p, b"&gt;")
+        } else if b == 34u8 {
+            p = writeRaw(dst, p, b"&quot;")
+        } else if b == 39u8 {
+            p = writeRaw(dst, p, b"&#39;")
+        } else {
+            if p >= dst.len {
+                return dst.len + 1
+            }
+            dst[p] = b
+            p += 1
+        }
+    }
+    return p
+}
+
+// Writes an SSE `event: slide` payload for live presenter/remote/audience sync.
+func EncodeSSE(st: &LiveState, mut out: []mut u8) -> usize {
+    var p: usize = 0
+    p = writeRaw(out, p, b"id: ")
+    p = writeU32(out, p, st.revision)
+    p = writeRaw(out, p, b"\nevent: slide\ndata: {\"rev\":")
+    p = writeU32(out, p, st.revision)
+    p = writeRaw(out, p, b",\"slide\":")
+    p = writeU32(out, p, st.slide_index)
+    p = writeRaw(out, p, b",\"cue\":")
+    p = writeU32(out, p, st.cue_index)
+    p = writeRaw(out, p, b",\"blackout\":")
+    p = writeRaw(out, p, if st.blackout { b"true" } else { b"false" })
+    p = writeRaw(out, p, b",\"frozen\":")
+    p = writeRaw(out, p, if st.frozen { b"true" } else { b"false" })
+    p = writeRaw(out, p, b"}\n\n")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+// Encodes live slide/cue cursor updates into a surgical KDB1 frame.
+func EncodeKDBSync(st: &LiveState, mut out: []mut u8) -> usize {
+    var w: kdb.Writer
+    w.Init(out)
+    w.SetRevision(st.revision)
+    let stage_id = kdb.HashID(b"slides-stage")
+    var idx_buf: [24]u8
+    let in_opt = text.FormatU64(st.slide_index as u64, idx_buf[0..24])
+    var cue_buf: [24]u8
+    let cu_opt = text.FormatU64(st.cue_index as u64, cue_buf[0..24])
+    guard in_opt.is_some() && cu_opt.is_some() else {
+        return 0
+    }
+    if !w.Attr(stage_id, b"data-slide", in_opt.val) {
+        return 0
+    }
+    if !w.Attr(stage_id, b"data-cue", cu_opt.val) {
+        return 0
+    }
+    if !w.Attr(stage_id, b"data-blackout", if st.blackout { b"1" } else { b"0" }) {
+        return 0
+    }
+    return w.Finish()
+}
+
+func emitSpeakerNotesMarkup(notes: []u8, mut out: []mut u8) -> usize {
+    if notes.len == 0 {
+        return 0
+    }
+    var p: usize = 0
+    p = writeRaw(out, p, b"<aside class=\"shimu-speaker-notes\" aria-label=\"Speaker notes\">")
+    p = writeEscaped(out, p, notes)
+    p = writeRaw(out, p, b"</aside>")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+// Formats speaker notes ONLY for presenter/editor roles; audience/default exports
+// always receive empty output (0 bytes), ensuring private notes never leak.
+func WriteSpeakerNotesForRole(role: Role, notes: []u8, mut out: []mut u8) -> usize {
+    if !RoleCanSeeNotes(role) {
+        return 0
+    }
+    return emitSpeakerNotesMarkup(notes, out)
+}
+
+// Renders same-DOM ?present console shell (current + next preview, notes, timer, controls).
+func WritePresenterConsoleHTML(
+    st: &LiveState,
+    current_title: []u8,
+    next_title: []u8,
+    notes: []u8,
+    role: Role,
+    mut out: []mut u8,
+) -> usize {
+    if !RoleCanSeeNotes(role) {
+        return 0
+    }
+    var p: usize = 0
+    p = writeRaw(out, p, b"<section class=\"shimu-presenter-console\" data-shimu-present=\"1\" data-slide=\"")
+    p = writeU32(out, p, st.slide_index)
+    p = writeRaw(out, p, b"\" data-total=\"")
+    p = writeU32(out, p, st.total_slides)
+    p = writeRaw(out, p, b"\"><div class=\"shimu-presenter-current\"><h2>")
+    p = writeEscaped(out, p, current_title)
+    p = writeRaw(out, p, b"</h2></div><div class=\"shimu-presenter-next\"><h3>Next: ")
+    p = writeEscaped(out, p, next_title)
+    p = writeRaw(out, p, b"</h3></div><div class=\"shimu-presenter-timer\" data-shimu-timer=\"1\">00:00</div>")
+    if notes.len > 0 {
+        p = writeRaw(out, p, b"<aside class=\"shimu-speaker-notes\" aria-label=\"Speaker notes\">")
+        p = writeEscaped(out, p, notes)
+        p = writeRaw(out, p, b"</aside>")
+    }
+    p = writeRaw(out, p, b"<nav class=\"shimu-presenter-controls\" aria-label=\"Presenter controls\">")
+    p = writeRaw(out, p, b"<button type=\"button\" data-present-cmd=\"prev\">Prev</button>")
+    p = writeRaw(out, p, b"<button type=\"button\" data-present-cmd=\"next\">Next</button>")
+    p = writeRaw(out, p, b"<button type=\"button\" data-present-cmd=\"blackout\">Blackout</button>")
+    p = writeRaw(out, p, b"<button type=\"button\" data-present-cmd=\"freeze\">Freeze</button>")
+    p = writeRaw(out, p, b"<button type=\"button\" data-present-cmd=\"rehearse\">Rehearse</button>")
+    p = writeRaw(out, p, b"</nav></section>")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+// Renders mobile-friendly /remote phone controller shell.
+func WriteRemoteControllerHTML(st: &LiveState, deck_title: []u8, csrf_token: []u8, mut out: []mut u8) -> usize {
+    var p: usize = 0
+    p = writeRaw(out, p, b"<main class=\"shimu-remote\" data-shimu-remote=\"1\" data-slide=\"")
+    p = writeU32(out, p, st.slide_index)
+    p = writeRaw(out, p, b"\" data-total=\"")
+    p = writeU32(out, p, st.total_slides)
+    p = writeRaw(out, p, b"\" data-csrf=\"")
+    p = writeEscaped(out, p, csrf_token)
+    p = writeRaw(out, p, b"\"><h1>")
+    p = writeEscaped(out, p, deck_title)
+    p = writeRaw(out, p, b"</h1><div class=\"shimu-remote-pad\">")
+    p = writeRaw(out, p, b"<button type=\"button\" data-remote-cmd=\"prev\">Previous</button>")
+    p = writeRaw(out, p, b"<button type=\"button\" data-remote-cmd=\"next\">Next</button>")
+    p = writeRaw(out, p, b"<button type=\"button\" data-remote-cmd=\"blackout\">Blackout</button>")
+    p = writeRaw(out, p, b"<button type=\"button\" data-remote-cmd=\"timer-toggle\">Timer</button>")
+    p = writeRaw(out, p, b"</div></main>")
+    if p > out.len {
+        return 0
+    }
+    return p
+}

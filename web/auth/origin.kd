@@ -1,0 +1,227 @@
+// Strict origin and host guard for security-sensitive auth flows (magic links,
+// WebAuthn, OAuth callbacks). Fails closed on missing config, userinfo,
+// backslashes, control chars, non-HTTPS (except loopback), and host mismatches.
+pkg shimu.web.auth
+
+import std.text
+
+const (
+    OG_AT: u8 = 64u8
+    OG_SLASH: u8 = 47u8
+    OG_BSLASH: u8 = 92u8
+    OG_QUESTION: u8 = 63u8
+    OG_HASH: u8 = 35u8
+    OG_COLON: u8 = 58u8
+    OG_LBRACKET: u8 = 91u8
+    OG_RBRACKET: u8 = 93u8
+    OG_DOT: u8 = 46u8
+    OG_0: u8 = 48u8
+    OG_9: u8 = 57u8
+)
+
+struct OriginGuard {
+    base_url: []u8,
+    allowed_hosts: [][]u8,
+    allow_loopback_http: bool,
+}
+
+func hasControlOrSpace(s: []u8) -> bool {
+    for b in s {
+        if b <= 32u8 || b == 127u8 || b == OG_BSLASH {
+            return true
+        }
+    }
+    return false
+}
+
+func parsePortStrict(raw: []u8) -> bool {
+    guard raw.len > 0 && raw.len <= 5 else {
+        return false
+    }
+    var val: u64 = 0u64
+    for b in raw {
+        guard b >= OG_0 && b <= OG_9 else {
+            return false
+        }
+        val = val * 10u64 + (b - OG_0) as u64
+    }
+    return val >= 1u64 && val <= 65535u64
+}
+
+func extractHost(authority: []u8) -> ?[]u8 {
+    guard authority.len > 0 && !hasControlOrSpace(authority) else {
+        return none
+    }
+    for b in authority {
+        if b == OG_AT || b == OG_SLASH || b == OG_QUESTION || b == OG_HASH {
+            return none
+        }
+    }
+    if authority[0] == OG_LBRACKET {
+        let close = text.FindByte(authority, OG_RBRACKET)
+        guard close.is_some() && close.val > 1 else {
+            return none
+        }
+        let close_u = close.val
+        if close_u + 1 < authority.len {
+            guard authority[close_u + 1] == OG_COLON && parsePortStrict(authority[close_u + 2..authority.len]) else {
+                return none
+            }
+        }
+        return some(authority[1..close_u])
+    }
+    let colon = text.FindByte(authority, OG_COLON)
+    if colon.is_none() {
+        return some(authority)
+    }
+    let colon_u = colon.val
+    guard colon_u > 0 && parsePortStrict(authority[colon_u + 1..authority.len]) else {
+        return none
+    }
+    let host = authority[0..colon_u]
+    guard text.FindByte(host, OG_COLON).is_none() else {
+        return none
+    }
+    return some(host)
+}
+
+func isLoopbackIPv4Auth(host: []u8) -> bool {
+    var pos: usize = 0
+    var parts: usize = 0
+    while pos < host.len && parts < 4 {
+        let sp = text.SplitNext(host, pos, OG_DOT)
+        guard sp.is_some() else {
+            return false
+        }
+        let p = host[sp.val.start..sp.val.end]
+        guard p.len > 0 && p.len <= 3 else {
+            return false
+        }
+        var n: u64 = 0u64
+        for b in p {
+            guard b >= OG_0 && b <= OG_9 else {
+                return false
+            }
+            n = n * 10u64 + (b - OG_0) as u64
+        }
+        guard n <= 255u64 else {
+            return false
+        }
+        if parts == 0 && n != 127u64 {
+            return false
+        }
+        parts += 1
+        pos = sp.val.next
+        if parts == 4 {
+            return sp.val.end == host.len
+        }
+    }
+    return false
+}
+
+// IsLoopbackHost reports whether host is localhost, ::1, or 127.0.0.0/8.
+func IsLoopbackHost(host: []u8) -> bool {
+    return text.EqIgnoreAsciiCase(host, b"localhost") || text.Equal(host, b"::1") || isLoopbackIPv4Auth(host)
+}
+
+// ValidateBaseURL checks that base_url is an absolute origin without userinfo,
+// query, fragment, backslash, or control chars. Non-HTTPS is rejected unless
+// host is loopback and allow_loopback_http is true.
+func ValidateBaseURL(base_url: []u8, allow_loopback_http: bool) -> bool {
+    let s = text.TrimAscii(base_url)
+    guard s.len > 0 && !hasControlOrSpace(s) else {
+        return false
+    }
+    var rest = s
+    var is_https = false
+    if s.len > 8 && text.EqIgnoreAsciiCase(s[0..8], b"https://") {
+        is_https = true
+        rest = s[8..s.len]
+    } else if s.len > 7 && text.EqIgnoreAsciiCase(s[0..7], b"http://") {
+        is_https = false
+        rest = s[7..s.len]
+    } else {
+        return false
+    }
+    for b in rest {
+        if b == OG_QUESTION || b == OG_HASH || b == OG_AT {
+            return false
+        }
+    }
+    let slash = text.FindByte(rest, OG_SLASH)
+    var auth_part = rest
+    if slash.is_some() {
+        let su = slash.val
+        auth_part = rest[0..su]
+        // Only empty or trailing "/" allowed for base origin (no path prefix tricks)
+        if su + 1 != rest.len {
+            return false
+        }
+    }
+    let hostOpt = extractHost(auth_part)
+    guard hostOpt.is_some() else {
+        return false
+    }
+    if !is_https {
+        return allow_loopback_http && IsLoopbackHost(hostOpt.val)
+    }
+    return true
+}
+
+func (g: &OriginGuard) hostAllowed(authority: []u8) -> bool {
+    let hostOpt = extractHost(authority)
+    guard hostOpt.is_some() else {
+        return false
+    }
+    for allowed in g.allowed_hosts {
+        let a = text.TrimAscii(allowed)
+        if a.len == 0 {
+            continue
+        }
+        if text.EqIgnoreAsciiCase(authority, a) {
+            return true
+        }
+        if text.FindByte(a, OG_COLON).is_none() && text.EqIgnoreAsciiCase(hostOpt.val, a) {
+            return true
+        }
+    }
+    return false
+}
+
+// Resolve writes the validated absolute origin (without trailing slash) into
+// out and returns its length, or 0 on failure (fail closed).
+func (g: &OriginGuard) Resolve(request_host: []u8, is_tls: bool, mut out: []mut u8) -> usize {
+    let base = text.TrimAscii(g.base_url)
+    if base.len > 0 {
+        guard ValidateBaseURL(base, g.allow_loopback_http) else {
+            return 0
+        }
+        var end = base.len
+        if base[end - 1] == OG_SLASH {
+            end -= 1
+        }
+        let n = text.Put(out, 0, base[0..end])
+        guard n <= out.len else {
+            return 0
+        }
+        return n
+    }
+    guard g.allowed_hosts.len > 0 else {
+        return 0
+    }
+    let host = text.TrimAscii(request_host)
+    let hostOpt = extractHost(host)
+    guard hostOpt.is_some() && g.hostAllowed(host) else {
+        return 0
+    }
+    if !is_tls && !(g.allow_loopback_http && IsLoopbackHost(hostOpt.val)) {
+        return 0
+    }
+    let scheme = if is_tls { b"https://" } else { b"http://" }
+    var n = text.Put(out, 0, scheme)
+    n = text.Put(out, n, host)
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}

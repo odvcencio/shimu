@@ -1,0 +1,351 @@
+// shimu.field — Delta+RLE compression and KFLD GPU upload wire layout codec.
+// Zero heap allocation.
+pkg shimu.field
+
+import std.wire
+
+const (
+    KFLD_MAGIC: u32 = 0x4B464C44u32 // "KFLD" big-endian
+    KFLD_VERSION: u16 = 1u16
+    KFLD_FLAG_DELTA_RLE: u16 = 1u16
+    KFLD_FMT_I16_SNORM: u8 = 1u8
+    KFLD_HEADER_LEN: usize = 88
+    KFLD_CRC_LEN: usize = 4
+)
+
+struct KFLDHeader {
+    ok: bool,
+    version: u16,
+    flags: u16,
+    format: u8,
+    meta: QuantFieldMeta,
+    sample_count: usize,
+    payload_len: usize,
+}
+
+struct GPUUploadLayout {
+    bytes_per_texel: usize,
+    unaligned_row_bytes: usize,
+    row_pitch: usize,
+    rows_per_image: usize,
+    slice_pitch: usize,
+    total_bytes: usize,
+}
+
+func putU16LE(mut out: []mut u8, off: usize, v: u16) {
+    out[off] = (v & 0xFFu16) as u8
+    out[off + 1] = ((v >> 8u16) & 0xFFu16) as u8
+}
+
+func putU32LE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = (v & 0xFFu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 3] = ((v >> 24u32) & 0xFFu32) as u8
+}
+
+func putU32BE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32) as u8
+    out[off + 1] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 3] = (v & 0xFFu32) as u8
+}
+
+func putF32LE(mut out: []mut u8, off: usize, v: f32) {
+    putU32LE(out, off, math.f32_bits(v))
+}
+
+func getU16LE(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func getU32BE(src: []u8, off: usize) -> u32 {
+    return ((src[off] as u32) << 24u32) | ((src[off + 1] as u32) << 16u32) | ((src[off + 2] as u32) << 8u32) | (src[off + 3] as u32)
+}
+
+func getF32LE(src: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(getU32LE(src, off))
+}
+
+// CompressDeltaRLEI16 delta-encodes signed 16-bit samples and applies PackBits-style RLE:
+//   tag < 128: literal run of (tag + 1) i16le deltas
+//   tag >= 128: repeat run of ((tag - 128) + 1) copies of next i16le delta
+// Returns compressed byte count, or 0 if dst is too small.
+func CompressDeltaRLEI16(src: []i16, mut dst: []mut u8) -> usize {
+    var out_pos: usize = 0
+    var i: usize = 0
+    var prev: i16 = 0i16
+    while i < src.len {
+        let d0 = (src[i] as u16 - prev as u16) as i16
+        // Measure identical delta run length (max 128).
+        var run: usize = 1
+        var p_cur = src[i]
+        while i + run < src.len && run < 128 {
+            let dk = (src[i + run] as u16 - p_cur as u16) as i16
+            if dk != d0 {
+                break
+            }
+            p_cur = src[i + run]
+            run += 1
+        }
+        if run >= 2 {
+            if out_pos + 3 > dst.len {
+                return 0
+            }
+            dst[out_pos] = (128 + run - 1) as u8
+            putU16LE(dst, out_pos + 1, d0 as u16)
+            out_pos += 3
+            prev = src[i + run - 1]
+            i += run
+        } else {
+            // Collect literal packet until a repeat of >= 2 appears or len == 128.
+            var lit: usize = 1
+            var prev_lit = src[i]
+            while i + lit < src.len && lit < 128 {
+                let d_cur = (src[i + lit] as u16 - prev_lit as u16) as i16
+                if i + lit + 1 < src.len {
+                    let d_next = (src[i + lit + 1] as u16 - src[i + lit] as u16) as i16
+                    if d_next == d_cur {
+                        break
+                    }
+                }
+                prev_lit = src[i + lit]
+                lit += 1
+            }
+            if out_pos + 1 + lit * 2 > dst.len {
+                return 0
+            }
+            dst[out_pos] = (lit - 1) as u8
+            out_pos += 1
+            var cur_prev = prev
+            for k in 0..lit {
+                let val = src[i + k]
+                let delta = (val as u16 - cur_prev as u16)
+                putU16LE(dst, out_pos, delta)
+                out_pos += 2
+                cur_prev = val
+            }
+            prev = cur_prev
+            i += lit
+        }
+    }
+    return out_pos
+}
+
+// DecompressDeltaRLEI16 decodes a stream written by CompressDeltaRLEI16 into dst.
+// Returns number of decoded i16 samples, or 0 on truncated/overflowing input.
+func DecompressDeltaRLEI16(src: []u8, mut dst: []mut i16) -> usize {
+    var in_pos: usize = 0
+    var out_pos: usize = 0
+    var prev: u16 = 0u16
+    while in_pos < src.len {
+        let tag = src[in_pos] as usize
+        in_pos += 1
+        if tag >= 128 {
+            let count = (tag - 128) + 1
+            if in_pos + 2 > src.len || out_pos + count > dst.len {
+                return 0
+            }
+            let delta = getU16LE(src, in_pos)
+            in_pos += 2
+            for _ in 0..count {
+                prev = prev + delta
+                dst[out_pos] = prev as i16
+                out_pos += 1
+            }
+        } else {
+            let count = tag + 1
+            if in_pos + count * 2 > src.len || out_pos + count > dst.len {
+                return 0
+            }
+            for _ in 0..count {
+                let delta = getU16LE(src, in_pos)
+                in_pos += 2
+                prev = prev + delta
+                dst[out_pos] = prev as i16
+                out_pos += 1
+            }
+        }
+    }
+    return out_pos
+}
+
+// BuildGPUUploadLayout calculates WebGPU-aligned (256-byte row pitch) 3D texture
+// upload layout for snorm16-packed 3D fields (RGBA16Snorm = 8 bytes/texel for >=3 comps).
+func BuildGPUUploadLayout(meta: QuantFieldMeta) -> GPUUploadLayout {
+    var bpt: usize = 2
+    if meta.desc.components == 2 {
+        bpt = 4
+    } else if meta.desc.components >= 3 {
+        bpt = 8
+    }
+    let unaligned = meta.desc.nx * bpt
+    let rem = unaligned % 256
+    var pitch = unaligned
+    if rem != 0 {
+        pitch = unaligned + (256 - rem)
+    }
+    let slice_pitch = pitch * meta.desc.ny
+    return GPUUploadLayout.{
+        bytes_per_texel: bpt,
+        unaligned_row_bytes: unaligned,
+        row_pitch: pitch,
+        rows_per_image: meta.desc.ny,
+        slice_pitch: slice_pitch,
+        total_bytes: slice_pitch * meta.desc.nz,
+    }
+}
+
+// EncodeKFLD serializes a quantized i16 3D field with KFLD header and CRC32.
+// When compress=true, uses delta+RLE into scratch (falls back to raw if larger).
+// Header layout (88 bytes):
+//   [0..4]   magic "KFLD"
+//   [4..6]   version (u16le)
+//   [6..8]   flags (u16le)
+//   [8..20]  nx, ny, nz (3 x u32le)
+//   [20]     components (u8)
+//   [21]     format (u8)
+//   [22..24] reserved (u16le)
+//   [24..48] bounds min/max (6 x f32le)
+//   [48..64] mins (4 x f32le)
+//   [64..80] maxs (4 x f32le)
+//   [80..84] sample_count (u32le)
+//   [84..88] payload_len (u32le)
+//   [...]    payload bytes
+//   [end-4..end] IEEE CRC32 (u32le)
+func EncodeKFLD(mut out: []mut u8, meta: QuantFieldMeta, samples: []i16, compress: bool, mut scratch: []mut u8) -> usize {
+    let d = meta.desc
+    if !ValidDesc(d) {
+        return 0
+    }
+    let expected = SampleCount(d)
+    if samples.len < expected {
+        return 0
+    }
+    var flags: u16 = 0u16
+    var payload_len: usize = expected * 2
+    if compress && scratch.len > 0 {
+        let comp_len = CompressDeltaRLEI16(samples[0..expected], scratch)
+        if comp_len > 0 && comp_len < payload_len {
+            flags = KFLD_FLAG_DELTA_RLE
+            payload_len = comp_len
+        }
+    }
+    let total = KFLD_HEADER_LEN + payload_len + KFLD_CRC_LEN
+    if out.len < total {
+        return 0
+    }
+    putU32BE(out, 0, KFLD_MAGIC)
+    putU16LE(out, 4, KFLD_VERSION)
+    putU16LE(out, 6, flags)
+    putU32LE(out, 8, d.nx as u32)
+    putU32LE(out, 12, d.ny as u32)
+    putU32LE(out, 16, d.nz as u32)
+    out[20] = d.components as u8
+    out[21] = KFLD_FMT_I16_SNORM
+    putU16LE(out, 22, 0u16)
+    putF32LE(out, 24, d.bounds.min_x)
+    putF32LE(out, 28, d.bounds.min_y)
+    putF32LE(out, 32, d.bounds.min_z)
+    putF32LE(out, 36, d.bounds.max_x)
+    putF32LE(out, 40, d.bounds.max_y)
+    putF32LE(out, 44, d.bounds.max_z)
+    for c in 0..4 {
+        putF32LE(out, 48 + c * 4, meta.mins[c])
+        putF32LE(out, 64 + c * 4, meta.maxs[c])
+    }
+    putU32LE(out, 80, expected as u32)
+    putU32LE(out, 84, payload_len as u32)
+    if (flags & KFLD_FLAG_DELTA_RLE) != 0u16 {
+        for i in 0..payload_len {
+            out[KFLD_HEADER_LEN + i] = scratch[i]
+        }
+    } else {
+        for i in 0..expected {
+            putU16LE(out, KFLD_HEADER_LEN + i * 2, samples[i] as u16)
+        }
+    }
+    let crc_off = KFLD_HEADER_LEN + payload_len
+    putU32LE(out, crc_off, wire.Crc32Ieee(out[0..crc_off]))
+    return total
+}
+
+// DecodeKFLD validates header & CRC32 and decodes samples into out_samples.
+func DecodeKFLD(src: []u8, mut out_samples: []mut i16) -> KFLDHeader {
+    var h: KFLDHeader
+    if src.len < KFLD_HEADER_LEN + KFLD_CRC_LEN {
+        return h
+    }
+    if getU32BE(src, 0) != KFLD_MAGIC {
+        return h
+    }
+    let ver = getU16LE(src, 4)
+    if ver != KFLD_VERSION {
+        return h
+    }
+    let flags = getU16LE(src, 6)
+    let nx = getU32LE(src, 8) as usize
+    let ny = getU32LE(src, 12) as usize
+    let nz = getU32LE(src, 16) as usize
+    let comps = src[20] as usize
+    let fmt = src[21]
+    let d = FieldDesc.{
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        components: comps,
+        bounds: AABB.{
+            min_x: getF32LE(src, 24),
+            min_y: getF32LE(src, 28),
+            min_z: getF32LE(src, 32),
+            max_x: getF32LE(src, 36),
+            max_y: getF32LE(src, 40),
+            max_z: getF32LE(src, 44),
+        },
+    }
+    if !ValidDesc(d) || fmt != KFLD_FMT_I16_SNORM {
+        return h
+    }
+    let sample_count = getU32LE(src, 80) as usize
+    let payload_len = getU32LE(src, 84) as usize
+    if sample_count != SampleCount(d) || KFLD_HEADER_LEN + payload_len + KFLD_CRC_LEN != src.len {
+        return h
+    }
+    let crc_off = KFLD_HEADER_LEN + payload_len
+    if getU32LE(src, crc_off) != wire.Crc32Ieee(src[0..crc_off]) {
+        return h
+    }
+    if out_samples.len < sample_count {
+        return h
+    }
+    let payload = src[KFLD_HEADER_LEN..crc_off]
+    if (flags & KFLD_FLAG_DELTA_RLE) != 0u16 {
+        let decoded = DecompressDeltaRLEI16(payload, out_samples)
+        if decoded != sample_count {
+            return h
+        }
+    } else {
+        if payload_len != sample_count * 2 {
+            return h
+        }
+        for i in 0..sample_count {
+            out_samples[i] = getU16LE(payload, i * 2) as i16
+        }
+    }
+    h.ok = true
+    h.version = ver
+    h.flags = flags
+    h.format = fmt
+    h.meta.desc = d
+    for c in 0..4 {
+        h.meta.mins[c] = getF32LE(src, 48 + c * 4)
+        h.meta.maxs[c] = getF32LE(src, 64 + c * 4)
+    }
+    h.sample_count = sample_count
+    h.payload_len = payload_len
+    return h
+}

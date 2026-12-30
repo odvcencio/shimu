@@ -1,0 +1,249 @@
+// Full HTTP JSON-RPC 2.0 handler wiring Registry + OriginAllowed + RBAC role
+// gate + per-key fixed-window rate limiter (shimu.web.ratelimit).
+pkg shimu.web.webmcp
+
+import (
+    std.http
+    std.text
+    shimu.web.auth
+    shimu.web.ratelimit
+)
+
+struct ServerConfig {
+    allowed_origins: [][]u8,
+    tls: bool,
+    rate_limit: u32,
+    rate_window_ms: i64,
+    enforce_rbac: bool,
+}
+
+struct DispatchCtx {
+    method: []u8,
+    path: []u8,
+    origin: []u8,
+    host: []u8,
+    body: []u8,
+    role: []u8,
+    rate_key: []u8,
+    now_ms: i64,
+}
+
+struct DispatchResult {
+    http_status: u16,
+    body_len: usize,
+    is_notification: bool,
+    needs_exec: bool,
+    tool_index: ?usize,
+    req: RPCReq,
+}
+
+struct Server {
+    registry: Registry,
+    tool_roles: [32][]u8,
+    limiter: ratelimit.Keyed,
+    cfg: ServerConfig,
+}
+
+func (s: &mut Server) Init(server_name: []u8, server_version: []u8, endpoint_path: []u8, cfg: ServerConfig) {
+    s.registry.Init(server_name, server_version, endpoint_path)
+    s.cfg = cfg
+    for i in 0..MAX_TOOLS {
+        s.tool_roles[i] = b""
+    }
+    s.limiter.Init(256)
+}
+
+// AddToolWithRole registers a tool with an optional RBAC required_role.
+func (s: &mut Server) AddToolWithRole(def: ToolDef, required_role: []u8) -> bool {
+    guard s.registry.AddTool(def) else {
+        return false
+    }
+    let idx = s.registry.FindTool(def.name)
+    if idx.is_some() {
+        s.tool_roles[idx.val] = required_role
+    }
+    return true
+}
+
+func (s: &Server) roleAllowed(idx: usize, caller_role: []u8) -> bool {
+    if !s.cfg.enforce_rbac {
+        return true
+    }
+    let req_role = s.tool_roles[idx]
+    if req_role.len == 0 {
+        return true
+    }
+    return auth.RequireRole(caller_role, req_role)
+}
+
+func (s: &Server) writeFilteredToolsListJSON(id_raw: []u8, caller_role: []u8, mut out: []mut u8) -> usize {
+    var pos = text.Put(out, 0, b"{\"jsonrpc\":\"2.0\",\"id\":")
+    pos = putValidRawID(out, pos, id_raw)
+    pos = text.Put(out, pos, b",\"result\":{\"tools\":[")
+    var emitted: usize = 0
+    for i in 0..s.registry.count {
+        if !s.roleAllowed(i, caller_role) {
+            continue
+        }
+        if emitted > 0 {
+            pos = text.Byte(out, pos, BYTE_COMMA)
+        }
+        let t = s.registry.tools[i]
+        pos = text.Put(out, pos, b"{\"name\":")
+        pos = putJsonEscaped(out, pos, t.name)
+        pos = text.Put(out, pos, b",\"description\":")
+        pos = putJsonEscaped(out, pos, t.description)
+        pos = text.Put(out, pos, b",\"inputSchema\":")
+        pos = putSchemaObject(out, pos, t.input_schema)
+        pos = text.Put(out, pos, b",\"annotations\":{\"readOnlyHint\":")
+        pos = putBool(out, pos, t.read_only)
+        pos = text.Put(out, pos, b",\"destructiveHint\":")
+        pos = putBool(out, pos, t.destructive)
+        pos = text.Put(out, pos, b",\"idempotentHint\":")
+        pos = putBool(out, pos, t.read_only)
+        pos = text.Put(out, pos, b",\"openWorldHint\":false}}")
+        guard pos <= out.len else {
+            return text.Bad()
+        }
+        emitted += 1
+    }
+    pos = text.Put(out, pos, b"]}}")
+    guard pos <= out.len else {
+        return text.Bad()
+    }
+    return pos
+}
+
+func stripQuery(path: []u8) -> []u8 {
+    let q = text.FindByte(path, BYTE_QUESTION)
+    if q.is_none() {
+        return path
+    }
+    return path[0..q.val]
+}
+
+// Dispatch processes a single MCP JSON-RPC 2.0 request. For authorized
+// `tools/call` invocations it returns needs_exec = true and tool_index so the
+// caller can execute the tool and format the reply via registry.WriteToolResultJSON.
+func (s: &mut Server) Dispatch(ctx: &DispatchCtx, mut out: []mut u8) -> DispatchResult {
+    var empty_req: RPCReq
+    var res = DispatchResult.{ http_status: 500u16, body_len: 0, is_notification: false, needs_exec: false, tool_index: none, req: empty_req }
+    if !text.Equal(stripQuery(ctx.path), s.registry.endpoint_path) {
+        res.http_status = 404u16
+        res.body_len = s.registry.WriteRPCErrorJSON(b"null", CODE_NOT_FOUND, b"endpoint not found", out)
+        return res
+    }
+    if !text.EqIgnoreAsciiCase(ctx.method, b"POST") {
+        res.http_status = 405u16
+        res.body_len = s.registry.WriteRPCErrorJSON(b"null", CODE_INVALID_REQUEST, b"method not allowed", out)
+        return res
+    }
+    if !OriginAllowed(ctx.origin, ctx.host, s.cfg.tls, s.cfg.allowed_origins) {
+        res.http_status = 403u16
+        res.body_len = s.registry.WriteRPCErrorJSON(b"null", CODE_FORBIDDEN, b"origin not allowed", out)
+        return res
+    }
+    if s.cfg.rate_limit > 0u32 && s.cfg.rate_window_ms > 0 {
+        let rk = if ctx.rate_key.len > 0 { ctx.rate_key } else { ctx.host }
+        if !s.limiter.Allow(rk, s.cfg.rate_limit, s.cfg.rate_window_ms, ctx.now_ms) {
+            res.http_status = 429u16
+            res.body_len = s.registry.WriteRPCErrorJSON(b"null", CODE_RATE_LIMITED, b"rate limit exceeded", out)
+            return res
+        }
+    }
+    let parsedOpt = ParseRPCRequest(ctx.body)
+    guard parsedOpt.is_some() else {
+        res.http_status = 400u16
+        res.body_len = s.registry.WriteRPCErrorJSON(b"null", CODE_PARSE_ERROR, b"invalid JSON-RPC 2.0 request", out)
+        return res
+    }
+    let req = parsedOpt.val
+    res.req = req
+    if req.is_notification {
+        res.http_status = 202u16
+        res.is_notification = true
+        res.body_len = 0
+        return res
+    }
+    if text.Equal(req.method, b"initialize") {
+        res.http_status = 200u16
+        res.body_len = s.registry.WriteInitializeJSON(req.id_raw, out)
+        return res
+    }
+    if text.Equal(req.method, b"ping") {
+        res.http_status = 200u16
+        var p = text.Put(out, 0, b"{\"jsonrpc\":\"2.0\",\"id\":")
+        p = putValidRawID(out, p, req.id_raw)
+        p = text.Put(out, p, b",\"result\":{}}")
+        res.body_len = p
+        return res
+    }
+    if text.Equal(req.method, b"tools/list") {
+        res.http_status = 200u16
+        res.body_len = s.writeFilteredToolsListJSON(req.id_raw, ctx.role, out)
+        return res
+    }
+    if text.Equal(req.method, b"tools/call") {
+        if req.tool_name.len == 0 {
+            res.http_status = 200u16
+            res.body_len = s.registry.WriteRPCErrorJSON(req.id_raw, CODE_INVALID_PARAMS, b"missing tool name", out)
+            return res
+        }
+        let idxOpt = s.registry.FindTool(req.tool_name)
+        guard idxOpt.is_some() else {
+            res.http_status = 200u16
+            res.body_len = s.registry.WriteRPCErrorJSON(req.id_raw, CODE_NOT_FOUND, b"tool not found", out)
+            return res
+        }
+        let idx = idxOpt.val
+        if !s.roleAllowed(idx, ctx.role) {
+            res.http_status = 403u16
+            res.body_len = s.registry.WriteRPCErrorJSON(req.id_raw, CODE_FORBIDDEN, b"forbidden", out)
+            return res
+        }
+        res.http_status = 200u16
+        res.needs_exec = true
+        res.tool_index = some(idx)
+        return res
+    }
+    res.http_status = 200u16
+    res.body_len = s.registry.WriteRPCErrorJSON(req.id_raw, CODE_METHOD_NOT_FOUND, b"method not found", out)
+    return res
+}
+
+func httpMethodBytes(m: http.Method) -> []u8 {
+    return match m {
+        http.Method.Get => b"GET",
+        http.Method.Post => b"POST",
+        http.Method.Put => b"PUT",
+        http.Method.Delete => b"DELETE",
+        http.Method.Head => b"HEAD",
+        http.Method.Options => b"OPTIONS",
+        http.Method.Patch => b"PATCH",
+        _ => b"",
+    }
+}
+
+// HandleHTTP adapts a std.http.Request to Dispatch.
+func (s: &mut Server) HandleHTTP(req: &http.Request, role: []u8, rate_key: []u8, now_ms: i64, mut out: []mut u8) -> DispatchResult {
+    let ctx = DispatchCtx.{ method: httpMethodBytes(req.method), path: req.path, origin: req.Header(b"Origin"), host: req.Host(), body: req.body, role: role, rate_key: rate_key, now_ms: now_ms }
+    return s.Dispatch(&ctx, out)
+}
+
+// HandleManifestHTTP serves the W3C WebMCP manifest with Origin enforcement.
+func (s: &Server) HandleManifestHTTP(req: &http.Request, role: []u8, mut out: []mut u8) -> DispatchResult {
+    var empty_req: RPCReq
+    var res = DispatchResult.{ http_status: 200u16, body_len: 0, is_notification: false, needs_exec: false, tool_index: none, req: empty_req }
+    if !req.IsGet() {
+        res.http_status = 405u16
+        res.body_len = s.registry.WriteRPCErrorJSON(b"null", CODE_INVALID_REQUEST, b"method not allowed", out)
+        return res
+    }
+    if !OriginAllowed(req.Header(b"Origin"), req.Host(), s.cfg.tls, s.cfg.allowed_origins) {
+        res.http_status = 403u16
+        res.body_len = s.registry.WriteRPCErrorJSON(b"null", CODE_FORBIDDEN, b"origin not allowed", out)
+        return res
+    }
+    res.body_len = s.registry.WriteManifestJSON(role, out)
+    return res
+}

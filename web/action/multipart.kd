@@ -1,0 +1,277 @@
+// Zero-alloc multipart/form-data field and file parser (RFC 7578).
+// Enforces boundary syntax, content-disposition parsing, safe filenames,
+// per-file/total size caps, and fails closed on malformed parts.
+pkg shimu.web.action
+
+import std.text
+
+const (
+    MP_MAX_BOUNDARY: usize = 70
+    MP_BYTE_CR: u8 = 13u8
+    MP_BYTE_LF: u8 = 10u8
+    MP_BYTE_DQUOTE: u8 = 34u8
+    MP_BYTE_SEMI: u8 = 59u8
+    MP_BYTE_COLON: u8 = 58u8
+    MP_BYTE_EQ: u8 = 61u8
+    MP_BYTE_SLASH: u8 = 47u8
+    MP_BYTE_BSLASH: u8 = 92u8
+)
+
+enum MultipartErr {
+    BadBoundary,
+    Malformed,
+    MissingClosingBoundary,
+    FileTooLarge,
+    TotalTooLarge,
+    TooManyParts,
+    BadFilename,
+}
+
+struct MultipartPart {
+    name: []u8,
+    filename: []u8,
+    content_type: []u8,
+    data: []u8,
+    is_file: bool,
+}
+
+func isValidBoundaryChar(b: u8) -> bool {
+    return (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 43u8 || b == 61u8
+}
+
+// ExtractBoundary parses boundary=... from a multipart/form-data Content-Type.
+func ExtractBoundary(content_type: []u8, mut out: []mut u8) -> ?[]u8 {
+    let semi_opt = text.FindByte(content_type, MP_BYTE_SEMI)
+    guard semi_opt.is_some() && semi_opt.val > 0 else {
+        return none
+    }
+    let semi_idx = semi_opt.val
+    let mime = text.TrimAscii(content_type[0..semi_idx])
+    guard text.EqIgnoreAsciiCase(mime, b"multipart/form-data") else {
+        return none
+    }
+    var params = content_type[semi_idx + 1..content_type.len]
+    while params.len > 0 {
+        let next_semi = text.FindByte(params, MP_BYTE_SEMI)
+        var pair = params
+        if next_semi.is_some() {
+            pair = params[0..next_semi.val]
+            params = params[next_semi.val + 1..params.len]
+        } else {
+            params = params[params.len..params.len]
+        }
+        let trimmed = text.TrimAscii(pair)
+        let eq = text.FindByte(trimmed, MP_BYTE_EQ)
+        if eq.is_none() || eq.val == 0 {
+            continue
+        }
+        let k = text.TrimAscii(trimmed[0..eq.val])
+        if !text.EqIgnoreAsciiCase(k, b"boundary") {
+            continue
+        }
+        var v = text.TrimAscii(trimmed[eq.val + 1..trimmed.len])
+        if v.len >= 2 && v[0] == MP_BYTE_DQUOTE && v[v.len - 1] == MP_BYTE_DQUOTE {
+            v = v[1..v.len - 1]
+        }
+        guard v.len > 0 && v.len <= MP_MAX_BOUNDARY && v.len <= out.len else {
+            return none
+        }
+        for i, b in v {
+            guard isValidBoundaryChar(b) else {
+                return none
+            }
+            out[i] = b
+        }
+        return some(out[0..v.len])
+    }
+    return none
+}
+
+func isSafeFilename(name: []u8) -> bool {
+    guard name.len > 0 && name.len <= 255 else {
+        return false
+    }
+    if text.Equal(name, b".") || text.Equal(name, b"..") {
+        return false
+    }
+    for b in name {
+        if b < 32u8 || b == 127u8 || b == MP_BYTE_SLASH || b == MP_BYTE_BSLASH {
+            return false
+        }
+    }
+    return true
+}
+
+func parseDispositionParam(header_val: []u8, key: []u8) -> ?[]u8 {
+    var rest = header_val
+    while rest.len > 0 {
+        let semi = text.FindByte(rest, MP_BYTE_SEMI)
+        var part = rest
+        if semi.is_some() {
+            part = rest[0..semi.val]
+            rest = rest[semi.val + 1..rest.len]
+        } else {
+            rest = rest[rest.len..rest.len]
+        }
+        let t = text.TrimAscii(part)
+        let eq = text.FindByte(t, MP_BYTE_EQ)
+        if eq.is_none() || eq.val == 0 {
+            continue
+        }
+        let k = text.TrimAscii(t[0..eq.val])
+        if !text.EqIgnoreAsciiCase(k, key) {
+            continue
+        }
+        var v = text.TrimAscii(t[eq.val + 1..t.len])
+        if v.len >= 2 && v[0] == MP_BYTE_DQUOTE && v[v.len - 1] == MP_BYTE_DQUOTE {
+            v = v[1..v.len - 1]
+        }
+        return some(v)
+    }
+    return none
+}
+
+func findSub(hay: []u8, needle: []u8, start: usize) -> i64 {
+    if start >= hay.len {
+        return -1
+    }
+    let idx = text.Find(hay[start..hay.len], needle)
+    if idx.is_none() {
+        return -1
+    }
+    return (start + idx.val) as i64
+}
+
+// ParseMultipart parses RFC 7578 multipart/form-data parts into caller-owned
+// parts_out, borrowing slices directly from body (zero-alloc).
+func ParseMultipart(body: []u8, boundary: []u8, max_file_bytes: usize, max_total_bytes: usize, mut parts_out: []mut MultipartPart) -> usize ! MultipartErr {
+    guard boundary.len > 0 && boundary.len <= MP_MAX_BOUNDARY else {
+        fail MultipartErr.BadBoundary
+    }
+    for b in boundary {
+        if !isValidBoundaryChar(b) {
+            fail MultipartErr.BadBoundary
+        }
+    }
+    if max_total_bytes > 0 && body.len > max_total_bytes {
+        fail MultipartErr.TotalTooLarge
+    }
+    var dash_buf: [74]u8
+    dash_buf[0] = 45u8
+    dash_buf[1] = 45u8
+    for i, b in boundary {
+        dash_buf[2 + i] = b
+    }
+    let delim = dash_buf[0..2 + boundary.len]
+    // Must start with --boundary\r\n
+    guard body.len >= delim.len + 2 && text.Equal(body[0..delim.len], delim) else {
+        fail MultipartErr.Malformed
+    }
+    var pos = delim.len
+    if pos + 2 <= body.len && body[pos] == 45u8 && body[pos + 1] == 45u8 {
+        return 0
+    }
+    guard pos + 2 <= body.len && body[pos] == MP_BYTE_CR && body[pos + 1] == MP_BYTE_LF else {
+        fail MultipartErr.Malformed
+    }
+    pos += 2
+    var count: usize = 0
+    var total_file_bytes: usize = 0
+    var sep_buf: [76]u8
+    sep_buf[0] = MP_BYTE_CR
+    sep_buf[1] = MP_BYTE_LF
+    for i, b in delim {
+        sep_buf[2 + i] = b
+    }
+    let sep = sep_buf[0..2 + delim.len]
+    while true {
+        let next_idx = findSub(body, sep, pos)
+        guard next_idx >= 0 else {
+            fail MultipartErr.MissingClosingBoundary
+        }
+        let part_end = next_idx as usize
+        let part_raw = body[pos..part_end]
+        let hdr_sep = text.Find(part_raw, b"\r\n\r\n")
+        guard hdr_sep.is_some() else {
+            fail MultipartErr.Malformed
+        }
+        let hdrs = part_raw[0..hdr_sep.val]
+        let payload = part_raw[hdr_sep.val + 4..part_raw.len]
+        var name: []u8 = b""
+        var filename: []u8 = b""
+        var ctype: []u8 = b""
+        var has_disp = false
+        var hp: usize = 0
+        while hp < hdrs.len {
+            let line_rel = findSub(hdrs, b"\r\n", hp)
+            var line_end = hdrs.len
+            var next_hp = hdrs.len
+            if line_rel >= 0 {
+                line_end = line_rel as usize
+                next_hp = line_end + 2
+            }
+            let line = hdrs[hp..line_end]
+            let colon = text.FindByte(line, MP_BYTE_COLON)
+            guard colon.is_some() && colon.val > 0 else {
+                fail MultipartErr.Malformed
+            }
+            let hname = text.TrimAscii(line[0..colon.val])
+            let hval = text.TrimAscii(line[colon.val + 1..line.len])
+            if text.EqIgnoreAsciiCase(hname, b"Content-Disposition") {
+                let semi_pos = text.FindByte(hval, MP_BYTE_SEMI)
+                let disp_end = semi_pos ?? hval.len
+                guard text.EqIgnoreAsciiCase(text.TrimAscii(hval[0..disp_end]), b"form-data") else {
+                    fail MultipartErr.Malformed
+                }
+                let nOpt = parseDispositionParam(hval, b"name")
+                guard nOpt.is_some() && nOpt.val.len > 0 else {
+                    fail MultipartErr.Malformed
+                }
+                name = nOpt.val
+                has_disp = true
+                let fOpt = parseDispositionParam(hval, b"filename")
+                if fOpt.is_some() {
+                    if fOpt.val.len > 0 {
+                        guard isSafeFilename(fOpt.val) else {
+                            fail MultipartErr.BadFilename
+                        }
+                        filename = fOpt.val
+                    }
+                }
+            } else if text.EqIgnoreAsciiCase(hname, b"Content-Type") {
+                ctype = hval
+            }
+            hp = next_hp
+        }
+        guard has_disp else {
+            fail MultipartErr.Malformed
+        }
+        let is_file = filename.len > 0
+        if is_file {
+            if max_file_bytes > 0 && payload.len > max_file_bytes {
+                fail MultipartErr.FileTooLarge
+            }
+            total_file_bytes += payload.len
+            if max_total_bytes > 0 && total_file_bytes > max_total_bytes {
+                fail MultipartErr.TotalTooLarge
+            }
+        }
+        guard count < parts_out.len else {
+            fail MultipartErr.TooManyParts
+        }
+        parts_out[count] = MultipartPart.{ name: name, filename: filename, content_type: ctype, data: payload, is_file: is_file }
+        count += 1
+        let after = part_end + sep.len
+        guard after + 2 <= body.len else {
+            fail MultipartErr.MissingClosingBoundary
+        }
+        if body[after] == 45u8 && body[after + 1] == 45u8 {
+            return count
+        }
+        guard body[after] == MP_BYTE_CR && body[after + 1] == MP_BYTE_LF else {
+            fail MultipartErr.Malformed
+        }
+        pos = after + 2
+    }
+    return count
+}

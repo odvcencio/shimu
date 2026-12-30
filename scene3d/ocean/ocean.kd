@@ -1,0 +1,247 @@
+// shimu.scene3d.ocean — Zero-alloc multi-band Gerstner wave evaluator,
+// deterministic Phillips spectrum generator, foam Jacobian, and iterative buoy
+// height query.
+pkg shimu.scene3d.ocean
+
+const (
+    GRAVITY: f32 = 9.81f32
+    TWO_PI: f32 = 6.2831853f32
+)
+
+struct WaveBand {
+    dir_x: f32,
+    dir_z: f32,
+    k: f32,
+    omega: f32,
+    amplitude: f32,
+    steepness: f32,
+    phase: f32,
+}
+
+struct OceanSample {
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    jacobian: f32,
+    foam: f32,
+    vy: f32,
+}
+
+struct PhillipsParams {
+    wind_speed: f32,
+    wind_dir_x: f32,
+    wind_dir_z: f32,
+    amplitude_scale: f32,
+    min_wavelength: f32,
+    max_wavelength: f32,
+    loop_period: f32,
+    seed: u32,
+}
+
+func pcgHash(v: u32) -> u32 {
+    let state = v * 747796405u32 + 2891336453u32
+    let word = ((state >> ((state >> 28u32) + 4u32)) ^ state) * 277803737u32
+    return (word >> 22u32) ^ word
+}
+
+func hashToUnit(v: u32) -> f32 {
+    return ((pcgHash(v) >> 8u32) as f32) / 16777216.0f32
+}
+
+func ocClamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x == x) { return lo }
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+func expApprox(x: f32) -> f32 {
+    // Fast accurate exp(x) for x <= 0 using range reduction + 6-term Taylor.
+    if x < -40.0f32 { return 0.0f32 }
+    if x > 20.0f32 { return 485165184.0f32 }
+    var n: i32 = 0
+    var t = x
+    while t < -0.5f32 {
+        t *= 0.5f32
+        n += 1
+    }
+    while t > 0.5f32 {
+        t *= 0.5f32
+        n -= 1
+    }
+    var e = 1.0f32 + t * (1.0f32 + t * (0.5f32 + t * (0.1666667f32 + t * (0.0416667f32 + t * 0.0083333f32))))
+    if n > 0 {
+        for _ in 0..n {
+            e = e * e
+        }
+    } else if n < 0 {
+        let m = -n
+        for _ in 0..m {
+            e = e * e
+        }
+    }
+    return e
+}
+
+// BuildPhillipsBands generates deterministic multi-band Gerstner wave components
+// weighted by the Phillips ocean spectrum P(k) = A * exp(-1/(kL)^2) / k^4 * (k_hat . w_hat)^2.
+func BuildPhillipsBands(params: PhillipsParams, mut out_bands: []mut WaveBand) -> usize {
+    let count = out_bands.len
+    if count == 0 || params.wind_speed <= 0.01f32 {
+        return 0
+    }
+    let wl2 = params.wind_dir_x * params.wind_dir_x + params.wind_dir_z * params.wind_dir_z
+    var wx: f32 = 1.0f32
+    var wz: f32 = 0.0f32
+    if wl2 > 0.00001f32 {
+        let inv = 1.0f32 / math.sqrt(wl2)
+        wx = params.wind_dir_x * inv
+        wz = params.wind_dir_z * inv
+    }
+    var min_wl = params.min_wavelength
+    if min_wl < 0.5f32 { min_wl = 0.5f32 }
+    var max_wl = params.max_wavelength
+    if max_wl <= min_wl { max_wl = min_wl * 8.0f32 }
+
+    let l_phil = params.wind_speed * params.wind_speed / GRAVITY
+    let k_min = TWO_PI / max_wl
+    let k_max = TWO_PI / min_wl
+    var omega0: f32 = 0.0f32
+    if params.loop_period > 0.0f32 {
+        omega0 = TWO_PI / params.loop_period
+    }
+
+    var steep_budget: f32 = 0.0f32
+    for i in 0..count {
+        let frac = ((i as f32) + 0.5f32) / (count as f32)
+        // Geometric wavenumber spacing for balanced low/mid/high octave coverage.
+        let k = k_min + (k_max - k_min) * (frac * frac)
+        let spread = (hashToUnit(params.seed ^ ((i as u32) * 7919u32 + 13u32)) - 0.5f32) * 1.4f32
+        let cs = math.cos(spread)
+        let sn = math.sin(spread)
+        let dx = wx * cs - wz * sn
+        let dz = wx * sn + wz * cs
+        let kw = dx * wx + dz * wz
+        let kw2 = kw * kw
+
+        let kl = k * l_phil
+        let k2 = k * k
+        var spec: f32 = 0.0f32
+        if kl > 0.01f32 && k2 > 0.000001f32 {
+            spec = params.amplitude_scale * expApprox(-1.0f32 / (kl * kl)) / (k2 * k2) * kw2
+        }
+        let amp = math.sqrt(ocClamp(spec, 0.0f32, 100.0f32))
+        var omega = math.sqrt(GRAVITY * k)
+        if omega0 > 0.0f32 {
+            let steps = (omega / omega0) as i32
+            if steps >= 1 {
+                omega = (steps as f32) * omega0
+            } else {
+                omega = omega0
+            }
+        }
+        let phase = hashToUnit(params.seed ^ ((i as u32) * 3571u32 + 97u32)) * TWO_PI
+        // Distribute steepness conservatively so sum(Q*A*k) < 0.85 (no self-intersection).
+        var q = 0.35f32
+        if amp * k > 0.0001f32 {
+            let max_q = 0.8f32 / ((count as f32) * amp * k)
+            if max_q < q { q = max_q }
+        }
+        steep_budget += q * amp * k
+        out_bands[i] = WaveBand.{
+            dir_x: dx,
+            dir_z: dz,
+            k: k,
+            omega: omega,
+            amplitude: amp,
+            steepness: q,
+            phase: phase,
+        }
+    }
+    return count
+}
+
+// EvaluateOcean computes displaced Gerstner position offset, exact analytic
+// surface normal, Jacobian determinant, foam intensity, and vertical velocity.
+func EvaluateOcean(bands: []WaveBand, band_count: usize, x: f32, z: f32, t: f32) -> OceanSample {
+    var n = band_count
+    if n > bands.len { n = bands.len }
+    var dx: f32 = 0.0f32
+    var dy: f32 = 0.0f32
+    var dz: f32 = 0.0f32
+    var vy: f32 = 0.0f32
+
+    // Tangent / bitangent partial derivatives wrt undeformed (x, z).
+    var dpx_dx: f32 = 1.0f32
+    var dpy_dx: f32 = 0.0f32
+    var dpz_dx: f32 = 0.0f32
+
+    var dpx_dz: f32 = 0.0f32
+    var dpy_dz: f32 = 0.0f32
+    var dpz_dz: f32 = 1.0f32
+
+    for i in 0..n {
+        let w = bands[i]
+        let theta = w.k * (w.dir_x * x + w.dir_z * z) - w.omega * t + w.phase
+        let c = math.cos(theta)
+        let s = math.sin(theta)
+        let qa = w.steepness * w.amplitude
+        let wa = w.k * w.amplitude
+        let qwa = w.steepness * wa
+
+        dx += qa * w.dir_x * c
+        dy += w.amplitude * s
+        dz += qa * w.dir_z * c
+        vy += -w.amplitude * w.omega * c
+
+        dpx_dx -= qwa * w.dir_x * w.dir_x * s
+        dpy_dx += wa * w.dir_x * c
+        dpz_dx -= qwa * w.dir_x * w.dir_z * s
+
+        dpx_dz -= qwa * w.dir_x * w.dir_z * s
+        dpy_dz += wa * w.dir_z * c
+        dpz_dz -= qwa * w.dir_z * w.dir_z * s
+    }
+
+    // Normal = bitangent (dP/dz) x tangent (dP/dx) => upward (+Y) on flat sea.
+    let nx_raw = dpy_dz * dpz_dx - dpz_dz * dpy_dx
+    let ny_raw = dpz_dz * dpx_dx - dpx_dz * dpz_dx
+    let nz_raw = dpx_dz * dpy_dx - dpy_dz * dpx_dx
+    let nl2 = nx_raw * nx_raw + ny_raw * ny_raw + nz_raw * nz_raw
+    var nx: f32 = 0.0f32
+    var ny: f32 = 1.0f32
+    var nz: f32 = 0.0f32
+    if nl2 > 0.0000000001f32 {
+        let inv = 1.0f32 / math.sqrt(nl2)
+        nx = nx_raw * inv
+        ny = ny_raw * inv
+        nz = nz_raw * inv
+    }
+    let jacobian = dpx_dx * dpz_dz - dpx_dz * dpz_dx
+    let foam = ocClamp(1.0f32 - jacobian, 0.0f32, 1.0f32)
+    return OceanSample.{
+        dx: dx, dy: dy, dz: dz,
+        nx: nx, ny: ny, nz: nz,
+        jacobian: jacobian, foam: foam, vy: vy,
+    }
+}
+
+// QueryBuoyHeight solves the Gerstner horizontal displacement inversion
+// (rx + dx(rx, rz, t) = world_x, rz + dz(rx, rz, t) = world_z) via fixed-point
+// iteration so floating bodies query the true displaced world surface height.
+func QueryBuoyHeight(bands: []WaveBand, band_count: usize, world_x: f32, world_z: f32, t: f32, iters: usize) -> OceanSample {
+    var rx = world_x
+    var rz = world_z
+    var steps = iters
+    if steps == 0 { steps = 4 }
+    var s = EvaluateOcean(bands, band_count, rx, rz, t)
+    for _ in 0..steps {
+        rx = world_x - s.dx
+        rz = world_z - s.dz
+        s = EvaluateOcean(bands, band_count, rx, rz, t)
+    }
+    return s
+}

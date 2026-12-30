@@ -1,6 +1,7 @@
 pkg main
 
 import (
+    shimu.web.studio
     std.http
     std.json
     std.text
@@ -236,5 +237,307 @@ func (c: &mut DevConnection) Response() -> !bool uses /net:rw {
     c.sent = true
     c.Body(header[end.val + 4..])?
     c.Body(buf[copied..n])?
+    return true
+}
+
+func studioJsonFieldStr(obj: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(s) => s,
+        _ => {
+            return 0
+        },
+    }
+    if sp.end > obj.len || sp.start > sp.end {
+        return 0
+    }
+    return match json.UnescapeString(obj[sp.start..sp.end], dst) {
+        Result.Ok(s) => s.len,
+        _ => 0,
+    }
+}
+
+func studioReadFileLimited(path: []u8, mut out: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path.as_str())?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    guard sz <= out.len as u64 else {
+        fail ERR_NOSPC
+    }
+    var got: usize = 0
+    while got < sz as usize {
+        let n = fs.pread(fd, got as u64, out[got..sz as usize])?
+        if n == 0 {
+            break
+        }
+        got += n
+    }
+    return got
+}
+
+func studioWriteFileAtomic(path: []u8, data: []u8) -> !void uses /fs:rw {
+    guard studio.IsSafeStudioPath(path) else {
+        fail ERR_PROTO
+    }
+    var tmpPath: [256]u8
+    var tn = text.Put(tmpPath[..], 0, path)
+    tn = text.Put(tmpPath[..], tn, b".studio-tmp")
+    guard tn <= tmpPath.len else {
+        fail ERR_NAMETOOLONG
+    }
+    let tmpStr = tmpPath[0..tn].as_str()
+    fs.unlink(tmpStr)
+    let written = fs.write_file(tmpStr, data)?
+    guard written == data.len else {
+        fs.unlink(tmpStr)
+        fail ERR_IO
+    }
+    let rn = fs.rename(tmpStr, path.as_str())
+    if rn.err != 0 {
+        fs.unlink(tmpStr)
+        fail ERR_IO
+    }
+}
+
+func studioParsePatchKind(raw: []u8) -> studio.PatchKind {
+    if text.EqIgnoreAsciiCase(raw, b"token") {
+        return studio.PatchKind.Token
+    }
+    if text.EqIgnoreAsciiCase(raw, b"keyframe") {
+        return studio.PatchKind.Keyframe
+    }
+    if text.EqIgnoreAsciiCase(raw, b"camera") || text.EqIgnoreAsciiCase(raw, b"scene_camera") {
+        return studio.PatchKind.SceneCamera
+    }
+    if text.EqIgnoreAsciiCase(raw, b"copy") || text.EqIgnoreAsciiCase(raw, b"kdm_copy") {
+        return studio.PatchKind.KdmCopy
+    }
+    return studio.PatchKind.Raw
+}
+
+func studioStatusHttpCode(st: studio.PatchStatus) -> i32 {
+    if st == studio.PatchStatus.Ok {
+        return 200
+    }
+    if st == studio.PatchStatus.ForbiddenOrigin {
+        return 403
+    }
+    if st == studio.PatchStatus.Conflict {
+        return 409
+    }
+    if st == studio.PatchStatus.NotFound {
+        return 404
+    }
+    if st == studio.PatchStatus.TooLarge {
+        return 413
+    }
+    return 400
+}
+
+func studioHandleState(fd: i32, req: &http.Request, eng: &studio.StudioEngine) uses /net:rw {
+    guard studio.VerifyOrigin(req.Header(b"host"), req.Header(b"origin")) else {
+        http.SendPlain(fd, 403, DevCache.bytes(), b"Expected a loopback Host and Origin")
+        return
+    }
+    var buf: [16384]u8
+    let n = eng.FormatStateJSON(buf[..])
+    if n == 0 {
+        http.SendPlain(fd, 500, DevCache.bytes(), b"Studio state overflow")
+        return
+    }
+    http.SendBytes(fd, 200, b"application/json", DevCache.bytes(), buf[0..n])
+}
+
+func studioSendPatchReply(fd: i32, code: i32, res: &studio.PatchResult, eng: &studio.StudioEngine) uses /net:rw {
+    var out: [1024]u8
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out[..])
+    json.Key(&mut w, out[..], b"ok")
+    json.BoolVal(&mut w, out[..], res.status == studio.PatchStatus.Ok)
+    json.Key(&mut w, out[..], b"revision")
+    json.U64Val(&mut w, out[..], eng.revision as u64)
+    json.Key(&mut w, out[..], b"sha256")
+    json.StrVal(&mut w, out[..], res.new_sha256[0..64])
+    json.Key(&mut w, out[..], b"contextSha256")
+    json.StrVal(&mut w, out[..], eng.context_sha[0..64])
+    json.Key(&mut w, out[..], b"reloadMode")
+    json.StrVal(&mut w, out[..], res.reload_mode[0..res.reload_mode_len])
+    json.Key(&mut w, out[..], b"material")
+    json.StrVal(&mut w, out[..], res.material[0..res.material_len])
+    json.Key(&mut w, out[..], b"error")
+    json.StrVal(&mut w, out[..], res.error_msg[0..res.error_msg_len])
+    json.ObjEnd(&mut w, out[..])
+    if w.overflow {
+        http.SendPlain(fd, 500, DevCache.bytes(), b"Studio reply overflow")
+        return
+    }
+    http.SendBytes(fd, code, b"application/json", DevCache.bytes(), out[0..w.pos])
+}
+
+func studioApplyAndWrite(
+    eng: &mut studio.StudioEngine,
+    patchReq: &studio.PatchRequest,
+    path: []u8,
+    patchRes: &mut studio.PatchResult,
+) -> i32 uses /fs:rw {
+    let applied = studio.ApplyGuardedPatch(eng, patchReq, patchRes)
+    if !(applied.err == 0 && applied.val && patchRes.status == studio.PatchStatus.Ok) {
+        return studioStatusHttpCode(patchRes.status)
+    }
+    let idxOpt = eng.FindTab(path)
+    if idxOpt.is_some() {
+        let idx = idxOpt.val
+        let wr = studioWriteFileAtomic(path, eng.tabs[idx].data[0..eng.tabs[idx].data_len])
+        if wr.err != 0 {
+            let _ = eng.RestoreLatestBackup(path)
+            return 500
+        }
+    }
+    return 200
+}
+
+func studioHandlePatch(
+    fd: i32,
+    req: &http.Request,
+    eng: &mut studio.StudioEngine,
+    reloadMode: &mut [16]u8,
+    reloadModeLen: &mut usize,
+    shaderEv: &mut studio.SelHotSwapEvent,
+) -> bool uses /fs:rw, /net:rw {
+    *reloadModeLen = 0
+    shaderEv.changed = false
+    guard studio.VerifyOrigin(req.Header(b"host"), req.Header(b"origin")) else {
+        http.SendPlain(fd, 403, DevCache.bytes(), b"Expected a loopback Host and Origin")
+        return false
+    }
+    guard req.method == http.Method.Post else {
+        http.SendPlain(fd, 405, DevCache.bytes(), b"POST required")
+        return false
+    }
+    var pathBuf: [160]u8
+    var shaBuf: [64]u8
+    var ctxBuf: [64]u8
+    var kindBuf: [32]u8
+    var targetABuf: [128]u8
+    var targetBBuf: [128]u8
+    var targetCBuf: [128]u8
+    var valBuf: [16384]u8
+    let pathLen = studioJsonFieldStr(req.body, b"path", pathBuf[..])
+    let shaLen = studioJsonFieldStr(req.body, b"expectedSha256", shaBuf[..])
+    let ctxLen = studioJsonFieldStr(req.body, b"expectedContextSha256", ctxBuf[..])
+    let kindLen = studioJsonFieldStr(req.body, b"kind", kindBuf[..])
+    let taLen = studioJsonFieldStr(req.body, b"targetA", targetABuf[..])
+    let tbLen = studioJsonFieldStr(req.body, b"targetB", targetBBuf[..])
+    let tcLen = studioJsonFieldStr(req.body, b"targetC", targetCBuf[..])
+    let valLen = studioJsonFieldStr(req.body, b"value", valBuf[..])
+
+    if pathLen > 0 && studio.IsSafeStudioPath(pathBuf[0..pathLen]) && eng.FindTab(pathBuf[0..pathLen]).is_none() {
+        var fileBuf: [16384]u8
+        let loaded = studioReadFileLimited(pathBuf[0..pathLen], fileBuf[..])
+        if loaded.err == 0 {
+            let _ = eng.OpenOrSeedFile(pathBuf[0..pathLen], fileBuf[0..loaded.val])
+        }
+    }
+
+    let patchReq = studio.PatchRequest.{
+        host: req.Header(b"host"),
+        origin: req.Header(b"origin"),
+        path: pathBuf[0..pathLen],
+        expected_sha: shaBuf[0..shaLen],
+        expected_ctx_sha: ctxBuf[0..ctxLen],
+        kind: studioParsePatchKind(kindBuf[0..kindLen]),
+        target_a: targetABuf[0..taLen],
+        target_b: targetBBuf[0..tbLen],
+        target_c: targetCBuf[0..tcLen],
+        value: valBuf[0..valLen],
+        now_ms: 0,
+    }
+    var patchRes: studio.PatchResult
+    let code = studioApplyAndWrite(eng, &patchReq, pathBuf[0..pathLen], &mut patchRes)
+    if code == 500 {
+        http.SendPlain(fd, 500, DevCache.bytes(), b"Atomic disk write failed")
+        return false
+    }
+    if code == 200 {
+        let idxOpt = eng.FindTab(pathBuf[0..pathLen])
+        if idxOpt.is_some() {
+            let idx = idxOpt.val
+            if text.Equal(patchRes.reload_mode[0..patchRes.reload_mode_len], b"shader") {
+                let _ = studio.DetectSelHotSwap(0u64, pathBuf[0..pathLen], eng.tabs[idx].data[0..eng.tabs[idx].data_len], shaderEv)
+            }
+        }
+        *reloadModeLen = text.Put(reloadMode[..], 0, patchRes.reload_mode[0..patchRes.reload_mode_len])
+        studioSendPatchReply(fd, 200, &patchRes, eng)
+        return true
+    }
+    studioSendPatchReply(fd, code, &patchRes, eng)
+    return false
+}
+
+func studioSendRawEvent(fd: i32, jsonLine: []u8) -> !void uses /net:rw {
+    writeLocal(fd, b"data: ")?
+    writeLocal(fd, jsonLine)?
+    writeLocal(fd, b"\n\n")?
+}
+
+func (c: &mut DevConnection) StudioRequest(
+    app: LocalApp,
+    overlay: []u8,
+    failure: []u8,
+    eng: &mut studio.StudioEngine,
+    reloadMode: &mut [16]u8,
+    reloadModeLen: &mut usize,
+    shaderEv: &mut studio.SelHotSwapEvent,
+) -> !bool uses /fs:rw, /net:rw {
+    *reloadModeLen = 0
+    shaderEv.changed = false
+    var input: [DevBodyBytes]u8
+    let fd = c.client
+    let req = match http.ReceiveLimit(fd, input[..], 2000, input.len) {
+        Result.Ok(value) => value,
+        _ => {
+            http.SendPlain(fd, 400, b"", b"Invalid local HTTP request")
+            return false
+        },
+    }
+    if !localHost(req.Header(b"host")) {
+        http.SendPlain(fd, 403, DevCache.bytes(), b"Expected a loopback Host")
+        return false
+    }
+    if text.Equal(req.target, b"/_shimu/dev/client.js") {
+        http.SendBytes(fd, 200, b"text/javascript", DevCache.bytes(), overlay)
+        return false
+    }
+    if text.Equal(req.target, b"/_shimu/dev/studio/state") {
+        studioHandleState(fd, &req, eng)
+        return false
+    }
+    if text.Equal(req.target, b"/_shimu/dev/studio/patch") {
+        let _ = studioHandlePatch(fd, &req, eng, reloadMode, reloadModeLen, shaderEv)
+        return false
+    }
+    if text.Equal(req.target, b"/_shimu/dev/events") {
+        writeLocal(fd, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?
+        if failure.len == 0 {
+            writeLocal(fd, b": connected\n\n")?
+        } else {
+            devEvent(fd, "error", failure)?
+        }
+        c.mode = DevMode.Events
+        return true
+    }
+    if app.pid == 0 {
+        http.SendBytes(fd, 503, b"text/html", DevCache.bytes(), b"<!doctype html><body><script defer src=\"/_shimu/dev/client.js\"></script>")
+        return false
+    }
+    var addr: [32]u8
+    c.upstream = net.dial_timeout(localAddress(app.port, addr[..]), 2000)?
+    c.worker = app.pid
+    c.mode = DevMode.Proxy
+    c.get = req.IsGet() && !req.headOnly
+    c.sent = false
+    c.held = 0
+    c.used = 0
+    relayHeaders(c.upstream, req.raw, req.headersOff, true, false)?
+    writeLocal(c.upstream, req.body)?
     return true
 }

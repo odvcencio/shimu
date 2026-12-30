@@ -1,0 +1,112 @@
+pkg shimu.web.live
+
+import (
+    std.text
+    x.web
+    shimu.web.kdb
+    shimu.web.query
+)
+
+test "live @fsm lifecycle transitions Init -> Subscribed -> Streaming -> Closed" {
+    assert(CanLiveTransition(LiveState.Init, LiveState.Subscribed))
+    assert(CanLiveTransition(LiveState.Subscribed, LiveState.Streaming))
+    assert(CanLiveTransition(LiveState.Streaming, LiveState.Closed))
+    assert(CanLiveTransition(LiveState.Subscribed, LiveState.Closed))
+    assert(!CanLiveTransition(LiveState.Init, LiveState.Streaming))
+    assert(!CanLiveTransition(LiveState.Closed, LiveState.Subscribed))
+    assert(!CanLiveTransition(LiveState.Streaming, LiveState.Subscribed))
+
+    var h = NewHub()
+    let slot = h.Subscribe(b"note:orion", b"note-body", MATCH_EXACT, -1)
+    assert(slot.is_some())
+    let s = slot.val
+    assert(h.online == 1)
+    assert(h.SlotState(s).val == LiveState.Subscribed)
+    assert(h.MarkStreaming(s))
+    assert(h.SlotState(s).val == LiveState.Streaming)
+    assert(h.Unsubscribe(s))
+    assert(h.online == 0)
+    assert(h.SlotState(s).val == LiveState.Closed)
+    assert(!h.Unsubscribe(s))
+}
+
+test "hub diffs values, rejects stale revisions, and encodes 25B+ KDB1 frames" {
+    var h = NewHub()
+    let s1 = h.Subscribe(b"note:", b"status", MATCH_PREFIX, -1)
+    assert(s1.is_some())
+    let idx = s1.val
+
+    var frame: [MAX_FRAME_LEN]u8
+    // Non-matching key produces 0 bytes.
+    assert(h.DiffAndEncode(idx, b"other:1", b"hi", 1u64, frame[..]) == 0)
+
+    // Matching key produces valid 25B+ KDB1 frame with revision header.
+    let n1 = h.DiffAndEncode(idx, b"note:orion", b"v", 1u64, frame[..])
+    assert(n1 >= KDB_MIN_NONEMPTY_FRAME)
+    assert(h.SlotState(idx).val == LiveState.Streaming)
+
+    var r: kdb.Reader
+    assert(r.ParseHeader(frame[0..n1]))
+    assert(r.has_revision && r.revision == 1u32)
+    assert(r.op_count == 1u16)
+    let op = r.NextOp()
+    assert(op.is_some() && op.val.op == kdb.KDB_TEXT)
+    assert(op.val.target_id == kdb.HashID(b"status"))
+    assert(text.Equal(op.val.Val(frame[0..n1]), b"v"))
+
+    // Duplicate revision rejected.
+    assert(h.DiffAndEncode(idx, b"note:orion", b"v2", 1u64, frame[..]) == 0)
+    // Stale revision rejected.
+    assert(h.DiffAndEncode(idx, b"note:orion", b"v2", 0u64, frame[..]) == 0)
+    // Same value at higher revision emits 0 bytes (no-op diff) and advances rev.
+    assert(h.DiffAndEncode(idx, b"note:orion", b"v", 2u64, frame[..]) == 0)
+    assert(h.subs[idx].last_rev == 2u64)
+    // Changed value at higher revision emits new KDB1 frame.
+    let n2 = h.DiffAndEncode(idx, b"note:orion", b"Blue etoile", 3u64, frame[..])
+    assert(n2 >= KDB_MIN_NONEMPTY_FRAME)
+    assert(r.ParseHeader(frame[0..n2]))
+    assert(r.has_revision && r.revision == 3u32)
+}
+
+test "SSE and WebSocket patch encoders wrap KDB1 binary frames" {
+    var h = NewHub()
+    var cache = query.NewCache()
+    let s = h.Subscribe(b"dash:count", b"counter", MATCH_EXACT, -1)
+    assert(s.is_some())
+
+    var kdb_buf: [MAX_FRAME_LEN]u8
+    let klen = h.ApplyQueryUpdate(&mut cache, b"dash:count", b"42", 10u64, 1000u64, 5000u64, kdb_buf[..])
+    assert(klen >= KDB_MIN_NONEMPTY_FRAME)
+
+    var sse_buf: [MAX_SSE_LEN]u8
+    let slen = h.EncodeSSEPatch(sse_buf[..], kdb_buf[0..klen])
+    assert(slen != text.Bad() && slen > 0)
+    assert(h.sse_cursor == 1)
+    assert(text.Find(sse_buf[0..slen], b"event: kdb").is_some())
+    assert(text.Find(sse_buf[0..slen], b"retry: 1500").is_some())
+    assert(text.Find(sse_buf[0..slen], b"data: ").is_some())
+
+    var ws_buf: [MAX_WS_LEN]u8
+    let wlen = EncodeWSPatch(ws_buf[..], kdb_buf[0..klen])
+    assert(wlen != text.Bad() && wlen > klen)
+    var payload: [MAX_FRAME_LEN]u8
+    let decoded = web.WsDecode(ws_buf[0..wlen], false, payload[..])
+    assert(decoded.state == 1 && decoded.op == 2)
+    assert(decoded.length == klen)
+    assert(text.Equal(payload[0..decoded.length], kdb_buf[0..klen]))
+}
+
+test "hub enforces MAX_SUBSCRIPTIONS bound" {
+    var h = NewHub()
+    for i in 0..MAX_SUBSCRIPTIONS {
+        var kb: [16]u8
+        let kn = web.Format(kb[..], 0, i, 10)
+        assert(h.Subscribe(kb[0..kn], b"t", MATCH_EXACT, -1).is_some())
+    }
+    assert(h.online == MAX_SUBSCRIPTIONS)
+    assert(h.Subscribe(b"overflow", b"t", MATCH_EXACT, -1).is_none())
+    assert(h.Unsubscribe(0))
+    assert(h.online == MAX_SUBSCRIPTIONS - 1)
+    assert(h.Subscribe(b"reused", b"t", MATCH_EXACT, -1).is_some())
+    assert(h.online == MAX_SUBSCRIPTIONS)
+}

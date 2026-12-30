@@ -1,0 +1,215 @@
+// Pure-Kuda RGBA8 Catmull-Rom downscaler and responsive variant generator.
+// Non-upscaling, edge-clamped, premultiplied-alpha bicubic filtering with zero
+// heap allocation.
+pkg shimu.web.imagepipe
+
+enum ResizeErr {
+    InvalidSize,
+    WouldUpscale,
+    BufferTooSmall,
+}
+
+func clampF64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func clampU8FromF64(x: f64) -> u8 {
+    if x <= 0.0 {
+        return 0u8
+    }
+    if x >= 255.0 {
+        return 255u8
+    }
+    return (x + 0.5) as u8
+}
+
+// Catmull-Rom cubic kernel (a = -0.5, Keys bicubic filter).
+func catmullRomWeight(d: f64) -> f64 {
+    let x = if d < 0.0 { -d } else { d }
+    if x >= 2.0 {
+        return 0.0
+    }
+    if x < 1.0 {
+        return 1.5 * x * x * x - 2.5 * x * x + 1.0
+    }
+    return -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0
+}
+
+// TargetHeight computes the aspect-preserving height for dstW (minimum 1).
+func TargetHeight(srcW: u32, srcH: u32, dstW: u32) -> u32 {
+    if srcW == 0u32 || srcH == 0u32 || dstW == 0u32 {
+        return 0u32
+    }
+    let h = ((srcH as f64) * ((dstW as f64) / (srcW as f64))) as u32
+    if h == 0u32 {
+        return 1u32
+    }
+    return h
+}
+
+// ResizeRGBA downscales tightly packed RGBA8 pixels from (srcW, srcH) to
+// dstW (preserving aspect ratio) using premultiplied-alpha Catmull-Rom
+// interpolation. Refuses to upscale when dstW > srcW.
+func ResizeRGBA(src: []u8, srcW: u32, srcH: u32, dstW: u32, mut dst: []mut u8) -> ImageInfo ! ResizeErr {
+    guard srcW > 0u32 && srcH > 0u32 && dstW > 0u32 else {
+        fail ResizeErr.InvalidSize
+    }
+    let srcPixels = (srcW as usize) * (srcH as usize)
+    guard srcPixels <= src.len / 4 else {
+        fail ResizeErr.InvalidSize
+    }
+    guard dstW <= srcW else {
+        fail ResizeErr.WouldUpscale
+    }
+    if dstW == srcW {
+        let need = srcPixels * 4
+        guard dst.len >= need else {
+            fail ResizeErr.BufferTooSmall
+        }
+        for i in 0..need {
+            dst[i] = src[i]
+        }
+        return ImageInfo.{ format: Format.PNG, width: srcW, height: srcH }
+    }
+    let dstH = TargetHeight(srcW, srcH, dstW)
+    let dstPixels = (dstW as usize) * (dstH as usize)
+    guard dstPixels <= dst.len / 4 else {
+        fail ResizeErr.BufferTooSmall
+    }
+    let sw = srcW as usize
+    let sh = srcH as usize
+    let dw = dstW as usize
+    let dh = dstH as usize
+    let scaleX = (sw as f64) / (dw as f64)
+    let scaleY = (sh as f64) / (dh as f64)
+    let maxSX = (sw - 1) as i64
+    let maxSY = (sh - 1) as i64
+    for dy in 0..dh {
+        let syf = ((dy as f64) + 0.5) * scaleY - 0.5
+        let sy0 = syf as i64
+        let fy = syf - (sy0 as f64)
+        var wy: [4]f64
+        var syi: [4]usize
+        for k in 0..4 {
+            let off = (k as i64) - 1
+            var cy = sy0 + off
+            if cy < 0 {
+                cy = 0
+            } else if cy > maxSY {
+                cy = maxSY
+            }
+            syi[k] = cy as usize
+            wy[k] = catmullRomWeight(fy - (off as f64))
+        }
+        for dx in 0..dw {
+            let sxf = ((dx as f64) + 0.5) * scaleX - 0.5
+            let sx0 = sxf as i64
+            let fx = sxf - (sx0 as f64)
+            var wx: [4]f64
+            var sxi: [4]usize
+            for k in 0..4 {
+                let off = (k as i64) - 1
+                var cx = sx0 + off
+                if cx < 0 {
+                    cx = 0
+                } else if cx > maxSX {
+                    cx = maxSX
+                }
+                sxi[k] = cx as usize
+                wx[k] = catmullRomWeight(fx - (off as f64))
+            }
+            var rSum: f64 = 0.0
+            var gSum: f64 = 0.0
+            var bSum: f64 = 0.0
+            var aSum: f64 = 0.0
+            var wSum: f64 = 0.0
+            for ky in 0..4 {
+                let rowBase = syi[ky] * sw
+                let yw = wy[ky]
+                for kx in 0..4 {
+                    let w = yw * wx[kx]
+                    let pOff = (rowBase + sxi[kx]) * 4
+                    let a = (src[pOff + 3] as f64) / 255.0
+                    // Premultiply RGB by alpha so transparent pixels do not bleed dark halos.
+                    rSum += w * (src[pOff] as f64) * a
+                    gSum += w * (src[pOff + 1] as f64) * a
+                    bSum += w * (src[pOff + 2] as f64) * a
+                    aSum += w * a
+                    wSum += w
+                }
+            }
+            if wSum != 0.0 {
+                let invW = 1.0 / wSum
+                rSum *= invW
+                gSum *= invW
+                bSum *= invW
+                aSum *= invW
+            }
+            let outA = clampF64(aSum, 0.0, 1.0)
+            var outR: f64 = 0.0
+            var outG: f64 = 0.0
+            var outB: f64 = 0.0
+            if outA > 1.0e-6 {
+                outR = rSum / outA
+                outG = gSum / outA
+                outB = bSum / outA
+            }
+            let dstOff = (dy * dw + dx) * 4
+            dst[dstOff] = clampU8FromF64(outR)
+            dst[dstOff + 1] = clampU8FromF64(outG)
+            dst[dstOff + 2] = clampU8FromF64(outB)
+            dst[dstOff + 3] = clampU8FromF64(outA * 255.0)
+        }
+    }
+    return ImageInfo.{ format: Format.PNG, width: dstW, height: dstH }
+}
+
+struct Variant {
+    width: u32,
+    height: u32,
+    offset: usize,
+    length: usize,
+    ok: bool,
+}
+
+// GenerateVariants builds an ascending, non-upscaling responsive PNG ladder
+// using Ladder(), resizing with ResizeRGBA(), and encoding each variant into
+// consecutive slices of outBuf. Returns the number of generated variants.
+func GenerateVariants(src: []u8, srcW: u32, srcH: u32, candidates: []u32, mut pixelScratch: []mut u8, mut pngScratch: []mut u8, mut outBuf: []mut u8, mut variants: []mut Variant) -> usize {
+    if srcW == 0u32 || srcH == 0u32 || variants.len == 0 {
+        return 0
+    }
+    var widths: [16]u32
+    var maxW = variants.len
+    if maxW > 16 {
+        maxW = 16
+    }
+    let count = Ladder(srcW, candidates, widths[0..maxW])
+    var cursor: usize = 0
+    var produced: usize = 0
+    for i in 0..count {
+        let tw = widths[i]
+        let resized = ResizeRGBA(src, srcW, srcH, tw, pixelScratch)
+        guard resized.err == 0 else {
+            variants[i] = Variant.{ width: tw, height: 0u32, offset: cursor, length: 0, ok: false }
+            continue
+        }
+        let info = resized.val
+        let pLen = (info.width as usize) * (info.height as usize) * 4
+        let encoded = EncodePNG(pixelScratch[0..pLen], info.width, info.height, pngScratch, outBuf[cursor..])
+        if encoded == 0 {
+            variants[i] = Variant.{ width: info.width, height: info.height, offset: cursor, length: 0, ok: false }
+            continue
+        }
+        variants[i] = Variant.{ width: info.width, height: info.height, offset: cursor, length: encoded, ok: true }
+        cursor += encoded
+        produced += 1
+    }
+    return produced
+}

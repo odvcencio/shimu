@@ -1,0 +1,450 @@
+pkg motion
+
+import x.browser
+
+@export("easeLinear")
+func EaseLinear(t: f64) -> f64 {
+    let env = browser.Global()
+    return env.Math.max(0, env.Math.min(1, t))
+}
+
+@export("easeInCubic")
+func EaseInCubic(t: f64) -> f64 {
+    let c = EaseLinear(t)
+    return c * c * c
+}
+
+@export("easeOutCubic")
+func EaseOutCubic(t: f64) -> f64 {
+    let c = 1 - EaseLinear(t)
+    return 1 - c * c * c
+}
+
+@export("easeInOutCubic")
+func EaseInOutCubic(t: f64) -> f64 {
+    let c = EaseLinear(t)
+    if c < 0.5 {
+        return 4 * c * c * c
+    }
+    let inv = -2 * c + 2
+    return 1 - (inv * inv * inv) / 2
+}
+
+@export("easeByName")
+func EaseByName(name: str, t: f64) -> f64 {
+    if name == "in-cubic" || name == "easeInCubic" {
+        return EaseInCubic(t)
+    }
+    if name == "out-cubic" || name == "easeOutCubic" {
+        return EaseOutCubic(t)
+    }
+    if name == "in-out-cubic" || name == "easeInOutCubic" {
+        return EaseInOutCubic(t)
+    }
+    return EaseLinear(t)
+}
+
+@export("springStep")
+func SpringStep(pos: f64, vel: f64, target: f64, stiffness: f64, damping: f64, dt: f64) -> browser.Value {
+    let safeDt = browser.Global().Math.max(0, browser.Global().Math.min(0.05, dt))
+    let force = -stiffness * (pos - target) - damping * vel
+    let nextVel = vel + force * safeDt
+    let nextPos = pos + nextVel * safeDt
+    let settled = browser.Global().Math.abs(nextPos - target) < 0.001 && browser.Global().Math.abs(nextVel) < 0.001
+    if settled {
+        return browser.Object.{ pos: target, vel: 0, settled: true }
+    }
+    return browser.Object.{ pos: nextPos, vel: nextVel, settled: false }
+}
+
+@export("prefersReducedMotion")
+func PrefersReducedMotion(givenWin: browser.Value) -> bool {
+    let env = browser.Global()
+    let win = if givenWin == browser.Undefined() {
+        env.window
+    } else {
+        givenWin
+    }
+    let mm = browser.Invoke(win, "matchMedia", "(prefers-reduced-motion: reduce)")
+    return !(!browser.Get(mm, "matches"))
+}
+
+func lerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+func applyTarget(target: browser.Value, value: f64, uniformCb: browser.Value) {
+    let kind = target.kind || "style"
+    let el = target.element
+    let prop = target.prop || ""
+    let unit = target.unit || ""
+    let formatted = browser.Global().String(value) + unit
+    if kind == "css-var" || kind == "var" {
+        if browser.Get(el, "style") {
+            browser.Invoke(el.style, "setProperty", prop, formatted)
+        }
+    } else if kind == "style" {
+        if browser.Get(el, "style") {
+            let fn = target.format
+            el.style[prop] = if fn {
+                fn(value)
+            } else {
+                formatted
+            }
+        }
+    } else if kind == "uniform" {
+        if browser.Type(target.onUniform) == "function" {
+            target.onUniform(prop, value, target.nodeId)
+        } else if browser.Type(uniformCb) == "function" {
+            uniformCb(target.nodeId, prop, value)
+        }
+    } else if kind == "callback" {
+        if browser.Type(target.fn) == "function" {
+            target.fn(value)
+        }
+    }
+}
+
+@export("createMotionDriver")
+func CreateMotionDriver(givenOpts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let opts = if givenOpts == browser.Undefined() {
+        browser.Object.{  }
+    } else {
+        givenOpts
+    }
+    let win = if opts.win == browser.Undefined() {
+        env.window
+    } else {
+        opts.win
+    }
+    let doc = if opts.doc == browser.Undefined() {
+        browser.Get(win, "document") || env.document
+    } else {
+        opts.doc
+    }
+    let raf = if opts.raf == browser.Undefined() {
+        browser.Get(win, "requestAnimationFrame") || env.requestAnimationFrame
+    } else {
+        opts.raf
+    }
+    let caf = if opts.caf == browser.Undefined() {
+        browser.Get(win, "cancelAnimationFrame") || env.cancelAnimationFrame
+    } else {
+        opts.caf
+    }
+    let onUniform = opts.onUniform ?? null
+    let tracks = browser.New(env.Map)
+    let scrollCleanups = browser.Array()
+    var disposed = false
+    var paused = false
+    var rafId: browser.Value = null
+    var lastMs: browser.Value = null
+    var nextId = 1
+    var reduced = if opts.reducedMotion == browser.Undefined() {
+        PrefersReducedMotion(win)
+    } else {
+        !(!opts.reducedMotion)
+    }
+    let mm = browser.Invoke(win, "matchMedia", "(prefers-reduced-motion: reduce)")
+    let abort = browser.New(env.AbortController)
+    let sig = abort.signal
+    let applyTrack = |tr: browser.Value, val: f64| {
+        let targets = tr.targets
+        for i in 0..targets.length {
+            applyTarget(targets[i], val, onUniform)
+        }
+        if tr.onUpdate {
+            tr.onUpdate(val, tr.progress)
+        }
+    }
+    let stopRaf = |ignoredSr: browser.Value| {
+        if rafId != null {
+            browser.Invoke(caf, "call", browser.Undefined(), rafId)
+            rafId = null
+        }
+        lastMs = null
+    }
+    let settleTrack = |tr: browser.Value| {
+        tr.progress = 1
+        tr.elapsed = tr.duration
+        tr.value = tr.to
+        tr.vel = 0
+        tr.done = true
+        applyTrack(tr, tr.to)
+        if tr.onComplete {
+            tr.onComplete(tr.to)
+        }
+    }
+    let stepTrack = |tr: browser.Value, dtMs: f64| {
+        if tr.done {
+            return true
+        }
+        if reduced {
+            settleTrack(tr)
+            return true
+        }
+        if tr.spring {
+            let res = SpringStep(tr.value, tr.vel, tr.to, tr.stiffness, tr.damping, dtMs / 1000)
+            tr.value = res.pos
+            tr.vel = res.vel
+            let span = tr.to - tr.from
+            tr.progress = if span != 0 {
+                EaseLinear((tr.value - tr.from) / span)
+            } else {
+                1
+            }
+            applyTrack(tr, tr.value)
+            if res.settled {
+                tr.done = true
+                if tr.onComplete {
+                    tr.onComplete(tr.to)
+                }
+                return true
+            }
+            return false
+        }
+        tr.elapsed = env.Math.min(tr.duration, tr.elapsed + dtMs)
+        let raw = if tr.duration > 0 {
+            tr.elapsed / tr.duration
+        } else {
+            1
+        }
+        tr.progress = raw
+        let eased = EaseByName(tr.ease, raw)
+        tr.value = lerp(tr.from, tr.to, eased)
+        applyTrack(tr, tr.value)
+        if raw >= 1 {
+            tr.done = true
+            if tr.onComplete {
+                tr.onComplete(tr.to)
+            }
+            return true
+        }
+        return false
+    }
+    let stepAll = |dtMs: f64| {
+        if disposed {
+            return false
+        }
+        var active = 0
+        let list = env.Array.from(tracks.values())
+        for tr in list {
+            if !tr.done {
+                if !stepTrack(tr, dtMs) {
+                    active += 1
+                }
+            }
+        }
+        return active > 0
+    }
+    let tickBox = browser.Object.{ fn: null }
+    let schedule = |ignoredSch: browser.Value| {
+        if disposed || paused || rafId != null || !raf {
+            return
+        }
+        var hasActive = false
+        for tr in tracks.values() {
+            if !tr.done {
+                hasActive = true
+                break
+            }
+        }
+        if hasActive {
+            rafId = raf(tickBox.fn)
+        }
+    }
+    tickBox.fn = |nowMs: f64| {
+        rafId = null
+        if disposed || paused {
+            lastMs = null
+            return
+        }
+        let dt = if lastMs == null {
+            16
+        } else {
+            env.Math.max(0, env.Math.min(50, nowMs - lastMs))
+        }
+        lastMs = nowMs
+        if stepAll(dt) {
+            schedule()
+        } else {
+            lastMs = null
+        }
+    }
+    let setReducedMotion = |next: bool| {
+        reduced = !(!next)
+        if reduced {
+            let list = env.Array.from(tracks.values())
+            for tr in list {
+                if !tr.done {
+                    settleTrack(tr)
+                }
+            }
+            stopRaf()
+        }
+    }
+    if browser.Get(mm, "addEventListener") {
+        mm.addEventListener("change", |ev: browser.Value| {
+            setReducedMotion(!(!ev.matches))
+        }, browser.Object.{ signal: sig })
+    }
+    let addTrack = |cfg: browser.Value| {
+        let id = cfg.id ?? ("track-" + nextId)
+        nextId += 1
+        let fromVal = cfg.from ?? 0
+        let toVal = cfg.to ?? 1
+        let targets = if cfg.targets {
+            cfg.targets
+        } else if cfg.target {
+            [cfg.target]
+        } else {
+            []
+        }
+        let tr = browser.Object.{
+            id: id,
+            from: fromVal,
+            to: toVal,
+            value: fromVal,
+            vel: cfg.velocity ?? 0,
+            progress: 0,
+            elapsed: 0,
+            duration: cfg.duration ?? 300,
+            ease: cfg.ease ?? "out-cubic",
+            spring: !(!cfg.spring),
+            stiffness: cfg.stiffness ?? 180,
+            damping: cfg.damping ?? 24,
+            targets: targets,
+            onUpdate: cfg.onUpdate ?? null,
+            onComplete: cfg.onComplete ?? null,
+            done: false,
+        }
+        tracks.set(id, tr)
+        if reduced {
+            settleTrack(tr)
+        } else {
+            applyTrack(tr, fromVal)
+            schedule()
+        }
+        return id
+    }
+    let seek = |id: str, progress: f64| {
+        let tr = tracks.get(id)
+        if !tr {
+            return false
+        }
+        let c = EaseLinear(progress)
+        tr.progress = c
+        tr.elapsed = c * tr.duration
+        let eased = if reduced {
+            1
+        } else {
+            EaseByName(tr.ease, c)
+        }
+        tr.value = lerp(tr.from, tr.to, eased)
+        tr.done = c >= 1 || reduced
+        applyTrack(tr, tr.value)
+        return true
+    }
+    let bindScroll = |cfg: browser.Value| {
+        let scroller = cfg.scroller ?? win
+        let targets = cfg.targets ?? []
+        let fromVal = cfg.from ?? 0
+        let toVal = cfg.to ?? 1
+        let easeName = cfg.ease ?? "linear"
+        let update = |ignoredUp: browser.Value| {
+            let maxScroll = if scroller == win {
+                env.Math.max(1, (browser.Get(browser.Get(doc, "documentElement"), "scrollHeight") ?? 0) - (browser.Get(win, "innerHeight") ?? 0))
+            } else {
+                env.Math.max(1, (scroller.scrollHeight ?? 0) - (scroller.clientHeight ?? 0))
+            }
+            let pos = if scroller == win {
+                browser.Get(win, "scrollY") ?? 0
+            } else {
+                scroller.scrollTop ?? 0
+            }
+            let rp = if pos > 0 {
+                1
+            } else {
+                0
+            }
+            let p = if reduced {
+                rp
+            } else {
+                EaseLinear(pos / maxScroll)
+            }
+            let val = lerp(fromVal, toVal, EaseByName(easeName, p))
+            for i in 0..targets.length {
+                applyTarget(targets[i], val, onUniform)
+            }
+            if cfg.onProgress {
+                cfg.onProgress(p, val)
+            }
+        }
+        if browser.Get(scroller, "addEventListener") {
+            scroller.addEventListener("scroll", update, browser.Object.{ passive: true, signal: sig })
+        }
+        update()
+        let box = browser.Object.{ fn: |ignoredUnb: browser.Value| {
+            browser.Invoke(scroller, "removeEventListener", "scroll", update)
+        } }
+        scrollCleanups.push(box.fn)
+        return box.fn
+    }
+    let destroy = |ignoredDest: browser.Value| {
+        if disposed {
+            return
+        }
+        disposed = true
+        stopRaf()
+        abort.abort()
+        for fn in scrollCleanups {
+            fn()
+        }
+        scrollCleanups.length = 0
+        tracks.clear()
+    }
+    return browser.Object.{
+        addTrack: addTrack,
+        removeTrack: |id: str| {
+            return tracks.delete(id)
+        },
+        getTrack: |id: str| {
+            return tracks.get(id) ?? null
+        },
+        seek: seek,
+        step: stepAll,
+        bindScroll: bindScroll,
+        setUniform: |nodeId: browser.Value, prop: str, value: f64| {
+            if browser.Type(onUniform) == "function" {
+                onUniform(nodeId, prop, value)
+            }
+        },
+        setCssVar: |el: browser.Value, prop: str, value: browser.Value| {
+            let target = el || browser.Get(doc, "documentElement")
+            if browser.Get(target, "style") {
+                if value == null {
+                    browser.Invoke(target.style, "removeProperty", prop)
+                } else {
+                    browser.Invoke(target.style, "setProperty", prop, env.String(value))
+                }
+            }
+        },
+        pause: |ignoredP: browser.Value| {
+            paused = true
+            stopRaf()
+        },
+        resume: |ignoredR: browser.Value| {
+            paused = false
+            schedule()
+        },
+        isReducedMotion: |ignoredRm: browser.Value| {
+            return reduced
+        },
+        setReducedMotion: setReducedMotion,
+        trackCount: |ignoredTc: browser.Value| {
+            return tracks.size
+        },
+        destroy: destroy,
+    }
+}

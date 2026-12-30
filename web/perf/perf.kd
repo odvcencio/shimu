@@ -1,0 +1,336 @@
+// shimu.web.perf — Deterministic perf/wire byte-budget and compile-time
+// `kuda facts` verifier with zero-allocation JSON reporting.
+pkg shimu.web.perf
+
+import (
+    std.json
+    std.text
+)
+
+const BUDGET_SCHEMA: []u8 = b"shimu.wire-budget/v1"
+const MAX_VIOLATIONS: usize = 12
+
+struct WireBudget {
+    max_html_bytes: u64,
+    max_css_bytes: u64,
+    max_js_bytes: u64,
+    max_wasm_bytes: u64,
+    max_woff2_bytes: u64,
+    max_total_bytes: u64,
+    max_inline_script_bytes: u64,
+    max_stack_bytes: u64,
+    require_zero_alloc: bool,
+    require_html_compressed: bool,
+    require_no_cookie: bool,
+}
+
+func DefaultReadingBudget() -> WireBudget {
+    return WireBudget.{
+        max_html_bytes: 32768u64,
+        max_css_bytes: 32768u64,
+        max_js_bytes: 0u64,
+        max_wasm_bytes: 0u64,
+        max_woff2_bytes: 65536u64,
+        max_total_bytes: 98304u64,
+        max_inline_script_bytes: 0u64,
+        max_stack_bytes: 16384u64,
+        require_zero_alloc: true,
+        require_html_compressed: false,
+        require_no_cookie: true,
+    }
+}
+
+struct RouteSample {
+    route: []u8,
+    html_bytes: u64,
+    css_bytes: u64,
+    js_bytes: u64,
+    wasm_bytes: u64,
+    woff2_bytes: u64,
+    inline_script_bytes: u64,
+    requests: u64,
+    html_compressed: bool,
+    has_cookie: bool,
+}
+
+func (s: &RouteSample) TotalBytes() -> u64 {
+    return s.html_bytes + s.css_bytes + s.js_bytes + s.wasm_bytes + s.woff2_bytes
+}
+
+struct FactsSummary {
+    fn_name: [64]u8,
+    fn_name_len: usize,
+    stack_bytes: u64,
+    heap_allocs: u64,
+    has_alloc: bool,
+    max_loop_depth: u64,
+    valid: bool,
+}
+
+struct BudgetViolation {
+    metric: [32]u8,
+    metric_len: usize,
+    actual: u64,
+    limit: u64,
+}
+
+struct EvalReport {
+    passed: bool,
+    total_bytes: u64,
+    violation_count: usize,
+    violations: [12]BudgetViolation,
+}
+
+func copyClamped(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func addViolation(r: &mut EvalReport, metric: []u8, actual: u64, limit: u64) {
+    r.passed = false
+    guard r.violation_count < MAX_VIOLATIONS else {
+        return
+    }
+    let idx = r.violation_count
+    r.violations[idx].metric_len = copyClamped(r.violations[idx].metric[..], metric)
+    r.violations[idx].actual = actual
+    r.violations[idx].limit = limit
+    r.violation_count += 1
+}
+
+func checkU64Max(r: &mut EvalReport, metric: []u8, actual: u64, limit: u64) {
+    if actual > limit {
+        addViolation(r, metric, actual, limit)
+    }
+}
+
+func readJsonU64(obj: []u8, key: []u8) -> ?u64 {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(v) => v,
+        _ => {
+            return none
+        },
+    }
+    let nr = json.ReadI64(text.TrimAscii(obj[sp.start..sp.end]), 0)
+    guard nr.err == 0 && nr.val.val >= 0 else {
+        return none
+    }
+    return some(nr.val.val as u64)
+}
+
+func readJsonBool(obj: []u8, key: []u8) -> ?bool {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(v) => v,
+        _ => {
+            return none
+        },
+    }
+    let s = text.TrimAscii(obj[sp.start..sp.end])
+    if text.Equal(s, b"true") {
+        return some(true)
+    }
+    if text.Equal(s, b"false") {
+        return some(false)
+    }
+    return none
+}
+
+func jsonValueEnd(data: []u8, pos: usize) -> usize {
+    return match json.ReadValue(data, pos) {
+        Result.Ok(sp) => sp.end,
+        _ => 0,
+    }
+}
+
+// ParseFactsJSON extracts stack frame bytes, allocation flags, and loop depth
+// from a `kuda facts --json` object.
+func ParseFactsJSON(raw: []u8) -> FactsSummary {
+    var out: FactsSummary
+    out.valid = false
+    out.fn_name_len = 0
+    out.stack_bytes = 0u64
+    out.heap_allocs = 0u64
+    out.has_alloc = false
+    out.max_loop_depth = 0u64
+
+    let trimmed = text.TrimAscii(raw)
+    guard trimmed.len >= 2 && trimmed[0] == 123u8 && jsonValueEnd(trimmed, 0) == trimmed.len else {
+        return out
+    }
+
+    match json.Field(trimmed, b"fn") {
+        Result.Ok(sp) => {
+            match json.UnescapeString(trimmed[sp.start..sp.end], out.fn_name[..]) {
+                Result.Ok(s) => {
+                    out.fn_name_len = s.len
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    if out.fn_name_len == 0 {
+        match json.Field(trimmed, b"name") {
+            Result.Ok(sp) => {
+                match json.UnescapeString(trimmed[sp.start..sp.end], out.fn_name[..]) {
+                    Result.Ok(s) => {
+                        out.fn_name_len = s.len
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let stack = readJsonU64(trimmed, b"stack_bytes")
+    if stack.is_some() {
+        out.stack_bytes = stack.val
+    } else {
+        let frame = readJsonU64(trimmed, b"frame_bytes")
+        if frame.is_some() {
+            out.stack_bytes = frame.val
+        }
+    }
+
+    let allocs = readJsonU64(trimmed, b"heap_allocs")
+    if allocs.is_some() {
+        out.heap_allocs = allocs.val
+        if allocs.val > 0u64 {
+            out.has_alloc = true
+        }
+    }
+    let hasAlloc = readJsonBool(trimmed, b"allocates")
+    if hasAlloc.is_some() && hasAlloc.val {
+        out.has_alloc = true
+    }
+    let ld = readJsonU64(trimmed, b"max_loop_depth")
+    if ld.is_some() {
+        out.max_loop_depth = ld.val
+    }
+    out.valid = true
+    return out
+}
+
+// EvaluateBudgets verifies a route's wire-byte breakdown and optional compile-time
+// facts summary against a WireBudget.
+func EvaluateBudgets(sample: &RouteSample, facts: &FactsSummary, budget: &WireBudget) -> EvalReport {
+    var r: EvalReport
+    r.passed = true
+    r.violation_count = 0
+    r.total_bytes = sample.TotalBytes()
+
+    checkU64Max(&mut r, b"html_bytes", sample.html_bytes, budget.max_html_bytes)
+    checkU64Max(&mut r, b"css_bytes", sample.css_bytes, budget.max_css_bytes)
+    checkU64Max(&mut r, b"js_bytes", sample.js_bytes, budget.max_js_bytes)
+    checkU64Max(&mut r, b"wasm_bytes", sample.wasm_bytes, budget.max_wasm_bytes)
+    checkU64Max(&mut r, b"woff2_bytes", sample.woff2_bytes, budget.max_woff2_bytes)
+    checkU64Max(&mut r, b"total_bytes", r.total_bytes, budget.max_total_bytes)
+    checkU64Max(&mut r, b"inline_script_bytes", sample.inline_script_bytes, budget.max_inline_script_bytes)
+
+    if budget.require_html_compressed && !sample.html_compressed {
+        addViolation(&mut r, b"html_compressed", 0u64, 1u64)
+    }
+    if budget.require_no_cookie && sample.has_cookie {
+        addViolation(&mut r, b"no_cookie", 1u64, 0u64)
+    }
+
+    if facts.valid {
+        if budget.max_stack_bytes > 0u64 {
+            checkU64Max(&mut r, b"stack_bytes", facts.stack_bytes, budget.max_stack_bytes)
+        }
+        if budget.require_zero_alloc && (facts.has_alloc || facts.heap_allocs > 0u64) {
+            let actual = if facts.heap_allocs > 0u64 { facts.heap_allocs } else { 1u64 }
+            addViolation(&mut r, b"heap_allocs", actual, 0u64)
+        }
+    }
+    return r
+}
+
+func AssertRouteBudget(sample: &RouteSample, budget: &WireBudget) -> bool {
+    var empty: FactsSummary
+    empty.valid = false
+    let rep = EvaluateBudgets(sample, &empty, budget)
+    return rep.passed
+}
+
+func AssertFactsBudget(facts: &FactsSummary, max_stack_bytes: u64, require_zero_alloc: bool) -> bool {
+    guard facts.valid else {
+        return false
+    }
+    if max_stack_bytes > 0u64 && facts.stack_bytes > max_stack_bytes {
+        return false
+    }
+    if require_zero_alloc && (facts.has_alloc || facts.heap_allocs > 0u64) {
+        return false
+    }
+    return true
+}
+
+// WriteReportJSON writes a deterministic JSON budget report into out.
+// Returns written byte length, or 0 on overflow.
+func WriteReportJSON(sample: &RouteSample, facts: &FactsSummary, report: &EvalReport, mut out: []mut u8) -> usize {
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"schema")
+    json.StrVal(&mut w, out, BUDGET_SCHEMA)
+    json.Key(&mut w, out, b"route")
+    json.StrVal(&mut w, out, sample.route)
+    json.Key(&mut w, out, b"passed")
+    json.BoolVal(&mut w, out, report.passed)
+    json.Key(&mut w, out, b"totalBytes")
+    json.U64Val(&mut w, out, report.total_bytes)
+
+    json.Key(&mut w, out, b"wire")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"html")
+    json.U64Val(&mut w, out, sample.html_bytes)
+    json.Key(&mut w, out, b"css")
+    json.U64Val(&mut w, out, sample.css_bytes)
+    json.Key(&mut w, out, b"js")
+    json.U64Val(&mut w, out, sample.js_bytes)
+    json.Key(&mut w, out, b"wasm")
+    json.U64Val(&mut w, out, sample.wasm_bytes)
+    json.Key(&mut w, out, b"woff2")
+    json.U64Val(&mut w, out, sample.woff2_bytes)
+    json.ObjEnd(&mut w, out)
+
+    if facts.valid {
+        json.Key(&mut w, out, b"facts")
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"fn")
+        json.StrVal(&mut w, out, facts.fn_name[0..facts.fn_name_len])
+        json.Key(&mut w, out, b"stackBytes")
+        json.U64Val(&mut w, out, facts.stack_bytes)
+        json.Key(&mut w, out, b"heapAllocs")
+        json.U64Val(&mut w, out, facts.heap_allocs)
+        json.Key(&mut w, out, b"zeroAlloc")
+        json.BoolVal(&mut w, out, !facts.has_alloc && facts.heap_allocs == 0u64)
+        json.ObjEnd(&mut w, out)
+    }
+
+    json.Key(&mut w, out, b"violations")
+    json.ArrBegin(&mut w, out)
+    for i in 0..report.violation_count {
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"metric")
+        json.StrVal(&mut w, out, report.violations[i].metric[0..report.violations[i].metric_len])
+        json.Key(&mut w, out, b"actual")
+        json.U64Val(&mut w, out, report.violations[i].actual)
+        json.Key(&mut w, out, b"limit")
+        json.U64Val(&mut w, out, report.violations[i].limit)
+        json.ObjEnd(&mut w, out)
+    }
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    guard !w.overflow else {
+        return 0
+    }
+    return w.pos
+}

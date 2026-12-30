@@ -1,0 +1,486 @@
+pkg main
+
+import std.text
+
+// Pure-Kuda cross-platform desktop/mobile bundle generator and native
+// cross-compile helper for `shimu build --platform=<os/arch>`.
+// All identifiers use the desktopBuild* / DesktopBuild* prefix and fixed stack
+// buffers so @assert_fact(allocates == none) in main.kd remains intact.
+enum DesktopBuildTarget : u8 {
+    LinuxAmd64 = 0,
+    LinuxArm64 = 1,
+    DarwinArm64 = 2,
+    WindowsAmd64 = 3,
+    IosArm64 = 4,
+}
+
+struct DesktopBuildSpec {
+    target: DesktopBuildTarget,
+    platform_str: str,
+    bin_path_buf: [256]u8,
+    bin_path_len: usize,
+    manifest_path_buf: [256]u8,
+    manifest_path_len: usize,
+    bundle_dir_buf: [256]u8,
+    bundle_dir_len: usize,
+    extra_dir_buf: [256]u8,
+    extra_dir_len: usize,
+    supports_seal: bool,
+    supports_io_uring: bool,
+    supports_tape_record: bool,
+    supports_facts: bool,
+}
+
+func (s: &DesktopBuildSpec) BinPath() -> []u8 {
+    if s.bin_path_len > s.bin_path_buf.len {
+        return b""
+    }
+    return s.bin_path_buf[0..s.bin_path_len]
+}
+
+func (s: &DesktopBuildSpec) ManifestPath() -> []u8 {
+    if s.manifest_path_len > s.manifest_path_buf.len {
+        return b""
+    }
+    return s.manifest_path_buf[0..s.manifest_path_len]
+}
+
+func (s: &DesktopBuildSpec) BundleDir() -> []u8 {
+    if s.bundle_dir_len > s.bundle_dir_buf.len {
+        return b""
+    }
+    return s.bundle_dir_buf[0..s.bundle_dir_len]
+}
+
+func (s: &DesktopBuildSpec) ExtraDir() -> []u8 {
+    if s.extra_dir_len > s.extra_dir_buf.len {
+        return b""
+    }
+    return s.extra_dir_buf[0..s.extra_dir_len]
+}
+
+func desktopBuildParseTarget(raw: []u8) -> ?DesktopBuildTarget {
+    if text.Equal(raw, b"linux/amd64") {
+        return some(DesktopBuildTarget.LinuxAmd64)
+    }
+    if text.Equal(raw, b"linux/arm64") {
+        return some(DesktopBuildTarget.LinuxArm64)
+    }
+    if text.Equal(raw, b"darwin/arm64") {
+        return some(DesktopBuildTarget.DarwinArm64)
+    }
+    if text.Equal(raw, b"windows/amd64") {
+        return some(DesktopBuildTarget.WindowsAmd64)
+    }
+    if text.Equal(raw, b"ios/arm64") {
+        return some(DesktopBuildTarget.IosArm64)
+    }
+    return none
+}
+
+func desktopBuildParseFlag(arg: []u8) -> ?DesktopBuildTarget {
+    let prefix = b"--platform="
+    if arg.len <= prefix.len || !text.Equal(arg[0..prefix.len], prefix) {
+        return none
+    }
+    return desktopBuildParseTarget(arg[prefix.len..arg.len])
+}
+
+func desktopBuildTargetStr(target: DesktopBuildTarget) -> str {
+    return match target {
+        DesktopBuildTarget.LinuxAmd64 => "linux/amd64",
+        DesktopBuildTarget.LinuxArm64 => "linux/arm64",
+        DesktopBuildTarget.DarwinArm64 => "darwin/arm64",
+        DesktopBuildTarget.WindowsAmd64 => "windows/amd64",
+        DesktopBuildTarget.IosArm64 => "ios/arm64",
+    }
+}
+
+func desktopBuildSafeIdent(s: []u8) -> bool {
+    guard s.len > 0 && s.len <= 80 else {
+        return false
+    }
+    for b in s {
+        let lower = text.LowerASCII(b)
+        let alpha = lower >= 97u8 && lower <= 122u8
+        let digit = b >= 48u8 && b <= 57u8
+        let ok = alpha || digit || b == 45u8 || b == 95u8 || b == 46u8
+        guard ok else {
+            return false
+        }
+    }
+    return true
+}
+
+func desktopBuildHasCtrl(s: []u8) -> bool {
+    for b in s {
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    return false
+}
+
+func desktopBuildPutXML(mut out: []mut u8, mut pos: usize, s: []u8) -> usize {
+    for b in s {
+        if b == 38u8 {
+            pos = text.Put(out, pos, b"&amp;")
+        } else if b == 60u8 {
+            pos = text.Put(out, pos, b"&lt;")
+        } else if b == 62u8 {
+            pos = text.Put(out, pos, b"&gt;")
+        } else if b == 34u8 {
+            pos = text.Put(out, pos, b"&quot;")
+        } else if b == 39u8 {
+            pos = text.Put(out, pos, b"&apos;")
+        } else {
+            pos = text.Byte(out, pos, b)
+        }
+    }
+    return pos
+}
+
+func desktopBuildLayout(target: DesktopBuildTarget, out_root: []u8, app_name: []u8) -> ?DesktopBuildSpec {
+    guard out_root.len > 0 && out_root.len <= 128 && !desktopBuildHasCtrl(out_root) else {
+        return none
+    }
+    guard desktopBuildSafeIdent(app_name) else {
+        return none
+    }
+    var spec: DesktopBuildSpec
+    spec.target = target
+    spec.platform_str = desktopBuildTargetStr(target)
+    spec.supports_seal = target == DesktopBuildTarget.LinuxAmd64
+    spec.supports_io_uring = target == DesktopBuildTarget.LinuxAmd64
+    spec.supports_tape_record = target == DesktopBuildTarget.LinuxAmd64 || target == DesktopBuildTarget.LinuxArm64
+    spec.supports_facts = target == DesktopBuildTarget.LinuxAmd64 || target == DesktopBuildTarget.LinuxArm64 || target == DesktopBuildTarget.DarwinArm64
+    var n: usize = 0
+    if target == DesktopBuildTarget.DarwinArm64 {
+        n = text.Put(spec.bundle_dir_buf[..], 0, out_root)
+        n = text.Byte(spec.bundle_dir_buf[..], n, 47u8)
+        n = text.Put(spec.bundle_dir_buf[..], n, app_name)
+        n = text.Put(spec.bundle_dir_buf[..], n, b".app")
+        guard n <= spec.bundle_dir_buf.len else {
+            return none
+        }
+        spec.bundle_dir_len = n
+        n = text.Put(spec.extra_dir_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Put(spec.extra_dir_buf[..], n, b"/Contents/Resources")
+        guard n <= spec.extra_dir_buf.len else {
+            return none
+        }
+        spec.extra_dir_len = n
+        n = text.Put(spec.bin_path_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Put(spec.bin_path_buf[..], n, b"/Contents/MacOS/")
+        n = text.Put(spec.bin_path_buf[..], n, app_name)
+        guard n <= spec.bin_path_buf.len else {
+            return none
+        }
+        spec.bin_path_len = n
+        n = text.Put(spec.manifest_path_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Put(spec.manifest_path_buf[..], n, b"/Contents/Info.plist")
+        guard n <= spec.manifest_path_buf.len else {
+            return none
+        }
+        spec.manifest_path_len = n
+    } else if target == DesktopBuildTarget.IosArm64 {
+        n = text.Put(spec.bundle_dir_buf[..], 0, out_root)
+        n = text.Byte(spec.bundle_dir_buf[..], n, 47u8)
+        n = text.Put(spec.bundle_dir_buf[..], n, app_name)
+        n = text.Put(spec.bundle_dir_buf[..], n, b".app")
+        guard n <= spec.bundle_dir_buf.len else {
+            return none
+        }
+        spec.bundle_dir_len = n
+        n = text.Put(spec.extra_dir_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        spec.extra_dir_len = n
+        n = text.Put(spec.bin_path_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Byte(spec.bin_path_buf[..], n, 47u8)
+        n = text.Put(spec.bin_path_buf[..], n, app_name)
+        guard n <= spec.bin_path_buf.len else {
+            return none
+        }
+        spec.bin_path_len = n
+        n = text.Put(spec.manifest_path_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Put(spec.manifest_path_buf[..], n, b"/Info.plist")
+        guard n <= spec.manifest_path_buf.len else {
+            return none
+        }
+        spec.manifest_path_len = n
+    } else if target == DesktopBuildTarget.WindowsAmd64 {
+        n = text.Put(spec.bundle_dir_buf[..], 0, out_root)
+        n = text.Byte(spec.bundle_dir_buf[..], n, 47u8)
+        n = text.Put(spec.bundle_dir_buf[..], n, app_name)
+        guard n <= spec.bundle_dir_buf.len else {
+            return none
+        }
+        spec.bundle_dir_len = n
+        spec.extra_dir_len = text.Put(spec.extra_dir_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Put(spec.bin_path_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Byte(spec.bin_path_buf[..], n, 47u8)
+        n = text.Put(spec.bin_path_buf[..], n, app_name)
+        n = text.Put(spec.bin_path_buf[..], n, b".exe")
+        guard n <= spec.bin_path_buf.len else {
+            return none
+        }
+        spec.bin_path_len = n
+        n = text.Put(spec.manifest_path_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Put(spec.manifest_path_buf[..], n, b"/app.manifest")
+        guard n <= spec.manifest_path_buf.len else {
+            return none
+        }
+        spec.manifest_path_len = n
+    } else {
+        n = text.Put(spec.bundle_dir_buf[..], 0, out_root)
+        n = text.Byte(spec.bundle_dir_buf[..], n, 47u8)
+        n = text.Put(spec.bundle_dir_buf[..], n, app_name)
+        n = text.Put(spec.bundle_dir_buf[..], n, b".AppDir")
+        guard n <= spec.bundle_dir_buf.len else {
+            return none
+        }
+        spec.bundle_dir_len = n
+        n = text.Put(spec.extra_dir_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Put(spec.extra_dir_buf[..], n, b"/usr/bin")
+        guard n <= spec.extra_dir_buf.len else {
+            return none
+        }
+        spec.extra_dir_len = n
+        n = text.Put(spec.bin_path_buf[..], 0, spec.extra_dir_buf[0..spec.extra_dir_len])
+        n = text.Byte(spec.bin_path_buf[..], n, 47u8)
+        n = text.Put(spec.bin_path_buf[..], n, app_name)
+        guard n <= spec.bin_path_buf.len else {
+            return none
+        }
+        spec.bin_path_len = n
+        n = text.Put(spec.manifest_path_buf[..], 0, spec.bundle_dir_buf[0..spec.bundle_dir_len])
+        n = text.Byte(spec.manifest_path_buf[..], n, 47u8)
+        n = text.Put(spec.manifest_path_buf[..], n, app_name)
+        n = text.Put(spec.manifest_path_buf[..], n, b".desktop")
+        guard n <= spec.manifest_path_buf.len else {
+            return none
+        }
+        spec.manifest_path_len = n
+    }
+    return some(spec)
+}
+
+func desktopBuildWriteManifest(target: DesktopBuildTarget, app_name: []u8, bundle_id: []u8, version: []u8, mut out: []mut u8) -> usize {
+    if !desktopBuildSafeIdent(app_name) || !desktopBuildSafeIdent(bundle_id) || version.len == 0 || desktopBuildHasCtrl(version) {
+        return 0
+    }
+    var p: usize = 0
+    if target == DesktopBuildTarget.DarwinArm64 {
+        p = text.Put(out, p, b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        p = text.Put(out, p, b"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+        p = text.Put(out, p, b"<plist version=\"1.0\">\n<dict>\n")
+        p = text.Put(out, p, b"  <key>CFBundleExecutable</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, app_name)
+        p = text.Put(out, p, b"</string>\n  <key>CFBundleIdentifier</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, bundle_id)
+        p = text.Put(out, p, b"</string>\n  <key>CFBundleName</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, app_name)
+        p = text.Put(out, p, b"</string>\n  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n")
+        p = text.Put(out, p, b"  <key>CFBundleShortVersionString</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, version)
+        p = text.Put(out, p, b"</string>\n  <key>CFBundleVersion</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, version)
+        p = text.Put(out, p, b"</string>\n  <key>LSMinimumSystemVersion</key>\n  <string>13.0</string>\n")
+        p = text.Put(out, p, b"  <key>NSHighResolutionCapable</key>\n  <true/>\n")
+        p = text.Put(out, p, b"</dict>\n</plist>\n")
+    } else if target == DesktopBuildTarget.IosArm64 {
+        p = text.Put(out, p, b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        p = text.Put(out, p, b"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+        p = text.Put(out, p, b"<plist version=\"1.0\">\n<dict>\n")
+        p = text.Put(out, p, b"  <key>CFBundleExecutable</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, app_name)
+        p = text.Put(out, p, b"</string>\n  <key>CFBundleIdentifier</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, bundle_id)
+        p = text.Put(out, p, b"</string>\n  <key>CFBundleDisplayName</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, app_name)
+        p = text.Put(out, p, b"</string>\n  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n")
+        p = text.Put(out, p, b"  <key>CFBundleShortVersionString</key>\n  <string>")
+        p = desktopBuildPutXML(out, p, version)
+        p = text.Put(out, p, b"</string>\n  <key>MinimumOSVersion</key>\n  <string>16.0</string>\n")
+        p = text.Put(out, p, b"  <key>LSRequiresIPhoneOS</key>\n  <true/>\n")
+        p = text.Put(out, p, b"  <key>UIRequiredDeviceCapabilities</key>\n  <array><string>arm64</string></array>\n")
+        p = text.Put(out, p, b"</dict>\n</plist>\n")
+    } else if target == DesktopBuildTarget.WindowsAmd64 {
+        p = text.Put(out, p, b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+        p = text.Put(out, p, b"<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n")
+        p = text.Put(out, p, b"  <assemblyIdentity version=\"")
+        p = desktopBuildPutXML(out, p, version)
+        p = text.Put(out, p, b".0\" processorArchitecture=\"amd64\" name=\"")
+        p = desktopBuildPutXML(out, p, bundle_id)
+        p = text.Put(out, p, b"\" type=\"win32\"/>\n")
+        p = text.Put(out, p, b"  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges>")
+        p = text.Put(out, p, b"<requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>")
+        p = text.Put(out, p, b"</requestedPrivileges></security></trustInfo>\n")
+        p = text.Put(out, p, b"  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>")
+        p = text.Put(out, p, b"<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>")
+        p = text.Put(out, p, b"</windowsSettings></application>\n")
+        p = text.Put(out, p, b"</assembly>\n")
+    } else {
+        p = text.Put(out, p, b"[Desktop Entry]\nType=Application\nName=")
+        p = text.Put(out, p, app_name)
+        p = text.Put(out, p, b"\nExec=")
+        p = text.Put(out, p, app_name)
+        p = text.Put(out, p, b"\nIcon=")
+        p = text.Put(out, p, app_name)
+        p = text.Put(out, p, b"\nCategories=Utility;\nX-Shimu-AppID=")
+        p = text.Put(out, p, bundle_id)
+        p = text.Put(out, p, b"\nX-Shimu-Version=")
+        p = text.Put(out, p, version)
+        p = text.Put(out, p, b"\n")
+    }
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+func desktopBuildWriteAppRun(app_name: []u8, mut out: []mut u8) -> usize {
+    if !desktopBuildSafeIdent(app_name) {
+        return 0
+    }
+    var p: usize = 0
+    p = text.Put(out, p, b"#!/bin/sh\nexec \"$(dirname \"$0\")/usr/bin/")
+    p = text.Put(out, p, app_name)
+    p = text.Put(out, p, b"\" \"$@\"\n")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+func desktopBuildKudaArgs(spec: &DesktopBuildSpec, entry: str, want_seal: bool, want_io_uring: bool, want_tape: bool, want_facts: bool, mut dst: []mut str) -> usize {
+    var n: usize = 0
+    if dst.len < 6 {
+        return dst.len + 1
+    }
+    dst[n] = "build"
+    n += 1
+    dst[n] = "--target=native"
+    n += 1
+    var plat_arg_idx = n
+    // Store raw platform string; caller formats --platform=<os/arch> or passes spec flag.
+    let _ = plat_arg_idx
+    dst[n] = match spec.target {
+        DesktopBuildTarget.LinuxAmd64 => "--platform=linux/amd64",
+        DesktopBuildTarget.LinuxArm64 => "--platform=linux/arm64",
+        DesktopBuildTarget.DarwinArm64 => "--platform=darwin/arm64",
+        DesktopBuildTarget.WindowsAmd64 => "--platform=windows/amd64",
+        DesktopBuildTarget.IosArm64 => "--platform=ios/arm64",
+    }
+    n += 1
+    if want_seal && spec.supports_seal {
+        if n >= dst.len {
+            return dst.len + 1
+        }
+        dst[n] = "--seal"
+        n += 1
+    }
+    if want_io_uring && spec.supports_io_uring {
+        if n >= dst.len {
+            return dst.len + 1
+        }
+        dst[n] = "--io=uring"
+        n += 1
+    }
+    if want_tape && spec.supports_tape_record {
+        if n >= dst.len {
+            return dst.len + 1
+        }
+        dst[n] = "--tape"
+        n += 1
+    }
+    if want_facts && spec.supports_facts {
+        if n >= dst.len {
+            return dst.len + 1
+        }
+        dst[n] = "--facts"
+        n += 1
+    }
+    if n + 3 > dst.len {
+        return dst.len + 1
+    }
+    dst[n] = "-o"
+    n += 1
+    dst[n] = spec.BinPath().as_str()
+    n += 1
+    dst[n] = entry
+    n += 1
+    return n
+}
+
+func desktopBuildWriteFile(path: []u8, content: []u8) -> bool uses /fs:rw {
+    let w = fs.write_file(path.as_str(), content)
+    return w.err == 0 && w.val == content.len
+}
+
+// Entry helper for `shimu build --platform=<os/arch>`.
+// Creates the bundle directory layout + manifest and invokes `kuda build`
+// with target-appropriate flags when building an app directory containing main.kd.
+func desktopBuildPlatform(target: []u8) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec {
+    let parsed_opt = desktopBuildParseTarget(target)
+    guard parsed_opt.is_some() else {
+        println("Unsupported platform: {}. Use linux/amd64, linux/arm64, darwin/arm64, windows/amd64, or ios/arm64.", target.as_str())
+        return 2
+    }
+    let parsed = parsed_opt.val
+    let spec_opt = desktopBuildLayout(parsed, b"dist", b"app")
+    guard spec_opt.is_some() else {
+        println("Failed to compute bundle layout for {}.", target.as_str())
+        return 1
+    }
+    let spec = spec_opt.val
+    guard fs.mkdir_all(spec.BundleDir().as_str()).err == 0 else {
+        println("Failed to create bundle directory {}.", spec.BundleDir().as_str())
+        return 1
+    }
+    if spec.extra_dir_len > 0 {
+        guard fs.mkdir_all(spec.ExtraDir().as_str()).err == 0 else {
+            println("Failed to create bundle subdir {}.", spec.ExtraDir().as_str())
+            return 1
+        }
+    }
+    if parsed == DesktopBuildTarget.DarwinArm64 {
+        var macos_dir: [256]u8
+        let mn = text.Put(macos_dir[..], text.Put(macos_dir[..], 0, spec.BundleDir()), b"/Contents/MacOS")
+        guard mn <= macos_dir.len && fs.mkdir_all(macos_dir[0..mn].as_str()).err == 0 else {
+            return 1
+        }
+    }
+    var manifest: [2048]u8
+    let mlen = desktopBuildWriteManifest(parsed, b"app", b"dev.shimu.app", b"0.7.0", manifest[..])
+    guard mlen > 0 && desktopBuildWriteFile(spec.ManifestPath(), manifest[0..mlen]) else {
+        println("Failed to write bundle manifest {}.", spec.ManifestPath().as_str())
+        return 1
+    }
+    if parsed == DesktopBuildTarget.LinuxAmd64 || parsed == DesktopBuildTarget.LinuxArm64 {
+        var apprun_path: [256]u8
+        let apn = text.Put(apprun_path[..], text.Put(apprun_path[..], 0, spec.BundleDir()), b"/AppRun")
+        var apprun_body: [256]u8
+        let abn = desktopBuildWriteAppRun(b"app", apprun_body[..])
+        if apn <= apprun_path.len && abn > 0 {
+            let _ = desktopBuildWriteFile(apprun_path[0..apn], apprun_body[0..abn])
+        }
+    }
+    var exe: [4096]u8
+    let elen = binary(exe[..], b"kuda")
+    guard elen > 0 && elen <= exe.len else {
+        println("Missing kuda compiler in PATH (or KUDA_BIN).")
+        return 1
+    }
+    var args: [12]str
+    let nargs = desktopBuildKudaArgs(&spec, ".", false, false, false, false, args[..])
+    guard nargs <= args.len else {
+        return 1
+    }
+    let res = proc.spawn(exe[0..elen].as_str(), args[0..nargs])
+    if res.err != 0 || res.val != 0 {
+        println("Cross-compile failed for {}.", target.as_str())
+        return 1
+    }
+    println("Built bundle {} ({})", spec.BundleDir().as_str(), spec.platform_str)
+    return 0
+}

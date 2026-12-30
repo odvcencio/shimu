@@ -1,0 +1,356 @@
+// shimu.assetpipe.worldstream — Zero-alloc spatial chunk grid, frustum/distance
+// LOD selector with hysteresis, priority streaming queue, and KWLD manifest codec.
+pkg shimu.assetpipe.worldstream
+
+import std.wire
+
+const (
+    KWLD_MAGIC: u32 = 0x4B574C44u32 // "KWLD" big-endian
+    KWLD_VERSION: u16 = 1u16
+    KWLD_HEADER_LEN: usize = 28
+    KWLD_CHUNK_WIRE_LEN: usize = 32
+    KWLD_CRC_LEN: usize = 4
+
+    CHUNK_UNLOADED: u8 = 0u8
+    CHUNK_QUEUED: u8 = 1u8
+    CHUNK_LOADED: u8 = 2u8
+)
+
+struct ChunkCoord {
+    cx: i32,
+    cy: i32,
+    cz: i32,
+}
+
+struct ChunkRecord {
+    coord: ChunkCoord,
+    lod: u8,
+    state: u8,
+    flags: u8,
+    priority: f32,
+    byte_offset: u64,
+    byte_len: u32,
+    content_hash: u32,
+}
+
+struct StreamConfig {
+    chunk_size: f32,
+    lod_distances: [4]f32,
+    unload_distance: f32,
+    hysteresis: f32,
+}
+
+struct Plane {
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    d: f32,
+}
+
+struct Frustum {
+    planes: [6]Plane,
+}
+
+struct ManifestHeader {
+    ok: bool,
+    version: u16,
+    flags: u16,
+    chunk_size: f32,
+    origin_x: f32,
+    origin_y: f32,
+    origin_z: f32,
+    chunk_count: usize,
+}
+
+func wsFloorI32(x: f32) -> i32 {
+    let i = x as i32
+    if (i as f32) > x {
+        return i - 1
+    }
+    return i
+}
+
+func WorldToChunk(x: f32, y: f32, z: f32, chunk_size: f32) -> ChunkCoord {
+    var inv: f32 = 1.0f32
+    if chunk_size > 0.00001f32 {
+        inv = 1.0f32 / chunk_size
+    }
+    return ChunkCoord.{
+        cx: wsFloorI32(x * inv),
+        cy: wsFloorI32(y * inv),
+        cz: wsFloorI32(z * inv),
+    }
+}
+
+func ChunkCenter(c: ChunkCoord, chunk_size: f32) -> [3]f32 {
+    return [
+        ((c.cx as f32) + 0.5f32) * chunk_size,
+        ((c.cy as f32) + 0.5f32) * chunk_size,
+        ((c.cz as f32) + 0.5f32) * chunk_size,
+    ]
+}
+
+func ChunkAABB(c: ChunkCoord, chunk_size: f32) -> [6]f32 {
+    let min_x = (c.cx as f32) * chunk_size
+    let min_y = (c.cy as f32) * chunk_size
+    let min_z = (c.cz as f32) * chunk_size
+    return [min_x, min_y, min_z, min_x + chunk_size, min_y + chunk_size, min_z + chunk_size]
+}
+
+func normPlane(nx: f32, ny: f32, nz: f32, d: f32) -> Plane {
+    var p: Plane
+    let l2 = nx * nx + ny * ny + nz * nz
+    if l2 <= 0.000000000001f32 {
+        return p
+    }
+    let inv = 1.0f32 / math.sqrt(l2)
+    p.nx = nx * inv
+    p.ny = ny * inv
+    p.nz = nz * inv
+    p.d = d * inv
+    return p
+}
+
+// ExtractFrustum extracts six inward-pointing WebGPU [0, 1] clip planes.
+func ExtractFrustum(vp: [16]f32) -> Frustum {
+    var f: Frustum
+    f.planes[0] = normPlane(vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8], vp[15] + vp[12])
+    f.planes[1] = normPlane(vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8], vp[15] - vp[12])
+    f.planes[2] = normPlane(vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9], vp[15] + vp[13])
+    f.planes[3] = normPlane(vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9], vp[15] - vp[13])
+    f.planes[4] = normPlane(vp[2], vp[6], vp[10], vp[14])
+    f.planes[5] = normPlane(vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14])
+    return f
+}
+
+func AABBInFrustum(f: Frustum, aabb: [6]f32) -> bool {
+    for i in 0..6 {
+        let p = f.planes[i]
+        var px = aabb[0]
+        if p.nx >= 0.0f32 { px = aabb[3] }
+        var py = aabb[1]
+        if p.ny >= 0.0f32 { py = aabb[4] }
+        var pz = aabb[2]
+        if p.nz >= 0.0f32 { pz = aabb[5] }
+        if p.nx * px + p.ny * py + p.nz * pz + p.d < 0.0f32 {
+            return false
+        }
+    }
+    return true
+}
+
+// SelectChunkLOD chooses LOD 0..3 with hysteresis deadband so chunks hovering
+// near a distance threshold do not thrash between LOD levels.
+func SelectChunkLOD(current_lod: u8, dist: f32, cfg: StreamConfig) -> u8 {
+    var cur = current_lod
+    if cur > 3u8 { cur = 3u8 }
+    let h = cfg.hysteresis
+    // Promote (finer LOD) only when strictly closer than threshold - h.
+    while cur > 0u8 {
+        let thresh = cfg.lod_distances[(cur - 1u8) as usize] - h
+        if dist < thresh {
+            cur -= 1u8
+        } else {
+            break
+        }
+    }
+    // Demote (coarser LOD) only when strictly farther than threshold + h.
+    while cur < 3u8 {
+        let thresh = cfg.lod_distances[cur as usize] + h
+        if dist > thresh {
+            cur += 1u8
+        } else {
+            break
+        }
+    }
+    return cur
+}
+
+// UpdateStreamingQueue updates chunk LOD/state against camera + frustum and emits
+// up to queue_out.len chunk indices ordered nearest-first (highest priority).
+func UpdateStreamingQueue(
+    mut chunks: []mut ChunkRecord,
+    count: usize,
+    cam_x: f32,
+    cam_y: f32,
+    cam_z: f32,
+    vp: [16]f32,
+    cfg: StreamConfig,
+    mut queue_out: []mut usize,
+) -> usize {
+    if count > chunks.len {
+        return 0
+    }
+    let frustum = ExtractFrustum(vp)
+    var qlen: usize = 0
+    for i in 0..count {
+        let center = ChunkCenter(chunks[i].coord, cfg.chunk_size)
+        let dx = center[0] - cam_x
+        let dy = center[1] - cam_y
+        let dz = center[2] - cam_z
+        let dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        chunks[i].priority = dist
+
+        if dist > cfg.unload_distance + cfg.hysteresis {
+            chunks[i].state = CHUNK_UNLOADED
+            chunks[i].lod = 3u8
+            continue
+        }
+        let aabb = ChunkAABB(chunks[i].coord, cfg.chunk_size)
+        if !AABBInFrustum(frustum, aabb) {
+            continue
+        }
+        let next_lod = SelectChunkLOD(chunks[i].lod, dist, cfg)
+        let need_load = chunks[i].state == CHUNK_UNLOADED || next_lod != chunks[i].lod
+        chunks[i].lod = next_lod
+        if need_load && qlen < queue_out.len {
+            chunks[i].state = CHUNK_QUEUED
+            // Insertion sort ascending by distance priority.
+            var pos = qlen
+            while pos > 0 && chunks[i].priority < chunks[queue_out[pos - 1]].priority {
+                queue_out[pos] = queue_out[pos - 1]
+                pos -= 1
+            }
+            queue_out[pos] = i
+            qlen += 1
+        }
+    }
+    return qlen
+}
+
+// ── KWLD Binary Manifest Codec ──────────────────────────────────────────────
+
+func putU16LE(mut out: []mut u8, off: usize, v: u16) {
+    out[off] = (v & 0xFFu16) as u8
+    out[off + 1] = ((v >> 8u16) & 0xFFu16) as u8
+}
+
+func putU32LE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = (v & 0xFFu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 3] = ((v >> 24u32) & 0xFFu32) as u8
+}
+
+func putU32BE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32) as u8
+    out[off + 1] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 3] = (v & 0xFFu32) as u8
+}
+
+func putU64LE(mut out: []mut u8, off: usize, v: u64) {
+    putU32LE(out, off, (v & 0xFFFFFFFFu64) as u32)
+    putU32LE(out, off + 4, ((v >> 32u64) & 0xFFFFFFFFu64) as u32)
+}
+
+func putF32LE(mut out: []mut u8, off: usize, v: f32) {
+    putU32LE(out, off, math.f32_bits(v))
+}
+
+func getU16LE(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func getU32BE(src: []u8, off: usize) -> u32 {
+    return ((src[off] as u32) << 24u32) | ((src[off + 1] as u32) << 16u32) | ((src[off + 2] as u32) << 8u32) | (src[off + 3] as u32)
+}
+
+func getU64LE(src: []u8, off: usize) -> u64 {
+    return (getU32LE(src, off) as u64) | ((getU32LE(src, off + 4) as u64) << 32u64)
+}
+
+func getF32LE(src: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(getU32LE(src, off))
+}
+
+func ManifestSize(chunk_count: usize) -> usize {
+    return KWLD_HEADER_LEN + chunk_count * KWLD_CHUNK_WIRE_LEN + KWLD_CRC_LEN
+}
+
+func EncodeManifest(mut out: []mut u8, flags: u16, chunk_size: f32, origin_x: f32, origin_y: f32, origin_z: f32, chunks: []ChunkRecord, count: usize) -> usize {
+    if count > chunks.len {
+        return 0
+    }
+    let total = ManifestSize(count)
+    if out.len < total {
+        return 0
+    }
+    putU32BE(out, 0, KWLD_MAGIC)
+    putU16LE(out, 4, KWLD_VERSION)
+    putU16LE(out, 6, flags)
+    putF32LE(out, 8, chunk_size)
+    putF32LE(out, 12, origin_x)
+    putF32LE(out, 16, origin_y)
+    putF32LE(out, 20, origin_z)
+    putU32LE(out, 24, count as u32)
+    var off: usize = KWLD_HEADER_LEN
+    for i in 0..count {
+        let ch = chunks[i]
+        putU32LE(out, off, ch.coord.cx as u32)
+        putU32LE(out, off + 4, ch.coord.cy as u32)
+        putU32LE(out, off + 8, ch.coord.cz as u32)
+        out[off + 12] = ch.lod
+        out[off + 13] = ch.state
+        out[off + 14] = ch.flags
+        out[off + 15] = 0u8
+        putU64LE(out, off + 16, ch.byte_offset)
+        putU32LE(out, off + 24, ch.byte_len)
+        putU32LE(out, off + 28, ch.content_hash)
+        off += KWLD_CHUNK_WIRE_LEN
+    }
+    putU32LE(out, off, wire.Crc32Ieee(out[0..off]))
+    return total
+}
+
+func DecodeManifest(src: []u8) -> ManifestHeader {
+    var h: ManifestHeader
+    if src.len < KWLD_HEADER_LEN + KWLD_CRC_LEN {
+        return h
+    }
+    if getU32BE(src, 0) != KWLD_MAGIC || getU16LE(src, 4) != KWLD_VERSION {
+        return h
+    }
+    let count = getU32LE(src, 24) as usize
+    if count > (src.len - KWLD_HEADER_LEN - KWLD_CRC_LEN) / KWLD_CHUNK_WIRE_LEN {
+        return h
+    }
+    let crc_off = KWLD_HEADER_LEN + count * KWLD_CHUNK_WIRE_LEN
+    if crc_off + KWLD_CRC_LEN != src.len {
+        return h
+    }
+    if getU32LE(src, crc_off) != wire.Crc32Ieee(src[0..crc_off]) {
+        return h
+    }
+    h.ok = true
+    h.version = KWLD_VERSION
+    h.flags = getU16LE(src, 6)
+    h.chunk_size = getF32LE(src, 8)
+    h.origin_x = getF32LE(src, 12)
+    h.origin_y = getF32LE(src, 16)
+    h.origin_z = getF32LE(src, 20)
+    h.chunk_count = count
+    return h
+}
+
+func ReadManifestChunk(src: []u8, hdr: ManifestHeader, index: usize) -> ChunkRecord {
+    var ch: ChunkRecord
+    if !hdr.ok || index >= hdr.chunk_count {
+        return ch
+    }
+    let off = KWLD_HEADER_LEN + index * KWLD_CHUNK_WIRE_LEN
+    ch.coord.cx = getU32LE(src, off) as i32
+    ch.coord.cy = getU32LE(src, off + 4) as i32
+    ch.coord.cz = getU32LE(src, off + 8) as i32
+    ch.lod = src[off + 12]
+    ch.state = src[off + 13]
+    ch.flags = src[off + 14]
+    ch.byte_offset = getU64LE(src, off + 16)
+    ch.byte_len = getU32LE(src, off + 24)
+    ch.content_hash = getU32LE(src, off + 28)
+    return ch
+}

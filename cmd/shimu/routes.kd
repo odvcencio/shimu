@@ -12,7 +12,18 @@ import (
 struct RouteFile {
     path: [256]u8,
     size: usize,
+    fsDir: [256]u8,
+    fsLen: usize,
+    isKdm: bool,
     exported: bool,
+    hasCsrf: bool,
+    hasLive: bool,
+    cacheControl: [160]u8,
+    cacheControlLen: usize,
+    prerenderSet: bool,
+    prerender: bool,
+    islandLower: [64]u8,
+    islandLowerLen: usize,
 }
 
 struct Project {
@@ -24,9 +35,24 @@ struct Project {
     loaderLen: usize,
     dispatch: [16384]u8,
     dispatchLen: usize,
+    streamBody: [32768]u8,
+    streamLen: usize,
+    kdmMode: bool,
+    hasErrorKdm: bool,
+    hasNotFoundKdm: bool,
+    directives: Directives,
+    actions: ActionList,
     list: bool,
     exportPages: bool,
     checkExport: bool,
+}
+
+func isKdmApp() -> bool uses /fs:ro {
+    return exists(b"app/layout.kdm") || (!exists(b"app/layout.html") && exists(b"app/page.kdm"))
+}
+
+func hasAnyApp() -> bool uses /fs:ro {
+    return exists(b"app/layout.html") || exists(b"app/layout.kdm") || exists(b"app/page.kdm")
 }
 
 func before(a: []u8, b: []u8) -> bool {
@@ -41,33 +67,18 @@ func before(a: []u8, b: []u8) -> bool {
     return a.len < b.len
 }
 
-func ambiguous(a: []u8, b: []u8) -> bool {
-    var i: usize = 1
-    var j: usize = 1
-    while i < a.len && j < b.len {
-        let x = web.Find(a, i, BYTE_SLASH)
-        let y = web.Find(b, j, BYTE_SLASH)
-        if !text.Equal(a[i..x], b[j..y]) && !(router.Capture(a[i..x]) && router.Capture(b[j..y])) {
-            return false
-        }
-        i = x + 1
-        j = y + 1
-    }
-    return i >= a.len && j >= b.len
-}
-
-func (p: &mut Project) Register(path: []u8) -> !void uses /io/stdout:wo {
-    guard p.count < p.files.len && path.len <= 256 else {
+func (p: &mut Project) Register(urlPath: []u8, fsRel: []u8, isKdm: bool) -> !void uses /io/stdout:wo {
+    guard p.count < p.files.len && urlPath.len <= 256 && fsRel.len <= 256 else {
         fail ERR_NOSPC
     }
     var pos = p.count
     for i in 0..p.count {
         let prev = p.files[i].path[0..p.files[i].size]
-        if ambiguous(path, prev) {
-            println("Conflicting routes {} and {}", path.as_str(), prev.as_str())
+        if router.Ambiguous(urlPath, prev) {
+            println("Conflicting routes {} and {}", urlPath.as_str(), prev.as_str())
             fail ERR_EXIST
         }
-        if pos == p.count && before(path, prev) {
+        if pos == p.count && before(urlPath, prev) {
             pos = i
         }
     }
@@ -76,7 +87,16 @@ func (p: &mut Project) Register(path: []u8) -> !void uses /io/stdout:wo {
         p.files[j] = p.files[j - 1]
         j -= 1
     }
-    p.files[pos].size = text.Put(p.files[pos].path[..], 0, path)
+    p.files[pos].size = text.Put(p.files[pos].path[..], 0, urlPath)
+    p.files[pos].fsLen = text.Put(p.files[pos].fsDir[..], 0, fsRel)
+    p.files[pos].isKdm = isKdm
+    p.files[pos].exported = false
+    p.files[pos].hasCsrf = false
+    p.files[pos].hasLive = false
+    p.files[pos].cacheControlLen = 0
+    p.files[pos].prerenderSet = false
+    p.files[pos].prerender = false
+    p.files[pos].islandLowerLen = 0
     p.count += 1
 }
 
@@ -118,17 +138,26 @@ func (p: &mut Project) Discover(dir: []u8, depth: usize) -> !void uses /fs:ro, /
         if name.len == 0 || name[0] == 46 {
             continue
         }
-        if entry.kind == 8 && text.Equal(name, b"page.html") {
-            if depth == 0 {
-                p.Register(b"/")?
-            } else {
-                p.Register(dir[3..dir.len])?
+        if entry.kind == 8 && (text.Equal(name, b"page.html") || text.Equal(name, b"page.kdm")) {
+            let isKdm = text.Equal(name, b"page.kdm")
+            if isKdm {
+                p.kdmMode = true
             }
+            var rawRel = b"/"
+            if depth > 0 {
+                rawRel = dir[3..dir.len]
+            }
+            var urlBuf: [256]u8
+            let urlLen = router.StripGroups(rawRel, urlBuf[..])
+            guard urlLen > 0 && urlLen <= urlBuf.len else {
+                fail ERR_NAMETOOLONG
+            }
+            p.Register(urlBuf[0..urlLen], rawRel, isKdm)?
         } else if entry.kind == 4 {
             if depth == 0 && text.Equal(name, b"ui") {
                 continue
             }
-            guard router.Slug(name) || router.Capture(name) else {
+            guard router.SegmentValid(name) else {
                 println("Invalid route segment {}", name.as_str())
                 fail ERR_PROTO
             }
@@ -195,6 +224,13 @@ func (p: &mut Project) Emit(s: []u8) -> !void {
     }
 }
 
+func (p: &mut Project) EmitStream(s: []u8) -> !void {
+    p.streamLen = text.Put(p.streamBody[..], p.streamLen, s)
+    guard p.streamLen <= p.streamBody.len else {
+        fail ERR_NOSPC
+    }
+}
+
 func (p: &mut Project) Literal(s: []u8) -> !void {
     p.Emit(b"b\"")?
     for c in s {
@@ -213,6 +249,30 @@ func (p: &mut Project) Literal(s: []u8) -> !void {
         }
     }
     p.Emit(b"\"")?
+}
+
+func emitLiteralInto(mut out: []mut u8, mut pos: usize, s: []u8) -> !usize {
+    pos = text.Put(out, pos, b"b\"")
+    for c in s {
+        if c == 10 {
+            pos = text.Put(out, pos, b"\\n")
+        } else if c == 13 {
+            pos = text.Put(out, pos, b"\\r")
+        } else {
+            if c == BYTE_QUOTE || c == BYTE_BACKSLASH {
+                pos = text.Byte(out, pos, BYTE_BACKSLASH)
+            }
+            pos = text.Byte(out, pos, c)
+        }
+        guard pos <= out.len else {
+            fail ERR_NOSPC
+        }
+    }
+    pos = text.Byte(out, pos, BYTE_QUOTE)
+    guard pos <= out.len else {
+        fail ERR_NOSPC
+    }
+    return pos
 }
 
 // Compile field reads into Kuda. Misspelled data fields are type errors.
@@ -261,6 +321,7 @@ func (p: &mut Project) View(src: []u8, partial: bool, origins: &TemplateMap) -> 
                 println("{label} Missing app/ui/{}", file[0..n].as_str())
                 fail ERR_NOENT
             }
+            p.directives.Merge(scanDirectives(piece[0..size], false))
             var fragment: TemplateMap
             fragment.Add(b"app/ui", file[0..n], 0, b"")?
             p.View(piece[0..size], true, &fragment)?
@@ -300,7 +361,6 @@ func (p: &mut Project) Loader(src: []u8, pattern: []u8) -> !void {
     var n = text.Put(p.loaders[..], p.loaderLen, b"\n")
     n = text.Put(p.loaders[..], n, code)
     p.loaderLen = text.Put(p.loaders[..], n, b"\n")
-    // Patterns contain only validated slugs, captures and slashes.
     n = text.Put(p.dispatch[..], p.dispatchLen, b"    if text.Equal(pattern, b\"")
     n = text.Put(p.dispatch[..], n, pattern)
     n = text.Put(p.dispatch[..], n, b"\") { return ")
@@ -320,18 +380,626 @@ func hasScript(src: []u8) -> bool {
     return false
 }
 
+func loadRouteConfigs(fsDir: []u8, cfg: &mut RouteConfig) -> !void uses /fs:ro {
+    var chain: [14][280]u8
+    var lens: [14]usize
+    var count: usize = 0
+    var cur: [280]u8
+    var d = text.Put(cur[..], 0, fsDir)
+    while d >= 3 && count < chain.len {
+        lens[count] = text.Put(chain[count][..], 0, cur[0..d])
+        count += 1
+        if d == 3 {
+            break
+        }
+        while d > 3 && cur[d - 1] != BYTE_SLASH {
+            d -= 1
+        }
+        d -= 1
+    }
+    var raw: [4096]u8
+    var i = count
+    while i > 0 {
+        i -= 1
+        let sz = sourceFile(chain[i][0..lens[i]], b"route.config.toml", raw[..])?
+        if sz > 0 {
+            parseRouteConfig(raw[0..sz], cfg)?
+        }
+    }
+}
+
+// Replace the component name inside its `component <oldName>` declaration so
+// comments, imports, or heading text matching oldName are never corrupted.
+func rewriteKdmComponentName(src: []u8, oldName: []u8, newName: []u8, mut out: []mut u8) -> !usize {
+    var pos: usize = 0
+    while pos < src.len {
+        let end = web.Find(src, pos, 10)
+        var lead = pos
+        while lead < end && (src[lead] == 32 || src[lead] == 9) {
+            lead += 1
+        }
+        let line = src[lead..end]
+        var kwLen: usize = 0
+        if line.len > 17 && text.Equal(line[0..17], b"stream component ") {
+            kwLen = 17
+        } else if line.len > 18 && text.Equal(line[0..18], b"@stream component ") {
+            kwLen = 18
+        } else if line.len > 18 && text.Equal(line[0..18], b"@island component ") {
+            kwLen = 18
+        } else if line.len > 10 && text.Equal(line[0..10], b"component ") {
+            kwLen = 10
+        }
+        if kwLen > 0 {
+            var nameStart = lead + kwLen
+            while nameStart < end && (src[nameStart] == 32 || src[nameStart] == 9) {
+                nameStart += 1
+            }
+            if end - nameStart >= oldName.len && text.Equal(src[nameStart..nameStart + oldName.len], oldName) {
+                let after = nameStart + oldName.len
+                if after == end || !isIdentChar(src[after]) {
+                    var n = text.Put(out, 0, src[0..nameStart])
+                    n = text.Put(out, n, newName)
+                    n = text.Put(out, n, src[after..src.len])
+                    guard n <= out.len else {
+                        fail ERR_NOSPC
+                    }
+                    return n
+                }
+            }
+        }
+        pos = end + 1
+    }
+    fail ERR_PROTO
+}
+
+// Strip leading `pkg <name>` line so wrapped layout + page share one `pkg pages`.
+func stripPkgLine(src: []u8) -> []u8 {
+    let trimmed = text.TrimAscii(src)
+    if trimmed.len >= 4 && text.Equal(trimmed[0..4], b"pkg ") {
+        let nl = web.Find(trimmed, 0, 10)
+        if nl < trimmed.len {
+            return trimmed[nl + 1..trimmed.len]
+        }
+        return b""
+    }
+    if trimmed.len >= 8 && text.Equal(trimmed[0..8], b"package ") {
+        let nl = web.Find(trimmed, 0, 10)
+        if nl < trimmed.len {
+            return trimmed[nl + 1..trimmed.len]
+        }
+        return b""
+    }
+    return src
+}
+
+func findCloseForm(src: []u8, start: usize) -> usize {
+    var i = start
+    while i + 7 <= src.len {
+        if text.EqIgnoreCaseASCII(src[i..i + 6], b"</form") {
+            var p = i + 6
+            while p < src.len && isAsciiWs(src[p]) {
+                p += 1
+            }
+            if p < src.len && src[p] == 62 {
+                return p + 1
+            }
+        }
+        i += 1
+    }
+    return src.len
+}
+
+// Auto-inject <input type="hidden" name="_kd_csrf" value={csrf} /> into every
+// <form ...> (case-insensitive) that lacks a _kd_csrf input within its body.
+func injectCsrfInput(src: []u8, mut out: []mut u8) -> !usize {
+    let snippet = b"\n  <input type=\"hidden\" name=\"_kd_csrf\" value={csrf} />"
+    var n: usize = 0
+    var at: usize = 0
+    while at < src.len {
+        let lt = web.Find(src, at, 60)
+        if lt >= src.len {
+            n = text.Put(out, n, src[at..src.len])
+            guard n <= out.len else {
+                fail ERR_NOSPC
+            }
+            break
+        }
+        if src.len - lt >= 6 && text.EqIgnoreCaseASCII(src[lt..lt + 5], b"<form") && (isAsciiWs(src[lt + 5]) || src[lt + 5] == 62) {
+            let gt = web.Find(src, lt, 62)
+            if gt < src.len {
+                n = text.Put(out, n, src[at..gt + 1])
+                guard n <= out.len else {
+                    fail ERR_NOSPC
+                }
+                let closeAt = findCloseForm(src, gt + 1)
+                if text.Find(src[gt + 1..closeAt], b"_kd_csrf").is_none() {
+                    n = text.Put(out, n, snippet)
+                    guard n <= out.len else {
+                        fail ERR_NOSPC
+                    }
+                }
+                at = gt + 1
+                continue
+            }
+        }
+        n = text.Put(out, n, src[at..lt + 1])
+        guard n <= out.len else {
+            fail ERR_NOSPC
+        }
+        at = lt + 1
+    }
+    return n
+}
+
+func isKdmPrerenderEligible(cfg: &RouteConfig, pattern: []u8, loaderLen: usize, hasAction: bool, needsCsrf: bool, params: []u8) -> bool {
+    return cfg.prerenderSet && cfg.prerender && loaderLen == 0 && !hasAction && !needsCsrf && text.FindByte(pattern, 91).is_none() && text.Find(params, b"csrf:").is_none() && text.Find(params, b"data:").is_none()
+}
+
+func formatHexBytes(src: []u8, mut out: []mut u8) -> usize {
+    let digits = b"0123456789abcdef"
+    var n: usize = 0
+    for b in src {
+        if n + 2 > out.len {
+            break
+        }
+        out[n] = digits[((b >> 4u8) & 0xfu8) as usize]
+        out[n + 1] = digits[(b & 0xfu8) as usize]
+        n += 2
+    }
+    return n
+}
+
+func rewriteKdmForPrerender(src: []u8, mut out: []mut u8) -> !usize {
+    var pos: usize = 0
+    var n: usize = 0
+    var rewrotePkg = false
+    while pos < src.len {
+        let end = web.Find(src, pos, 10)
+        let line = src[pos..end]
+        let hasNl = end < src.len
+        var lead: usize = 0
+        while lead < line.len && (line[lead] == 32 || line[lead] == 9) {
+            lead += 1
+        }
+        let body = line[lead..line.len]
+        if !rewrotePkg && text.Equal(text.TrimAscii(body), b"pkg pages") {
+            n = text.Put(out, n, b"pkg main")
+            rewrotePkg = true
+        } else if body.len >= 17 && text.Equal(body[0..17], b"stream component ") {
+            n = text.Put(out, n, line[0..lead])
+            n = text.Put(out, n, b"component ")
+            n = text.Put(out, n, body[17..body.len])
+        } else if body.len >= 18 && text.Equal(body[0..18], b"@stream component ") {
+            n = text.Put(out, n, line[0..lead])
+            n = text.Put(out, n, b"component ")
+            n = text.Put(out, n, body[18..body.len])
+        } else {
+            n = text.Put(out, n, line)
+        }
+        if hasNl {
+            n = text.Byte(out, n, 10)
+        }
+        guard n <= out.len else {
+            fail ERR_NOSPC
+        }
+        if !hasNl {
+            break
+        }
+        pos = end + 1
+    }
+    return n
+}
+
+func normalizePrerenderDoctype(src: []u8, mut out: []mut u8) -> !usize {
+    let escaped = b"&lt;!doctype html>"
+    var lead: usize = 0
+    while lead < src.len && isAsciiWs(src[lead]) {
+        lead += 1
+    }
+    let rem = src[lead..src.len]
+    if rem.len >= escaped.len && text.EqIgnoreCaseASCII(rem[0..escaped.len], escaped) {
+        var n = text.Put(out, 0, b"<!doctype html>")
+        n = text.Put(out, n, rem[escaped.len..rem.len])
+        guard n <= out.len else {
+            fail ERR_NOSPC
+        }
+        return n
+    }
+    let n = text.Put(out, 0, src)
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func cleanupPrerenderDir(dir: []u8) uses /fs:rw {
+    var path: [4096]u8
+    let names = [b"kuda.toml", b"page.kdm", b"main.kd", b"out.html", b"prerender"]
+    for name in names {
+        let n = join(path[..], dir, name)
+        if n <= path.len {
+            fs.unlink(path[0..n].as_str())
+        }
+    }
+    fs.rmdir(dir.as_str())
+}
+
+func prerenderKdm(kdmSrc: []u8, callName: []u8, mut out: []mut u8) -> !usize uses /env:ro, /fs:rw, /proc:exec, /rand:ro, /io/stdout:wo {
+    var kudaBin: [4096]u8
+    let kn = binary(kudaBin[..], b"kuda")
+    guard kn > 0 && kn <= kudaBin.len else {
+        println("Kuda not found for .kdm prerender. Set KUDA_BIN or PATH.")
+        fail ERR_NOENT
+    }
+    var kdmBuf: [65536]u8
+    let kdmLen = rewriteKdmForPrerender(kdmSrc, kdmBuf[..])?
+
+    var base = os.env("TMPDIR") ?? "/tmp"
+    if base.len == 0 {
+        base = "/tmp"
+    }
+    var rnd: [8]u8
+    os.random(rnd[..])?
+    var suffix: [16]u8
+    let sn = formatHexBytes(rnd[..], suffix[..])
+    var nameBuf: [40]u8
+    var nn = text.Put(nameBuf[..], 0, b"shimu-prerender-")
+    nn = text.Put(nameBuf[..], nn, suffix[0..sn])
+    var dirBuf: [3900]u8
+    let dn = join(dirBuf[..], str.as_bytes(base), nameBuf[0..nn])
+    guard dn <= dirBuf.len else {
+        fail ERR_NAMETOOLONG
+    }
+    let dir = dirBuf[0..dn]
+    fs.mkdir_all(dir.as_str())?
+    defer cleanupPrerenderDir(dir)
+
+    let manifest = b"[package]\nname = \"shimu_prerender\"\nmodule = \"local/shimu_prerender\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[capabilities]\nallow = [\"/fs:rw\", \"/io/stdout:wo\"]\n"
+    var mainBuf: [1024]u8
+    var mn = text.Put(mainBuf[..], 0, b"pkg main\n\nfunc main() -> i32 uses /fs:rw {\n    if os.argc() < 2 {\n        return 2\n    }\n    var out: [32768]u8\n    let n = Render")
+    mn = text.Put(mainBuf[..], mn, callName)
+    mn = text.Put(mainBuf[..], mn, b"(out[..], b\"\", b\"\")\n    if n > out.len {\n        return 1\n    }\n    let w = fs.write_file(os.argv(1), out[0..n])\n    if w.err != 0 || w.val != n {\n        return 1\n    }\n    return 0\n}\n")
+    guard mn <= mainBuf.len else {
+        fail ERR_NOSPC
+    }
+
+    generated(dir, b"kuda.toml", manifest)?
+    generated(dir, b"page.kdm", kdmBuf[0..kdmLen])?
+    generated(dir, b"main.kd", mainBuf[0..mn])?
+
+    var exeBuf: [4096]u8
+    let en = join(exeBuf[..], dir, b"prerender")
+    var outPathBuf: [4096]u8
+    let on = join(outPathBuf[..], dir, b"out.html")
+    guard en <= exeBuf.len && on <= outPathBuf.len else {
+        fail ERR_NAMETOOLONG
+    }
+
+    var buildArgs: [4]str = ["build", "-o", exeBuf[0..en].as_str(), dir.as_str()]
+    let built = proc.spawn(kudaBin[0..kn].as_str(), buildArgs[..])
+    guard built.err == 0 && built.val == 0 else {
+        println("Failed to compile .kdm prerender driver.")
+        fail ERR_PROTO
+    }
+    var runArgs: [1]str = [outPathBuf[0..on].as_str()]
+    let ran = proc.spawn(exeBuf[0..en].as_str(), runArgs[..])
+    guard ran.err == 0 && ran.val == 0 else {
+        println("Failed to execute .kdm prerender driver.")
+        fail ERR_PROTO
+    }
+    let sz = read(outPathBuf[0..on], out)?
+    guard sz <= out.len else {
+        fail ERR_NOSPC
+    }
+    return sz
+}
+
+func (p: &mut Project) KdmPage(index: usize, dir: []u8, pattern: []u8, cfg: &RouteConfig) -> !void uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec, /rand:ro {
+    var pageBuf: [32768]u8
+    var temp: [32768]u8
+    var layer: [16384]u8
+    var pageCSS: [16384]u8
+    var styles: [32768]u8
+    var kdmOut: [65536]u8
+
+    var pn = sourceFile(dir, b"page.kdm", pageBuf[..])?
+    guard pn > 0 else {
+        fail ERR_NOENT
+    }
+    var islandSpec: KdmIslandSpec
+    if parseKdmIsland(pageBuf[0..pn], &mut islandSpec) {
+        let rewritten = rewriteKdmIslandSSR(pageBuf[0..pn], &islandSpec, temp[..])?
+        pn = text.Put(pageBuf[..], 0, temp[0..rewritten])
+        guard pn <= pageBuf.len else {
+            fail ERR_NOSPC
+        }
+        p.files[index].islandLowerLen = text.Put(p.files[index].islandLower[..], 0, islandSpec.lower[0..islandSpec.lowerLen])
+    }
+    let pDir = scanDirectives(pageBuf[0..pn], true)
+    p.directives.Merge(pDir)
+    p.actions.Scan(pageBuf[0..pn])
+    let needsCsrf = cfg.csrf || pDir.hasAction || (pDir.hasForm && text.Find(pageBuf[0..pn], b"data-shimu-managed").is_some()) || pDir.hasCsrfInput
+    p.files[index].hasCsrf = needsCsrf
+    p.files[index].hasLive = pDir.hasLive
+
+    let css = sourceFile(dir, b"page.css", pageCSS[..])?
+    let loader = sourceFile(dir, b"page.server.kd", temp[..])?
+    if !p.exportPages && loader > 0 {
+        p.Loader(temp[0..loader], pattern)?
+    }
+
+    var pageDecl: KdmDecl
+    guard parseKdmFirstComponent(pageBuf[0..pn], &mut pageDecl) else {
+        println("Cannot parse component declaration in {}/page.kdm", dir.as_str())
+        fail ERR_PROTO
+    }
+
+    // Collect layout.css and nearest layout.kdm outward from route directory.
+    var layoutBuf: [32768]u8
+    var layoutLen: usize = 0
+    var base: usize = 0
+    var cur: [280]u8
+    var d = text.Put(cur[..], 0, dir)
+    while d >= 3 {
+        if layoutLen == 0 {
+            let l = sourceFile(cur[0..d], b"layout.kdm", temp[..])?
+            if l > 0 {
+                p.directives.Merge(scanDirectives(temp[0..l], true))
+                layoutLen = text.Put(layoutBuf[..], 0, temp[0..l])
+            }
+        }
+        let c = sourceFile(cur[0..d], b"layout.css", temp[..])?
+        if c > 0 {
+            let total = text.Put(temp[..], c, layer[0..base])
+            guard total <= layer.len else {
+                fail ERR_NOSPC
+            }
+            base = text.Put(layer[..], 0, temp[0..total])
+        }
+        if d == 3 {
+            break
+        }
+        while d > 3 && cur[d - 1] != BYTE_SLASH {
+            d -= 1
+        }
+        d -= 1
+    }
+
+    let cssBytes = style.Layers(styles[..], layer[0..base], pageCSS[0..css])
+    guard cssBytes <= styles.len else {
+        fail ERR_NOSPC
+    }
+    var link: [192]u8
+    var ln = text.Put(link[..], 0, b"<link rel=\"stylesheet\" href=\"/_shimu/")
+    let hashStart = ln
+    let hashed = assetpipe.HashedPath(b"style.css", styles[0..cssBytes], link[ln..link.len])
+    guard hashed <= link.len - ln else {
+        fail ERR_NOSPC
+    }
+    ln += hashed
+    let sheet = link[hashStart..ln]
+    ln = text.Put(link[..], ln, b"\" />")
+
+    var numBuf: [16]u8
+    let numSlice = text.FormatU64(index as u64, numBuf[..]) ?? b"0"
+    var pageComp: [48]u8
+    var pcn = text.Put(pageComp[..], 0, b"RoutePage")
+    pcn = text.Put(pageComp[..], pcn, numSlice)
+    var wrapComp: [48]u8
+    var wcn = text.Put(wrapComp[..], 0, b"RouteWrap")
+    wcn = text.Put(wrapComp[..], wcn, numSlice)
+
+    // Rewrite page component name and inject CSRF input / WebMCP attrs if needed.
+    let renamedLen = rewriteKdmComponentName(stripPkgLine(pageBuf[0..pn]), pageDecl.name[0..pageDecl.nameLen], pageComp[0..pcn], temp[..])?
+    var pageFinalLen = renamedLen
+    if needsCsrf && pDir.hasForm {
+        pageFinalLen = injectCsrfInput(temp[0..renamedLen], pageBuf[..])?
+    } else {
+        pageFinalLen = text.Put(pageBuf[..], 0, temp[0..renamedLen])
+    }
+    if pDir.hasAction && pDir.hasForm && p.actions.count > 0 {
+        let attrLen = webmcpGenInjectAllFormAttrs(pageBuf[0..pageFinalLen], &p.actions, temp[..])?
+        pageFinalLen = text.Put(pageBuf[..], 0, temp[0..attrLen])
+    }
+
+    var callName = pageComp[0..pcn]
+    var gn = text.Put(kdmOut[..], 0, b"pkg pages\n\n")
+    gn = text.Put(kdmOut[..], gn, pageBuf[0..pageFinalLen])
+    gn = text.Put(kdmOut[..], gn, b"\n")
+
+    if layoutLen > 0 {
+        var layDecl: KdmDecl
+        guard parseKdmFirstComponent(layoutBuf[0..layoutLen], &mut layDecl) else {
+            println("Cannot parse component declaration in layout.kdm")
+            fail ERR_PROTO
+        }
+        let layRenamed = rewriteKdmComponentName(stripPkgLine(layoutBuf[0..layoutLen]), layDecl.name[0..layDecl.nameLen], wrapComp[0..wcn], temp[..])?
+        var layWork = temp[0..layRenamed]
+        var styledBuf: [32768]u8
+        if text.Find(layWork, b"<Styles />").is_some() {
+            let sLen = replaceSlot(layWork, b"<Styles />", link[0..ln], styledBuf[..])?
+            layWork = styledBuf[0..sLen]
+        }
+        var childTag: [160]u8
+        var ctn = text.Put(childTag[..], 0, b"<")
+        ctn = text.Put(childTag[..], ctn, pageComp[0..pcn])
+        var wrapParams: [128]u8
+        var wpn: usize = 0
+        let ptxt = pageDecl.params[0..pageDecl.paramsLen]
+        if text.Find(ptxt, b"csrf:").is_some() {
+            ctn = text.Put(childTag[..], ctn, b" csrf={csrf}")
+            if wpn > 0 {
+                wpn = text.Put(wrapParams[..], wpn, b", ")
+            }
+            wpn = text.Put(wrapParams[..], wpn, b"csrf: str")
+        }
+        if text.Find(ptxt, b"data:").is_some() {
+            ctn = text.Put(childTag[..], ctn, b" data={data}")
+            if wpn > 0 {
+                wpn = text.Put(wrapParams[..], wpn, b", ")
+            }
+            wpn = text.Put(wrapParams[..], wpn, b"data: &Data")
+        }
+        ctn = text.Put(childTag[..], ctn, b" />")
+        var wrappedBuf: [32768]u8
+        let wLen = replaceSlot(layWork, b"<Slot />", childTag[0..ctn], wrappedBuf[..])?
+        var finalWrap = wrappedBuf[0..wLen]
+        var sigBuf: [32768]u8
+        if wpn > 0 && layDecl.paramsLen == 0 {
+            let openP = web.Find(finalWrap, 0, 40)
+            let closeP = web.Find(finalWrap, openP + 1, 41)
+            if openP < finalWrap.len && closeP < finalWrap.len {
+                var sn = text.Put(sigBuf[..], 0, finalWrap[0..openP + 1])
+                sn = text.Put(sigBuf[..], sn, wrapParams[0..wpn])
+                sn = text.Put(sigBuf[..], sn, finalWrap[closeP..finalWrap.len])
+                if sn <= sigBuf.len {
+                    finalWrap = sigBuf[0..sn]
+                }
+            }
+        }
+        gn = text.Put(kdmOut[..], gn, b"\n")
+        gn = text.Put(kdmOut[..], gn, finalWrap)
+        gn = text.Put(kdmOut[..], gn, b"\n")
+        callName = wrapComp[0..wcn]
+    }
+    guard gn <= kdmOut.len else {
+        fail ERR_NOSPC
+    }
+
+    var outFile: [64]u8
+    var ofn = text.Put(outFile[..], 0, b"route_")
+    ofn = text.Put(outFile[..], ofn, numSlice)
+    ofn = text.Put(outFile[..], ofn, b"_gen.kdm")
+
+    let staticKdm = isKdmPrerenderEligible(cfg, pattern, loader, pDir.hasAction, needsCsrf, pageDecl.params[0..pageDecl.paramsLen])
+    if p.list || p.exportPages {
+        if staticKdm {
+            println("{} kdm-static ({} B kdm, {} B CSS)", pattern.as_str(), gn, cssBytes)
+        } else {
+            println("{} kdm-stream ({} B kdm, {} B CSS)", pattern.as_str(), gn, cssBytes)
+        }
+    }
+    if staticKdm && (p.exportPages || p.checkExport) {
+        var rawHtml: [32768]u8
+        let rawLen = prerenderKdm(kdmOut[0..gn], callName, rawHtml[..])?
+        var finalHtml: [32768]u8
+        let htmlLen = normalizePrerenderDoctype(rawHtml[0..rawLen], finalHtml[..])?
+        var path: [280]u8
+        let end = text.Put(path[..], text.Put(path[..], 0, b"dist"), pattern)
+        if p.checkExport {
+            sameFile(path[0..end], b"index.html", finalHtml[0..htmlLen])?
+            sameFile(b"dist/_shimu", sheet, styles[0..cssBytes])?
+            p.files[index].exported = true
+        } else {
+            fs.mkdir_all(path[0..end].as_str())?
+            generated(b"dist/_shimu", sheet, styles[0..cssBytes])?
+            generated(path[0..end], b"index.html", finalHtml[0..htmlLen])?
+        }
+    }
+    if p.exportPages {
+        return
+    }
+    if !p.list {
+        generated(b"public/_shimu", sheet, styles[0..cssBytes])?
+        generated(b"pages", outFile[0..ofn], kdmOut[0..gn])?
+    }
+
+    // Emit streaming dispatch branch calling compiled .kdm Write* directly.
+    p.EmitStream(b"    if text.Equal(pattern, ")?
+    var patLit: [300]u8
+    let patLitLen = emitLiteralInto(patLit[..], 0, pattern)?
+    p.EmitStream(patLit[0..patLitLen])?
+    p.EmitStream(b") {\n        ")?
+    if pageDecl.isStream {
+        p.EmitStream(b"Write")?
+        p.EmitStream(callName)?
+        p.EmitStream(b"(w, b\"")?
+        p.EmitStream(b"\"")?
+        let ptxt = pageDecl.params[0..pageDecl.paramsLen]
+        if text.Find(ptxt, b"csrf:").is_some() {
+            p.EmitStream(b", csrf.as_str()")?
+        }
+        if text.Find(ptxt, b"data:").is_some() {
+            p.EmitStream(b", data")?
+        }
+        p.EmitStream(b")\n")?
+    } else {
+        p.EmitStream(b"var part: [32768]u8\n        let n = Render")?
+        p.EmitStream(callName)?
+        p.EmitStream(b"(part[..], b\"\", b\"")?
+        p.EmitStream(b"\"")?
+        p.EmitStream(b")\n        if n <= part.len {\n            w.Write(part[0..n])\n        }\n")?
+    }
+    if p.files[index].islandLowerLen > 0 {
+        p.EmitStream(b"        w.Write(b\"<script type=\\\"module\\\" src=\\\"/_shimu/island_")?
+        p.EmitStream(p.files[index].islandLower[0..p.files[index].islandLowerLen])?
+        p.EmitStream(b".js\\\"></script>\")\n")?
+    }
+    p.EmitStream(b"        return true\n    }\n")?
+}
+
+func (p: &mut Project) emitSpecialKdm(file: []u8, compName: []u8, outName: []u8) -> !bool uses /fs:rw, /io/stdout:wo {
+    var buf: [32768]u8
+    var temp: [32768]u8
+    let n = sourceFile(b"app", file, buf[..])?
+    if n == 0 {
+        return false
+    }
+    p.directives.Merge(scanDirectives(buf[0..n], true))
+    var decl: KdmDecl
+    guard parseKdmFirstComponent(buf[0..n], &mut decl) else {
+        println("Cannot parse component in app/{}", file.as_str())
+        fail ERR_PROTO
+    }
+    let renamed = rewriteKdmComponentName(stripPkgLine(buf[0..n]), decl.name[0..decl.nameLen], compName, temp[..])?
+    var out: [34816]u8
+    var gn = text.Put(out[..], 0, b"pkg pages\n\n")
+    gn = text.Put(out[..], gn, temp[0..renamed])
+    gn = text.Put(out[..], gn, b"\n")
+    guard gn <= out.len else {
+        fail ERR_NOSPC
+    }
+    if !p.list && !p.exportPages {
+        generated(b"pages", outName, out[0..gn])?
+    }
+    return true
+}
+
 // The not-found page follows the discovered routes.
-func (p: &mut Project) Page(index: usize) -> !void uses /fs:rw, /io/stdout:wo {
+func (p: &mut Project) Page(index: usize) -> !void uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec, /rand:ro {
     let missing = index == p.count
     var pattern = b""
+    var fsRel = b"/"
+    var isKdm = false
     if !missing {
         pattern = p.files[index].path[0..p.files[index].size]
+        fsRel = p.files[index].fsDir[0..p.files[index].fsLen]
+        isKdm = p.files[index].isKdm
     }
     var dir: [280]u8
     var d = text.Put(dir[..], 0, b"app")
-    if pattern.len > 1 {
-        d = text.Put(dir[..], d, pattern)
+    if fsRel.len > 1 {
+        d = text.Put(dir[..], d, fsRel)
     }
+
+    var cfg: RouteConfig
+    if !missing {
+        loadRouteConfigs(dir[0..d], &mut cfg)?
+        if cfg.cacheControlLen > 0 {
+            p.files[index].cacheControlLen = text.Put(p.files[index].cacheControl[..], 0, cfg.cacheControl[0..cfg.cacheControlLen])
+        }
+        p.files[index].prerenderSet = cfg.prerenderSet
+        p.files[index].prerender = cfg.prerender
+    }
+
+    if isKdm {
+        p.KdmPage(index, dir[0..d], pattern, &cfg)?
+        return
+    }
+    if missing && p.kdmMode && !exists(b"app/not-found.html") {
+        return
+    }
+
     var markup: [32768]u8
     var temp: [32768]u8
     var layer: [16384]u8
@@ -346,6 +1014,14 @@ func (p: &mut Project) Page(index: usize) -> !void uses /fs:rw, /io/stdout:wo {
     var n = sourceFile(dir[0..d], name, markup[..])?
     guard n > 0 else {
         fail ERR_NOENT
+    }
+    let pageDir = scanDirectives(markup[0..n], false)
+    p.directives.Merge(pageDir)
+    if !missing && (pageDir.hasAction || pageDir.hasCsrfInput || cfg.csrf) {
+        p.files[index].hasCsrf = true
+    }
+    if !missing && pageDir.hasLive {
+        p.files[index].hasLive = true
     }
     var css: usize = 0
     var loader: usize = 0
@@ -362,6 +1038,7 @@ func (p: &mut Project) Page(index: usize) -> !void uses /fs:rw, /io/stdout:wo {
     while d >= 3 {
         let l = sourceFile(dir[0..d], b"layout.html", temp[..])?
         if l > 0 {
+            p.directives.Merge(scanDirectives(temp[0..l], false))
             let size = replaceSlot(temp[0..l], b"<Slot />", markup[0..n], styles[..])?
             origins.Add(dir[0..d], b"layout.html", text.Find(temp[0..l], b"<Slot />").val, markup[0..n])?
             n = text.Put(markup[..], 0, styles[0..size])
@@ -398,7 +1075,10 @@ func (p: &mut Project) Page(index: usize) -> !void uses /fs:rw, /io/stdout:wo {
     len = text.Put(link[..], len, b"\">")
     let size = replaceSlot(markup[0..n], b"<Styles />", link[0..len], temp[..])?
     let src = temp[0..size]
-    let staticPage = !missing && loader == 0 && text.FindByte(pattern, 91).is_none() && text.Find(src, b"{{").is_none() && !hasScript(src)
+    var staticPage = !missing && loader == 0 && text.FindByte(pattern, 91).is_none() && text.Find(src, b"{{").is_none() && !hasScript(src)
+    if cfg.prerenderSet {
+        staticPage = cfg.prerender && !missing && loader == 0 && text.FindByte(pattern, 91).is_none()
+    }
     var mode = "server"
     if staticPage {
         mode = "static"
@@ -438,7 +1118,35 @@ func (p: &mut Project) Page(index: usize) -> !void uses /fs:rw, /io/stdout:wo {
     p.Emit(b"        return w.Finish()\n    }\n")?
 }
 
-func generate(list: bool, exportPages: bool, checkExport: bool) -> !void uses /fs:rw, /io/stdout:wo {
+func (p: &mut Project) emitActionsGen() -> !void uses /fs:rw {
+    guard p.actions.count > 0 else {
+        return
+    }
+    var buf: [8192]u8
+    var n = text.Put(buf[..], 0, b"// Generated by shimu. Auto-wired @action handlers with CSRF helper.\npkg pages\n\nimport (\n    std.http\n    shimu.web.action\n    shimu.web.auth\n)\n\nfunc ResolveAction(path: []u8) -> usize {\n    var handlers: [")
+    var cntBuf: [16]u8
+    let cntStr = text.FormatU64(p.actions.count as u64, cntBuf[..]) ?? b"1"
+    n = text.Put(buf[..], n, cntStr)
+    n = text.Put(buf[..], n, b"]action.Handler\n")
+    for i in 0..p.actions.count {
+        let idStr = text.FormatU64((i + 1) as u64, cntBuf[..]) ?? b"1"
+        n = text.Put(buf[..], n, b"    handlers[")
+        let idxStr = text.FormatU64(i as u64, cntBuf[..]) ?? b"0"
+        n = text.Put(buf[..], n, idxStr)
+        n = text.Put(buf[..], n, b"] = action.Handler.{ name: b\"")
+        n = text.Put(buf[..], n, p.actions.names[i][0..p.actions.lens[i]])
+        n = text.Put(buf[..], n, b"\", id: ")
+        n = text.Put(buf[..], n, idStr)
+        n = text.Put(buf[..], n, b" }\n")
+    }
+    n = text.Put(buf[..], n, b"    return action.Resolve(path, handlers[..])\n}\n\nfunc MintCsrf(keys: &auth.Keys, req: &http.Request, now: i64, mut token: []mut u8, mut setCookie: []mut u8) -> !usize uses /rand:ro {\n    let issued = keys.EnsureCsrf(req.Cookies(), now, token, setCookie)?\n    return issued\n}\n")
+    guard n <= buf.len else {
+        fail ERR_NOSPC
+    }
+    generated(b"pages", b"actions_gen.kd", buf[0..n])?
+}
+
+func generate(list: bool, exportPages: bool, checkExport: bool) -> !void uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec, /rand:ro {
     var p: Project
     p.checkExport = checkExport
     p.list = list
@@ -459,7 +1167,13 @@ func generate(list: bool, exportPages: bool, checkExport: bool) -> !void uses /f
         fs.mkdir_all("public/_shimu")?
         fs.mkdir_all("pages")?
     }
-    p.Emit(b"// Generated by shimu. Edit app/ instead.\npkg pages\n\nimport (\n    std.text\n    shimu.net.route as router\n    shimu.web.html\n)\n\nfunc Find(path: []u8) -> []u8 {\n    var matchPath = b\"\"\n    var rank: usize = 0\n    var score: usize = 0\n")?
+    if p.kdmMode {
+        p.hasErrorKdm = p.emitSpecialKdm(b"error.kdm", b"RouteError", b"route_error_gen.kdm")?
+        p.hasNotFoundKdm = p.emitSpecialKdm(b"not-found.kdm", b"RouteNotFound", b"route_notfound_gen.kdm")?
+        p.Emit(b"// Generated by shimu. Edit app/ instead.\npkg pages\n\nimport (\n    std.http\n    std.text\n    shimu.net.route as router\n    shimu.web.html\n)\n\nfunc Find(path: []u8) -> []u8 {\n    var matchPath = b\"\"\n    var rank: usize = 0\n    var score: usize = 0\n")?
+    } else {
+        p.Emit(b"// Generated by shimu. Edit app/ instead.\npkg pages\n\nimport (\n    std.text\n    shimu.net.route as router\n    shimu.web.html\n)\n\nfunc Find(path: []u8) -> []u8 {\n    var matchPath = b\"\"\n    var rank: usize = 0\n    var score: usize = 0\n")?
+    }
     for i in 0..p.count {
         let path = p.files[i].path[0..p.files[i].size]
         p.Emit(b"    score = router.Rank(")?
@@ -493,7 +1207,56 @@ func generate(list: bool, exportPages: bool, checkExport: bool) -> !void uses /f
     p.Emit(p.dispatch[0..p.dispatchLen])?
     p.Emit(b"    return true\n}\n")?
     p.Emit(p.loaders[0..p.loaderLen])?
+    if p.kdmMode {
+        p.Emit(b"\nfunc Stream(w: &mut http.ChunkWriter, pattern: []u8, path: []u8, data: &Data, csrf: []u8) -> bool uses /net:rw {\n")?
+        p.Emit(p.streamBody[0..p.streamLen])?
+        if p.hasNotFoundKdm {
+            p.Emit(b"    WriteRouteNotFound(w, b\"\")\n    return true\n")?
+        } else {
+            p.Emit(b"    return false\n")?
+        }
+        p.Emit(b"}\n")?
+        p.Emit(b"\nfunc StreamError(w: &mut http.ChunkWriter, message: []u8) -> bool uses /net:rw {\n")?
+        if p.hasErrorKdm {
+            p.Emit(b"    WriteRouteError(w, b\"\", message.as_str())\n    return true\n")?
+        } else {
+            p.Emit(b"    return false\n")?
+        }
+        p.Emit(b"}\n")?
+        p.Emit(b"\nfunc RouteCacheControl(pattern: []u8) -> []u8 {\n")?
+        for i in 0..p.count {
+            if p.files[i].cacheControlLen > 0 {
+                p.Emit(b"    if text.Equal(pattern, ")?
+                p.Literal(p.files[i].path[0..p.files[i].size])?
+                p.Emit(b") { return ")?
+                p.Literal(p.files[i].cacheControl[0..p.files[i].cacheControlLen])?
+                p.Emit(b" }\n")?
+            }
+        }
+        p.Emit(b"    return b\"\"\n}\n")?
+        p.Emit(b"\nfunc RouteNeedsCsrf(pattern: []u8) -> bool {\n")?
+        for i in 0..p.count {
+            if p.files[i].hasCsrf {
+                p.Emit(b"    if text.Equal(pattern, ")?
+                p.Literal(p.files[i].path[0..p.files[i].size])?
+                p.Emit(b") { return true }\n")?
+            }
+        }
+        p.Emit(b"    return false\n}\n")?
+        p.Emit(b"\nfunc RouteHasLive(pattern: []u8) -> bool {\n")?
+        for i in 0..p.count {
+            if p.files[i].hasLive {
+                p.Emit(b"    if text.Equal(pattern, ")?
+                p.Literal(p.files[i].path[0..p.files[i].size])?
+                p.Emit(b") { return true }\n")?
+            }
+        }
+        p.Emit(b"    return false\n}\n")?
+    }
     if !list && !exportPages {
         generated(b"pages", b"routes_gen.kd", p.source[0..p.pos])?
+        p.emitActionsGen()?
+        webmcpGenEmit(&p.actions, p.directives.hasLive)?
+        installDetectedRuntime(&p.directives)?
     }
 }

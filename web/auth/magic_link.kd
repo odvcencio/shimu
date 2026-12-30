@@ -1,0 +1,226 @@
+// Single-use hashed magic-link token store and safe link builder.
+// Raw tokens are NEVER stored — only SHA-256 digests are persisted and
+// compared in constant time.
+pkg shimu.web.auth
+
+import (
+    std.base64
+    std.crypto
+    std.text
+)
+
+const MAGIC_LINK_SLOTS: usize = 64
+
+const MAGIC_LINK_MAX_EMAIL: usize = 128
+
+const MAGIC_LINK_MAX_ROLE: usize = 64
+
+const MAGIC_LINK_MAX_NEXT: usize = 128
+
+struct MagicLinkEntry {
+    token_hash: [32]u8,
+    email: [128]u8,
+    email_len: usize,
+    role: [64]u8,
+    role_len: usize,
+    next: [128]u8,
+    next_len: usize,
+    expires_at: i64,
+    used: bool,
+    occupied: bool,
+}
+
+struct MagicLinkMeta {
+    email: [128]u8,
+    email_len: usize,
+    role: [64]u8,
+    role_len: usize,
+    next: [128]u8,
+    next_len: usize,
+    expires_at: i64,
+}
+
+func (m: &MagicLinkMeta) Email() -> []u8 {
+    return m.email[0..m.email_len]
+}
+
+func (m: &MagicLinkMeta) Role() -> []u8 {
+    return m.role[0..m.role_len]
+}
+
+func (m: &MagicLinkMeta) Next() -> []u8 {
+    return m.next[0..m.next_len]
+}
+
+struct MagicLinkStore {
+    slots: [64]MagicLinkEntry,
+}
+
+func isSafeNextPath(p: []u8) -> bool {
+    if p.len == 0 {
+        return true
+    }
+    guard p[0] == 47u8 else {
+        return false
+    }
+    if p.len >= 2 && p[1] == 47u8 {
+        return false
+    }
+    for b in p {
+        if b < 32u8 || b == 127u8 || b == 92u8 {
+            return false
+        }
+    }
+    // Disallow whitespace in the path/query before fragment.
+    for b in p {
+        if b == 35u8 {
+            break
+        }
+        if b == 32u8 {
+            return false
+        }
+    }
+    // Reject encoded double-slash or backslash tricks at start (/%2f or /%5c).
+    if p.len >= 4 && p[1] == 37u8 {
+        let h1 = p[2]
+        let h2 = p[3]
+        if (h1 == 50u8 && (h2 == 102u8 || h2 == 70u8)) || (h1 == 53u8 && (h2 == 99u8 || h2 == 67u8)) {
+            return false
+        }
+    }
+    return true
+}
+
+func (s: &mut MagicLinkStore) findSlot(now: i64) -> ?usize {
+    for i in 0..MAGIC_LINK_SLOTS {
+        if !s.slots[i].occupied {
+            return some(i)
+        }
+    }
+    for i in 0..MAGIC_LINK_SLOTS {
+        if s.slots[i].used || now >= s.slots[i].expires_at {
+            return some(i)
+        }
+    }
+    return none
+}
+
+// IssueWithToken stores SHA-256(raw_token) with single-use expiry metadata.
+// raw_token should be >= 16 bytes of entropy (e.g. from os.random + base64url).
+func (s: &mut MagicLinkStore) IssueWithToken(raw_token: []u8, email: []u8, role: []u8, next: []u8, now: i64, ttl_sec: i64) -> bool {
+    guard raw_token.len >= 16 && email.len > 0 && email.len <= MAGIC_LINK_MAX_EMAIL && role.len <= MAGIC_LINK_MAX_ROLE && next.len <= MAGIC_LINK_MAX_NEXT && ttl_sec > 0 && isSafeNextPath(next) else {
+        return false
+    }
+    let idxOpt = s.findSlot(now)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    let idx = idxOpt.val
+    guard crypto.Sha256Into(raw_token, s.slots[idx].token_hash[..]) else {
+        return false
+    }
+    for i in 0..email.len {
+        s.slots[idx].email[i] = email[i]
+    }
+    s.slots[idx].email_len = email.len
+    for i in 0..role.len {
+        s.slots[idx].role[i] = role[i]
+    }
+    s.slots[idx].role_len = role.len
+    for i in 0..next.len {
+        s.slots[idx].next[i] = next[i]
+    }
+    s.slots[idx].next_len = next.len
+    s.slots[idx].expires_at = now + ttl_sec
+    s.slots[idx].used = false
+    s.slots[idx].occupied = true
+    return true
+}
+
+// Issue generates a 32-byte CSPRNG token, encodes it as unpadded base64url in
+// token_out, and persists only its SHA-256 digest.
+func (s: &mut MagicLinkStore) Issue(email: []u8, role: []u8, next: []u8, now: i64, ttl_sec: i64, mut token_out: []mut u8) -> usize uses /rand:ro {
+    var rnd: [32]u8
+    let r = os.random(rnd[..])
+    guard r.err == 0 else {
+        return 0
+    }
+    let tlen = match base64.EncodeURLRaw(rnd[..], token_out) {
+        Result.Ok(n) => n,
+        _ => {
+            return 0
+        },
+    }
+    guard s.IssueWithToken(token_out[0..tlen], email, role, next, now, ttl_sec) else {
+        return 0
+    }
+    return tlen
+}
+
+// Consume verifies SHA-256(raw_token) in constant time across all occupied
+// slots, checks single-use and expiry, and burns the entry on success.
+func (s: &mut MagicLinkStore) Consume(raw_token: []u8, now: i64) -> ?MagicLinkMeta {
+    guard raw_token.len >= 16 else {
+        return none
+    }
+    var digest: [32]u8
+    guard crypto.Sha256Into(raw_token, digest[..]) else {
+        return none
+    }
+    var match_idx: ?usize = none
+    for i in 0..MAGIC_LINK_SLOTS {
+        if s.slots[i].occupied && crypto.ConstTimeEq(s.slots[i].token_hash[..], digest[..]) {
+            match_idx = some(i)
+        }
+    }
+    guard match_idx.is_some() else {
+        return none
+    }
+    let idx = match_idx.val
+    if s.slots[idx].used || now >= s.slots[idx].expires_at {
+        return none
+    }
+    s.slots[idx].used = true
+    var meta: MagicLinkMeta
+    meta.email_len = s.slots[idx].email_len
+    for i in 0..meta.email_len {
+        meta.email[i] = s.slots[idx].email[i]
+    }
+    meta.role_len = s.slots[idx].role_len
+    for i in 0..meta.role_len {
+        meta.role[i] = s.slots[idx].role[i]
+    }
+    meta.next_len = s.slots[idx].next_len
+    for i in 0..meta.next_len {
+        meta.next[i] = s.slots[idx].next[i]
+    }
+    meta.expires_at = s.slots[idx].expires_at
+    // Wipe stored hash after consumption.
+    for i in 0..32 {
+        s.slots[idx].token_hash[i] = 0u8
+    }
+    return some(meta)
+}
+
+// BuildMagicLinkURL resolves the origin via OriginGuard (failing closed on
+// missing config, host mismatch, userinfo, or non-HTTPS outside loopback) and
+// formats <origin><path>?token=<url-encoded-token>.
+func BuildMagicLinkURL(guard_cfg: &OriginGuard, request_host: []u8, is_tls: bool, path: []u8, token: []u8, mut out: []mut u8) -> usize {
+    guard token.len > 0 && path.len > 0 && path[0] == 47u8 && isSafeNextPath(path) else {
+        return 0
+    }
+    let origin_len = guard_cfg.Resolve(request_host, is_tls, out)
+    guard origin_len > 0 else {
+        return 0
+    }
+    var n = text.Put(out, origin_len, path)
+    n = text.Put(out, n, b"?token=")
+    guard n <= out.len else {
+        return 0
+    }
+    let enc = text.EncodeUrl(token, out[n..out.len])
+    guard enc.is_some() else {
+        return 0
+    }
+    return n + enc.val.len
+}

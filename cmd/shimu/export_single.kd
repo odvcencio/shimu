@@ -1,0 +1,229 @@
+pkg main
+
+import (
+    std.text
+    x.web
+)
+
+// Resolve a referenced asset path safely within public/ or dist/.
+// Rejects path traversal, backslashes, scheme-relative URLs, and external URLs.
+func readLocalExportAsset(href: []u8, mut out: []mut u8) -> usize uses /fs:ro {
+    let q = web.Find(href, 0, 63)
+    let h = web.Find(href, 0, 35)
+    var end = q
+    if h < end {
+        end = h
+    }
+    let clean = href[0..end]
+    guard clean.len > 0 && clean[0] == BYTE_SLASH && (clean.len == 1 || clean[1] != BYTE_SLASH) else {
+        return 0
+    }
+    if text.Find(clean, b"..").is_some() || text.FindByte(clean, BYTE_BACKSLASH).is_some() {
+        return 0
+    }
+    var path: [1024]u8
+    let rel = clean[1..clean.len]
+    var n = join(path[..], b"dist", rel)
+    if n <= path.len && exists(path[0..n]) {
+        let sz = read(path[0..n], out)
+        if sz.err == 0 {
+            return sz.val
+        }
+    }
+    n = join(path[..], b"public", rel)
+    if n <= path.len && exists(path[0..n]) {
+        let sz = read(path[0..n], out)
+        if sz.err == 0 {
+            return sz.val
+        }
+    }
+    return 0
+}
+
+// Escape literal "</script" sequences (case-insensitive) when inlining JS.
+func appendScriptSafe(mut out: []mut u8, mut pos: usize, js: []u8) -> !usize {
+    var i: usize = 0
+    while i < js.len {
+        if js.len - i >= 8 && text.EqIgnoreCaseASCII(js[i..i + 8], b"</script") {
+            pos = text.Put(out, pos, b"<\\/script")
+            i += 8
+        } else {
+            pos = text.Byte(out, pos, js[i])
+            i += 1
+        }
+        guard pos <= out.len else {
+            fail ERR_NOSPC
+        }
+    }
+    return pos
+}
+
+// Escape literal "</style" sequences (case-insensitive) when inlining CSS.
+func appendStyleSafe(mut out: []mut u8, mut pos: usize, css: []u8) -> !usize {
+    var i: usize = 0
+    while i < css.len {
+        if css.len - i >= 7 && text.EqIgnoreCaseASCII(css[i..i + 7], b"</style") {
+            pos = text.Put(out, pos, b"<\\/style")
+            i += 7
+        } else {
+            pos = text.Byte(out, pos, css[i])
+            i += 1
+        }
+        guard pos <= out.len else {
+            fail ERR_NOSPC
+        }
+    }
+    return pos
+}
+
+func isAsciiWs(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+// Case-insensitive attribute lookup requiring leading ASCII whitespace so
+// `data-href=` / `data-src=` never masquerade as `href=` / `src=`.
+func findAttrValue(tag: []u8, attr: []u8) -> []u8 {
+    var i: usize = 1
+    while i + attr.len < tag.len {
+        if isAsciiWs(tag[i - 1]) && text.EqIgnoreCaseASCII(tag[i..i + attr.len], attr) {
+            var p = i + attr.len
+            while p < tag.len && isAsciiWs(tag[p]) {
+                p += 1
+            }
+            if p >= tag.len || tag[p] != 61 {
+                i += 1
+                continue
+            }
+            p += 1
+            while p < tag.len && isAsciiWs(tag[p]) {
+                p += 1
+            }
+            if p < tag.len && (tag[p] == BYTE_QUOTE || tag[p] == 39) {
+                let q = tag[p]
+                let close = web.Find(tag, p + 1, q)
+                if close < tag.len {
+                    return tag[p + 1..close]
+                }
+            }
+        }
+        i += 1
+    }
+    return b""
+}
+
+func findCloseScriptEnd(html: []u8, start: usize) -> usize {
+    var i = start
+    while i + 9 <= html.len {
+        if text.EqIgnoreCaseASCII(html[i..i + 8], b"</script") {
+            var p = i + 8
+            while p < html.len && isAsciiWs(html[p]) {
+                p += 1
+            }
+            if p < html.len && html[p] == 62 {
+                return p + 1
+            }
+        }
+        i += 1
+    }
+    return start
+}
+
+// Inline local stylesheet <link> and <script src="..."> tags so the resulting
+// dist/index.html runs self-contained over file:// with zero local HTTP server.
+func inlineSingleFileHTML(html: []u8, mut out: []mut u8) -> !usize uses /fs:ro {
+    var pos: usize = 0
+    var at: usize = 0
+    var asset: [65536]u8
+    while at < html.len {
+        let lt = web.Find(html, at, 60)
+        if lt > at {
+            pos = text.Put(out, pos, html[at..lt])
+            guard pos <= out.len else {
+                fail ERR_NOSPC
+            }
+        }
+        if lt >= html.len {
+            break
+        }
+        let gt = web.Find(html, lt, 62)
+        if gt >= html.len {
+            pos = text.Put(out, pos, html[lt..html.len])
+            guard pos <= out.len else {
+                fail ERR_NOSPC
+            }
+            break
+        }
+        let tag = html[lt..gt + 1]
+        if tag.len >= 5 && text.EqIgnoreCaseASCII(tag[0..5], b"<link") && text.EqIgnoreCaseASCII(findAttrValue(tag, b"rel"), b"stylesheet") {
+            let href = findAttrValue(tag, b"href")
+            let sz = readLocalExportAsset(href, asset[..])
+            if sz > 0 {
+                pos = text.Put(out, pos, b"<style>")
+                guard pos <= out.len else {
+                    fail ERR_NOSPC
+                }
+                pos = appendStyleSafe(out, pos, asset[0..sz])?
+                pos = text.Put(out, pos, b"</style>")
+                guard pos <= out.len else {
+                    fail ERR_NOSPC
+                }
+                at = gt + 1
+                continue
+            }
+        }
+        if tag.len >= 7 && text.EqIgnoreCaseASCII(tag[0..7], b"<script") && findAttrValue(tag, b"src").len > 0 {
+            let src = findAttrValue(tag, b"src")
+            let sz = readLocalExportAsset(src, asset[..])
+            if sz > 0 {
+                let kind = findAttrValue(tag, b"type")
+                if text.EqIgnoreCaseASCII(kind, b"module") {
+                    pos = text.Put(out, pos, b"<script type=\"module\">")
+                } else {
+                    pos = text.Put(out, pos, b"<script>")
+                }
+                guard pos <= out.len else {
+                    fail ERR_NOSPC
+                }
+                pos = appendScriptSafe(out, pos, asset[0..sz])?
+                pos = text.Put(out, pos, b"</script>")
+                guard pos <= out.len else {
+                    fail ERR_NOSPC
+                }
+                at = findCloseScriptEnd(html, gt + 1)
+                continue
+            }
+        }
+        pos = text.Put(out, pos, tag)
+        guard pos <= out.len else {
+            fail ERR_NOSPC
+        }
+        at = gt + 1
+    }
+    return pos
+}
+
+func exportSingleFile() -> !void uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec, /rand:ro {
+    var src: [131072]u8
+    var out: [262144]u8
+    var n: usize = 0
+    if exists(b"dist/index.html") {
+        n = read(b"dist/index.html", src[..])?
+    } else if exists(b"public/index.html") {
+        n = read(b"public/index.html", src[..])?
+    } else if exists(b"app/page.html") {
+        // Run regular static export first to materialize dist/index.html.
+        generate(false, true, false)?
+        guard exists(b"dist/index.html") else {
+            println("Root route is not static; cannot emit single-file index.html without dist/index.html or public/index.html.")
+            fail ERR_NOENT
+        }
+        n = read(b"dist/index.html", src[..])?
+    } else {
+        println("No rendered HTML entry found (dist/index.html, public/index.html, or static app/page.html). Fail-closed: refusing to copy raw .kdm source.")
+        fail ERR_NOENT
+    }
+    fs.mkdir_all("dist")?
+    let written = inlineSingleFileHTML(src[0..n], out[..])?
+    generated(b"dist", b"index.html", out[0..written])?
+    println("Wrote self-contained dist/index.html ({} B)", written)
+}

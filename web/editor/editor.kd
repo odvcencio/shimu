@@ -1,0 +1,475 @@
+// shimu.web.editor — zero-alloc collaborative text editor model built on
+// shimu.web.crdt (RGAText + LamportClock).
+//
+// Provides cursor & selection management, insert/delete, bounded ring-buffer
+// undo/redo history, line/col <-> byte offset conversions, and remote CRDT merge.
+pkg shimu.web.editor
+
+import shimu.web.crdt
+
+const (
+    MAX_HISTORY: usize = 64
+    BYTE_NEWLINE: u8 = 10u8
+)
+
+struct CursorPos {
+    offset: usize,
+    line: usize,
+    col: usize,
+}
+
+struct LineSpan {
+    start: usize,
+    end: usize,
+    valid: bool,
+}
+
+struct Selection {
+    anchor: usize,
+    head: usize,
+}
+
+func (s: &Selection) Start() -> usize {
+    if s.anchor <= s.head {
+        return s.anchor
+    }
+    return s.head
+}
+
+func (s: &Selection) End() -> usize {
+    if s.anchor >= s.head {
+        return s.anchor
+    }
+    return s.head
+}
+
+func (s: &Selection) IsEmpty() -> bool {
+    return s.anchor == s.head
+}
+
+func (s: &Selection) Len() -> usize {
+    return s.End() - s.Start()
+}
+
+enum EditOpKind {
+    Insert,
+    Delete,
+}
+
+struct HistoryEntry {
+    kind: EditOpKind,
+    id: crdt.Stamp,
+    origin: crdt.Stamp,
+    ch: u8,
+    cursorBefore: usize,
+    cursorAfter: usize,
+}
+
+// Bounded ring-buffer history stack with fixed capacity MAX_HISTORY.
+struct HistoryRing {
+    entries: [64]HistoryEntry,
+    head: usize,
+    len: usize,
+}
+
+func (mut h: &mut HistoryRing) Clear() {
+    h.head = 0
+    h.len = 0
+}
+
+func (mut h: &mut HistoryRing) Push(entry: HistoryEntry) {
+    let idx = (h.head + h.len) % MAX_HISTORY
+    h.entries[idx] = entry
+    if h.len < MAX_HISTORY {
+        h.len += 1
+    } else {
+        // Evict oldest entry when ring saturates.
+        h.head = (h.head + 1) % MAX_HISTORY
+    }
+}
+
+func (mut h: &mut HistoryRing) Pop() -> ?HistoryEntry {
+    guard h.len > 0 else {
+        return none
+    }
+    h.len -= 1
+    let idx = (h.head + h.len) % MAX_HISTORY
+    return some(h.entries[idx])
+}
+
+struct Editor {
+    doc: crdt.RGAText,
+    clock: crdt.LamportClock,
+    cursor: usize,
+    anchor: usize,
+    undo: HistoryRing,
+    redo: HistoryRing,
+    dirty: bool,
+}
+
+func NewEditor(actor: u32) -> Editor {
+    var ed: Editor
+    ed.clock = crdt.LamportClock.{ ts: 0u64, actor: actor }
+    ed.doc.len = 0
+    ed.cursor = 0
+    ed.anchor = 0
+    ed.undo.Clear()
+    ed.redo.Clear()
+    ed.dirty = false
+    return ed
+}
+
+func (self: &Editor) Len() -> usize {
+    return self.doc.LiveLen()
+}
+
+func (self: &Editor) Render(mut out: []mut u8) -> usize {
+    return self.doc.Render(out)
+}
+
+func (self: &Editor) GetSelection() -> Selection {
+    return Selection.{ anchor: self.anchor, head: self.cursor }
+}
+
+func (mut self: &mut Editor) clampOffset(off: usize) -> usize {
+    let n = self.Len()
+    if off > n {
+        return n
+    }
+    return off
+}
+
+func (mut self: &mut Editor) SetCursor(offset: usize) {
+    let c = self.clampOffset(offset)
+    self.cursor = c
+    self.anchor = c
+}
+
+func (mut self: &mut Editor) SetSelection(anchor: usize, head: usize) {
+    self.anchor = self.clampOffset(anchor)
+    self.cursor = self.clampOffset(head)
+}
+
+func (mut self: &mut Editor) ClearSelection() {
+    self.anchor = self.cursor
+}
+
+// Find the RGA Stamp of the live character immediately before liveOffset
+// (RootStamp when liveOffset == 0).
+func (self: &Editor) originForOffset(liveOffset: usize) -> crdt.Stamp {
+    if liveOffset == 0 {
+        return crdt.RootStamp()
+    }
+    var seen: usize = 0
+    for i in 0..self.doc.len {
+        if !self.doc.nodes[i].deleted {
+            seen += 1
+            if seen == liveOffset {
+                return self.doc.nodes[i].id
+            }
+        }
+    }
+    // Fallback to last live node.
+    var last = crdt.RootStamp()
+    for i in 0..self.doc.len {
+        if !self.doc.nodes[i].deleted {
+            last = self.doc.nodes[i].id
+        }
+    }
+    return last
+}
+
+// Find the RGA node index of the live character at liveOffset.
+func (self: &Editor) nodeIndexAtLiveOffset(liveOffset: usize) -> ?usize {
+    var seen: usize = 0
+    for i in 0..self.doc.len {
+        if !self.doc.nodes[i].deleted {
+            if seen == liveOffset {
+                return some(i)
+            }
+            seen += 1
+        }
+    }
+    return none
+}
+
+// DeleteSelection tombstones all live characters inside the active selection.
+// Returns the number of characters deleted.
+func (mut self: &mut Editor) DeleteSelection() -> usize {
+    let sel = self.GetSelection()
+    if sel.IsEmpty() {
+        return 0
+    }
+    let start = sel.Start()
+    let count = sel.Len()
+    var deleted: usize = 0
+    for _ in 0..count {
+        let idxOpt = self.nodeIndexAtLiveOffset(start)
+        guard idxOpt.is_some() else {
+            break
+        }
+        let n = self.doc.nodes[idxOpt.val]
+        let cursorBefore = self.cursor
+        if self.doc.Delete(n.id) {
+            self.undo.Push(HistoryEntry.{
+                kind: EditOpKind.Delete,
+                id: n.id,
+                origin: n.origin,
+                ch: n.ch,
+                cursorBefore: cursorBefore,
+                cursorAfter: start,
+            })
+            self.redo.Clear()
+            self.cursor = start
+            self.anchor = start
+            self.dirty = true
+            deleted += 1
+        } else {
+            break
+        }
+    }
+    return deleted
+}
+
+func (mut self: &mut Editor) InsertByte(ch: u8) -> bool {
+    let sel = self.GetSelection()
+    if !sel.IsEmpty() {
+        let _ = self.DeleteSelection()
+    }
+    let cursorBefore = self.cursor
+    let origin = self.originForOffset(self.cursor)
+    let id = self.clock.Tick()
+    guard self.doc.InsertAfter(origin, id, ch) else {
+        return false
+    }
+    self.cursor += 1
+    self.anchor = self.cursor
+    self.undo.Push(HistoryEntry.{
+        kind: EditOpKind.Insert,
+        id: id,
+        origin: origin,
+        ch: ch,
+        cursorBefore: cursorBefore,
+        cursorAfter: self.cursor,
+    })
+    self.redo.Clear()
+    self.dirty = true
+    return true
+}
+
+func (mut self: &mut Editor) InsertBytes(bytes: []u8) -> usize {
+    var count: usize = 0
+    for b in bytes {
+        if !self.InsertByte(b) {
+            break
+        }
+        count += 1
+    }
+    return count
+}
+
+func (mut self: &mut Editor) DeleteBack() -> bool {
+    let sel = self.GetSelection()
+    if !sel.IsEmpty() {
+        return self.DeleteSelection() > 0
+    }
+    guard self.cursor > 0 else {
+        return false
+    }
+    let target = self.cursor - 1
+    let idxOpt = self.nodeIndexAtLiveOffset(target)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    let n = self.doc.nodes[idxOpt.val]
+    let cursorBefore = self.cursor
+    guard self.doc.Delete(n.id) else {
+        return false
+    }
+    self.cursor = target
+    self.anchor = target
+    self.undo.Push(HistoryEntry.{
+        kind: EditOpKind.Delete,
+        id: n.id,
+        origin: n.origin,
+        ch: n.ch,
+        cursorBefore: cursorBefore,
+        cursorAfter: self.cursor,
+    })
+    self.redo.Clear()
+    self.dirty = true
+    return true
+}
+
+func (mut self: &mut Editor) DeleteForward() -> bool {
+    let sel = self.GetSelection()
+    if !sel.IsEmpty() {
+        return self.DeleteSelection() > 0
+    }
+    let idxOpt = self.nodeIndexAtLiveOffset(self.cursor)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    let n = self.doc.nodes[idxOpt.val]
+    let cursorBefore = self.cursor
+    guard self.doc.Delete(n.id) else {
+        return false
+    }
+    self.anchor = self.cursor
+    self.undo.Push(HistoryEntry.{
+        kind: EditOpKind.Delete,
+        id: n.id,
+        origin: n.origin,
+        ch: n.ch,
+        cursorBefore: cursorBefore,
+        cursorAfter: self.cursor,
+    })
+    self.redo.Clear()
+    self.dirty = true
+    return true
+}
+
+func (mut self: &mut Editor) setDeletedById(id: crdt.Stamp, deleted: bool) -> bool {
+    for i in 0..self.doc.len {
+        if self.doc.nodes[i].id.Equal(&id) {
+            self.doc.nodes[i].deleted = deleted
+            return true
+        }
+    }
+    return false
+}
+
+// Undo reverts the most recent edit entry and pushes it onto the redo ring.
+func (mut self: &mut Editor) Undo() -> bool {
+    let entryOpt = self.undo.Pop()
+    guard entryOpt.is_some() else {
+        return false
+    }
+    let e = entryOpt.val
+    var ok = false
+    if e.kind == EditOpKind.Insert {
+        ok = self.doc.Delete(e.id)
+    } else {
+        ok = self.setDeletedById(e.id, false)
+    }
+    guard ok else {
+        return false
+    }
+    self.cursor = self.clampOffset(e.cursorBefore)
+    self.anchor = self.cursor
+    self.redo.Push(e)
+    self.dirty = true
+    return true
+}
+
+// Redo re-applies the most recently undone edit entry.
+func (mut self: &mut Editor) Redo() -> bool {
+    let entryOpt = self.redo.Pop()
+    guard entryOpt.is_some() else {
+        return false
+    }
+    let e = entryOpt.val
+    var ok = false
+    if e.kind == EditOpKind.Insert {
+        ok = self.setDeletedById(e.id, false)
+    } else {
+        ok = self.doc.Delete(e.id)
+    }
+    guard ok else {
+        return false
+    }
+    self.cursor = self.clampOffset(e.cursorAfter)
+    self.anchor = self.cursor
+    self.undo.Push(e)
+    self.dirty = true
+    return true
+}
+
+// MergeRemote merges a remote RGAText replica and advances the local Lamport clock.
+func (mut self: &mut Editor) MergeRemote(remote: &crdt.RGAText) -> bool {
+    guard self.doc.Merge(remote) else {
+        return false
+    }
+    for i in 0..remote.len {
+        self.clock.Observe(&remote.nodes[i].id)
+    }
+    self.cursor = self.clampOffset(self.cursor)
+    self.anchor = self.clampOffset(self.anchor)
+    return true
+}
+
+// OffsetToLineCol converts a live byte offset into 0-based (line, col).
+func (self: &Editor) OffsetToLineCol(offset: usize) -> CursorPos {
+    var line: usize = 0
+    var col: usize = 0
+    var pos: usize = 0
+    for i in 0..self.doc.len {
+        if self.doc.nodes[i].deleted {
+            continue
+        }
+        if pos >= offset {
+            break
+        }
+        if self.doc.nodes[i].ch == BYTE_NEWLINE {
+            line += 1
+            col = 0
+        } else {
+            col += 1
+        }
+        pos += 1
+    }
+    return CursorPos.{ offset: pos, line: line, col: col }
+}
+
+// LineCount returns the total number of lines (at least 1 for empty documents).
+func (self: &Editor) LineCount() -> usize {
+    var lines: usize = 1
+    for i in 0..self.doc.len {
+        if !self.doc.nodes[i].deleted && self.doc.nodes[i].ch == BYTE_NEWLINE {
+            lines += 1
+        }
+    }
+    return lines
+}
+
+// LineRange returns the live byte range [start, end) for a 0-based line index.
+// `end` excludes the trailing newline character.
+func (self: &Editor) LineRange(targetLine: usize) -> LineSpan {
+    var line: usize = 0
+    var pos: usize = 0
+    var start: usize = 0
+    var found = targetLine == 0
+    for i in 0..self.doc.len {
+        if self.doc.nodes[i].deleted {
+            continue
+        }
+        if self.doc.nodes[i].ch == BYTE_NEWLINE {
+            if line == targetLine {
+                return LineSpan.{ start: start, end: pos, valid: true }
+            }
+            line += 1
+            if line == targetLine {
+                start = pos + 1
+                found = true
+            }
+        }
+        pos += 1
+    }
+    if found && line == targetLine {
+        return LineSpan.{ start: start, end: pos, valid: true }
+    }
+    return LineSpan.{ start: 0, end: 0, valid: false }
+}
+
+// LineColToOffset converts 0-based (line, col) into a clamped live byte offset.
+func (self: &Editor) LineColToOffset(line: usize, col: usize) -> usize {
+    let span = self.LineRange(line)
+    if !span.valid {
+        return self.Len()
+    }
+    let off = span.start + col
+    if off > span.end {
+        return span.end
+    }
+    return off
+}

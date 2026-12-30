@@ -1,0 +1,1478 @@
+pkg main
+
+import (
+    std.fs as stdfs
+    std.hex
+    std.http
+    std.json
+    std.text
+    shimu.slides.collab
+    shimu.slides.deck
+    shimu.slides.export
+    shimu.slides.present
+    shimu.slides.render
+    shimu.slides.studio
+    shimu.slides.theme
+    shimu.web.webmcp
+)
+
+const (
+    MAX_SSE_CLIENTS: usize = 16
+    DEFAULT_SERVE_PORT: u16 = 8080u16
+    MAX_DECK_BYTES: usize = 65536
+)
+
+struct ServeConfig {
+    deck_path: str,
+    ws_key_len: usize,
+    audience: str,
+    port: u16,
+    watch: bool,
+    edit: bool,
+    collab_enabled: bool,
+    present_mode: bool,
+}
+
+struct SSEClient {
+    active: bool,
+    is_collab: bool,
+    fd: i32,
+}
+
+struct TargetParts {
+    path: []u8,
+    query: []u8,
+}
+
+// Static scratch storage keeps stack frames small on native targets.
+var gSource: [65536]u8
+var gReloadBuf: [65536]u8
+var gOut: [262144]u8
+var gHtmlBuf: [262144]u8
+var gAssetBuf: [262144]u8
+var gReqBuf: [65536]u8
+var gSlideHtml: [16][8192]u8
+var gSlideHtmlLen: [16]usize
+var gUnescBuf: [16384]u8
+var gDeckKeyBuf: [128]u8
+var gFileArgBuf: [128]u8
+var gRevBuf: [64]u8
+var gCtxRevBuf: [64]u8
+var gDeckSha: [64]u8
+var gDeckShaLen: usize
+var gRemoteCsrf: [32]u8
+var gRemoteCsrfLen: usize
+var gDeck: deck.Deck
+var gWorkspace: studio.StudioWorkspace
+var gRegistry: webmcp.Registry
+var gLiveState: present.LiveState
+var gCollabRoom: collab.CollabRoom
+var gSSE: [16]SSEClient
+
+func readAll(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let r = stdfs.ReadFileAll(path, dst)
+    if r.err != 0 {
+        return 0
+    }
+    return r.val
+}
+
+func writeAll(path: str, data: []u8) -> bool uses /fs:rw {
+    let written = fs.write_file(path, data)
+    return written.err == 0 && written.val == data.len
+}
+
+func ensureParent(path: str) uses /fs:rw {
+    let b = str.as_bytes(path)
+    var slash: usize = 0
+    var found = false
+    for i in 0..b.len {
+        if b[i] == 47u8 {
+            slash = i
+            found = true
+        }
+    }
+    if found && slash > 0 {
+        let _ = fs.mkdir_all(b[0..slash].as_str())
+    }
+}
+
+func fileExists(path: str) -> bool uses /fs:ro {
+    let f = fs.open_ro(path)
+    if f.err != 0 {
+        return false
+    }
+    fs.close(f.val)
+    return true
+}
+
+func copyBytes(src: []u8, mut dst: []mut u8) -> usize {
+    let n = if src.len <= dst.len { src.len } else { dst.len }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func loadDeck(path: str) -> bool uses /fs:ro, /io/stdout:wo {
+    let n = readAll(path, gSource[..])
+    if n == 0 {
+        println("Cannot read deck file: {}", path)
+        return false
+    }
+    deck.Parse(gSource[0..n], str.as_bytes(path), &mut gDeck)
+    gDeckShaLen = studio.Sha256Hex(gSource[0..n], gDeckSha[..])
+    return true
+}
+
+func deckWorkspaceKey(path: str) -> usize {
+    let b = str.as_bytes(path)
+    if studio.IsSafeAuthorPath(b) {
+        return copyBytes(b, gDeckKeyBuf[..])
+    }
+    var start: usize = 0
+    for i in 0..b.len {
+        if b[i] == 47u8 || b[i] == 92u8 {
+            start = i + 1
+        }
+    }
+    let base = b[start..b.len]
+    if studio.IsSafeAuthorPath(base) {
+        return copyBytes(base, gDeckKeyBuf[..])
+    }
+    return copyBytes(b"deck.md", gDeckKeyBuf[..])
+}
+
+func loadDeckWorkspace(cfg: &ServeConfig) -> bool uses /fs:ro, /io/stdout:wo {
+    let n = readAll(cfg.deck_path, gSource[..])
+    if n == 0 {
+        println("Cannot read deck file: {}", cfg.deck_path)
+        return false
+    }
+    deck.Parse(gSource[0..n], str.as_bytes(cfg.deck_path), &mut gDeck)
+    gDeckShaLen = studio.Sha256Hex(gSource[0..n], gDeckSha[..])
+    gLiveState = present.NewLiveState(gDeck.slides_len as u32)
+    if gDeck.slides_len > 0 && gDeck.slides[0].id.len > 0 {
+        gLiveState.SetSlideID(gDeck.slides[0].id)
+    }
+    if cfg.edit {
+        gWorkspace = studio.NewStudioWorkspace(true, cfg.watch)
+        if n <= studio.MAX_FILE_BYTES {
+            let _ = gWorkspace.OpenOrSeedFile(gDeckKeyBuf[0..cfg.ws_key_len], gSource[0..n])
+        }
+        guard studio.RegisterStudioTools(&mut gRegistry) else {
+            println("Failed to register Studio WebMCP tools.")
+            return false
+        }
+        gRegistry.endpoint_path = b"/_slides/mcp"
+    }
+    if cfg.collab_enabled {
+        gCollabRoom = collab.NewCollabRoom(1u32, 1u32)
+    }
+    return true
+}
+
+func buildSlideInputs(includeNotes: bool, mut out: []mut export.SlideInput) -> usize {
+    var count = gDeck.slides_len
+    if count > out.len {
+        count = out.len
+    }
+    if count > gSlideHtml.len {
+        count = gSlideHtml.len
+    }
+    let ropts = render.RenderOptions.{ include_notes: includeNotes, embed_styles: false }
+    for i in 0..count {
+        let s = &gDeck.slides[i]
+        let hlen = render.WriteSlideHTML(&gDeck, i, i == 0, &ropts, gSlideHtml[i][..], 0)
+        gSlideHtmlLen[i] = if hlen <= gSlideHtml[i].len { hlen } else { 0 }
+        let title = if s.title.len > 0 { s.title } else { s.id }
+        let notes = if includeNotes { deck.SlideNotes(&gDeck, i) } else { b"" }
+        out[i] = export.SlideInput.{
+            id: s.id,
+            title: title,
+            body_html: gSlideHtml[i][0..gSlideHtmlLen[i]],
+            plain_body: deck.SlideBody(&gDeck, i),
+            notes: notes,
+            png_bytes: b"",
+            duration_ms: 4000u32,
+        }
+    }
+    return count
+}
+
+func isFlag(arg: []u8) -> bool {
+    return arg.len > 0 && arg[0] == 45u8
+}
+
+func cmdThemes() -> i32 uses /io/stdout:wo {
+    for i in 0..theme.ThemeCount {
+        println("{}", theme.ThemeNameAt(i).as_str())
+    }
+    return 0
+}
+
+func cmdLayouts() -> i32 uses /io/stdout:wo {
+    for i in 0..theme.LayoutCount {
+        println("{}", theme.LayoutNameAt(i).as_str())
+    }
+    return 0
+}
+
+func cmdCheck() -> i32 uses /env:ro, /fs:ro, /io/stdout:wo {
+    var deckPath = "deck.md"
+    var haveDeck = false
+    var i: usize = 2
+    while i < os.argc() {
+        let arg = str.as_bytes(os.argv(i))
+        i += 1
+        if text.Equal(arg, b"--deck") && i < os.argc() {
+            deckPath = os.argv(i)
+            haveDeck = true
+            i += 1
+        } else if !isFlag(arg) && !haveDeck {
+            deckPath = os.argv(i - 1)
+            haveDeck = true
+        } else {
+            println("Unknown check argument: {}", arg.as_str())
+            return 2
+        }
+    }
+    guard loadDeck(deckPath) else {
+        return 1
+    }
+    deck.Lint(&mut gDeck)
+    let st = deck.Analyze(&gDeck)
+    var errs: usize = 0
+    for j in 0..gDeck.diagnostics_len {
+        let d = &gDeck.diagnostics[j]
+        if d.severity == deck.DiagSeverity.Error {
+            errs += 1
+            println("ERROR {}:{}: {} ({})", d.file.as_str(), d.line, d.message.as_str(), d.code.as_str())
+        } else if d.severity == deck.DiagSeverity.Warning {
+            println("WARN {}:{}: {} ({})", d.file.as_str(), d.line, d.message.as_str(), d.code.as_str())
+        }
+    }
+    let valid = deck.Validate(&gDeck)
+    println("SLIDES_CHECK slides={} cues={} directives={} components={} errors={} valid={}", st.slide_count, st.cue_count, st.directive_count, st.component_count, errs, valid)
+    return if valid && errs == 0 { 0 } else { 1 }
+}
+
+func cmdBuild() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo {
+    var deckPath = "deck.md"
+    var haveDeck = false
+    var outPath = "dist/index.html"
+    var includeNotes = false
+    var i: usize = 2
+    while i < os.argc() {
+        let a = str.as_bytes(os.argv(i))
+        i += 1
+        if text.Equal(a, b"--deck") && i < os.argc() {
+            deckPath = os.argv(i)
+            haveDeck = true
+            i += 1
+        } else if text.Equal(a, b"--out") && i < os.argc() {
+            outPath = os.argv(i)
+            i += 1
+        } else if text.Equal(a, b"--include-notes") {
+            includeNotes = true
+        } else if text.Equal(a, b"--no-notes") {
+            includeNotes = false
+        } else if !isFlag(a) && !haveDeck {
+            deckPath = os.argv(i - 1)
+            haveDeck = true
+        } else {
+            println("Unknown build argument: {}", a.as_str())
+            return 2
+        }
+    }
+    guard loadDeck(deckPath) else {
+        return 1
+    }
+    let opts = render.RenderOptions.{ include_notes: includeNotes, embed_styles: true }
+    let n = render.WriteDeckHTML(&gDeck, &opts, gOut[..])
+    guard n > 0 && n <= gOut.len else {
+        println("Deck render overflow.")
+        return 1
+    }
+    ensureParent(outPath)
+    guard writeAll(outPath, gOut[0..n]) else {
+        println("Cannot write {}", outPath)
+        return 1
+    }
+    println("Built {} ({} B)", outPath, n)
+    return 0
+}
+
+func cmdExport() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo {
+    var fmtRaw = b"single"
+    var deckPath = "deck.md"
+    var haveDeck = false
+    var outPath = ""
+    var includeNotes = false
+    var pdfCapture = false
+    var pdfSteps = false
+    var pdfNav = false
+    var i: usize = 2
+    while i < os.argc() {
+        let arg = str.as_bytes(os.argv(i))
+        i += 1
+        if text.Equal(arg, b"--format") && i < os.argc() {
+            fmtRaw = str.as_bytes(os.argv(i))
+            i += 1
+        } else if text.Equal(arg, b"--deck") && i < os.argc() {
+            deckPath = os.argv(i)
+            haveDeck = true
+            i += 1
+        } else if text.Equal(arg, b"--out") && i < os.argc() {
+            outPath = os.argv(i)
+            i += 1
+        } else if text.Equal(arg, b"--no-notes") {
+            includeNotes = false
+        } else if text.Equal(arg, b"--include-notes") {
+            includeNotes = true
+        } else if text.Equal(arg, b"--capture") {
+            pdfCapture = true
+        } else if text.Equal(arg, b"--steps") {
+            pdfSteps = true
+        } else if text.Equal(arg, b"--pdf-navigation") {
+            pdfNav = true
+        } else if !isFlag(arg) && !haveDeck {
+            deckPath = os.argv(i - 1)
+            haveDeck = true
+        } else {
+            println("Unknown export argument: {}", arg.as_str())
+            return 2
+        }
+    }
+    let fmtOpt = export.ParseExportFormat(fmtRaw)
+    guard fmtOpt.is_some() else {
+        println("Invalid export format: {}", fmtRaw.as_str())
+        return 2
+    }
+    let fmt = fmtOpt.val
+    guard loadDeck(deckPath) else {
+        return 1
+    }
+    var inputs: [16]export.SlideInput
+    let count = buildSlideInputs(includeNotes, inputs[..])
+    var opts = export.DefaultExportOptions(fmt)
+    if gDeck.meta.title.len > 0 {
+        opts.title = gDeck.meta.title
+    }
+    opts.theme = theme.NormalizeTheme(gDeck.meta.theme)
+    opts.include_notes = includeNotes
+    opts.pdf_capture = pdfCapture
+    opts.pdf_steps = pdfSteps
+    opts.pdf_navigation = pdfNav
+
+    var n: usize = 0
+    var target = outPath
+    match fmt {
+        export.ExportFormat.Single => {
+            if target.len == 0 {
+                target = "dist/deck.html"
+            }
+            n = export.WriteSingleHTML(opts, inputs[0..count], gOut[..])
+        },
+        export.ExportFormat.Spa => {
+            if target.len == 0 {
+                target = "dist/manifest.json"
+            }
+            n = export.WriteSpaManifestJSON(opts, inputs[0..count], gOut[..])
+        },
+        export.ExportFormat.Handout => {
+            if target.len == 0 {
+                target = "dist/handout.html"
+            }
+            n = export.WriteHandoutHTML(opts, inputs[0..count], gOut[..])
+        },
+        export.ExportFormat.Pdf => {
+            if target.len == 0 {
+                target = "dist/cdp-pdf.json"
+            }
+            n = export.BuildCDPPrintToPDF(1u64, opts, gOut[..])
+        },
+        export.ExportFormat.Frames => {
+            if target.len == 0 {
+                target = "dist/cdp-frames.json"
+            }
+            n = export.BuildCDPCaptureScreenshot(1u64, gOut[..])
+        },
+        export.ExportFormat.Mjpeg => {
+            if target.len == 0 {
+                target = "dist/video-manifest.json"
+            }
+            n = export.WriteVideoManifestJSON(opts, inputs[0..count], gOut[..])
+        },
+        export.ExportFormat.Pptx => {
+            if target.len == 0 {
+                target = "dist/deck.pptx"
+            }
+            n = export.WritePPTX(opts, inputs[0..count], gOut[..])
+        },
+    }
+    guard n > 0 && n <= gOut.len else {
+        println("Export failed or exceeded buffer.")
+        return 1
+    }
+    ensureParent(target)
+    guard writeAll(target, gOut[0..n]) else {
+        println("Cannot write export output: {}", target)
+        return 1
+    }
+    println("Exported {} ({} B, format={}, slides={}, notes={})", target, n, export.ExportFormatName(fmt).as_str(), count, includeNotes)
+    return 0
+}
+
+func cmdImport() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo {
+    var fromRaw = b""
+    var inputPath = ""
+    var outPath = ""
+    var i: usize = 2
+    while i < os.argc() {
+        let arg = str.as_bytes(os.argv(i))
+        i += 1
+        if text.Equal(arg, b"--from") && i < os.argc() {
+            fromRaw = str.as_bytes(os.argv(i))
+            i += 1
+        } else if text.Equal(arg, b"--out") && i < os.argc() {
+            outPath = os.argv(i)
+            i += 1
+        } else if !isFlag(arg) && inputPath.len == 0 {
+            inputPath = os.argv(i - 1)
+        } else {
+            return 2
+        }
+    }
+    let fmtOpt = export.ParseImportFormat(fromRaw)
+    guard fmtOpt.is_some() && inputPath.len > 0 else {
+        println("Usage: shimu slides import --from slidev|marp|quarto|pptx <input> [--out deck.md]")
+        return 2
+    }
+    let srcLen = readAll(inputPath, gSource[..])
+    guard srcLen > 0 else {
+        println("Cannot read input: {}", inputPath)
+        return 1
+    }
+    var n: usize = 0
+    if fmtOpt.val == export.ImportFormat.Pptx {
+        var slideXml: [65536]u8
+        let xmlLen = export.ReadZipEntry(gSource[0..srcLen], b"ppt/slides/slide1.xml", slideXml[..])
+        guard xmlLen > 0 else {
+            println("No ppt/slides/slide1.xml found in PPTX.")
+            return 1
+        }
+        n = export.ExtractPPTXSlideText(slideXml[0..xmlLen], gOut[..])
+    } else {
+        n = export.ImportMarkdownDeck(fmtOpt.val, gSource[0..srcLen], gOut[..])
+    }
+    guard n > 0 && n <= gOut.len else {
+        println("Import produced empty output or overflowed.")
+        return 1
+    }
+    if outPath.len > 0 {
+        ensureParent(outPath)
+        guard writeAll(outPath, gOut[0..n]) else {
+            return 1
+        }
+        println("Imported {} ({} B)", outPath, n)
+    } else {
+        println("{}", gOut[0..n].as_str())
+    }
+    return 0
+}
+
+func cmdPreview() -> i32 uses /env:ro, /fs:ro, /io/stdout:wo {
+    var deckPath = "deck.md"
+    var haveDeck = false
+    var i: usize = 2
+    while i < os.argc() {
+        let arg = str.as_bytes(os.argv(i))
+        i += 1
+        if text.Equal(arg, b"--deck") && i < os.argc() {
+            deckPath = os.argv(i)
+            haveDeck = true
+            i += 1
+        } else if !isFlag(arg) && !haveDeck {
+            deckPath = os.argv(i - 1)
+            haveDeck = true
+        } else {
+            println("Unknown preview argument: {}", arg.as_str())
+            return 2
+        }
+    }
+    guard loadDeck(deckPath) else {
+        return 1
+    }
+    let opts = render.RenderOptions.{ include_notes: false, embed_styles: true }
+    let n = render.WriteDeckHTML(&gDeck, &opts, gOut[..])
+    guard n > 0 && n <= gOut.len else {
+        return 1
+    }
+    var sha: [64]u8
+    let sn = studio.Sha256Hex(gOut[0..n], sha[..])
+    println("SLIDES_PREVIEW bytes={} slides={} sha256={}", n, gDeck.slides_len, sha[0..sn].as_str())
+    return 0
+}
+
+func cmdMCP() -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo {
+    guard studio.RegisterStudioTools(&mut gRegistry) else {
+        return 1
+    }
+    gWorkspace.edit_enabled = true
+    gWorkspace.watch_enabled = true
+    var reqBuf: [8192]u8
+    let n = fs.read_fd(0, reqBuf[..])
+    if n.err != 0 || n.val == 0 {
+        let outLen = gRegistry.WriteInitializeJSON(b"1", gOut[..])
+        println("{}", gOut[0..outLen].as_str())
+        return 0
+    }
+    let trimmed = text.TrimAscii(reqBuf[0..n.val])
+    let outLen = studio.DispatchStudioMCP(&gRegistry, &mut gWorkspace, trimmed, gOut[..])
+    println("{}", gOut[0..outLen].as_str())
+    return 0
+}
+
+func resolveKudaBin(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
+    let envBin = os.env("KUDA_BIN") ?? ""
+    if envBin.len > 0 {
+        let pb = str.as_bytes(envBin)
+        if pb.len <= out.len && fileExists(envBin) {
+            return copyBytes(pb, out)
+        }
+        return 0
+    }
+    let pathEnv = os.env("PATH") ?? ""
+    let pb = str.as_bytes(pathEnv)
+    var start: usize = 0
+    while start < pb.len {
+        var end = start
+        while end < pb.len && pb[end] != 58u8 {
+            end += 1
+        }
+        if end > start {
+            var p = text.Put(out, 0, pb[start..end])
+            if p > 0 && p <= out.len && out[p - 1] != 47u8 {
+                p = text.Byte(out, p, 47u8)
+            }
+            p = text.Put(out, p, b"kuda")
+            if p <= out.len && fileExists(out[0..p].as_str()) {
+                return p
+            }
+        }
+        start = end + 1
+    }
+    return 0
+}
+
+func cmdVideo() -> i32 uses /env:ro, /fs:ro, /proc:exec, /io/stdout:wo {
+    let root = os.env("SHIMU_PATH") ?? "."
+    var dirBuf: [4096]u8
+    var n = text.Put(dirBuf[..], 0, str.as_bytes(root))
+    if n > 0 && dirBuf[n - 1] != 47u8 {
+        n = text.Byte(dirBuf[..], n, 47u8)
+    }
+    n = text.Put(dirBuf[..], n, b"slides/offline")
+    guard n <= dirBuf.len else {
+        return 1
+    }
+    var kudaBuf: [4096]u8
+    let kn = resolveKudaBin(kudaBuf[..])
+    guard kn > 0 else {
+        println("Cannot locate kuda compiler in KUDA_BIN or PATH.")
+        return 1
+    }
+    let kudaBin = kudaBuf[0..kn].as_str()
+    var args: [32]str
+    args[0] = "run"
+    args[1] = dirBuf[0..n].as_str()
+    var ac: usize = 2
+    if os.argc() > 2 {
+        args[ac] = "--"
+        ac += 1
+        var i: usize = 2
+        while i < os.argc() && ac < args.len {
+            args[ac] = os.argv(i)
+            ac += 1
+            i += 1
+        }
+    }
+    let rc = proc.spawn(kudaBin, args[0..ac])
+    if rc.err != 0 {
+        println("Cannot execute slides/offline via {}.", kudaBin)
+        return 1
+    }
+    return rc.val
+}
+
+// ── Live HTTP Server (`shimu slides serve`) ─────────────────────────────────
+
+func splitTarget(target: []u8) -> TargetParts {
+    let q = text.FindByte(target, 63u8)
+    if q.is_none() {
+        return TargetParts.{ path: target, query: b"" }
+    }
+    return TargetParts.{ path: target[0..q.val], query: target[q.val + 1..target.len] }
+}
+
+func queryHasFlag(query: []u8, name: []u8) -> bool {
+    if query.len == 0 || name.len == 0 {
+        return false
+    }
+    var pos: usize = 0
+    while pos <= query.len {
+        let amp = text.FindByte(query[pos..query.len], 38u8)
+        let end = if amp.is_none() { query.len } else { pos + amp.val }
+        let part = query[pos..end]
+        if text.Equal(part, name) {
+            return true
+        }
+        if part.len > name.len && text.Equal(part[0..name.len], name) && part[name.len] == 61u8 {
+            let val = part[name.len + 1..part.len]
+            if !text.Equal(val, b"0") && !text.EqIgnoreAsciiCase(val, b"false") {
+                return true
+            }
+        }
+        if amp.is_none() {
+            break
+        }
+        pos = end + 1
+    }
+    return false
+}
+
+func queryParam(query: []u8, name: []u8) -> []u8 {
+    if query.len == 0 || name.len == 0 {
+        return b""
+    }
+    var pos: usize = 0
+    while pos <= query.len {
+        let amp = text.FindByte(query[pos..query.len], 38u8)
+        let end = if amp.is_none() { query.len } else { pos + amp.val }
+        let part = query[pos..end]
+        if part.len > name.len && text.Equal(part[0..name.len], name) && part[name.len] == 61u8 {
+            return part[name.len + 1..part.len]
+        }
+        if amp.is_none() {
+            break
+        }
+        pos = end + 1
+    }
+    return b""
+}
+
+func formParam(body: []u8, name: []u8) -> []u8 {
+    return queryParam(body, name)
+}
+
+func putHexLower(n: u8) -> u8 {
+    let v = n & 0x0fu8
+    if v < 10u8 {
+        return 48u8 + v
+    }
+    return 97u8 + (v - 10u8)
+}
+
+func putJsonStr(mut out: []mut u8, pos: usize, val: []u8) -> usize {
+    var p = text.Byte(out, pos, 34u8)
+    for b in val {
+        if b == 34u8 {
+            p = text.Put(out, p, b"\\\"")
+        } else if b == 92u8 {
+            p = text.Put(out, p, b"\\\\")
+        } else if b == 8u8 {
+            p = text.Put(out, p, b"\\b")
+        } else if b == 12u8 {
+            p = text.Put(out, p, b"\\f")
+        } else if b == 10u8 {
+            p = text.Put(out, p, b"\\n")
+        } else if b == 13u8 {
+            p = text.Put(out, p, b"\\r")
+        } else if b == 9u8 {
+            p = text.Put(out, p, b"\\t")
+        } else if b < 32u8 {
+            p = text.Put(out, p, b"\\u00")
+            p = text.Byte(out, p, putHexLower(b >> 4u8))
+            p = text.Byte(out, p, putHexLower(b & 0x0fu8))
+        } else {
+            p = text.Byte(out, p, b)
+        }
+        if p > out.len {
+            return text.Bad()
+        }
+    }
+    return text.Byte(out, p, 34u8)
+}
+
+func putU64Text(mut out: []mut u8, pos: usize, v: u64) -> usize {
+    var tmp: [24]u8
+    let opt = text.FormatU64(v, tmp[..])
+    guard opt.is_some() else {
+        return text.Bad()
+    }
+    return text.Put(out, pos, opt.val)
+}
+
+func writeAllNet(fd: i32, data: []u8) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < data.len {
+        let r = net.write_timeout(fd, data[sent..data.len], 2000)
+        if r.err != 0 || r.val == 0 {
+            return false
+        }
+        sent += r.val
+    }
+    return true
+}
+
+func closeSSE(idx: usize) uses /net:rw {
+    if !gSSE[idx].active {
+        return
+    }
+    net.close(gSSE[idx].fd)
+    gSSE[idx].active = false
+    gSSE[idx].fd = -1
+}
+
+func broadcastPresenterSSE() uses /net:rw {
+    var buf: [512]u8
+    let n = present.EncodeSSE(&gLiveState, buf[..])
+    if n == 0 {
+        return
+    }
+    for i in 0..MAX_SSE_CLIENTS {
+        if gSSE[i].active && !gSSE[i].is_collab {
+            if !writeAllNet(gSSE[i].fd, buf[0..n]) {
+                closeSSE(i)
+            }
+        }
+    }
+}
+
+func broadcastCollabSSE() uses /net:rw {
+    var buf: [512]u8
+    let n = gCollabRoom.EncodeStateSSE(buf[..])
+    if n == 0 {
+        return
+    }
+    for i in 0..MAX_SSE_CLIENTS {
+        if gSSE[i].active && gSSE[i].is_collab {
+            if !writeAllNet(gSSE[i].fd, buf[0..n]) {
+                closeSSE(i)
+            }
+        }
+    }
+}
+
+func registerSSE(fd: i32, isCollab: bool) -> bool uses /net:rw {
+    var slot: usize = MAX_SSE_CLIENTS
+    for i in 0..MAX_SSE_CLIENTS {
+        if !gSSE[i].active {
+            slot = i
+            break
+        }
+    }
+    if slot >= MAX_SSE_CLIENTS {
+        http.SendJSON(fd, 503, b"Cache-Control: no-store\r\n", b"{\"error\":\"too many SSE clients\"}")
+        return false
+    }
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    if !writeAllNet(fd, head) {
+        return false
+    }
+    var buf: [512]u8
+    let n = if isCollab { gCollabRoom.EncodeStateSSE(buf[..]) } else { present.EncodeSSE(&gLiveState, buf[..]) }
+    if n > 0 && !writeAllNet(fd, buf[0..n]) {
+        return false
+    }
+    gSSE[slot] = SSEClient.{ active: true, is_collab: isCollab, fd: fd }
+    return true
+}
+
+func maybeReloadDeck(cfg: &ServeConfig) uses /fs:ro, /net:rw {
+    let n = readAll(cfg.deck_path, gReloadBuf[..])
+    if n == 0 {
+        return
+    }
+    var sha: [64]u8
+    let sn = studio.Sha256Hex(gReloadBuf[0..n], sha[..])
+    if sn == gDeckShaLen && text.Equal(sha[0..sn], gDeckSha[0..gDeckShaLen]) {
+        return
+    }
+    let _ = copyBytes(gReloadBuf[0..n], gSource[..])
+    deck.Parse(gSource[0..n], str.as_bytes(cfg.deck_path), &mut gDeck)
+    gDeckShaLen = copyBytes(sha[0..sn], gDeckSha[..])
+    gLiveState.total_slides = gDeck.slides_len as u32
+    if gLiveState.total_slides > 0u32 && gLiveState.slide_index >= gLiveState.total_slides {
+        gLiveState.slide_index = gLiveState.total_slides - 1u32
+    }
+    gLiveState.revision += 1u32
+    if cfg.edit && n <= studio.MAX_FILE_BYTES {
+        let _ = gWorkspace.OpenOrSeedFile(gDeckKeyBuf[0..cfg.ws_key_len], gSource[0..n])
+    }
+    broadcastPresenterSSE()
+}
+
+func allowedBrowserModule(path: []u8) -> []u8 {
+    if text.Equal(path, b"/_slides/browser/deck.mjs") {
+        return b"slides/browser/deck.mjs"
+    }
+    if text.Equal(path, b"/_slides/browser/motion_studio.mjs") {
+        return b"slides/browser/motion_studio.mjs"
+    }
+    if text.Equal(path, b"/_slides/browser/morph.mjs") {
+        return b"slides/browser/morph.mjs"
+    }
+    if text.Equal(path, b"/_slides/browser/ink.mjs") {
+        return b"slides/browser/ink.mjs"
+    }
+    if text.Equal(path, b"/_slides/browser/overview.mjs") {
+        return b"slides/browser/overview.mjs"
+    }
+    return b""
+}
+
+func serveBrowserModule(fd: i32, path: []u8) uses /env:ro, /fs:ro, /net:rw {
+    let rel = allowedBrowserModule(path)
+    if rel.len == 0 {
+        http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Not found")
+        return
+    }
+    var fullBuf: [4096]u8
+    let root = os.env("SHIMU_PATH") ?? ""
+    var n: usize = 0
+    if root.len > 0 {
+        var p = text.Put(fullBuf[..], 0, str.as_bytes(root))
+        if p > 0 && fullBuf[p - 1] != 47u8 {
+            p = text.Byte(fullBuf[..], p, 47u8)
+        }
+        p = text.Put(fullBuf[..], p, rel)
+        if p <= fullBuf.len && fileExists(fullBuf[0..p].as_str()) {
+            n = readAll(fullBuf[0..p].as_str(), gAssetBuf[..])
+        }
+    }
+    if n == 0 && fileExists(rel.as_str()) {
+        n = readAll(rel.as_str(), gAssetBuf[..])
+    }
+    if n == 0 {
+        http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Browser module not built")
+        return
+    }
+    http.SendBytes(fd, 200, b"text/javascript; charset=utf-8", b"Cache-Control: no-store\r\n", gAssetBuf[0..n])
+}
+
+func serveAudioCue(fd: i32, path: []u8) uses /net:rw {
+    let prefix = b"/_slides/audio/"
+    let suffix = b".wav"
+    if path.len <= prefix.len + suffix.len {
+        http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Not found")
+        return
+    }
+    if !text.Equal(path[0..prefix.len], prefix) || !text.Equal(path[path.len - suffix.len..path.len], suffix) {
+        http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Not found")
+        return
+    }
+    let cue = path[prefix.len..path.len - suffix.len]
+    if present.AudioCueIndex(cue) < 0 {
+        http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Unknown audio cue")
+        return
+    }
+    let wn = present.WriteCueWAV(cue, present.WAV_SAMPLE_RATE, 0, gOut[..])
+    if wn == 0 {
+        http.SendPlain(fd, 500, b"Cache-Control: no-store\r\n", b"Audio synthesis failed")
+        return
+    }
+    http.SendBytes(fd, 200, b"audio/wav", b"Cache-Control: no-store\r\n", gOut[0..wn])
+}
+
+func serveDeckHTML(fd: i32, query: []u8, cfg: &ServeConfig) uses /fs:ro, /net:rw {
+    if cfg.watch {
+        maybeReloadDeck(cfg)
+    }
+    let reqPresent = queryHasFlag(query, b"present")
+    let reqEdit = cfg.edit && queryHasFlag(query, b"edit")
+    let includeNotes = cfg.present_mode || reqPresent || reqEdit
+    let ropts = render.RenderOptions.{
+        include_notes: includeNotes,
+        audience: str.as_bytes(cfg.audience),
+        embed_styles: true,
+    }
+    let hn = render.WriteDeckHTML(&gDeck, &ropts, gHtmlBuf[..])
+    if hn == 0 || hn > gHtmlBuf.len {
+        http.SendPlain(fd, 500, b"Cache-Control: no-store\r\n", b"Deck render overflow")
+        return
+    }
+    let html = gHtmlBuf[0..hn]
+    var consoleBuf: [4096]u8
+    var consoleLen: usize = 0
+    if cfg.present_mode || reqPresent {
+        let curIdx = gLiveState.slide_index as usize
+        let nextIdx = curIdx + 1
+        let curTitle = if curIdx < gDeck.slides_len { gDeck.slides[curIdx].title } else { b"" }
+        let nextTitle = if nextIdx < gDeck.slides_len { gDeck.slides[nextIdx].title } else { b"" }
+        let notes = if curIdx < gDeck.slides_len { deck.SlideNotes(&gDeck, curIdx) } else { b"" }
+        consoleLen = present.WritePresenterConsoleHTML(&gLiveState, curTitle, nextTitle, notes, present.Role.Presenter, consoleBuf[..])
+    }
+    let mainClose = b"</main>"
+    let bodyClose = b"</body>"
+    let scriptTag = b"<script type=\"module\" src=\"/_slides/browser/deck.mjs\"></script>"
+    var pos: usize = 0
+    let mainIdx = text.Find(html, mainClose)
+    let bodyIdx = text.Find(html, bodyClose)
+    if consoleLen > 0 && mainIdx.is_some() && bodyIdx.is_some() && bodyIdx.val >= mainIdx.val {
+        let mi = mainIdx.val
+        let bi = bodyIdx.val
+        pos = text.Put(gOut[..], pos, html[0..mi])
+        pos = text.Put(gOut[..], pos, consoleBuf[0..consoleLen])
+        pos = text.Put(gOut[..], pos, html[mi..bi])
+        pos = text.Put(gOut[..], pos, scriptTag)
+        pos = text.Put(gOut[..], pos, html[bi..hn])
+    } else if bodyIdx.is_some() {
+        let bi = bodyIdx.val
+        pos = text.Put(gOut[..], pos, html[0..bi])
+        pos = text.Put(gOut[..], pos, scriptTag)
+        pos = text.Put(gOut[..], pos, html[bi..hn])
+    } else {
+        pos = text.Put(gOut[..], pos, html)
+        pos = text.Put(gOut[..], pos, scriptTag)
+    }
+    if pos > gOut.len {
+        http.SendPlain(fd, 500, b"Cache-Control: no-store\r\n", b"Output buffer overflow")
+        return
+    }
+    http.SendBytes(fd, 200, b"text/html; charset=utf-8", b"Cache-Control: no-store\r\n", gOut[0..pos])
+}
+
+func serveRemoteHTML(fd: i32) uses /net:rw {
+    var bodyBuf: [4096]u8
+    let title = if gDeck.meta.title.len > 0 { gDeck.meta.title } else { b"Shimu Slides" }
+    let bn = present.WriteRemoteControllerHTML(&gLiveState, title, gRemoteCsrf[0..gRemoteCsrfLen], bodyBuf[..])
+    if bn == 0 {
+        http.SendPlain(fd, 500, b"Cache-Control: no-store\r\n", b"Remote render failed")
+        return
+    }
+    var p: usize = 0
+    p = text.Put(gOut[..], p, b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Shimu Remote</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;padding:20px}.shimu-remote-pad{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px}button{padding:18px;font-size:18px;border:0;border-radius:12px;background:#334155;color:#fff}</style></head><body>")
+    p = text.Put(gOut[..], p, bodyBuf[0..bn])
+    p = text.Put(gOut[..], p, b"</body></html>")
+    if p > gOut.len {
+        http.SendPlain(fd, 500, b"Cache-Control: no-store\r\n", b"Output overflow")
+        return
+    }
+    http.SendBytes(fd, 200, b"text/html; charset=utf-8", b"Cache-Control: no-store\r\n", gOut[0..p])
+}
+
+func extractJsonString(obj: []u8, key: []u8, mut dst: []mut u8) -> (usize, bool) {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(s) => s,
+        _ => {
+            return (0, false)
+        },
+    }
+    let slice = obj[sp.start..sp.end]
+    return match json.UnescapeString(slice, dst) {
+        Result.Ok(s) => (s.len, true),
+        _ => (0, false),
+    }
+}
+
+func extractJsonU32(obj: []u8, key: []u8) -> ?u32 {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(s) => s,
+        _ => {
+            return none
+        },
+    }
+    let slice = text.TrimAscii(obj[sp.start..sp.end])
+    let numRes = json.ReadI64(slice, 0)
+    guard numRes.err == 0 && numRes.val.val >= 0 else {
+        return none
+    }
+    return some(numRes.val.val as u32)
+}
+
+func checkOrigin(req: &http.Request) -> bool {
+    var empty: [0][]u8
+    return webmcp.OriginAllowed(req.Header(b"origin"), req.Header(b"host"), false, empty[..])
+}
+
+func writeLiveStateJSON(mut out: []mut u8) -> usize {
+    var p: usize = 0
+    p = text.Put(out, p, b"{\"ok\":true,\"rev\":")
+    p = putU64Text(out, p, gLiveState.revision as u64)
+    p = text.Put(out, p, b",\"slide\":")
+    p = putU64Text(out, p, gLiveState.slide_index as u64)
+    p = text.Put(out, p, b",\"cue\":")
+    p = putU64Text(out, p, gLiveState.cue_index as u64)
+    p = text.Put(out, p, b",\"total\":")
+    p = putU64Text(out, p, gLiveState.total_slides as u64)
+    p = text.Put(out, p, b",\"blackout\":")
+    p = text.Put(out, p, if gLiveState.blackout { b"true" } else { b"false" })
+    p = text.Put(out, p, b",\"frozen\":")
+    p = text.Put(out, p, if gLiveState.frozen { b"true" } else { b"false" })
+    p = text.Put(out, p, b"}")
+    if p > out.len {
+        return 0
+    }
+    return p
+}
+
+func handlePresenterState(fd: i32, req: &http.Request) uses /net:rw {
+    if !req.IsPost() {
+        http.SendJSON(fd, 405, b"Cache-Control: no-store\r\n", b"{\"error\":\"method not allowed\"}")
+        return
+    }
+    if !checkOrigin(req) {
+        http.SendJSON(fd, 403, b"Cache-Control: no-store\r\n", b"{\"error\":\"origin not allowed\"}")
+        return
+    }
+    var cmdBuf: [64]u8
+    var roleBuf: [32]u8
+    var cmd: []u8 = b""
+    var roleRaw: []u8 = b""
+    var arg: u32 = 0u32
+    let body = text.TrimAscii(req.body)
+    if body.len > 0 && body[0] == 123u8 {
+        let (cn, cok) = extractJsonString(body, b"cmd", cmdBuf[..])
+        if cok {
+            cmd = cmdBuf[0..cn]
+        }
+        let (rn, rok) = extractJsonString(body, b"role", roleBuf[..])
+        if rok {
+            roleRaw = roleBuf[0..rn]
+        }
+        let aOpt = extractJsonU32(body, b"arg")
+        if aOpt.is_some() {
+            arg = aOpt.val
+        } else {
+            let sOpt = extractJsonU32(body, b"slide")
+            if sOpt.is_some() {
+                arg = sOpt.val
+            } else {
+                let cOpt = extractJsonU32(body, b"cue")
+                if cOpt.is_some() {
+                    arg = cOpt.val
+                }
+            }
+        }
+    } else {
+        cmd = formParam(body, b"cmd")
+        roleRaw = formParam(body, b"role")
+        var argRaw = formParam(body, b"arg")
+        if argRaw.len == 0 {
+            argRaw = formParam(body, b"slide")
+        }
+        if argRaw.len > 0 {
+            let parsed = text.ParseUint(argRaw)
+            if parsed.err == 0 {
+                arg = parsed.val as u32
+            }
+        }
+    }
+    var role = present.Role.Presenter
+    if roleRaw.len > 0 {
+        let rOpt = present.ParseRole(roleRaw)
+        if !rOpt.is_some() {
+            http.SendJSON(fd, 400, b"Cache-Control: no-store\r\n", b"{\"error\":\"invalid role\"}")
+            return
+        }
+        role = rOpt.val
+    }
+    if !present.RoleCanControl(role) {
+        http.SendJSON(fd, 403, b"Cache-Control: no-store\r\n", b"{\"error\":\"forbidden\"}")
+        return
+    }
+    if !gLiveState.ApplyCommand(role, cmd, arg) {
+        http.SendJSON(fd, 400, b"Cache-Control: no-store\r\n", b"{\"error\":\"invalid command\"}")
+        return
+    }
+    broadcastPresenterSSE()
+    var resp: [256]u8
+    let rn = writeLiveStateJSON(resp[..])
+    http.SendJSON(fd, 200, b"Cache-Control: no-store\r\n", resp[0..rn])
+}
+
+func handleSourceGet(fd: i32, query: []u8, cfg: &ServeConfig) uses /net:rw {
+    var file = queryParam(query, b"file")
+    if file.len == 0 {
+        file = gDeckKeyBuf[0..cfg.ws_key_len]
+    }
+    if !studio.IsSafeAuthorPath(file) {
+        http.SendJSON(fd, 400, b"Cache-Control: no-store\r\n", b"{\"error\":\"invalid path\"}")
+        return
+    }
+    let idxOpt = gWorkspace.FindTab(file)
+    if !idxOpt.is_some() {
+        http.SendJSON(fd, 404, b"Cache-Control: no-store\r\n", b"{\"error\":\"file not found\"}")
+        return
+    }
+    let tab = &gWorkspace.tabs[idxOpt.val]
+    var p: usize = 0
+    p = text.Put(gOut[..], p, b"{\"file\":")
+    p = putJsonStr(gOut[..], p, tab.path[0..tab.path_len])
+    p = text.Put(gOut[..], p, b",\"revision\":")
+    p = putJsonStr(gOut[..], p, tab.sha256[0..studio.HEX_SHA256_LEN])
+    p = text.Put(gOut[..], p, b",\"contextRevision\":")
+    p = putJsonStr(gOut[..], p, gWorkspace.context_sha[0..studio.HEX_SHA256_LEN])
+    p = text.Put(gOut[..], p, b",\"source\":")
+    p = putJsonStr(gOut[..], p, tab.data[0..tab.data_len])
+    p = text.Put(gOut[..], p, b"}")
+    if p > gOut.len {
+        http.SendJSON(fd, 500, b"Cache-Control: no-store\r\n", b"{\"error\":\"response overflow\"}")
+        return
+    }
+    http.SendJSON(fd, 200, b"Cache-Control: no-store\r\n", gOut[0..p])
+}
+
+func handleSourcePut(fd: i32, req: &http.Request, cfg: &ServeConfig) uses /fs:rw, /net:rw, /clock:ro {
+    if !checkOrigin(req) {
+        http.SendJSON(fd, 403, b"Cache-Control: no-store\r\n", b"{\"error\":\"origin not allowed\"}")
+        return
+    }
+    let body = text.TrimAscii(req.body)
+    if body.len == 0 || body[0] != 123u8 {
+        http.SendJSON(fd, 400, b"Cache-Control: no-store\r\n", b"{\"error\":\"expected JSON object\"}")
+        return
+    }
+    let (fnLen, hasFile) = extractJsonString(body, b"file", gFileArgBuf[..])
+    let file = if hasFile && fnLen > 0 { gFileArgBuf[0..fnLen] } else { gDeckKeyBuf[0..cfg.ws_key_len] }
+    let (srcLen, hasSrc) = extractJsonString(body, b"source", gUnescBuf[..])
+    let (revLen, hasRev) = extractJsonString(body, b"revision", gRevBuf[..])
+    let (ctxLen, hasCtx) = extractJsonString(body, b"contextRevision", gCtxRevBuf[..])
+    if !hasSrc || !hasRev || revLen != studio.HEX_SHA256_LEN || !hasCtx || ctxLen != studio.HEX_SHA256_LEN {
+        http.SendJSON(fd, 400, b"Cache-Control: no-store\r\n", b"{\"error\":\"missing source, revision, or contextRevision\"}")
+        return
+    }
+    let nowMs = (clock.mono_ns() / 1000000u64) as i64
+    let res = gWorkspace.SaveFileGuarded(file, gUnescBuf[0..srcLen], gRevBuf[0..revLen], gCtxRevBuf[0..ctxLen], nowMs)
+    match res.status {
+        studio.SaveStatus.Ok => {
+            if text.Equal(file, gDeckKeyBuf[0..cfg.ws_key_len]) {
+                let _ = writeAll(cfg.deck_path, gUnescBuf[0..srcLen])
+                let _ = copyBytes(gUnescBuf[0..srcLen], gSource[..])
+                deck.Parse(gSource[0..srcLen], str.as_bytes(cfg.deck_path), &mut gDeck)
+                gDeckShaLen = copyBytes(res.new_sha256[0..studio.HEX_SHA256_LEN], gDeckSha[..])
+                gLiveState.total_slides = gDeck.slides_len as u32
+                if gLiveState.total_slides > 0u32 && gLiveState.slide_index >= gLiveState.total_slides {
+                    gLiveState.slide_index = gLiveState.total_slides - 1u32
+                }
+                gLiveState.revision += 1u32
+                broadcastPresenterSSE()
+            }
+            var p: usize = 0
+            p = text.Put(gOut[..], p, b"{\"ok\":true,\"revision\":")
+            p = putJsonStr(gOut[..], p, res.new_sha256[0..studio.HEX_SHA256_LEN])
+            p = text.Put(gOut[..], p, b",\"contextRevision\":")
+            p = putJsonStr(gOut[..], p, gWorkspace.context_sha[0..studio.HEX_SHA256_LEN])
+            p = text.Put(gOut[..], p, b",\"deckRevision\":")
+            p = putU64Text(gOut[..], p, res.revision as u64)
+            p = text.Put(gOut[..], p, b"}")
+            http.SendJSON(fd, 200, b"Cache-Control: no-store\r\n", gOut[0..p])
+        },
+        studio.SaveStatus.Conflict => {
+            http.SendJSON(fd, 409, b"Cache-Control: no-store\r\n", b"{\"error\":\"revision conflict\"}")
+        },
+        studio.SaveStatus.InvalidPath => {
+            http.SendJSON(fd, 400, b"Cache-Control: no-store\r\n", b"{\"error\":\"invalid path\"}")
+        },
+        studio.SaveStatus.TooLarge => {
+            http.SendJSON(fd, 413, b"Cache-Control: no-store\r\n", b"{\"error\":\"file too large\"}")
+        },
+        studio.SaveStatus.NotFound => {
+            http.SendJSON(fd, 404, b"Cache-Control: no-store\r\n", b"{\"error\":\"file not found\"}")
+        },
+        studio.SaveStatus.CapacityFull => {
+            http.SendJSON(fd, 507, b"Cache-Control: no-store\r\n", b"{\"error\":\"workspace full\"}")
+        },
+    }
+}
+
+func handleHTTP(fd: i32, cfg: &ServeConfig) -> bool uses /env:ro, /fs:rw, /net:rw, /clock:ro {
+    let reqRes = http.ReceiveLimit(fd, gReqBuf[..], 2000, gReqBuf.len)
+    if reqRes.err != 0 {
+        http.SendPlain(fd, 400, b"Cache-Control: no-store\r\n", b"Invalid HTTP request")
+        return false
+    }
+    let req = reqRes.val
+    let tp = splitTarget(req.target)
+    if text.Equal(tp.path, b"/") {
+        if !req.IsGet() {
+            http.SendPlain(fd, 405, b"Cache-Control: no-store\r\n", b"Method not allowed")
+            return false
+        }
+        serveDeckHTML(fd, tp.query, cfg)
+        return false
+    }
+    if text.Equal(tp.path, b"/remote") {
+        if !req.IsGet() {
+            http.SendPlain(fd, 405, b"Cache-Control: no-store\r\n", b"Method not allowed")
+            return false
+        }
+        serveRemoteHTML(fd)
+        return false
+    }
+    if tp.path.len > 17 && text.Equal(tp.path[0..17], b"/_slides/browser/") {
+        if !req.IsGet() {
+            http.SendPlain(fd, 405, b"Cache-Control: no-store\r\n", b"Method not allowed")
+            return false
+        }
+        serveBrowserModule(fd, tp.path)
+        return false
+    }
+    if tp.path.len > 15 && text.Equal(tp.path[0..15], b"/_slides/audio/") {
+        if !req.IsGet() {
+            http.SendPlain(fd, 405, b"Cache-Control: no-store\r\n", b"Method not allowed")
+            return false
+        }
+        serveAudioCue(fd, tp.path)
+        return false
+    }
+    if text.Equal(tp.path, b"/presenter/events") {
+        if !req.IsGet() {
+            http.SendPlain(fd, 405, b"Cache-Control: no-store\r\n", b"Method not allowed")
+            return false
+        }
+        return registerSSE(fd, false)
+    }
+    if text.Equal(tp.path, b"/presenter/state") {
+        handlePresenterState(fd, &req)
+        return false
+    }
+    if text.Equal(tp.path, b"/collab/events") {
+        if !cfg.collab_enabled {
+            http.SendJSON(fd, 404, b"Cache-Control: no-store\r\n", b"{\"error\":\"collab mode disabled\"}")
+            return false
+        }
+        if !req.IsGet() {
+            http.SendPlain(fd, 405, b"Cache-Control: no-store\r\n", b"Method not allowed")
+            return false
+        }
+        return registerSSE(fd, true)
+    }
+    if text.Equal(tp.path, b"/.well-known/webmcp") {
+        if !cfg.edit {
+            http.SendJSON(fd, 403, b"Cache-Control: no-store\r\n", b"{\"error\":\"edit mode disabled\"}")
+            return false
+        }
+        if !req.IsGet() {
+            http.SendPlain(fd, 405, b"Cache-Control: no-store\r\n", b"Method not allowed")
+            return false
+        }
+        let mn = gRegistry.WriteManifestJSON(b"editor", gOut[..])
+        if mn == text.Bad() {
+            http.SendJSON(fd, 500, b"Cache-Control: no-store\r\n", b"{\"error\":\"manifest overflow\"}")
+            return false
+        }
+        http.SendJSON(fd, 200, b"Cache-Control: no-store\r\n", gOut[0..mn])
+        return false
+    }
+    if text.Equal(tp.path, b"/_slides/mcp") {
+        if !cfg.edit {
+            http.SendJSON(fd, 403, b"Cache-Control: no-store\r\n", b"{\"error\":\"edit mode disabled\"}")
+            return false
+        }
+        if !req.IsPost() {
+            http.SendJSON(fd, 405, b"Cache-Control: no-store\r\n", b"{\"error\":\"method not allowed\"}")
+            return false
+        }
+        if !checkOrigin(&req) {
+            http.SendJSON(fd, 403, b"Cache-Control: no-store\r\n", b"{\"error\":\"origin not allowed\"}")
+            return false
+        }
+        let outLen = studio.DispatchStudioMCP(&gRegistry, &mut gWorkspace, req.body, gOut[..])
+        if outLen == text.Bad() {
+            http.SendJSON(fd, 500, b"Cache-Control: no-store\r\n", b"{\"error\":\"mcp overflow\"}")
+            return false
+        }
+        http.SendJSON(fd, 200, b"Cache-Control: no-store\r\n", gOut[0..outLen])
+        return false
+    }
+    if text.Equal(tp.path, b"/_slides/source") {
+        if !cfg.edit {
+            http.SendJSON(fd, 403, b"Cache-Control: no-store\r\n", b"{\"error\":\"edit mode disabled\"}")
+            return false
+        }
+        if req.IsGet() {
+            handleSourceGet(fd, tp.query, cfg)
+            return false
+        }
+        if req.method == http.Method.Put {
+            handleSourcePut(fd, &req, cfg)
+            return false
+        }
+        http.SendJSON(fd, 405, b"Cache-Control: no-store\r\n", b"{\"error\":\"method not allowed\"}")
+        return false
+    }
+    http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Not found")
+    return false
+}
+
+func cmdServe() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /net:rw, /clock:ro, /rand:ro {
+    var cfg = ServeConfig.{
+        deck_path: "deck.md",
+        ws_key_len: 0,
+        audience: "",
+        port: DEFAULT_SERVE_PORT,
+        watch: false,
+        edit: false,
+        collab_enabled: false,
+        present_mode: false,
+    }
+    var haveDeck = false
+    var i: usize = 2
+    while i < os.argc() {
+        let arg = str.as_bytes(os.argv(i))
+        i += 1
+        if text.Equal(arg, b"--watch") {
+            cfg.watch = true
+        } else if text.Equal(arg, b"--edit") {
+            cfg.edit = true
+        } else if text.Equal(arg, b"--collab") {
+            cfg.collab_enabled = true
+        } else if text.Equal(arg, b"--present") {
+            cfg.present_mode = true
+        } else if text.Equal(arg, b"--port") && i < os.argc() {
+            let pRaw = str.as_bytes(os.argv(i))
+            i += 1
+            let pRes = text.ParseUint(pRaw)
+            guard pRes.err == 0 && pRes.val <= 65535u64 else {
+                println("Invalid --port: {}", pRaw.as_str())
+                return 2
+            }
+            cfg.port = pRes.val as u16
+        } else if text.Equal(arg, b"--audience") && i < os.argc() {
+            cfg.audience = os.argv(i)
+            i += 1
+        } else if text.Equal(arg, b"--deck") && i < os.argc() {
+            cfg.deck_path = os.argv(i)
+            haveDeck = true
+            i += 1
+        } else if !isFlag(arg) && !haveDeck {
+            cfg.deck_path = os.argv(i - 1)
+            haveDeck = true
+        } else {
+            println("Unknown serve argument: {}", arg.as_str())
+            return 2
+        }
+    }
+    cfg.ws_key_len = deckWorkspaceKey(cfg.deck_path)
+    guard loadDeckWorkspace(&cfg) else {
+        return 1
+    }
+    var randBytes: [16]u8
+    let rRes = os.random(randBytes[..])
+    if rRes.err == 0 {
+        let hRes = hex.Encode(randBytes[..], gRemoteCsrf[..])
+        if hRes.err == 0 {
+            gRemoteCsrfLen = hRes.val
+        }
+    }
+    var addrBuf: [32]u8
+    var an = text.Put(addrBuf[..], 0, b"127.0.0.1:")
+    an = putU64Text(addrBuf[..], an, cfg.port as u64)
+    guard an <= addrBuf.len else {
+        return 1
+    }
+    let lnRes = http.Bind(addrBuf[0..an].as_str())
+    guard lnRes.err == 0 else {
+        println("Failed to bind {}: error {}", addrBuf[0..an].as_str(), lnRes.err)
+        return 1
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let portRes = ln.LocalPort()
+    guard portRes.err == 0 else {
+        println("Failed to query bound port: error {}", portRes.err)
+        return 1
+    }
+    println("Listening on port {}", portRes.val)
+
+    for j in 0..MAX_SSE_CLIENTS {
+        gSSE[j] = SSEClient.{ active: false, is_collab: false, fd: -1 }
+    }
+    var fds: [17]i32
+    var events: [17]u16
+    var ready: [17]u16
+    for j in 0..17 {
+        events[j] = 1u16
+    }
+    fds[MAX_SSE_CLIENTS] = ln.fd
+    var nextWatchNs = clock.mono_ns() + 250000000
+    while true {
+        if cfg.watch && clock.mono_ns() >= nextWatchNs {
+            maybeReloadDeck(&cfg)
+            nextWatchNs = clock.mono_ns() + 250000000
+        }
+        for j in 0..MAX_SSE_CLIENTS {
+            fds[j] = if gSSE[j].active { gSSE[j].fd } else { -1 }
+        }
+        let pr = net.poll(fds[..], events[..], ready[..], 100)
+        if pr.err != 0 {
+            continue
+        }
+        for j in 0..MAX_SSE_CLIENTS {
+            if ready[j] != 0u16 && gSSE[j].active {
+                closeSSE(j)
+            }
+        }
+        if ready[MAX_SSE_CLIENTS] != 0u16 {
+            let cli = net.accept_timeout(ln.fd, 50)
+            if cli.err == 0 {
+                let keepOpen = handleHTTP(cli.val, &cfg)
+                if !keepOpen {
+                    net.close(cli.val)
+                }
+            }
+        }
+    }
+    return 0
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /net:rw, /clock:ro, /rand:ro {
+    guard os.argc() >= 2 else {
+        println("Usage: shimu slides <check|lint|themes|layouts|packs|build|export|import|mcp|preview|serve|video>")
+        return 2
+    }
+    let sub = str.as_bytes(os.argv(1))
+    if text.Equal(sub, b"themes") {
+        return cmdThemes()
+    }
+    if text.Equal(sub, b"layouts") {
+        return cmdLayouts()
+    }
+    if text.Equal(sub, b"check") || text.Equal(sub, b"lint") {
+        return cmdCheck()
+    }
+    if text.Equal(sub, b"build") {
+        return cmdBuild()
+    }
+    if text.Equal(sub, b"export") {
+        return cmdExport()
+    }
+    if text.Equal(sub, b"import") {
+        return cmdImport()
+    }
+    if text.Equal(sub, b"preview") {
+        return cmdPreview()
+    }
+    if text.Equal(sub, b"serve") {
+        return cmdServe()
+    }
+    if text.Equal(sub, b"mcp") {
+        return cmdMCP()
+    }
+    if text.Equal(sub, b"video") {
+        return cmdVideo()
+    }
+    if text.Equal(sub, b"packs") {
+        if !fileExists("packs") {
+            println("No packs directory.")
+            return 0
+        }
+        println("packs directory present.")
+        return 0
+    }
+    println("Unknown shimu-slides subcommand: {}", sub.as_str())
+    return 2
+}

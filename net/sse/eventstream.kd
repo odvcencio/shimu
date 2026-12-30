@@ -1,0 +1,412 @@
+// shimu.net.sse — general-purpose SSE EventStream writer, replay log, and broadcaster.
+//
+// Keeps the legacy Facet Stream/Resume/Encode API in sse.kd intact.
+pkg shimu.net.sse
+
+import (
+    std.http
+    std.text
+)
+
+const (
+    MAX_SSE_SUBSCRIBERS: usize = 64
+    EVENT_LOG_CAPACITY: usize = 32
+    EVENT_LOG_PAYLOAD_MAX: usize = 256
+    EVENT_LOG_NAME_MAX: usize = 32
+    SSE_FRAME_BUF: usize = 4096
+)
+
+const (
+    BYTE_LF: u8 = 10u8
+    BYTE_CR: u8 = 13u8
+    BYTE_ZERO: u8 = 48u8
+    BYTE_NINE: u8 = 57u8
+    BYTE_COLON: u8 = 58u8
+)
+
+// isSafeHeaderToken rejects CR, LF, NUL, and colon inside event/id names so
+// callers can never inject arbitrary SSE fields.
+func isSafeField(s: []u8) -> bool {
+    for b in s {
+        if b == 0u8 || b == BYTE_LF || b == BYTE_CR || b == BYTE_COLON {
+            return false
+        }
+    }
+    return true
+}
+
+func appendU64(mut out: []mut u8, pos: usize, v: u64) -> usize {
+    guard pos < out.len else {
+        return text.Bad()
+    }
+    var tmp: [20]u8
+    let written = text.FormatU64(v, tmp[..])
+    guard written.is_some() && written.val.len <= out.len - pos else {
+        return text.Bad()
+    }
+    return text.Put(out, pos, written.val)
+}
+
+// ParseLastEventID parses a decimal Last-Event-ID header value. Returns 0 if
+// missing, malformed, or overflowing.
+func ParseLastEventID(raw: []u8) -> u64 {
+    let s = text.TrimAscii(raw)
+    guard s.len > 0 else {
+        return 0u64
+    }
+    for b in s {
+        guard b >= BYTE_ZERO && b <= BYTE_NINE else {
+            return 0u64
+        }
+    }
+    return match text.ParseUint(s) {
+        Result.Ok(v) => v,
+        _ => 0u64,
+    }
+}
+
+// EncodeEvent formats a complete SSE event into out with multi-line safe
+// `data:` framing (splitting on LF and CRLF so data can never inject fields).
+// Empty id/event omit those lines. retry_ms > 0 emits `retry: <ms>`.
+func EncodeEvent(mut out: []mut u8, id: u64, event: []u8, retry_ms: u32, data: []u8) -> usize {
+    guard isSafeField(event) else {
+        return text.Bad()
+    }
+    var p: usize = 0
+    if id > 0u64 {
+        p = text.Put(out, p, b"id: ")
+        p = appendU64(out, p, id)
+        p = text.Byte(out, p, BYTE_LF)
+        guard p <= out.len else {
+            return text.Bad()
+        }
+    }
+    if event.len > 0 {
+        p = text.Put(out, p, b"event: ")
+        p = text.Put(out, p, event)
+        p = text.Byte(out, p, BYTE_LF)
+        guard p <= out.len else {
+            return text.Bad()
+        }
+    }
+    if retry_ms > 0u32 {
+        p = text.Put(out, p, b"retry: ")
+        p = appendU64(out, p, retry_ms as u64)
+        p = text.Byte(out, p, BYTE_LF)
+        guard p <= out.len else {
+            return text.Bad()
+        }
+    }
+    var line_start: usize = 0
+    var i: usize = 0
+    while i <= data.len {
+        if i == data.len || data[i] == BYTE_LF || data[i] == BYTE_CR {
+            p = text.Put(out, p, b"data: ")
+            p = text.Put(out, p, data[line_start..i])
+            p = text.Byte(out, p, BYTE_LF)
+            guard p <= out.len else {
+                return text.Bad()
+            }
+            if i == data.len {
+                break
+            }
+            if data[i] == BYTE_CR && i + 1 < data.len && data[i + 1] == BYTE_LF {
+                i += 1
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    p = text.Byte(out, p, BYTE_LF)
+    guard p <= out.len else {
+        return text.Bad()
+    }
+    return p
+}
+
+// EncodeComment formats an SSE comment / keepalive frame (`: <text>\n\n`).
+func EncodeComment(mut out: []mut u8, comment: []u8) -> usize {
+    guard isSafeField(comment) else {
+        return text.Bad()
+    }
+    var p = text.Put(out, 0, b": ")
+    p = text.Put(out, p, comment)
+    p = text.Put(out, p, b"\n\n")
+    guard p <= out.len else {
+        return text.Bad()
+    }
+    return p
+}
+
+// WriteHeaders writes the mandatory text/event-stream HTTP response headers.
+func WriteHeaders(mut out: []mut u8, pos: usize) -> usize {
+    var p = text.Put(out, pos, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n")
+    guard p <= out.len else {
+        return text.Bad()
+    }
+    return p
+}
+
+// EventLog stores the most recent EVENT_LOG_CAPACITY small SSE events in a
+// fixed-size ring buffer so reconnecting clients can replay missed IDs.
+struct LogEntry {
+    id: u64,
+    name_len: u8,
+    data_len: u16,
+    name: [EVENT_LOG_NAME_MAX]u8,
+    data: [EVENT_LOG_PAYLOAD_MAX]u8,
+    used: bool,
+}
+
+struct EventLog {
+    entries: [EVENT_LOG_CAPACITY]LogEntry,
+    next_id: u64,
+    head: usize,
+    count: usize,
+}
+
+func NewEventLog() -> EventLog {
+    var log: EventLog
+    log.next_id = 1u64
+    return log
+}
+
+func (log: &mut EventLog) Append(event: []u8, data: []u8) -> u64 {
+    guard isSafeField(event) && event.len <= EVENT_LOG_NAME_MAX && data.len <= EVENT_LOG_PAYLOAD_MAX else {
+        return 0u64
+    }
+    if log.next_id == 0u64 {
+        log.next_id = 1u64
+    }
+    let id = log.next_id
+    log.next_id += 1u64
+    let idx = log.head
+    log.entries[idx].id = id
+    log.entries[idx].name_len = event.len as u8
+    log.entries[idx].data_len = data.len as u16
+    for i in 0..event.len {
+        log.entries[idx].name[i] = event[i]
+    }
+    for i in 0..data.len {
+        log.entries[idx].data[i] = data[i]
+    }
+    log.entries[idx].used = true
+    log.head = (log.head + 1) % EVENT_LOG_CAPACITY
+    if log.count < EVENT_LOG_CAPACITY {
+        log.count += 1
+    }
+    return id
+}
+
+// ReplaySince encodes every retained event with id > last_id into out, in
+// ascending ID order. Returns the number of bytes written (0 if none fit/match).
+func (log: &EventLog) ReplaySince(last_id: u64, mut out: []mut u8) -> usize {
+    guard log.count > 0 else {
+        return 0
+    }
+    var pos: usize = 0
+    var oldest: usize = 0
+    if log.count == EVENT_LOG_CAPACITY {
+        oldest = log.head
+    }
+    for offset in 0..log.count {
+        let idx = (oldest + offset) % EVENT_LOG_CAPACITY
+        let e = log.entries[idx]
+        if e.used && e.id > last_id {
+            let n = EncodeEvent(out[pos..out.len], e.id, e.name[0..e.name_len as usize], 0u32, e.data[0..e.data_len as usize])
+            guard n <= out.len - pos else {
+                break
+            }
+            pos += n
+        }
+    }
+    return pos
+}
+
+func (log: &EventLog) LatestID() -> u64 {
+    if log.next_id == 0u64 {
+        return 0u64
+    }
+    return log.next_id - 1u64
+}
+
+// EventStream is a single-connection SSE writer with monotonic IDs and error latching.
+struct EventStream {
+    fd: i32,
+    next_id: u64,
+    retry_ms: u32,
+    started: bool,
+    failed: bool,
+}
+
+func NewEventStream(fd: i32, last_id: u64, retry_ms: u32) -> EventStream {
+    return EventStream.{ fd: fd, next_id: last_id + 1u64, retry_ms: retry_ms, started: false, failed: false }
+}
+
+func writeAll(fd: i32, data: []u8) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < data.len {
+        let w = net.write_timeout(fd, data[sent..data.len], 250)
+        if w.err != 0 || w.val == 0 {
+            return false
+        }
+        sent += w.val
+    }
+    return true
+}
+
+func (es: &mut EventStream) Start() -> bool uses /net:rw {
+    if es.failed {
+        return false
+    }
+    if es.started {
+        return true
+    }
+    var hdr: [256]u8
+    let n = WriteHeaders(hdr[..], 0)
+    if n > hdr.len || !writeAll(es.fd, hdr[0..n]) {
+        es.failed = true
+        return false
+    }
+    es.started = true
+    return true
+}
+
+func (es: &mut EventStream) SendEvent(event: []u8, data: []u8) -> bool uses /net:rw {
+    if es.failed {
+        return false
+    }
+    if !es.started && !es.Start() {
+        return false
+    }
+    var buf: [SSE_FRAME_BUF]u8
+    var retry: u32 = 0u32
+    if es.next_id == 1u64 {
+        retry = es.retry_ms
+    }
+    let id = es.next_id
+    let n = EncodeEvent(buf[..], id, event, retry, data)
+    if n > buf.len || !writeAll(es.fd, buf[0..n]) {
+        es.failed = true
+        return false
+    }
+    es.next_id += 1u64
+    return true
+}
+
+func (es: &mut EventStream) Keepalive() -> bool uses /net:rw {
+    if es.failed {
+        return false
+    }
+    if !es.started && !es.Start() {
+        return false
+    }
+    var buf: [64]u8
+    let n = EncodeComment(buf[..], b"keepalive")
+    if n > buf.len || !writeAll(es.fd, buf[0..n]) {
+        es.failed = true
+        return false
+    }
+    return true
+}
+
+// Broadcaster fans out SSE frames across up to 64 subscriber sockets while
+// optionally recording small events in an EventLog for reconnect replay.
+struct Broadcaster {
+    active: u64,
+    fds: [MAX_SSE_SUBSCRIBERS]i32,
+    topics: [MAX_SSE_SUBSCRIBERS]u32,
+    log: EventLog,
+}
+
+func NewBroadcaster() -> Broadcaster {
+    var b: Broadcaster
+    b.log = NewEventLog()
+    for i in 0..MAX_SSE_SUBSCRIBERS {
+        b.fds[i] = -1
+    }
+    return b
+}
+
+func subBit(slot: usize) -> u64 {
+    return 1u64 << (slot as u64)
+}
+
+func (b: &Broadcaster) Count() -> usize {
+    var n: usize = 0
+    for i in 0..MAX_SSE_SUBSCRIBERS {
+        if (b.active & subBit(i)) != 0u64 {
+            n += 1
+        }
+    }
+    return n
+}
+
+func (b: &mut Broadcaster) Subscribe(fd: i32, topic: u32) -> ?usize {
+    guard fd >= 0 else {
+        return none
+    }
+    for i in 0..MAX_SSE_SUBSCRIBERS {
+        if (b.active & subBit(i)) != 0u64 && b.fds[i] == fd {
+            return none
+        }
+    }
+    for i in 0..MAX_SSE_SUBSCRIBERS {
+        if (b.active & subBit(i)) == 0u64 {
+            b.active |= subBit(i)
+            b.fds[i] = fd
+            b.topics[i] = topic
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (b: &mut Broadcaster) Unsubscribe(slot: usize) {
+    guard slot < MAX_SSE_SUBSCRIBERS && (b.active & subBit(slot)) != 0u64 else {
+        return
+    }
+    b.active ^= subBit(slot)
+    b.fds[slot] = -1
+    b.topics[slot] = 0u32
+}
+
+// Broadcast encodes once and sends to every matching subscriber (topic == 0
+// broadcasts to all). Returns a bitmask of failed slots; callers should close
+// and Unsubscribe those slots.
+func (b: &mut Broadcaster) Broadcast(topic: u32, event: []u8, data: []u8) -> u64 uses /net:rw {
+    var id = b.log.Append(event, data)
+    if id == 0u64 {
+        id = b.log.next_id
+        if id == 0u64 {
+            id = 1u64
+        }
+        b.log.next_id = id + 1u64
+    }
+    var frame: [SSE_FRAME_BUF]u8
+    let n = EncodeEvent(frame[..], id, event, 0u32, data)
+    guard n <= frame.len else {
+        return b.active
+    }
+    var failed: u64 = 0u64
+    for i in 0..MAX_SSE_SUBSCRIBERS {
+        let bit = subBit(i)
+        if (b.active & bit) != 0u64 && (topic == 0u32 || b.topics[i] == topic) {
+            if !writeAll(b.fds[i], frame[0..n]) {
+                failed |= bit
+            }
+        }
+    }
+    return failed
+}
+
+// SendChunkedEvent writes an SSE event through an http.ChunkWriter.
+func SendChunkedEvent(w: &mut http.ChunkWriter, id: u64, event: []u8, data: []u8) -> bool uses /net:rw {
+    var buf: [SSE_FRAME_BUF]u8
+    let n = EncodeEvent(buf[..], id, event, 0u32, data)
+    guard n <= buf.len && !w.failed else {
+        return false
+    }
+    w.Write(buf[0..n])
+    return w.Flush()
+}

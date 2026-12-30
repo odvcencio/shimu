@@ -1,0 +1,245 @@
+// shimu.sim — Binary snapshot & replay codec (KSIM magic + IEEE CRC32) and
+// prefix/suffix keyframe delta codec. Zero heap allocation.
+pkg shimu.sim
+
+import std.wire
+
+const (
+    KSIM_MAGIC: u32 = 0x4B53494Du32 // "KSIM" big-endian
+    KSIM_VERSION: u16 = 1u16
+    KSIM_HEADER_LEN: usize = 32
+    KSIM_CMD_WIRE_LEN: usize = 32
+    KSIM_CRC_LEN: usize = 4
+)
+
+struct SnapshotView {
+    ok: bool,
+    version: u16,
+    flags: u16,
+    tick: u64,
+    fixed_dt: f64,
+    state_off: usize,
+    state_len: usize,
+    cmd_off: usize,
+    cmd_count: usize,
+}
+
+func putU16LE(mut out: []mut u8, off: usize, v: u16) {
+    out[off] = (v & 0xFFu16) as u8
+    out[off + 1] = ((v >> 8u16) & 0xFFu16) as u8
+}
+
+func putU32LE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = (v & 0xFFu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 3] = ((v >> 24u32) & 0xFFu32) as u8
+}
+
+func putU32BE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32) as u8
+    out[off + 1] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 3] = (v & 0xFFu32) as u8
+}
+
+func putU64LE(mut out: []mut u8, off: usize, v: u64) {
+    putU32LE(out, off, (v & 0xFFFFFFFFu64) as u32)
+    putU32LE(out, off + 4, ((v >> 32u64) & 0xFFFFFFFFu64) as u32)
+}
+
+func getU16LE(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func getU32BE(src: []u8, off: usize) -> u32 {
+    return ((src[off] as u32) << 24u32) | ((src[off + 1] as u32) << 16u32) | ((src[off + 2] as u32) << 8u32) | (src[off + 3] as u32)
+}
+
+func getU64LE(src: []u8, off: usize) -> u64 {
+    let lo = getU32LE(src, off) as u64
+    let hi = getU32LE(src, off + 4) as u64
+    return lo | (hi << 32u64)
+}
+
+// SnapshotSize computes the exact byte length of a KSIM snapshot frame.
+func SnapshotSize(state_len: usize, cmd_count: usize) -> usize {
+    return KSIM_HEADER_LEN + state_len + cmd_count * KSIM_CMD_WIRE_LEN + KSIM_CRC_LEN
+}
+
+// EncodeSnapshot serializes state bytes and cmd_count commands into out using
+// the KSIM frame layout:
+//   [0..4]   magic "KSIM"
+//   [4..6]   version (u16le)
+//   [6..8]   flags (u16le)
+//   [8..16]  tick (u64le)
+//   [16..24] fixed_dt IEEE-754 bits (u64le)
+//   [24..28] state_len (u32le)
+//   [28..32] cmd_count (u32le)
+//   [...]    state bytes
+//   [...]    commands (32 bytes each)
+//   [end-4..end] IEEE CRC32 (u32le) over all preceding bytes
+// Returns bytes written, or 0 if out is too small or cmd_count exceeds cmds.len.
+func EncodeSnapshot(mut out: []mut u8, tick: u64, fixed_dt: f64, flags: u16, state: []u8, cmds: []Command, cmd_count: usize) -> usize {
+    if cmd_count > cmds.len {
+        return 0
+    }
+    let total = SnapshotSize(state.len, cmd_count)
+    if out.len < total {
+        return 0
+    }
+    putU32BE(out, 0, KSIM_MAGIC)
+    putU16LE(out, 4, KSIM_VERSION)
+    putU16LE(out, 6, flags)
+    putU64LE(out, 8, tick)
+    putU64LE(out, 16, math.f64_bits(fixed_dt))
+    putU32LE(out, 24, state.len as u32)
+    putU32LE(out, 28, cmd_count as u32)
+    var off: usize = KSIM_HEADER_LEN
+    for i in 0..state.len {
+        out[off + i] = state[i]
+    }
+    off += state.len
+    for i in 0..cmd_count {
+        let c = cmds[i]
+        putU64LE(out, off, c.tick)
+        putU32LE(out, off + 8, c.entity)
+        putU16LE(out, off + 12, c.kind)
+        putU16LE(out, off + 14, c.flags)
+        putU32LE(out, off + 16, c.arg0)
+        putU32LE(out, off + 20, c.arg1)
+        putU32LE(out, off + 24, c.arg2)
+        putU32LE(out, off + 28, c.arg3)
+        off += KSIM_CMD_WIRE_LEN
+    }
+    let crc = wire.Crc32Ieee(out[0..off])
+    putU32LE(out, off, crc)
+    return total
+}
+
+// DecodeSnapshot validates magic, version, length, and CRC32 and returns offsets.
+func DecodeSnapshot(src: []u8) -> SnapshotView {
+    var v: SnapshotView
+    if src.len < KSIM_HEADER_LEN + KSIM_CRC_LEN {
+        return v
+    }
+    if getU32BE(src, 0) != KSIM_MAGIC {
+        return v
+    }
+    let ver = getU16LE(src, 4)
+    if ver != KSIM_VERSION {
+        return v
+    }
+    let flags = getU16LE(src, 6)
+    let tick = getU64LE(src, 8)
+    let dt_bits = getU64LE(src, 16)
+    let state_len = getU32LE(src, 24) as usize
+    let cmd_count = getU32LE(src, 28) as usize
+    let remaining = src.len - KSIM_HEADER_LEN - KSIM_CRC_LEN
+    if state_len > remaining {
+        return v
+    }
+    let after_state = remaining - state_len
+    if cmd_count > after_state / KSIM_CMD_WIRE_LEN {
+        return v
+    }
+    let expected_end = KSIM_HEADER_LEN + state_len + cmd_count * KSIM_CMD_WIRE_LEN
+    if expected_end + KSIM_CRC_LEN != src.len {
+        return v
+    }
+    let got_crc = getU32LE(src, expected_end)
+    let calc_crc = wire.Crc32Ieee(src[0..expected_end])
+    if got_crc != calc_crc {
+        return v
+    }
+    v.ok = true
+    v.version = ver
+    v.flags = flags
+    v.tick = tick
+    v.fixed_dt = math.f64_from_bits(dt_bits)
+    v.state_off = KSIM_HEADER_LEN
+    v.state_len = state_len
+    v.cmd_off = KSIM_HEADER_LEN + state_len
+    v.cmd_count = cmd_count
+    return v
+}
+
+// ReadSnapshotCommand decodes command at index from a validated snapshot buffer.
+func ReadSnapshotCommand(src: []u8, view: SnapshotView, index: usize) -> Command {
+    var c: Command
+    if !view.ok || index >= view.cmd_count {
+        return c
+    }
+    let off = view.cmd_off + index * KSIM_CMD_WIRE_LEN
+    if off + KSIM_CMD_WIRE_LEN > src.len {
+        return c
+    }
+    c.tick = getU64LE(src, off)
+    c.entity = getU32LE(src, off + 8)
+    c.kind = getU16LE(src, off + 12)
+    c.flags = getU16LE(src, off + 14)
+    c.arg0 = getU32LE(src, off + 16)
+    c.arg1 = getU32LE(src, off + 20)
+    c.arg2 = getU32LE(src, off + 24)
+    c.arg3 = getU32LE(src, off + 28)
+    return c
+}
+
+// EncodeDelta encodes state relative to a keyframe baseline using common
+// prefix/suffix trimming: [prefix_len u32le][suffix_len u32le][middle bytes].
+// Returns 0 if delta is not strictly smaller than state or out is too small.
+func EncodeDelta(mut out: []mut u8, base: []u8, state: []u8) -> usize {
+    var prefix: usize = 0
+    while prefix < base.len && prefix < state.len && base[prefix] == state[prefix] {
+        prefix += 1
+    }
+    var suffix: usize = 0
+    while suffix < base.len - prefix && suffix < state.len - prefix && base[base.len - 1 - suffix] == state[state.len - 1 - suffix] {
+        suffix += 1
+    }
+    let middle_len = state.len - prefix - suffix
+    let total = 8 + middle_len
+    if total >= state.len || out.len < total {
+        return 0
+    }
+    putU32LE(out, 0, prefix as u32)
+    putU32LE(out, 4, suffix as u32)
+    for i in 0..middle_len {
+        out[8 + i] = state[prefix + i]
+    }
+    return total
+}
+
+// ApplyDelta reconstructs state from base and delta into out. Returns reconstructed
+// length, or 0 on malformed delta or insufficient output capacity.
+func ApplyDelta(mut out: []mut u8, base: []u8, delta: []u8) -> usize {
+    if delta.len < 8 {
+        return 0
+    }
+    let prefix = getU32LE(delta, 0) as usize
+    let suffix = getU32LE(delta, 4) as usize
+    if prefix > base.len || suffix > base.len - prefix {
+        return 0
+    }
+    let middle_len = delta.len - 8
+    let total = prefix + middle_len + suffix
+    if out.len < total {
+        return 0
+    }
+    for i in 0..prefix {
+        out[i] = base[i]
+    }
+    for i in 0..middle_len {
+        out[prefix + i] = delta[8 + i]
+    }
+    let tail_src = base.len - suffix
+    let tail_dst = prefix + middle_len
+    for i in 0..suffix {
+        out[tail_dst + i] = base[tail_src + i]
+    }
+    return total
+}

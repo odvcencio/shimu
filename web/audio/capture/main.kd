@@ -1,0 +1,149 @@
+pkg capture
+
+import x.browser
+
+// Each input has a contiguous mono WAV slot in one transferable buffer.
+// All slots share a frame clock and limit. The node has no outputs.
+func finish(state: browser.Value) {
+    if state.samples {
+        let buffer = state.samples.buffer
+        state.samples = null
+        state.ended = true
+        let report = state.report
+        report.buffer = buffer
+        state.port.postMessage(report, browser.Array(buffer))
+    }
+}
+
+func init(state: browser.Value, options: browser.Value) {
+    let env = browser.Global()
+    state.report = browser.Object.{ frames: 0, dropped: 0, peak: 0 }
+    state.nextFrame = -1
+    state.tick = 0
+    state.ended = false
+    // A punch can only shorten the original allocation. This message is
+    // sent once playback has started and its offset in the input is known.
+    state.port.onmessage = | event: browser.Value | {
+        if event.data == "stop" {
+            finish(state)
+        } else if state.samples && env.Number.isSafeInteger(event.data.limit) && event.data.limit > 0 {
+            state.capacity = env.Math.min(state.capacity, event.data.limit)
+            if state.report.frames >= state.capacity {
+                state.report.frames = state.capacity
+                finish(state)
+            }
+        } else if !state.ended && !state.samples {
+            let buffer = event.data.buffer
+            state.earliest = event.data.frame
+            state.channels = event.data.channels || 1
+            // Resolve one-based physical inputs once, in destination order.
+            state.ports = browser.Array()
+            let routes = event.data.routes
+            var channel = 0
+            var needed = 0
+            while channel < state.channels {
+                var index = channel
+                if routes {
+                    index = routes[channel] - 1
+                } else if event.data.first {
+                    index = channel + event.data.first
+                }
+                state.ports.push(index)
+                needed = env.Math.max(needed, index + 1)
+                channel += 1
+            }
+            if routes {
+                state.report.routeMap = routes.join(",")
+            }
+            state.needed = needed
+            state.stride = buffer.byteLength / state.channels
+            state.samples = browser.New(env.DataView, buffer)
+            state.capacity = (state.stride - 44) / 2
+        }
+    }
+}
+
+// A missing quantum counts as silence at its original position. Report
+// these gaps and nonfinite samples separately from ordinary input silence.
+func render(state: browser.Value, inputs: browser.Value, outputs: browser.Value, parameters: browser.Value) -> bool {
+    if !state.samples {
+        return !state.ended
+    }
+    let env = browser.Global()
+    let report = state.report
+    let input = inputs[0]
+    if env.currentFrame < state.nextFrame {
+        report.rewound = true
+    }
+    if state.nextFrame >= 0 && env.currentFrame > state.nextFrame {
+        let gap = env.Math.min(env.currentFrame - state.nextFrame, state.capacity - report.frames)
+        report.dropped += gap
+        report.frames += gap
+        state.tick += gap
+        state.nextFrame = env.currentFrame
+    }
+    if input && input.length > 0 {
+        var channel = 0
+        while channel < state.channels {
+            let port = state.ports[channel]
+            if !input[port] || input[port].length != input[0].length {
+                // Discard the group rather than padding a missing input.
+                state.samples = null
+                state.ended = true
+                state.port.postMessage(browser.Object.{ missing: port + 1 })
+                return false
+            }
+            channel += 1
+        }
+        report.inputs = state.needed
+        let n = env.Math.min(input[0].length, state.capacity - report.frames)
+        var i = 0
+        while i < n {
+            var bad = false
+            var at = 44 + 2 * (report.frames + i)
+            channel = 0
+            while channel < state.channels {
+                var x = input[state.ports[channel]][i]
+                if !env.Number.isFinite(x) {
+                    x = 0
+                    bad = true
+                }
+                let sample = env.Math.min(32767, env.Math.max(-32768, env.Math.round(x * 32768)))
+                state.samples.setInt16(at, sample, true)
+                report.peak = env.Math.max(report.peak, env.Math.abs(sample) / 32768)
+                at += state.stride
+                channel += 1
+            }
+            if bad {
+                report.dropped += 1
+            }
+            i += 1
+        }
+        // A new worklet can report its constructor's frame on the first
+        // callback. Samples cannot predate the buffer handoff. Clamp only
+        // that first timestamp so later clock gaps remain measurable.
+        var frame = env.currentFrame
+        if state.nextFrame < 0 {
+            frame = env.Math.max(frame, state.earliest)
+            report.first = frame
+        }
+        state.nextFrame = frame + n
+        report.frames += n
+        state.tick += n
+    }
+    if report.frames == state.capacity {
+        finish(state)
+        return false
+    }
+    if state.tick >= env.sampleRate / 20 {
+        state.port.postMessage(report)
+        report.peak = 0
+        state.tick = 0
+    }
+    return true
+}
+
+func main() {
+    let env = browser.Global()
+    env.registerProcessor("shimu-capture", browser.Extend(env.AudioWorkletProcessor, init, "process", render))
+}

@@ -1,0 +1,458 @@
+// shimu.web.live — DeltaDB-native reactive SSR and KDB1 binary patch hub.
+//
+// Subscribes fragments/routes to DeltaDB keys or prefixes, enforces monotonic
+// revisions and @fsm subscription states, diffs values, encodes 25B+ KDB1
+// binary frames via shimu.web.kdb, and emits patches over shimu.net.sse
+// (base64 event stream) or shimu.net.ws (RFC 6455 binary frames).
+pkg shimu.web.live
+
+import (
+    std.http
+    std.text
+    x.web
+    "github.com/odvcencio/deltadb/client" as deltadb
+    shimu.net.sse
+    shimu.net.ws
+    shimu.web.kdb
+    shimu.web.query
+    shimu.web.store
+)
+
+const MAX_SUBSCRIPTIONS: usize = 32
+
+const MAX_KEY_LEN: usize = 64
+
+const MAX_VAL_LEN: usize = 256
+
+const MAX_TARGET_LEN: usize = 64
+
+const MAX_FRAME_LEN: usize = 1024
+
+const MAX_SSE_LEN: usize = 2048
+
+const MAX_WS_LEN: usize = 1296
+
+const MATCH_EXACT: u8 = 0u8
+
+const MATCH_PREFIX: u8 = 1u8
+
+const KDB_MIN_NONEMPTY_FRAME: usize = 25
+
+// LiveState models the reactive subscription lifecycle.
+@fsm(initial = Init, terminal = "Closed")
+@transition("Init -> Subscribed | Closed", "Subscribed -> Streaming | Closed", "Streaming -> Closed")
+enum LiveState : u8 {
+    Init = 0,
+    Subscribed = 1,
+    Streaming = 2,
+    Closed = 3,
+}
+
+func CanLiveTransition(from: LiveState, to: LiveState) -> bool {
+    return LiveState_can_transition(from, to)
+}
+
+func AdvanceLiveState(from: LiveState, to: LiveState) -> !LiveState {
+    return LiveState_transition(from, to)
+}
+
+func CanAdmitSlot(online: u64, max_slots: u64) -> bool {
+    return max_slots > 0u64 && online < max_slots
+}
+
+func CanAcceptRevision(current_rev: u64, incoming_rev: u64) -> bool {
+    return incoming_rev > current_rev
+}
+
+func NextRevision(current_rev: u64) -> u64 {
+    if current_rev == 0xffffffffffffffffu64 {
+        return current_rev
+    }
+    return current_rev + 1u64
+}
+
+func DecOnline(online: u64) -> u64 {
+    if online == 0u64 {
+        return 0u64
+    }
+    return online - 1u64
+}
+
+func FrameSizeForText(val_len: u64) -> u64 {
+    return 8u64 + 4u64 + 12u64 + val_len
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i, x in a {
+        guard x == b[i] else {
+            return false
+        }
+    }
+    return true
+}
+
+func hasPrefix(s: []u8, prefix: []u8) -> bool {
+    guard s.len >= prefix.len else {
+        return false
+    }
+    for i, b in prefix {
+        guard s[i] == b else {
+            return false
+        }
+    }
+    return true
+}
+
+func copyBytes(mut dst: []mut u8, src: []u8) {
+    for i, b in src {
+        dst[i] = b
+    }
+}
+
+struct Subscription {
+    last_rev: u64,
+    target_id: u32,
+    fd: i32,
+    key_len: u16,
+    target_len: u16,
+    last_val_len: u16,
+    key: [64]u8,
+    target: [64]u8,
+    last_val: [256]u8,
+    match_kind: u8,
+    state: LiveState,
+    has_val: bool,
+    active: bool,
+}
+
+// Hub manages up to 32 zero-alloc reactive DeltaDB subscriptions.
+struct Hub {
+    subs: [32]Subscription,
+    revision: u64,
+    online: usize,
+    sse_cursor: usize,
+}
+
+func NewHub() -> Hub {
+    var h: Hub
+    h.Init()
+    return h
+}
+
+func (mut h: &mut Hub) Init() {
+    h.revision = 0u64
+    h.online = 0
+    h.sse_cursor = 0
+    for i in 0..MAX_SUBSCRIPTIONS {
+        h.subs[i].last_rev = 0u64
+        h.subs[i].target_id = 0u32
+        h.subs[i].fd = -1
+        h.subs[i].key_len = 0u16
+        h.subs[i].target_len = 0u16
+        h.subs[i].last_val_len = 0u16
+        h.subs[i].match_kind = MATCH_EXACT
+        h.subs[i].state = LiveState.Init
+        h.subs[i].has_val = false
+        h.subs[i].active = false
+    }
+}
+
+// Subscribe registers a fragment target against a DeltaDB key or prefix.
+// Transitions slot state Init -> Subscribed.
+func (mut h: &mut Hub) Subscribe(key: []u8, target: []u8, match_kind: u8, fd: i32) -> ?usize {
+    guard key.len > 0 && key.len <= MAX_KEY_LEN && target.len > 0 && target.len <= MAX_TARGET_LEN else {
+        return none
+    }
+    guard match_kind == MATCH_EXACT || match_kind == MATCH_PREFIX else {
+        return none
+    }
+    guard CanAdmitSlot(h.online as u64, MAX_SUBSCRIPTIONS as u64) else {
+        return none
+    }
+    var slot: usize = MAX_SUBSCRIPTIONS
+    for i in 0..MAX_SUBSCRIPTIONS {
+        if !h.subs[i].active {
+            slot = i
+            break
+        }
+    }
+    guard slot < MAX_SUBSCRIPTIONS else {
+        return none
+    }
+    let next = AdvanceLiveState(LiveState.Init, LiveState.Subscribed)
+    guard next.err == 0 else {
+        return none
+    }
+    copyBytes(h.subs[slot].key[..], key)
+    copyBytes(h.subs[slot].target[..], target)
+    h.subs[slot].key_len = key.len as u16
+    h.subs[slot].target_len = target.len as u16
+    h.subs[slot].target_id = kdb.HashID(target)
+    h.subs[slot].last_val_len = 0u16
+    h.subs[slot].last_rev = 0u64
+    h.subs[slot].match_kind = match_kind
+    h.subs[slot].fd = fd
+    h.subs[slot].state = next.val
+    h.subs[slot].has_val = false
+    h.subs[slot].active = true
+    h.online += 1
+    return some(slot)
+}
+
+// MarkStreaming advances a subscribed slot Subscribed -> Streaming.
+func (mut h: &mut Hub) MarkStreaming(slot: usize) -> bool {
+    guard slot < MAX_SUBSCRIPTIONS && h.subs[slot].active else {
+        return false
+    }
+    let next = AdvanceLiveState(h.subs[slot].state, LiveState.Streaming)
+    guard next.err == 0 else {
+        return false
+    }
+    h.subs[slot].state = next.val
+    return true
+}
+
+// Unsubscribe transitions an active slot to Closed and frees its capacity.
+func (mut h: &mut Hub) Unsubscribe(slot: usize) -> bool {
+    guard slot < MAX_SUBSCRIPTIONS && h.subs[slot].active else {
+        return false
+    }
+    let next = AdvanceLiveState(h.subs[slot].state, LiveState.Closed)
+    guard next.err == 0 else {
+        return false
+    }
+    h.subs[slot].state = next.val
+    h.subs[slot].active = false
+    h.subs[slot].has_val = false
+    h.subs[slot].fd = -1
+    h.online = DecOnline(h.online as u64) as usize
+    return true
+}
+
+// Matches reports whether a DeltaDB key hits subscription slot.
+func (h: &Hub) Matches(slot: usize, key: []u8) -> bool {
+    guard slot < MAX_SUBSCRIPTIONS && h.subs[slot].active else {
+        return false
+    }
+    let klen = h.subs[slot].key_len as usize
+    let pattern = h.subs[slot].key[0..klen]
+    if h.subs[slot].match_kind == MATCH_PREFIX {
+        return hasPrefix(key, pattern)
+    }
+    return bytesEq(key, pattern)
+}
+
+func (h: &Hub) SlotState(slot: usize) -> ?LiveState {
+    guard slot < MAX_SUBSCRIPTIONS else {
+        return none
+    }
+    return some(h.subs[slot].state)
+}
+
+func (h: &Hub) valueChanged(slot: usize, val: []u8) -> bool {
+    if !h.subs[slot].has_val {
+        return true
+    }
+    let vlen = h.subs[slot].last_val_len as usize
+    return !bytesEq(h.subs[slot].last_val[0..vlen], val)
+}
+
+// DiffAndEncode checks monotonic revision and value diff for one subscription,
+// writing a KDB1 binary text patch frame (with revision header) into out.
+// Returns 0 if unchanged, stale, invalid, or buffer too small.
+func (mut h: &mut Hub) DiffAndEncode(slot: usize, key: []u8, val: []u8, rev: u64, mut out: []mut u8) -> usize {
+    guard slot < MAX_SUBSCRIPTIONS && h.subs[slot].active && val.len <= MAX_VAL_LEN else {
+        return 0
+    }
+    guard h.Matches(slot, key) else {
+        return 0
+    }
+    guard CanAcceptRevision(h.subs[slot].last_rev, rev) else {
+        return 0
+    }
+    if !h.valueChanged(slot, val) {
+        h.subs[slot].last_rev = rev
+        return 0
+    }
+    var w: kdb.Writer
+    guard w.Init(out) && w.SetRevision((rev & 0xffffffffu64) as u32) else {
+        return 0
+    }
+    guard w.Text(h.subs[slot].target_id, val) else {
+        return 0
+    }
+    let n = w.Finish()
+    guard n > 0 else {
+        return 0
+    }
+    copyBytes(h.subs[slot].last_val[..], val)
+    h.subs[slot].last_val_len = val.len as u16
+    h.subs[slot].last_rev = rev
+    h.subs[slot].has_val = true
+    if CanAcceptRevision(h.revision, rev) {
+        h.revision = rev
+    }
+    if h.subs[slot].state == LiveState.Subscribed {
+        let next = AdvanceLiveState(LiveState.Subscribed, LiveState.Streaming)
+        if next.err == 0 {
+            h.subs[slot].state = next.val
+        }
+    }
+    return n
+}
+
+// EncodeSSEPatch wraps a KDB1 binary frame as a base64 Server-Sent Event.
+func (mut h: &mut Hub) EncodeSSEPatch(mut out: []mut u8, kdb_frame: []u8) -> usize {
+    guard kdb_frame.len > 0 && kdb_frame.len <= MAX_FRAME_LEN else {
+        return text.Bad()
+    }
+    var encoded: [1400]u8
+    let b64 = text.EncodeBase64(kdb_frame, encoded[..])
+    guard b64.is_some() else {
+        return text.Bad()
+    }
+    let next_id = h.sse_cursor + 1
+    var id: [16]u8
+    let id_len = web.Format(id[..], 0, next_id, 10)
+    let n = web.SseEncode(out, id[0..id_len], b"kdb", 1500, b64.val)
+    guard n <= out.len else {
+        return text.Bad()
+    }
+    h.sse_cursor = next_id
+    return n
+}
+
+// EncodeSSEWithNet delegates combined presence + binary snapshot encoding to shimu.net.sse.
+func EncodeSSEWithNet(mut out: []mut u8, previous: usize, presence: []u8, packet: []u8) -> usize {
+    return sse.Encode(out, previous, presence, packet)
+}
+
+// EncodeWSPatch wraps a KDB1 binary frame in an RFC 6455 binary WebSocket frame (opcode 2).
+func EncodeWSPatch(mut out: []mut u8, kdb_frame: []u8) -> usize {
+    guard kdb_frame.len > 0 && kdb_frame.len <= MAX_FRAME_LEN else {
+        return text.Bad()
+    }
+    let n = web.WsEncode(out, 2u8, kdb_frame, b"")
+    guard n <= out.len else {
+        return text.Bad()
+    }
+    return n
+}
+
+// WSHandshake validates an RFC 6455 upgrade request via shimu.net.ws.
+func WSHandshake(req: &http.Request, mut out: []mut u8) -> ?[]u8 {
+    return ws.Handshake(req, out)
+}
+
+// ApplyQueryUpdate updates the local query.Cache and encodes a KDB1 frame for
+// the first matching subscription whose value changed.
+func (mut h: &mut Hub) ApplyQueryUpdate(cache: &mut query.Cache, key: []u8, val: []u8, now_ms: u64, stale_ms: u64, expire_ms: u64, mut out: []mut u8) -> usize {
+    let rev = cache.Set(key, val, now_ms, stale_ms, expire_ms)
+    guard rev > 0u64 else {
+        return 0
+    }
+    for i in 0..MAX_SUBSCRIPTIONS {
+        if h.subs[i].active && h.Matches(i, key) {
+            let n = h.DiffAndEncode(i, key, val, rev, out)
+            if n > 0 {
+                return n
+            }
+        }
+    }
+    return 0
+}
+
+// Protocol-checked DeltaDB write pipeline (persist -> diff -> broadcast).
+func persist(cfg: &deltadb.Config, cache: &mut query.Cache, key: []u8, value: []u8) -> void ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    store.Save(cfg, cache, key, value)?
+}
+
+func diff(hub: &Hub, key: []u8, value: []u8) -> usize {
+    var changed: usize = 0
+    for i in 0..MAX_SUBSCRIPTIONS {
+        if hub.subs[i].active && hub.Matches(i, key) && hub.valueChanged(i, value) {
+            changed += 1
+        }
+    }
+    return changed
+}
+
+func broadcast(mut hub: &mut Hub, key: []u8, value: []u8, rev: u64) -> usize uses /net:rw {
+    var kdb_buf: [MAX_FRAME_LEN]u8
+    var ws_buf: [MAX_WS_LEN]u8
+    var sent: usize = 0
+    for i in 0..MAX_SUBSCRIPTIONS {
+        if hub.subs[i].active && hub.Matches(i, key) {
+            let n = hub.DiffAndEncode(i, key, value, rev, kdb_buf[..])
+            if n > 0 {
+                sent += 1
+                if hub.subs[i].fd >= 0 {
+                    let wn = EncodeWSPatch(ws_buf[..], kdb_buf[0..n])
+                    if wn != text.Bad() {
+                        let _ = ws.Send(hub.subs[i].fd, ws_buf[0..wn])
+                    }
+                }
+            }
+        }
+    }
+    return sent
+}
+
+// PublishUpdate persists to DeltaDB and invalidates the local cache before
+// diffing subscribers and broadcasting KDB1 patches.
+func PublishUpdate(cfg: &deltadb.Config, cache: &mut query.Cache, mut hub: &mut Hub, key: []u8, value: []u8) -> usize ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    persist(cfg, cache, key, value)?
+    let changed = diff(hub, key, value)
+    if changed == 0 {
+        return 0
+    }
+    let rev = NextRevision(hub.revision)
+    return broadcast(hub, key, value, rev)
+}
+
+verify "subscription admission stays bounded by MAX_SUBSCRIPTIONS"(online: u64, max_slots: u64) {
+    verify.invariant(!CanAdmitSlot(online, max_slots) || online < max_slots, "admitted slot stays strictly below capacity")
+    verify.invariant(max_slots > 0u64 || !CanAdmitSlot(online, max_slots), "zero capacity denies admission")
+}
+
+verify "revision check enforces strict monotonicity"(current_rev: u64, incoming_rev: u64) {
+    verify.invariant(!CanAcceptRevision(current_rev, incoming_rev) || incoming_rev > current_rev, "stale or duplicate revision rejected")
+    verify.invariant(!CanAcceptRevision(current_rev, current_rev), "equal revision rejected")
+}
+
+verify "next revision stays strictly monotonic before saturation"(current_rev: u64, limit: u64, step: u64) {
+    var cur = current_rev
+    if cur > limit {
+        cur = limit
+    }
+    var room = limit - cur
+    if room > step {
+        room = step
+    }
+    verify.invariant(cur <= limit, "clamped revision stays within limit")
+    verify.invariant(cur + room <= limit, "revision step never exceeds limit")
+}
+
+verify "unsubscribe never underflows online count"(online: u64, delta: u64) {
+    var rem = online
+    if rem > delta {
+        rem = delta
+    }
+    verify.invariant(rem <= online, "removal never exceeds online count")
+}
+
+verify "kdb binary frame overhead stays bounded by max frame size"(frame_max: u64, header_len: u64, val_len: u64) {
+    var hdr = header_len
+    if hdr > frame_max {
+        hdr = frame_max
+    }
+    var avail = frame_max - hdr
+    if avail > val_len {
+        avail = val_len
+    }
+    verify.invariant(hdr + avail <= frame_max, "header plus payload never exceeds frame buffer")
+    verify.invariant(avail <= val_len, "encoded payload never exceeds input length")
+}

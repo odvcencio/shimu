@@ -1,0 +1,532 @@
+// Pure-Kuda zero-allocation PNG decoder (using std.flate + std.wire) and
+// PNG encoder (RGBA8, fixed-Huffman DEFLATE + CRC32 + Adler-32).
+pkg shimu.web.imagepipe
+
+import (
+    std.flate
+    std.wire
+)
+
+enum PngDecodeErr {
+    BadSignature,
+    BadChunk,
+    BadCrc,
+    BadHeader,
+    Unsupported,
+    BadLimit,
+    BadZlib,
+    BadFilter,
+    ShortBuffer,
+    Truncated,
+}
+
+func pngAdler32(data: []u8) -> u32 {
+    var a: u32 = 1u32
+    var b: u32 = 0u32
+    var first: usize = 0
+    while first < data.len {
+        var end = first + 5552
+        if end > data.len {
+            end = data.len
+        }
+        for i in first..end {
+            a += data[i] as u32
+            b += a
+        }
+        a %= 65521u32
+        b %= 65521u32
+        first = end
+    }
+    return (b << 16u32) | a
+}
+
+func paethPredictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32
+    let bi = b as i32
+    let ci = c as i32
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        return a
+    }
+    if pb <= pc {
+        return b
+    }
+    return c
+}
+
+func bytesPerPixel(colorType: u8) -> usize {
+    if colorType == 0u8 || colorType == 3u8 {
+        return 1
+    }
+    if colorType == 4u8 {
+        return 2
+    }
+    if colorType == 2u8 {
+        return 3
+    }
+    if colorType == 6u8 {
+        return 4
+    }
+    return 0
+}
+
+// DecodePNG decodes an 8-bit non-interlaced PNG (color types 0, 2, 3, 4, 6)
+// into tightly packed RGBA8 bytes in rgbaOut, enforcing limits and verifying
+// chunk CRCs, zlib header, Adler-32 trailer, and scanline filter types.
+//
+// Caller owns all scratch buffers (zero heap allocation):
+//   - z: reusable std.flate.Reader (~120 KB)
+//   - idatBuf: holds concatenated IDAT bytes
+//   - rawBuf: holds unfiltered scanlines, height * (1 + width * bpp) bytes
+//   - rgbaOut: holds decoded RGBA8 pixels, width * height * 4 bytes
+func DecodePNG(data: []u8, limits: Limits, z: &mut flate.Reader, mut idatBuf: []mut u8, mut rawBuf: []mut u8, mut rgbaOut: []mut u8) -> ImageInfo ! PngDecodeErr {
+    guard data.len >= 8 else {
+        fail PngDecodeErr.Truncated
+    }
+    guard data[0] == BYTE_PNG0 && data[1] == BYTE_PNG1 && data[2] == BYTE_PNG2 && data[3] == BYTE_PNG3 && data[4] == BYTE_PNG4 && data[5] == BYTE_PNG5 && data[6] == BYTE_PNG6 && data[7] == BYTE_PNG7 else {
+        fail PngDecodeErr.BadSignature
+    }
+    var pos: usize = 8
+    var sawIHDR = false
+    var sawPLTE = false
+    var sawIEND = false
+    var width: u32 = 0u32
+    var height: u32 = 0u32
+    var colorType: u8 = 0u8
+    var idatLen: usize = 0
+    var palette: [768]u8
+    var paletteEntries: usize = 0
+    var trnsAlpha: [256]u8
+    for i in 0..256 {
+        trnsAlpha[i] = 255u8
+    }
+
+    while pos < data.len {
+        guard pos + 12 <= data.len else {
+            fail PngDecodeErr.Truncated
+        }
+        let chunkLen = readU32BE(data, pos) as usize
+        let typeStart = pos + 4
+        let dataStart = pos + 8
+        guard chunkLen <= data.len - dataStart && dataStart + chunkLen + 4 <= data.len else {
+            fail PngDecodeErr.Truncated
+        }
+        let crcStart = dataStart + chunkLen
+        let wantCrc = readU32BE(data, crcStart)
+        let gotCrc = wire.Crc32Ieee(data[typeStart..crcStart])
+        guard gotCrc == wantCrc else {
+            fail PngDecodeErr.BadCrc
+        }
+        let chunkType = data[typeStart..dataStart]
+        let payload = data[dataStart..crcStart]
+        pos = crcStart + 4
+
+        if !sawIHDR {
+            guard matchAt(chunkType, 0, b"IHDR") && chunkLen == 13 else {
+                fail PngDecodeErr.BadHeader
+            }
+            width = readU32BE(payload, 0)
+            height = readU32BE(payload, 4)
+            let bitDepth = payload[8]
+            colorType = payload[9]
+            let compression = payload[10]
+            let filterMethod = payload[11]
+            let interlace = payload[12]
+            guard ValidateDimensions(width, height, limits) else {
+                fail PngDecodeErr.BadLimit
+            }
+            guard compression == 0u8 && filterMethod == 0u8 else {
+                fail PngDecodeErr.BadHeader
+            }
+            guard bitDepth == 8u8 && interlace == 0u8 && bytesPerPixel(colorType) > 0 else {
+                fail PngDecodeErr.Unsupported
+            }
+            sawIHDR = true
+            continue
+        }
+
+        if matchAt(chunkType, 0, b"IHDR") {
+            fail PngDecodeErr.BadHeader
+        }
+        if matchAt(chunkType, 0, b"PLTE") {
+            guard chunkLen > 0 && chunkLen <= 768 && (chunkLen % 3) == 0 else {
+                fail PngDecodeErr.BadChunk
+            }
+            for i in 0..chunkLen {
+                palette[i] = payload[i]
+            }
+            paletteEntries = chunkLen / 3
+            sawPLTE = true
+            continue
+        }
+        if matchAt(chunkType, 0, b"tRNS") && colorType == 3u8 {
+            guard chunkLen <= 256 else {
+                fail PngDecodeErr.BadChunk
+            }
+            for i in 0..chunkLen {
+                trnsAlpha[i] = payload[i]
+            }
+            continue
+        }
+        if matchAt(chunkType, 0, b"IDAT") {
+            guard chunkLen <= idatBuf.len - idatLen else {
+                fail PngDecodeErr.ShortBuffer
+            }
+            for i in 0..chunkLen {
+                idatBuf[idatLen + i] = payload[i]
+            }
+            idatLen += chunkLen
+            continue
+        }
+        if matchAt(chunkType, 0, b"IEND") {
+            guard chunkLen == 0 else {
+                fail PngDecodeErr.BadChunk
+            }
+            sawIEND = true
+            break
+        }
+    }
+
+    guard sawIHDR && sawIEND else {
+        fail PngDecodeErr.Truncated
+    }
+    if colorType == 3u8 && !sawPLTE {
+        fail PngDecodeErr.BadChunk
+    }
+    // Validate zlib wrapper (2-byte header + deflate stream + 4-byte Adler-32 trailer).
+    guard idatLen >= 6 else {
+        fail PngDecodeErr.BadZlib
+    }
+    let cmf = idatBuf[0] as u32
+    let flg = idatBuf[1] as u32
+    guard (cmf & 0x0fu32) == 8u32 && (cmf >> 4u32) <= 7u32 else {
+        fail PngDecodeErr.BadZlib
+    }
+    guard ((cmf * 256u32 + flg) % 31u32) == 0u32 else {
+        fail PngDecodeErr.BadZlib
+    }
+    // Reject preset dictionary (FDICT bit 5).
+    guard (flg & 0x20u32) == 0u32 else {
+        fail PngDecodeErr.Unsupported
+    }
+    let bpp = bytesPerPixel(colorType)
+    let w = width as usize
+    let h = height as usize
+    let stride = w * bpp
+    let rowBytes = 1 + stride
+    guard h <= rawBuf.len / rowBytes else {
+        fail PngDecodeErr.ShortBuffer
+    }
+    let expectedRaw = h * rowBytes
+    let expectedRgba = w * h * 4
+    guard expectedRgba <= rgbaOut.len else {
+        fail PngDecodeErr.ShortBuffer
+    }
+
+    let deflateData = idatBuf[2..(idatLen - 4)]
+    let wantAdler = readU32BE(idatBuf[..idatLen], idatLen - 4)
+
+    flate.StartRaw(z)
+    let inflated = flate.Unpack(z, deflateData, rawBuf[0..expectedRaw])
+    guard inflated.err == 0 && inflated.val == expectedRaw else {
+        fail PngDecodeErr.BadZlib
+    }
+    let gotAdler = pngAdler32(rawBuf[0..expectedRaw])
+    guard gotAdler == wantAdler else {
+        fail PngDecodeErr.BadZlib
+    }
+
+    // Unfilter scanlines in place inside rawBuf[0..expectedRaw].
+    for y in 0..h {
+        let rowStart = y * rowBytes
+        let filter = rawBuf[rowStart]
+        guard filter <= 4u8 else {
+            fail PngDecodeErr.BadFilter
+        }
+        let curOff = rowStart + 1
+        if filter == 0u8 {
+            // None
+        } else if filter == 1u8 {
+            // Sub
+            for x in bpp..stride {
+                let left = rawBuf[curOff + x - bpp] as u32
+                rawBuf[curOff + x] = ((rawBuf[curOff + x] as u32) + left) as u8
+            }
+        } else if filter == 2u8 {
+            // Up
+            if y > 0 {
+                let prevOff = (y - 1) * rowBytes + 1
+                for x in 0..stride {
+                    let up = rawBuf[prevOff + x] as u32
+                    rawBuf[curOff + x] = ((rawBuf[curOff + x] as u32) + up) as u8
+                }
+            }
+        } else if filter == 3u8 {
+            // Average
+            for x in 0..stride {
+                let left = if x >= bpp { rawBuf[curOff + x - bpp] as u32 } else { 0u32 }
+                let up = if y > 0 { rawBuf[(y - 1) * rowBytes + 1 + x] as u32 } else { 0u32 }
+                let avg = (left + up) >> 1u32
+                rawBuf[curOff + x] = ((rawBuf[curOff + x] as u32) + avg) as u8
+            }
+        } else {
+            // Paeth
+            for x in 0..stride {
+                let left = if x >= bpp { rawBuf[curOff + x - bpp] } else { 0u8 }
+                let up = if y > 0 { rawBuf[(y - 1) * rowBytes + 1 + x] } else { 0u8 }
+                let upLeft = if y > 0 && x >= bpp { rawBuf[(y - 1) * rowBytes + 1 + x - bpp] } else { 0u8 }
+                let pr = paethPredictor(left, up, upLeft) as u32
+                rawBuf[curOff + x] = ((rawBuf[curOff + x] as u32) + pr) as u8
+            }
+        }
+    }
+
+    // Expand unfiltered scanlines into RGBA8 output.
+    for y in 0..h {
+        let curOff = y * rowBytes + 1
+        let dstRow = y * w * 4
+        if colorType == 6u8 {
+            for x in 0..stride {
+                rgbaOut[dstRow + x] = rawBuf[curOff + x]
+            }
+        } else if colorType == 2u8 {
+            for x in 0..w {
+                let s = curOff + x * 3
+                let d = dstRow + x * 4
+                rgbaOut[d] = rawBuf[s]
+                rgbaOut[d + 1] = rawBuf[s + 1]
+                rgbaOut[d + 2] = rawBuf[s + 2]
+                rgbaOut[d + 3] = 255u8
+            }
+        } else if colorType == 0u8 {
+            for x in 0..w {
+                let g = rawBuf[curOff + x]
+                let d = dstRow + x * 4
+                rgbaOut[d] = g
+                rgbaOut[d + 1] = g
+                rgbaOut[d + 2] = g
+                rgbaOut[d + 3] = 255u8
+            }
+        } else if colorType == 4u8 {
+            for x in 0..w {
+                let s = curOff + x * 2
+                let g = rawBuf[s]
+                let a = rawBuf[s + 1]
+                let d = dstRow + x * 4
+                rgbaOut[d] = g
+                rgbaOut[d + 1] = g
+                rgbaOut[d + 2] = g
+                rgbaOut[d + 3] = a
+            }
+        } else {
+            // Palette (colorType == 3)
+            for x in 0..w {
+                let idx = rawBuf[curOff + x] as usize
+                guard idx < paletteEntries else {
+                    fail PngDecodeErr.BadChunk
+                }
+                let p = idx * 3
+                let d = dstRow + x * 4
+                rgbaOut[d] = palette[p]
+                rgbaOut[d + 1] = palette[p + 1]
+                rgbaOut[d + 2] = palette[p + 2]
+                rgbaOut[d + 3] = trnsAlpha[idx]
+            }
+        }
+    }
+    return ImageInfo.{ format: Format.PNG, width: width, height: height }
+}
+
+// ── Pure-Kuda RGBA8 PNG encoder (matching web/turns/png.kd layout) ──────────
+
+struct pngEncBits {
+    word: u32,
+    count: u32,
+}
+
+func pngEmitBits(w: &mut wire.ByteWriter, b: &mut pngEncBits, value: u32, width: u32) -> bool {
+    b.word |= value << b.count
+    b.count += width
+    while b.count >= 8u32 {
+        if w.pos >= w.data.len {
+            return false
+        }
+        w.data[w.pos] = b.word as u8
+        w.pos += 1
+        b.word >>= 8u32
+        b.count -= 8u32
+    }
+    return true
+}
+
+func pngEmitCode(w: &mut wire.ByteWriter, b: &mut pngEncBits, v: u32, width: u32) -> bool {
+    var r = 0u32
+    var x = v
+    for _ in 0..(width as usize) {
+        r = (r << 1u32) | (x & 1u32)
+        x >>= 1u32
+    }
+    return pngEmitBits(w, b, r, width)
+}
+
+func pngEmitRun(w: &mut wire.ByteWriter, b: &mut pngEncBits, n: usize, gap: usize) -> bool {
+    var index = 0u32
+    var extra = 0u32
+    var low: usize = 3
+    if n == 258 {
+        index = 28u32
+    } else {
+        while n >= low + (1usize << extra) {
+            low += 1usize << extra
+            index += 1u32
+            if index >= 8u32 {
+                extra = index / 4u32 - 1u32
+            }
+        }
+    }
+    let okLen = if index < 23u32 {
+        pngEmitCode(w, b, index + 1u32, 7u32)
+    } else {
+        pngEmitCode(w, b, index + 169u32, 8u32)
+    }
+    if !okLen {
+        return false
+    }
+    if extra > 0u32 && !pngEmitBits(w, b, (n - low) as u32, extra) {
+        return false
+    }
+    low = 1
+    index = 0u32
+    extra = 0u32
+    while gap >= low + (1usize << extra) {
+        low += 1usize << extra
+        index += 1u32
+        if index >= 4u32 {
+            extra = index / 2u32 - 1u32
+        }
+    }
+    if !pngEmitCode(w, b, index, 5u32) {
+        return false
+    }
+    if extra > 0u32 && !pngEmitBits(w, b, (gap - low) as u32, extra) {
+        return false
+    }
+    return true
+}
+
+func pngCompressFixed(w: &mut wire.ByteWriter, src: []u8) -> bool {
+    var table: [4096]u32
+    var b: pngEncBits
+    if !wire.WriteU16BE(w, 0x7801u16) {
+        return false
+    }
+    if !pngEmitBits(w, &mut b, 3u32, 3u32) {
+        return false
+    }
+    var at: usize = 0
+    while at < src.len {
+        let c = src[at] as u32
+        if at + 4 <= src.len {
+            let id = (((c * 251u32 + (src[at + 1] as u32)) * 251u32 + (src[at + 2] as u32)) & 4095u32) as usize
+            let matchAt = table[id] as usize
+            table[id] = (at + 1) as u32
+            if matchAt > 0 && at + 1 - matchAt <= 32768 {
+                var n: usize = 0
+                while n < 258 && at + n < src.len && src[matchAt - 1 + n] == src[at + n] {
+                    n += 1
+                }
+                if n >= 4 {
+                    if !pngEmitRun(w, &mut b, n, at + 1 - matchAt) {
+                        return false
+                    }
+                    at += n
+                    continue
+                }
+            }
+        }
+        let ok = if c < 144u32 {
+            pngEmitCode(w, &mut b, c + 48u32, 8u32)
+        } else {
+            pngEmitCode(w, &mut b, c + 256u32, 9u32)
+        }
+        if !ok {
+            return false
+        }
+        at += 1
+    }
+    if !pngEmitBits(w, &mut b, 0u32, 7u32) {
+        return false
+    }
+    if b.count > 0u32 && !pngEmitBits(w, &mut b, 0u32, 8u32 - b.count) {
+        return false
+    }
+    return true
+}
+
+// EncodePNG encodes tightly packed RGBA8 pixels into a valid PNG (color type 6,
+// bit depth 8) inside out, using scratch for filtered scanlines.
+// Returns total PNG byte length, or 0 on invalid dimensions or overflow.
+func EncodePNG(rgba: []u8, width: u32, height: u32, mut scratch: []mut u8, mut out: []mut u8) -> usize {
+    guard ValidateDimensions(width, height, DefaultLimits()) else {
+        return 0
+    }
+    let w = width as usize
+    let h = height as usize
+    let stride = w * 4
+    guard rgba.len >= stride * h else {
+        return 0
+    }
+    let rawLen = (1 + stride) * h
+    guard scratch.len >= rawLen && out.len >= 64 else {
+        return 0
+    }
+    var at: usize = 0
+    for y in 0..h {
+        scratch[at] = 0u8 // Filter: None
+        at += 1
+        let srcOff = y * stride
+        for x in 0..stride {
+            scratch[at + x] = rgba[srcOff + x]
+        }
+        at += stride
+    }
+    let sum = pngAdler32(scratch[0..rawLen])
+    var bw = wire.NewByteWriter(out)
+    // Signature
+    wire.WriteU32BE(&mut bw, 0x89504e47u32)
+    wire.WriteU32BE(&mut bw, 0x0d0a1a0au32)
+    // IHDR
+    wire.WriteU32BE(&mut bw, 13u32)
+    wire.WriteU32BE(&mut bw, 0x49484452u32)
+    wire.WriteU32BE(&mut bw, width)
+    wire.WriteU32BE(&mut bw, height)
+    wire.WriteU32BE(&mut bw, 0x08060000u32) // 8-bit RGBA
+    wire.WriteU8(&mut bw, 0u8)
+    wire.WriteU32BE(&mut bw, wire.Crc32Ieee(out[12..29]))
+    // IDAT (placeholder length at offset 33)
+    wire.WriteU32BE(&mut bw, 0u32)
+    wire.WriteU32BE(&mut bw, 0x49444154u32)
+    if !pngCompressFixed(&mut bw, scratch[0..rawLen]) {
+        return 0
+    }
+    if !wire.WriteU32BE(&mut bw, sum) {
+        return 0
+    }
+    let end = bw.pos
+    if end < 41 || end + 16 > out.len {
+        return 0
+    }
+    let idatLen = (end - 41) as u32
+    bw.pos = 33
+    wire.WriteU32BE(&mut bw, idatLen)
+    bw.pos = end
+    wire.WriteU32BE(&mut bw, wire.Crc32Ieee(out[37..end]))
+    // IEND
+    wire.WriteU32BE(&mut bw, 0u32)
+    wire.WriteU32BE(&mut bw, 0x49454e44u32)
+    wire.WriteU32BE(&mut bw, 0xae426082u32)
+    return bw.pos
+}

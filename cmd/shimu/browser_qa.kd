@@ -1,0 +1,199 @@
+pkg main
+
+import (
+    shimu.web.browsertest
+    shimu.web.islandtest
+    shimu.web.kdb
+    shimu.web.perf
+    shimu.web.visual
+    std.text
+)
+
+const BrowserQaMaxScratch: usize = 2097152
+const BrowserQaMaxPng: usize = 1048576
+const BrowserQaDefaultPort: u16 = 19232u16
+
+var browserQaFrameScratch: [BrowserQaMaxScratch]u8
+var browserQaPngBuf: [BrowserQaMaxPng]u8
+
+// browserQaWriteFile writes bytes atomically to path using a temp sibling and rename.
+func browserQaWriteFile(path: []u8, data: []u8) -> !void uses /fs:rw {
+    var tmpPath: [512]u8
+    var tn = text.Put(tmpPath[..], 0, path)
+    tn = text.Put(tmpPath[..], tn, b".tmp")
+    guard tn <= tmpPath.len else {
+        fail ERR_NAMETOOLONG
+    }
+    let tmpStr = tmpPath[0..tn].as_str()
+    fs.unlink(tmpStr)
+    let written = fs.write_file(tmpStr, data)?
+    guard written == data.len else {
+        fs.unlink(tmpStr)
+        fail ERR_IO
+    }
+    let rn = fs.rename(tmpStr, path.as_str())
+    if rn.err != 0 {
+        fs.unlink(tmpStr)
+        fail ERR_IO
+    }
+}
+
+// browserQaCheckWireAndFacts verifies route wire byte budgets and optional
+// `kuda facts --json` output, writing a deterministic JSON report into outReport.
+func browserQaCheckWireAndFacts(
+    route: []u8,
+    htmlBytes: u64,
+    cssBytes: u64,
+    jsBytes: u64,
+    wasmBytes: u64,
+    woff2Bytes: u64,
+    inlineScriptBytes: u64,
+    factsJson: []u8,
+    mut outReport: []mut u8,
+) -> bool {
+    let sample = perf.RouteSample.{
+        route: route,
+        html_bytes: htmlBytes,
+        css_bytes: cssBytes,
+        js_bytes: jsBytes,
+        wasm_bytes: wasmBytes,
+        woff2_bytes: woff2Bytes,
+        inline_script_bytes: inlineScriptBytes,
+        requests: 2u64,
+        html_compressed: false,
+        has_cookie: false,
+    }
+    let budget = perf.DefaultReadingBudget()
+    var facts: perf.FactsSummary
+    facts.valid = false
+    if factsJson.len > 0 {
+        facts = perf.ParseFactsJSON(factsJson)
+    }
+    let rep = perf.EvaluateBudgets(&sample, &facts, &budget)
+    let rn = perf.WriteReportJSON(&sample, &facts, &rep, outReport)
+    return rn > 0 && rep.passed
+}
+
+// browserQaRunIslandSmoke executes a deterministic browserless KDB1 patch
+// check through shimu.web.islandtest to verify island hydration invariants.
+func browserQaRunIslandSmoke() -> bool {
+    var h: islandtest.IslandHarness
+    h.Init()
+    let mounted = h.Mount(b"<div data-kdb=\"status\">idle</div>")
+    guard mounted == 1 else {
+        return false
+    }
+    var pkt: [256]u8
+    var w: kdb.Writer
+    w.Init(pkt[..])
+    w.SetRevision(1u32)
+    guard w.Text(kdb.HashID(b"status"), b"ready") else {
+        return false
+    }
+    let pn = w.Finish()
+    guard pn > 0 && h.ApplyFrame(pkt[0..pn]) else {
+        return false
+    }
+    let txt = h.Text(b"status")
+    return txt.is_some() && text.Equal(txt.val, b"ready")
+}
+
+// browserQaRunVisualDiffCheck runs SSIM/MAE/RMSE comparison via shimu.web.visual.
+func browserQaRunVisualDiffCheck(actualRGBA: []u8, baselineRGBA: []u8, width: u32, height: u32) -> bool {
+    let budget = visual.DefaultBudget()
+    let rep = visual.CompareRGBA(actualRGBA, baselineRGBA, width, height, budget)
+    return visual.AssertVisualMatch(&rep)
+}
+
+func browserQaAuditViewport(
+    sess: &mut browsertest.HeadlessSession,
+    url: []u8,
+    label: str,
+    vp: visual.Viewport,
+) -> bool uses /net:rw, /clock:ro, /io/stdout:wo {
+    var audit: browsertest.AuditResult
+    let ok = browsertest.NavigateAndAudit(sess, url, vp.width, vp.height, vp.mobile, &mut audit)
+    if !ok {
+        println("FAIL [{}] {} navigate/audit: {}", label, url.as_str(), audit.error_msg[0..audit.error_msg_len].as_str())
+        return false
+    }
+    let pass = !audit.has_overflow && audit.console_errors == 0 && audit.page_errors == 0
+    let statusTag = if pass { "PASS" } else { "FAIL" }
+    println(
+        "{} [{}] {} title=\"{}\" scroll={}/{} scripts={} consoleErr={} pageErr={}",
+        statusTag,
+        label,
+        url.as_str(),
+        audit.title[0..audit.title_len].as_str(),
+        audit.scroll_width,
+        audit.inner_width,
+        audit.script_count,
+        audit.console_errors,
+        audit.page_errors,
+    )
+    return pass
+}
+
+// browserQaRunTests executes the pure-Kuda browser E2E audit suite (island smoke
+// + live headless Chrome audit across desktop 1280x800 and mobile 390x844).
+func browserQaRunTests(targetUrl: []u8, debugPort: u16) -> i32 uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    if !browserQaRunIslandSmoke() {
+        println("FAIL island smoke test")
+        return 1
+    }
+    var cfg = browsertest.DefaultConfig()
+    cfg.debug_port = if debugPort > 0u16 { debugPort } else { BrowserQaDefaultPort }
+    var sess: browsertest.HeadlessSession
+    if !browsertest.LaunchHeadless(cfg, b"about:blank", &mut sess) {
+        println("FAIL could not launch runnable Chrome (set CHROME_PATH or SHIMU_CHROME)")
+        return 1
+    }
+    defer browsertest.CloseSession(&mut sess)
+
+    let okDesk = browserQaAuditViewport(&mut sess, targetUrl, "desktop-1280x800", visual.Desktop1280x800())
+    let okMob = browserQaAuditViewport(&mut sess, targetUrl, "mobile-390x844", visual.Mobile390x844())
+    if !okDesk || !okMob {
+        return 1
+    }
+    return 0
+}
+
+// browserQaRunVisualCheck navigates headless Chrome to targetUrl at the selected
+// viewport, verifies overflow/console/page-error cleanliness, and writes a full
+// PNG screenshot atomically to outPngPath.
+func browserQaRunVisualCheck(
+    targetUrl: []u8,
+    outPngPath: []u8,
+    debugPort: u16,
+    mobile: bool,
+) -> i32 uses /env:ro, /fs:rw, /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    var cfg = browsertest.DefaultConfig()
+    cfg.debug_port = if debugPort > 0u16 { debugPort } else { BrowserQaDefaultPort }
+    var sess: browsertest.HeadlessSession
+    if !browsertest.LaunchHeadless(cfg, b"about:blank", &mut sess) {
+        println("FAIL could not launch runnable Chrome (set CHROME_PATH or SHIMU_CHROME)")
+        return 1
+    }
+    defer browsertest.CloseSession(&mut sess)
+
+    let vp = if mobile { visual.Mobile390x844() } else { visual.Desktop1280x800() }
+    let label = if mobile { "mobile-390x844" } else { "desktop-1280x800" }
+    let auditOk = browserQaAuditViewport(&mut sess, targetUrl, label, vp)
+    let pngLen = browsertest.CaptureScreenshotPNG(&mut sess, browserQaFrameScratch[..], browserQaPngBuf[..])
+    if pngLen == 0 {
+        println("FAIL [{}] {} screenshot capture returned 0 bytes", label, targetUrl.as_str())
+        return 1
+    }
+    if outPngPath.len > 0 {
+        let wr = browserQaWriteFile(outPngPath, browserQaPngBuf[0..pngLen])
+        if wr.err != 0 {
+            println("FAIL [{}] could not write PNG {} (err {})", label, outPngPath.as_str(), wr.err)
+            return 1
+        }
+        println("CAPTURED [{}] {} -> {} ({} bytes)", label, targetUrl.as_str(), outPngPath.as_str(), pngLen)
+    }
+    if !auditOk {
+        return 1
+    }
+    return 0
+}

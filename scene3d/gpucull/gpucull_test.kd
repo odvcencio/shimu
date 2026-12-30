@@ -1,0 +1,71 @@
+pkg shimu.scene3d.gpucull
+
+func orthoVP() -> [16]f32 {
+    // Maps x,y in [-1,1], z in [0,1] directly to WebGPU NDC.
+    var m: [16]f32
+    m[0] = 1.0f32
+    m[5] = 1.0f32
+    m[10] = 1.0f32
+    m[15] = 1.0f32
+    return m
+}
+
+test "Hi-Z pyramid computes exact mip offsets and conservative max reduction" {
+    let lay = ComputeHiZLayout(8, 8)
+    assert(lay.mip_count == 4) // 8x8 -> 4x4 -> 2x2 -> 1x1
+    assert(lay.total_texels == 64 + 16 + 4 + 1)
+
+    var base: [64]f32
+    for i in 0..64 {
+        base[i] = 0.2f32
+    }
+    base[63] = 0.9f32
+
+    var mips: [85]f32
+    assert(BuildHiZPyramid(base[..], lay, false, mips[..]))
+    // Conservative max propagates 0.9f32 all the way to the 1x1 root mip.
+    assert(mips[lay.offsets[3]] > 0.89f32)
+    // Reverse-Z conservative min propagates 0.2f32 to root.
+    assert(BuildHiZPyramid(base[..], lay, true, mips[..]))
+    assert(mips[lay.offsets[3]] < 0.21f32)
+}
+
+test "Frustum + Hi-Z occlusion culling emits compact 20-byte indirect draw commands" {
+    let lay = ComputeHiZLayout(8, 8)
+    var base: [64]f32
+    for i in 0..64 {
+        // Near occluder wall at depth 0.3 covers left half (x < 4), right half open at 0.9.
+        let x = i % 8
+        if x < 4 {
+            base[i] = 0.3f32
+        } else {
+            base[i] = 0.9f32
+        }
+    }
+    var hiz: [85]f32
+    assert(BuildHiZPyramid(base[..], lay, false, hiz[..]))
+
+    var items: [4]CullItem
+    // [0] Left half, behind wall (z in [0.5, 0.7]) => OCCLUDED.
+    items[0] = CullItem.{ min_x: -0.8f32, min_y: -0.4f32, min_z: 0.5f32, max_x: -0.3f32, max_y: 0.4f32, max_z: 0.7f32, cmd: DrawIndexedIndirect.{ index_count: 100u32, instance_count: 1u32, first_index: 0u32, base_vertex: 0, first_instance: 0u32 } }
+    // [1] Left half, in front of wall (z in [0.1, 0.2]) => VISIBLE.
+    items[1] = CullItem.{ min_x: -0.8f32, min_y: -0.4f32, min_z: 0.1f32, max_x: -0.3f32, max_y: 0.4f32, max_z: 0.2f32, cmd: DrawIndexedIndirect.{ index_count: 200u32, instance_count: 1u32, first_index: 100u32, base_vertex: -5, first_instance: 1u32 } }
+    // [2] Right half, open (z in [0.5, 0.7]) => VISIBLE.
+    items[2] = CullItem.{ min_x: 0.3f32, min_y: -0.4f32, min_z: 0.5f32, max_x: 0.8f32, max_y: 0.4f32, max_z: 0.7f32, cmd: DrawIndexedIndirect.{ index_count: 300u32, instance_count: 2u32, first_index: 300u32, base_vertex: 10, first_instance: 2u32 } }
+    // [3] Outside frustum (x in [2.0, 3.0]) => FRUSTUM CULLED.
+    items[3] = CullItem.{ min_x: 2.0f32, min_y: -0.4f32, min_z: 0.1f32, max_x: 3.0f32, max_y: 0.4f32, max_z: 0.2f32, cmd: DrawIndexedIndirect.{ index_count: 400u32, instance_count: 1u32, first_index: 600u32, base_vertex: 0, first_instance: 3u32 } }
+
+    var out_cmds: [4]DrawIndexedIndirect
+    let kept = CullAndEmitIndirect(items[..], 4, orthoVP(), hiz[..], lay, true, false, out_cmds[..])
+    assert(kept == 2)
+    assert(out_cmds[0].index_count == 200u32 && out_cmds[0].base_vertex == -5)
+    assert(out_cmds[1].index_count == 300u32 && out_cmds[1].instance_count == 2u32)
+
+    var bytes: [64]u8
+    let bn = EncodeIndirectCommands(out_cmds[..], kept, bytes[..])
+    assert(bn == 40)
+    // First u32le == 200u32 (0xC8).
+    assert(bytes[0] == 200u8 && bytes[1] == 0u8 && bytes[2] == 0u8 && bytes[3] == 0u8)
+    // Second command index_count at offset 20 == 300u32 (0x2C, 0x01).
+    assert(bytes[20] == 44u8 && bytes[21] == 1u8 && bytes[22] == 0u8 && bytes[23] == 0u8)
+}
