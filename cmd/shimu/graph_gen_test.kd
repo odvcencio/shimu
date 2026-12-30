@@ -1,0 +1,100 @@
+pkg main
+
+import std.text
+
+test "graphGen parses @query, @derive, and @live directives and computes exact counts" {
+    let kdm = b"// @derive name=\"ignored\" deps=\"missing\"\n@query name=\"orders\" source=\"table:orders\" query=\"SELECT * FROM orders\" ttl=\"5000\"\n@query name=\"balance\" source=\"acct:bal\" ttl=\"1000\"\n@derive name=\"left\" deps=\"orders\" op=\"copy\"\n@derive name=\"right\" deps=\"balance\" op=\"clamp_pos\"\n@derive name=\"summary\" deps=\"left,right\" op=\"concat\"\n@live target=\"dash-summary\" from=\"summary\" role=\"editor\" tenant=\"acme\" op=\"html\"\n@live target=\"dash-attr\" from=\"summary\" role=\"viewer\" op=\"attr\" attr=\"data-val\"\n"
+    var spec: GraphGenSpec
+    assert(graphGenParse(kdm, &mut spec).err == 0)
+    assert(spec.validated)
+    assert(spec.sourceCount == 2)
+    assert(spec.queryCount == 2)
+    assert(spec.derivedCount == 3)
+    assert(spec.sinkCount == 2)
+    assert(spec.nodeCount == 9)
+    assert(spec.edgeCount == 8)
+    assert(spec.topoCount == spec.nodeCount)
+}
+
+test "graphGen fails closed on cycles, self-loops, unknown deps, and invalid ops" {
+    var spec: GraphGenSpec
+
+    // Self-cycle.
+    assert(graphGenParse(b"@derive name=\"a\" deps=\"a\"\n", &mut spec).err != 0)
+    // 2-node cycle.
+    assert(graphGenParse(b"@derive name=\"a\" deps=\"b\"\n@derive name=\"b\" deps=\"a\"\n", &mut spec).err != 0)
+    // 3-node cycle.
+    assert(graphGenParse(b"@derive name=\"a\" deps=\"b\"\n@derive name=\"b\" deps=\"c\"\n@derive name=\"c\" deps=\"a\"\n", &mut spec).err != 0)
+    // Unknown dep in @derive.
+    assert(graphGenParse(b"@derive name=\"a\" deps=\"ghost\"\n", &mut spec).err != 0)
+    // Unknown from in @live.
+    assert(graphGenParse(b"@live target=\"el\" from=\"ghost\" role=\"viewer\"\n", &mut spec).err != 0)
+    // Duplicate node name.
+    assert(graphGenParse(b"@query name=\"q\" source=\"k:1\"\n@query name=\"q\" source=\"k:2\"\n", &mut spec).err != 0)
+    // Invalid derive opcode.
+    assert(graphGenParse(b"@query name=\"q\" source=\"k:1\"\n@derive name=\"d\" deps=\"q\" op=\"bogus\"\n", &mut spec).err != 0)
+    // Invalid sink opcode.
+    assert(graphGenParse(b"@query name=\"q\" source=\"k:1\"\n@live target=\"el\" from=\"q\" op=\"remove\"\n", &mut spec).err != 0)
+}
+
+func graphGenTestCleanup() uses /fs:rw {
+    fs.unlink("/tmp/shimu-graph-gen-check/pages/graph_gen.kd")
+    fs.unlink("/tmp/shimu-graph-gen-check/kuda.toml")
+    fs.rmdir("/tmp/shimu-graph-gen-check/pages")
+    fs.rmdir("/tmp/shimu-graph-gen-check")
+}
+
+test "graphGenBuildSource emits valid pages/graph_gen.kd passing kuda check" uses /env:ro, /fs:rw, /proc:exec {
+    let kdm = b"@query name=\"metrics\" source=\"metrics:\" ttl=\"2500\"\n@derive name=\"even_tag\" deps=\"metrics\" op=\"mod2\"\n@derive name=\"upper_tag\" deps=\"even_tag\" op=\"upper\"\n@live target=\"badge\" from=\"upper_tag\" role=\"viewer\" tenant=\"acme\" op=\"text\"\n"
+    var spec: GraphGenSpec
+    assert(graphGenParse(kdm, &mut spec).err == 0)
+
+    var srcBuf: [16384]u8
+    let n = graphGenBuildSource(&spec, srcBuf[..])
+    assert(n.err == 0)
+    let src = srcBuf[0..n.val]
+    assert(text.Find(src, b"func GraphSourceCount() -> usize { return 1 }").is_some())
+    assert(text.Find(src, b"func GraphQueryCount() -> usize { return 1 }").is_some())
+    assert(text.Find(src, b"func GraphDerivedCount() -> usize { return 2 }").is_some())
+    assert(text.Find(src, b"func GraphSinkCount() -> usize { return 1 }").is_some())
+    assert(text.Find(src, b"func GraphNodeCount() -> usize { return 5 }").is_some())
+    assert(text.Find(src, b"func GraphEdgeCount() -> usize { return 4 }").is_some())
+    assert(text.Find(src, b"func GraphBuild(mut g: &mut graph.Graph) -> bool").is_some())
+    assert(text.Find(src, b"graph.DERIVE_MOD2").is_some())
+    assert(text.Find(src, b"graph.DERIVE_UPPER").is_some())
+    assert(text.Find(src, b"kdb.KDB_TEXT").is_some())
+    assert(text.Find(src, b"return g.Compile()").is_some())
+
+    var kudaBin: [4096]u8
+    let kn = binary(kudaBin[..], b"kuda")
+    assert(kn > 0 && kn <= kudaBin.len)
+
+    let root = rootPath()
+    var probe: [4096]u8
+    var repoLen: usize = 0
+    let p1 = join(probe[..], root, b"web/graph/graph.kd")
+    if p1 <= probe.len && exists(probe[..p1]) {
+        repoLen = root.len
+    } else if root.len > 10 && text.Equal(root[root.len - 10..root.len], b"/cmd/shimu") {
+        repoLen = root.len - 10
+    }
+    assert(repoLen > 0)
+    let repoPath = root[0..repoLen]
+
+    graphGenTestCleanup()
+    defer graphGenTestCleanup()
+    assert(fs.mkdir_all("/tmp/shimu-graph-gen-check/pages").err == 0)
+
+    var manifest: [1024]u8
+    var mn = text.Put(manifest[..], 0, b"[package]\nname = \"graph_gen_check\"\nmodule = \"local/graph_gen_check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nshimu = \"github.com/odvcencio/shimu@v0.7.0\"\n\n[replace]\n\"github.com/odvcencio/shimu\" = \"")
+    mn = text.Put(manifest[..], mn, repoPath)
+    mn = text.Put(manifest[..], mn, b"\"\n")
+    assert(fs.write_file("/tmp/shimu-graph-gen-check/kuda.toml", manifest[0..mn]).err == 0)
+    assert(fs.write_file("/tmp/shimu-graph-gen-check/pages/graph_gen.kd", src).err == 0)
+
+    var args: [2]str = ["check", "/tmp/shimu-graph-gen-check/pages"]
+    var outBuf: [4096]u8
+    var written: usize = 0
+    let res = proc.run(kudaBin[0..kn].as_str(), args[..], b"", outBuf[..], &mut written, 30000)
+    assert(res.err == 0 && res.val == 0)
+}
