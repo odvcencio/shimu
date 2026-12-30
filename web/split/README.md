@@ -24,7 +24,7 @@ Parses a single-file `.kdm` component and emits deterministic, capability-gated 
 
 ## Formal proofs and tests
 
-Five SMT `verify` blocks in `split.kd` prove that server-only capabilities, leaked server symbols, dangling `@action` invalidations, unbound `@optimistic` blocks, dangling `reads`/`subscribes` references, truncation, syntax errors, or placement failures block client artifact emission, and that `Static` enforces 0 B JS / 0 B Wasm.
+Five SMT `verify` blocks in `split.kd` prove gate-predicate soundness over the boolean error flags (`CanEmitClientArtifact`, `SplitPlanSafe`, `MayWriteClientFiles`, `StaticTierZeroBudget`, `ReactiveSplitSafe`, `InvalidationTargetValid`, `OptimisticBindingSafe`). Parsing, lexical symbol scanning, transitive dependency resolution, cycle/capacity checks, legacy compatibility, and emitted server/client behavior are covered by unit and end-to-end tests in `web/split/split_test.kd` and `examples/reactive_kdm/`.
 
 ```sh
 kuda verify web/split

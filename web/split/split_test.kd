@@ -693,3 +693,76 @@ test "Reactive .kdm fail-closed checks: dangling invalidation, unbound @optimist
     assert(!InvalidationTargetValid(false, true))
     assert(!InvalidationTargetValid(true, false))
 }
+
+test "Reactive .kdm Round-2 regressions: legacy compat, strict clauses, transitive/ambiguous, cycles, lexical leak scan" uses /fs:rw {
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-r2-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+    var plan: SplitPlan
+    var buf: [32768]u8
+
+    // 1. Legacy standalone @derive func and @live { key: value } stay non-reactive (legacy pkg names).
+    let legacy = b"@derive func CalcSum(a: u32) -> u32 {\n  return a + 1u32\n}\n@live Badge {\n  count: 1\n}\n"
+    assert(SplitSource(b"pages/legacy.kdm", legacy, &mut plan))
+    assert(plan.safe && !plan.is_reactive)
+    let sn = EmitServerGen(&plan, legacy, buf[..])
+    assert(sn.err == 0 && text.Find(buf[0..sn.val], b"pkg servergen").is_some())
+    let ln = EmitIslandGen(&plan, legacy, buf[..])
+    assert(ln.err == 0 && text.Find(buf[0..ln.val], b"pkg islandgen").is_some())
+    assert(text.Find(buf[0..ln.val], b"createReactiveClient").is_none())
+
+    // 2. Malformed/empty/duplicate/wrong-kind clauses fail closed.
+    let bad_empty_reads = b"@query a { initial: \"1\" }\n@derive b reads() { copy }\n"
+    assert(!SplitSource(b"pages/c1.kdm", bad_empty_reads, &mut plan) && plan.syntax_error)
+    let bad_trail_comma = b"@query a { initial: \"1\" }\n@derive b reads(a,) { copy }\n"
+    assert(!SplitSource(b"pages/c2.kdm", bad_trail_comma, &mut plan) && plan.syntax_error)
+    let bad_rep_comma = b"@query a { initial: \"1\" }\n@query b { initial: \"2\" }\n@derive c reads(a,,b) { sum }\n"
+    assert(!SplitSource(b"pages/c3.kdm", bad_rep_comma, &mut plan) && plan.syntax_error)
+    let bad_dup_reads = b"@query a { initial: \"1\" }\n@derive b reads(a, a) { sum }\n"
+    assert(!SplitSource(b"pages/c4.kdm", bad_dup_reads, &mut plan) && plan.syntax_error)
+    let bad_empty_role = b"@query a { initial: \"1\" }\n@action act invalidates(a) role() {}\n"
+    assert(!SplitSource(b"pages/c5.kdm", bad_empty_role, &mut plan) && plan.syntax_error)
+    let bad_empty_for = b"@query a { initial: \"1\" }\n@action act invalidates(a) {}\n@optimistic opt for(\"\") { target: \"a\" }\n"
+    assert(!SplitSource(b"pages/c6.kdm", bad_empty_for, &mut plan) && plan.syntax_error)
+    let bad_clause_owner = b"@query a { initial: \"1\" }\n@action act reads(a) {}\n"
+    assert(!SplitSource(b"pages/c7.kdm", bad_clause_owner, &mut plan) && plan.syntax_error)
+
+    // 3. Transitive invalidation (@action invalidates parity -> open_count -> tasks_total) resolves cleanly.
+    let trans = b"@query tasks_total { initial: \"2\" }\n@derive open_count reads(tasks_total) { clamp_pos }\n@derive parity reads(open_count) { mod2 }\n@action bump invalidates(parity) {}\n@live v subscribes(tasks_total, parity) {}\n"
+    assert(SplitSource(b"pages/trans.kdm", trans, &mut plan))
+    assert(plan.safe && plan.is_reactive)
+    var found_inv = false
+    for ei in 0..plan.dep_edge_count {
+        if plan.dep_edges[ei].kind == SplitEdgeKind.Invalidates {
+            found_inv = true
+            let rq = plan.dep_edges[ei].root_query_block
+            assert(text.Equal(plan.blocks[rq].symbol[0..plan.blocks[rq].symbol_len], b"tasks_total"))
+        }
+    }
+    assert(found_inv)
+
+    // 4. Ambiguous multi-root derive invalidation fails closed.
+    let ambig = b"@query a { initial: \"1\" }\n@query b { initial: \"2\" }\n@derive s reads(a, b) { sum }\n@action bump invalidates(s) {}\n"
+    assert(!SplitSource(b"pages/ambig.kdm", ambig, &mut plan) && plan.has_ambiguous_invalidation)
+
+    // 5. Cycle in @derive reads() fails closed statically.
+    let cyc = b"@derive x reads(y) { copy }\n@derive y reads(x) { copy }\n"
+    assert(!SplitSource(b"pages/cyc.kdm", cyc, &mut plan) && plan.has_graph_cycle)
+
+    // 6. Block-comment apostrophe inside executable @optimistic/@live does NOT hide server symbol leak.
+    let comment_bypass = b"@query LoadVault {\n  initial: \"1\"\n}\n@action act invalidates(LoadVault) {}\n@optimistic act {\n  func bad() -> u32 {\n    /* it's fine */\n    return LoadVault()\n  }\n}\n"
+    assert(!SplitSource(b"pages/bypass.kdm", comment_bypass, &mut plan))
+    assert(plan.has_leaked_symbol && plan.error_code == ERR_SPLIT_SYMBOL_LEAK)
+
+    // 7. Unknown @derive op and clean executable @optimistic func fail closed with ERR_SPLIT_SYNTAX.
+    let bad_derive = b"@query a { initial: \"1\" }\n@derive b reads(a) { magic_sum }\n"
+    assert(!SplitSource(b"pages/badd.kdm", bad_derive, &mut plan) && plan.syntax_error)
+    let opt_func = b"@query a { initial: \"1\" }\n@action act invalidates(a) {}\n@optimistic act {\n  func ok() -> u32 { return 1u32 }\n}\n"
+    assert(!SplitSource(b"pages/optf.kdm", opt_func, &mut plan) && plan.syntax_error)
+
+    // 8. >8 parents on a @derive fails closed with graph overflow.
+    let nine_parents = b"@query q1 { initial: \"1\" }\n@query q2 { initial: \"1\" }\n@query q3 { initial: \"1\" }\n@query q4 { initial: \"1\" }\n@query q5 { initial: \"1\" }\n@query q6 { initial: \"1\" }\n@query q7 { initial: \"1\" }\n@query q8 { initial: \"1\" }\n@query q9 { initial: \"1\" }\n@derive s reads(q1, q2, q3, q4, q5, q6, q7, q8, q9) { sum }\n"
+    assert(!SplitSource(b"pages/nine.kdm", nine_parents, &mut plan) && plan.has_graph_overflow)
+}

@@ -1,16 +1,17 @@
-// E2E Node test for the generated compact browser/island_gen.kd -> island.js bundle.
-// Usage: node examples/reactive_kdm/client_test.mjs <island.js> <kdb_base64_for_val_5>
+// E2E Node test for generated compact browser/island_gen.kd -> island.js.
+// Usage: node examples/reactive_kdm/client_test.mjs <island.js> <kdb_b64_rev_a> <kdb_b64_rev_b> <sse_b64_snap>
 import { pathToFileURL } from "node:url";
 
-const islandPath = process.argv[2];
-const kdbB64 = process.argv[3];
-if (!islandPath || !kdbB64) {
-  throw new Error("usage: client_test.mjs <island.js> <kdb_b64>");
+const [islandPath, kdbRevAB64, kdbRevBB64, sseSnapB64] = process.argv.slice(2);
+if (!islandPath || !kdbRevAB64 || !kdbRevBB64 || !sseSnapB64) {
+  throw new Error("usage: client_test.mjs <island.js> <kdb_b64_a> <kdb_b64_b> <sse_b64_snap>");
 }
 
 const mod = await import(pathToFileURL(islandPath).href);
-if (typeof mod.createReactiveClient !== "function" || typeof mod.applyKdb !== "function") {
-  throw new Error("missing expected exports createReactiveClient/applyKdb");
+for (const fn of ["createReactiveClient", "applyKdb", "hashId"]) {
+  if (typeof mod[fn] !== "function") {
+    throw new Error(`missing export ${fn}`);
+  }
 }
 
 function makeEl(kdb, text) {
@@ -19,93 +20,202 @@ function makeEl(kdb, text) {
     textContent: text,
     attrs: new Map(),
     setAttribute(k, v) { this.attrs.set(k, v); },
-    classList: { add() {}, remove() {} },
-    style: { setProperty() {} },
+    removeAttribute(k) { this.attrs.delete(k); },
+    classList: { add() {}, remove() {}, toggle() {} },
+    style: { setProperty() {}, removeProperty() {} },
   };
 }
 
-const nodes = [
-  makeEl("tasks_total", "2"),
-  makeEl("open_count", "2"),
-  makeEl("parity", "even"),
-];
-const root = {
-  querySelectorAll(sel) {
-    return sel === "[data-kdb]" ? nodes : [];
-  },
-};
-
-const getVal = (name) => nodes.find((n) => n.dataset.kdb === name)?.textContent;
-
-// 1. Verify 403 unauthorized / missing-CSRF triggers optimistic preview then automatic rollback.
-let sawOptimisticDuringFetch = false;
-const clientRollback = mod.createReactiveClient({
-  root,
-  csrf: "",
-  fetch: async (_url, _opts) => {
-    sawOptimisticDuringFetch = getVal("tasks_total") === "99";
-    return { ok: false, status: 403, json: async () => ({ ok: false, error: "csrf_invalid" }) };
-  },
-});
-
-const failRes = await clientRollback.submitAction("create_task", "99", {});
-if (!sawOptimisticDuringFetch) {
-  throw new Error("expected immediate optimistic preview before fetch resolved");
-}
-if (failRes.ok !== false || failRes.status !== 403 || failRes.rolledBack !== true) {
-  throw new Error("expected rolledBack=true on 403: " + JSON.stringify(failRes));
-}
-if (getVal("tasks_total") !== "2") {
-  throw new Error("expected rollback to restore tasks_total=2, got " + getVal("tasks_total"));
-}
-if (!clientRollback.state().rolledBack || clientRollback.state().lastStatus !== 403) {
-  throw new Error("unexpected client state after rollback: " + JSON.stringify(clientRollback.state()));
+function makeDom(init = ["2", "2", "even"]) {
+  const nodes = [
+    makeEl("tasks_total", init[0]),
+    makeEl("open_count", init[1]),
+    makeEl("parity", init[2]),
+  ];
+  const root = {
+    querySelectorAll(sel) { return sel === "[data-kdb]" ? nodes : []; },
+  };
+  const get = (name) => nodes.find((n) => n.dataset.kdb === name)?.textContent;
+  return { nodes, root, get };
 }
 
-// 2. Verify 200 OK reconciles real server-emitted KDB1 binary patch frame across query + derived nodes.
-let sawOptimisticOk = false;
-const clientOk = mod.createReactiveClient({
-  root,
-  csrf: "valid-token",
-  fetch: async (_url, _opts) => {
-    sawOptimisticOk = getVal("tasks_total") === "5";
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true, revision: 2, kdb_b64: kdbB64 }),
-    };
-  },
-});
-
-const okRes = await clientOk.submitAction("create_task", "5", { role: "editor" });
-if (!sawOptimisticOk) {
-  throw new Error("expected optimistic preview on authorized submit");
-}
-if (okRes.ok !== true || okRes.rolledBack !== false || okRes.rev < 1) {
-  throw new Error("expected reconciled ok result: " + JSON.stringify(okRes));
-}
-if (getVal("tasks_total") !== "5" || getVal("open_count") !== "5" || getVal("parity") !== "odd") {
-  throw new Error(
-    `KDB1 reconciliation mismatch: tasks_total=${getVal("tasks_total")} open_count=${getVal("open_count")} parity=${getVal("parity")}`,
-  );
+function b64ToBytes(b64) {
+  return new Uint8Array(Buffer.from(b64, "base64"));
 }
 
-// 3. Verify EventSource live SSE KDB1 event listener wiring.
-const listeners = new Map();
-globalThis.EventSource = class MockEventSource {
-  constructor(url) { this.url = url; }
-  addEventListener(type, fn) { listeners.set(type, fn); }
-};
-nodes[0].textContent = "0";
-nodes[1].textContent = "0";
-nodes[2].textContent = "even";
-const es = clientOk.connectLive("/api/live");
-if (es.url !== "/api/live" || !listeners.has("kdb")) {
-  throw new Error("connectLive did not register kdb EventSource listener");
+// 1. Authorized submit applies optimistic preview immediately, then reconciles KDB1 frame A (tasks_total=5, open_count=5, parity=odd).
+{
+  const { root, get } = makeDom();
+  let sawPreview = false;
+  const c = mod.createReactiveClient({
+    root,
+    csrf: "tok",
+    fetch: async (_url, opts) => {
+      // Ensure client NEVER sends X-Shimu-Role header.
+      if ("X-Shimu-Role" in opts.headers) {
+        throw new Error("client must not send X-Shimu-Role");
+      }
+      sawPreview = get("tasks_total") === "5";
+      return { ok: true, status: 200, json: async () => ({ ok: true, revision: 2, kdb_b64: kdbRevAB64 }) };
+    },
+  });
+  const r = await c.submitAction("create_task", "5", { role: "editor" });
+  if (!sawPreview || !r.ok || r.rolledBack) throw new Error("test 1 failed: " + JSON.stringify(r));
+  if (get("tasks_total") !== "5" || get("open_count") !== "5" || get("parity") !== "odd") {
+    throw new Error("test 1 DOM mismatch");
+  }
+  const revA = c.state().rev;
+  if (revA < 1) throw new Error("expected rev >= 1 after frame A");
+
+  // 2. Stale/duplicate frame A MUST be rejected BEFORE DOM mutation (even if DOM was mutated locally).
+  const before = get("tasks_total");
+  const dup = c.reconcileKdb(b64ToBytes(kdbRevAB64));
+  if (!dup.ok || !dup.stale || dup.applied !== 0 || get("tasks_total") !== before) {
+    throw new Error("duplicate revision was not skipped: " + JSON.stringify(dup));
+  }
+
+  // 3. Reconcile newer frame B (tasks_total=6, open_count=6, parity=even), then ensure older frame A does NOT overwrite it.
+  const rB = c.reconcileKdb(b64ToBytes(kdbRevBB64));
+  if (!rB.ok || rB.stale || get("tasks_total") !== "6" || get("parity") !== "even") {
+    throw new Error("frame B did not apply: " + JSON.stringify(rB));
+  }
+  const staleA = c.reconcileKdb(b64ToBytes(kdbRevAB64));
+  if (!staleA.stale || get("tasks_total") !== "6" || get("parity") !== "even") {
+    throw new Error("older frame A overwrote newer frame B!");
+  }
 }
-listeners.get("kdb")({ data: kdbB64 });
-if (getVal("tasks_total") !== "5" || getVal("open_count") !== "5" || getVal("parity") !== "odd") {
-  throw new Error("SSE KDB1 event did not update reactive DOM nodes");
+
+// 4. Malformed KDB1 frame (valid first op + truncated second op) leaves DOM 100% untouched.
+{
+  const { root, get } = makeDom(["10", "10", "even"]);
+  const validBytes = b64ToBytes(kdbRevAB64);
+  const bad = validBytes.slice(0, validBytes.length - 2);
+  const res = mod.applyKdb(bad, root, {});
+  if (res.ok || res.applied !== 0) throw new Error("malformed frame must fail with 0 applied");
+  if (get("tasks_total") !== "10" || get("open_count") !== "10" || get("parity") !== "even") {
+    throw new Error("malformed frame partially mutated DOM!");
+  }
+  // Trailing garbage byte also rejected.
+  const trailing = new Uint8Array(validBytes.length + 1);
+  trailing.set(validBytes);
+  const resTrail = mod.applyKdb(trailing, root, {});
+  if (resTrail.ok) throw new Error("trailing garbage frame must fail");
+}
+
+// 5. 403 rollback restores previous DOM text and sets rolledBack=true.
+{
+  const { root, get } = makeDom(["2", "2", "even"]);
+  let sawPreview = false;
+  const c = mod.createReactiveClient({
+    root,
+    csrf: "",
+    fetch: async () => {
+      sawPreview = get("tasks_total") === "99";
+      return { ok: false, status: 403, json: async () => ({ ok: false, error: "csrf_invalid" }) };
+    },
+  });
+  const r = await c.submitAction("create_task", "99", {});
+  if (!sawPreview || r.ok || r.status !== 403 || !r.rolledBack || get("tasks_total") !== "2") {
+    throw new Error("403 rollback failed: " + JSON.stringify(r));
+  }
+}
+
+// 6. Rejected network request and malformed JSON both roll back cleanly with no unhandled rejection.
+{
+  const { root, get } = makeDom(["3", "3", "odd"]);
+  const cNet = mod.createReactiveClient({
+    root,
+    csrf: "t",
+    fetch: async () => { throw new Error("ECONNRESET"); },
+  });
+  const rNet = await cNet.submitAction("create_task", "88", {});
+  if (rNet.ok || !rNet.rolledBack || get("tasks_total") !== "3") {
+    throw new Error("network error rollback failed: " + JSON.stringify(rNet));
+  }
+  const cJson = mod.createReactiveClient({
+    root,
+    csrf: "t",
+    fetch: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("bad json"); } }),
+  });
+  const rJson = await cJson.submitAction("create_task", "77", {});
+  if (rJson.ok || !rJson.rolledBack || get("tasks_total") !== "3") {
+    throw new Error("bad json rollback failed: " + JSON.stringify(rJson));
+  }
+}
+
+// 7. No-op 200 response with empty kdb_b64 settles tx cleanly (pending === 0).
+{
+  const { root } = makeDom(["5", "5", "odd"]);
+  const c = mod.createReactiveClient({
+    root,
+    csrf: "t",
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, revision: 9, kdb_b64: "" }) }),
+  });
+  const r = await c.submitAction("create_task", "5", {});
+  if (!r.ok || c.state().pending !== 0) {
+    throw new Error("no-op 200 left transaction pending: " + JSON.stringify(c.state()));
+  }
+}
+
+// 8. Overlapping actions: older 403 failure MUST NOT clobber newer committed 200 update.
+{
+  const { root, get } = makeDom(["2", "2", "even"]);
+  let resolveOld;
+  let resolveNew;
+  let call = 0;
+  const c = mod.createReactiveClient({
+    root,
+    csrf: "t",
+    fetch: () => {
+      call += 1;
+      if (call === 1) return new Promise((r) => { resolveOld = r; });
+      return new Promise((r) => { resolveNew = r; });
+    },
+  });
+  const pOld = c.submitAction("create_task", "11", {});
+  const pNew = c.submitAction("create_task", "5", {});
+  resolveNew({ ok: true, status: 200, json: async () => ({ ok: true, revision: 2, kdb_b64: kdbRevAB64 }) });
+  const rNew = await pNew;
+  if (!rNew.ok || get("tasks_total") !== "5") throw new Error("newer tx did not commit");
+  resolveOld({ ok: false, status: 403, json: async () => ({ ok: false }) });
+  const rOld = await pOld;
+  if (rOld.ok || rOld.rolledBack) throw new Error("stale failure should not report rolledBack=true");
+  if (get("tasks_total") !== "5" || get("parity") !== "odd") {
+    throw new Error("older 403 clobbered newer commit!");
+  }
+}
+
+// 9. Error response with NO active optimistic token reports rolledBack=false.
+{
+  const emptyRoot = { querySelectorAll: () => [] };
+  const c = mod.createReactiveClient({
+    root: emptyRoot,
+    csrf: "",
+    fetch: async () => ({ ok: false, status: 403, json: async () => ({ ok: false }) }),
+  });
+  const r = await c.submitAction("create_task", "1", {});
+  if (r.ok || r.rolledBack !== false) {
+    throw new Error("expected rolledBack=false without active token: " + JSON.stringify(r));
+  }
+}
+
+// 10. EventSource SSE replay handler applies real server SSE snapshot frame.
+{
+  const { root, get } = makeDom(["0", "0", "even"]);
+  const listeners = new Map();
+  globalThis.EventSource = class MockEventSource {
+    constructor(url) { this.url = url; }
+    addEventListener(type, fn) { listeners.set(type, fn); }
+  };
+  const c = mod.createReactiveClient({ root, csrf: "t" });
+  const es = c.connectLive("/api/live");
+  if (es.url !== "/api/live" || !listeners.has("kdb")) {
+    throw new Error("connectLive missing kdb listener");
+  }
+  listeners.get("kdb")({ data: sseSnapB64 });
+  if (get("tasks_total") !== "6" || get("open_count") !== "6" || get("parity") !== "even") {
+    throw new Error(`SSE snap mismatch: ${get("tasks_total")}/${get("open_count")}/${get("parity")}`);
+  }
 }
 
 console.log("REACTIVE_CLIENT_OK");
