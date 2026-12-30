@@ -1,0 +1,871 @@
+// General-purpose Utility AI (response curves + hysteresis), Behavior Tree
+// (Selector, Sequence, Condition, Action, Inverter with explicit stack), and
+// fixed-capacity typed Blackboard (f64 / i64 / bool keys).
+// Freestanding wasm32-safe (0 imports, zero heap allocation).
+pkg shimu.game.ai
+
+const (
+    // Blackboard constants.
+    MAX_BB_ENTRIES: usize = 32
+    MAX_BB_ENTRIES_U32: u32 = 32u32
+    BB_NONE: u32 = 0u32
+    BB_F64: u32 = 1u32
+    BB_I64: u32 = 2u32
+    BB_BOOL: u32 = 3u32
+
+    // Response curve kinds.
+    CURVE_LINEAR: u32 = 0u32
+    CURVE_QUADRATIC: u32 = 1u32
+    CURVE_LOGISTIC: u32 = 2u32
+    CURVE_STEP: u32 = 3u32
+    CURVE_INVERSE: u32 = 4u32
+
+    // Utility AI limits.
+    MAX_CONSIDERATIONS: usize = 4
+    MAX_CONSIDERATIONS_U32: u32 = 4u32
+    MAX_UTILITY_ACTIONS: usize = 16
+    MAX_UTILITY_ACTIONS_U32: u32 = 16u32
+
+    // Behavior Tree statuses and node kinds.
+    BT_READY: u32 = 0u32
+    BT_RUNNING: u32 = 1u32
+    BT_SUCCESS: u32 = 2u32
+    BT_FAILURE: u32 = 3u32
+
+    BT_NONE: u32 = 0u32
+    BT_SELECTOR: u32 = 1u32
+    BT_SEQUENCE: u32 = 2u32
+    BT_CONDITION: u32 = 3u32
+    BT_ACTION: u32 = 4u32
+    BT_INVERTER: u32 = 5u32
+
+    MAX_BT_NODES: usize = 32
+    MAX_BT_NODES_U32: u32 = 32u32
+    MAX_BT_CHILDREN: usize = 8
+    MAX_BT_CHILDREN_U32: u32 = 8u32
+    MAX_BT_DEPTH: usize = 16
+
+    // Condition comparators.
+    CMP_EQ: u32 = 0u32
+    CMP_NE: u32 = 1u32
+    CMP_LT: u32 = 2u32
+    CMP_LE: u32 = 3u32
+    CMP_GT: u32 = 4u32
+    CMP_GE: u32 = 5u32
+    CMP_TRUE: u32 = 6u32
+    CMP_FALSE: u32 = 7u32
+)
+
+// ---------- Pure-Kuda Math Helpers ----------
+
+func aiFinite(x: f64) -> bool {
+    return (x - x) == 0.0
+}
+
+func aiClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !aiFinite(x) {
+        return lo
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func aiExp(x: f64) -> f64 {
+    if !aiFinite(x) {
+        if x > 0.0 {
+            return 1.0e12
+        }
+        return 0.0
+    }
+    var v = aiClamp(x, -40.0, 40.0)
+    let neg = v < 0.0
+    if neg {
+        v = -v
+    }
+    var n: u32 = 0u32
+    while v > 0.5 && n < 8u32 {
+        v *= 0.5
+        n += 1u32
+    }
+    var term = 1.0
+    var sum = 1.0
+    var k: u32 = 1u32
+    while k <= 12u32 {
+        term = term * v / (k as f64)
+        sum += term
+        k += 1u32
+    }
+    var j: u32 = 0u32
+    while j < n {
+        sum *= sum
+        j += 1u32
+    }
+    if neg {
+        return 1.0 / sum
+    }
+    return sum
+}
+
+func aiLn(x: f64) -> f64 {
+    if !aiFinite(x) || x <= 0.0 {
+        return 0.0
+    }
+    var v = x
+    var k: i64 = 0i64
+    let ln2 = 0.69314718055994530942
+    while v > 1.4142135623730951 {
+        v *= 0.5
+        k += 1i64
+    }
+    while v < 0.7071067811865476 {
+        v *= 2.0
+        k -= 1i64
+    }
+    let u = (v - 1.0) / (v + 1.0)
+    let u2 = u * u
+    var term = u
+    var sum = u
+    var n: u32 = 1u32
+    while n <= 12u32 {
+        term *= u2
+        sum += term / ((2u32 * n + 1u32) as f64)
+        n += 1u32
+    }
+    return 2.0 * sum + (k as f64) * ln2
+}
+
+func aiPow(base: f64, exp: f64) -> f64 {
+    if !aiFinite(base) || !aiFinite(exp) {
+        return 0.0
+    }
+    if exp == 0.0 {
+        return 1.0
+    }
+    if base <= 0.0 {
+        return 0.0
+    }
+    if exp == 1.0 {
+        return base
+    }
+    if exp == 2.0 {
+        return base * base
+    }
+    if exp == 3.0 {
+        return base * base * base
+    }
+    return aiExp(exp * aiLn(base))
+}
+
+// ---------- Fixed-Capacity Typed Blackboard ----------
+
+struct BBEntry {
+    active: bool,
+    key: u32,
+    kind: u32,
+    fval: f64,
+    ival: i64,
+    bval: bool,
+}
+
+struct BBF64Result {
+    ok: bool,
+    value: f64,
+}
+
+struct BBI64Result {
+    ok: bool,
+    value: i64,
+}
+
+struct BBBoolResult {
+    ok: bool,
+    value: bool,
+}
+
+struct Blackboard {
+    entries: [32]BBEntry,
+    count: u32,
+}
+
+func BBInit(mut bb: []mut Blackboard) {
+    guard bb.len >= 1 else {
+        return
+    }
+    var empty: Blackboard
+    bb[0] = empty
+}
+
+func BBClear(mut bb: []mut Blackboard) {
+    BBInit(bb)
+}
+
+func BBCount(bb: Blackboard) -> u32 {
+    return bb.count
+}
+
+func bbFindSlot(bb: Blackboard, key: u32) -> i32 {
+    var i: u32 = 0u32
+    while i < bb.count && i < MAX_BB_ENTRIES_U32 {
+        if bb.entries[i as usize].active && bb.entries[i as usize].key == key {
+            return i as i32
+        }
+        i += 1u32
+    }
+    return -1
+}
+
+func bbEnsureSlot(mut bb: []mut Blackboard, key: u32) -> i32 {
+    let existing = bbFindSlot(bb[0], key)
+    if existing >= 0 {
+        return existing
+    }
+    if bb[0].count >= MAX_BB_ENTRIES_U32 {
+        return -1
+    }
+    let idx = bb[0].count as usize
+    bb[0].entries[idx] = BBEntry.{ active: true, key: key, kind: BB_NONE }
+    bb[0].count += 1u32
+    return idx as i32
+}
+
+func BBHas(bb: Blackboard, key: u32) -> bool {
+    return bbFindSlot(bb, key) >= 0
+}
+
+func BBKind(bb: Blackboard, key: u32) -> u32 {
+    let slot = bbFindSlot(bb, key)
+    if slot < 0 {
+        return BB_NONE
+    }
+    return bb.entries[slot as usize].kind
+}
+
+func BBSetF64(mut bb: []mut Blackboard, key: u32, val: f64) -> bool {
+    guard bb.len >= 1 && aiFinite(val) else {
+        return false
+    }
+    let slot = bbEnsureSlot(bb, key)
+    if slot < 0 {
+        return false
+    }
+    bb[0].entries[slot as usize] = BBEntry.{ active: true, key: key, kind: BB_F64, fval: val }
+    return true
+}
+
+func BBGetF64(bb: Blackboard, key: u32) -> BBF64Result {
+    let slot = bbFindSlot(bb, key)
+    if slot < 0 || bb.entries[slot as usize].kind != BB_F64 {
+        return BBF64Result.{ ok: false, value: 0.0 }
+    }
+    return BBF64Result.{ ok: true, value: bb.entries[slot as usize].fval }
+}
+
+func BBSetI64(mut bb: []mut Blackboard, key: u32, val: i64) -> bool {
+    guard bb.len >= 1 else {
+        return false
+    }
+    let slot = bbEnsureSlot(bb, key)
+    if slot < 0 {
+        return false
+    }
+    bb[0].entries[slot as usize] = BBEntry.{ active: true, key: key, kind: BB_I64, ival: val }
+    return true
+}
+
+func BBGetI64(bb: Blackboard, key: u32) -> BBI64Result {
+    let slot = bbFindSlot(bb, key)
+    if slot < 0 || bb.entries[slot as usize].kind != BB_I64 {
+        return BBI64Result.{ ok: false, value: 0 }
+    }
+    return BBI64Result.{ ok: true, value: bb.entries[slot as usize].ival }
+}
+
+func BBSetBool(mut bb: []mut Blackboard, key: u32, val: bool) -> bool {
+    guard bb.len >= 1 else {
+        return false
+    }
+    let slot = bbEnsureSlot(bb, key)
+    if slot < 0 {
+        return false
+    }
+    bb[0].entries[slot as usize] = BBEntry.{ active: true, key: key, kind: BB_BOOL, bval: val }
+    return true
+}
+
+func BBGetBool(bb: Blackboard, key: u32) -> BBBoolResult {
+    let slot = bbFindSlot(bb, key)
+    if slot < 0 || bb.entries[slot as usize].kind != BB_BOOL {
+        return BBBoolResult.{ ok: false, value: false }
+    }
+    return BBBoolResult.{ ok: true, value: bb.entries[slot as usize].bval }
+}
+
+func BBErase(mut bb: []mut Blackboard, key: u32) -> bool {
+    guard bb.len >= 1 else {
+        return false
+    }
+    let slot = bbFindSlot(bb[0], key)
+    if slot < 0 {
+        return false
+    }
+    let last = bb[0].count - 1u32
+    let si = slot as usize
+    if (slot as u32) != last {
+        bb[0].entries[si] = bb[0].entries[last as usize]
+    }
+    bb[0].entries[last as usize] = BBEntry.{ active: false }
+    bb[0].count = last
+    return true
+}
+
+// ---------- Utility AI (Response Curves + Hysteresis) ----------
+
+struct ResponseCurve {
+    kind: u32,
+    slope: f64,
+    exponent: f64,
+    midpoint: f64,
+    invert: bool,
+}
+
+func LinearCurve() -> ResponseCurve {
+    return ResponseCurve.{ kind: CURVE_LINEAR, slope: 1.0, exponent: 1.0, midpoint: 0.5, invert: false }
+}
+
+func EvaluateCurve(curve: ResponseCurve, raw_x: f64) -> f64 {
+    let x = aiClamp(raw_x, 0.0, 1.0)
+    var y = x
+    if curve.kind == CURVE_LINEAR {
+        var sl = curve.slope
+        if !aiFinite(sl) || sl == 0.0 {
+            sl = 1.0
+        }
+        y = aiClamp(sl * x, 0.0, 1.0)
+    } else if curve.kind == CURVE_INVERSE {
+        y = 1.0 - x
+    } else if curve.kind == CURVE_QUADRATIC {
+        var ex = curve.exponent
+        if !aiFinite(ex) || ex <= 0.0 {
+            ex = 2.0
+        }
+        y = aiPow(x, ex)
+    } else if curve.kind == CURVE_LOGISTIC {
+        var sl = curve.slope
+        if !aiFinite(sl) || sl == 0.0 {
+            sl = 6.0
+        }
+        var mid = curve.midpoint
+        if !aiFinite(mid) {
+            mid = 0.5
+        }
+        y = 1.0 / (1.0 + aiExp(-sl * (x - mid)))
+    } else if curve.kind == CURVE_STEP {
+        if x >= curve.midpoint {
+            y = 1.0
+        } else {
+            y = 0.0
+        }
+    }
+    y = aiClamp(y, 0.0, 1.0)
+    if curve.invert {
+        return 1.0 - y
+    }
+    return y
+}
+
+struct UtilityConsideration {
+    key: u32,
+    min_val: f64,
+    max_val: f64,
+    curve: ResponseCurve,
+}
+
+struct UtilityAction {
+    id: u32,
+    considerations: [4]UtilityConsideration,
+    consideration_count: u32,
+    base_weight: f64,
+    hysteresis_bonus: f64,
+}
+
+struct UtilityDecision {
+    valid: bool,
+    action_id: u32,
+    index: i32,
+    score: f64,
+    switched: bool,
+}
+
+struct UtilityEvaluator {
+    actions: [16]UtilityAction,
+    count: u32,
+    current_id: u32,
+    has_current: bool,
+}
+
+func UtilityInit(mut u: []mut UtilityEvaluator) {
+    guard u.len >= 1 else {
+        return
+    }
+    var empty: UtilityEvaluator
+    u[0] = empty
+}
+
+func UtilityAddAction(mut u: []mut UtilityEvaluator, action: UtilityAction) -> bool {
+    guard u.len >= 1 else {
+        return false
+    }
+    var a = action
+    if a.consideration_count > MAX_CONSIDERATIONS_U32 {
+        a.consideration_count = MAX_CONSIDERATIONS_U32
+    }
+    if !aiFinite(a.base_weight) || a.base_weight < 0.0 {
+        a.base_weight = 1.0
+    }
+    if !aiFinite(a.hysteresis_bonus) || a.hysteresis_bonus < 0.0 {
+        a.hysteresis_bonus = 0.0
+    }
+    var i: u32 = 0u32
+    while i < u[0].count && i < MAX_UTILITY_ACTIONS_U32 {
+        if u[0].actions[i as usize].id == a.id {
+            u[0].actions[i as usize] = a
+            return true
+        }
+        i += 1u32
+    }
+    if u[0].count >= MAX_UTILITY_ACTIONS_U32 {
+        return false
+    }
+    u[0].actions[u[0].count as usize] = a
+    u[0].count += 1u32
+    return true
+}
+
+func ScoreUtilityAction(action: UtilityAction, bb: Blackboard) -> f64 {
+    var weight = action.base_weight
+    if !aiFinite(weight) || weight <= 0.0 {
+        return 0.0
+    }
+    var n = action.consideration_count
+    if n > MAX_CONSIDERATIONS_U32 {
+        n = MAX_CONSIDERATIONS_U32
+    }
+    if n == 0u32 {
+        return weight
+    }
+    var score = 1.0
+    var i: u32 = 0u32
+    while i < n {
+        let c = action.considerations[i as usize]
+        var raw = 0.0
+        let f_res = BBGetF64(bb, c.key)
+        if f_res.ok {
+            raw = f_res.value
+        } else {
+            let i_res = BBGetI64(bb, c.key)
+            if i_res.ok {
+                raw = i_res.value as f64
+            } else {
+                let b_res = BBGetBool(bb, c.key)
+                if b_res.ok && b_res.value {
+                    raw = 1.0
+                }
+            }
+        }
+        let span = c.max_val - c.min_val
+        var norm = 0.0
+        if aiFinite(span) && span > 0.0 {
+            norm = aiClamp((raw - c.min_val) / span, 0.0, 1.0)
+        } else if raw >= c.min_val {
+            norm = 1.0
+        }
+        let v = EvaluateCurve(c.curve, norm)
+        score *= v
+        if score <= 0.0 {
+            return 0.0
+        }
+        i += 1u32
+    }
+    // Geometric makeup compensation so multiplying N factors preserves scale.
+    let mod_factor = 1.0 - (1.0 / (n as f64))
+    let makeup = (1.0 - score) * mod_factor
+    let final_score = (score + makeup * score) * weight
+    if !aiFinite(final_score) {
+        return 0.0
+    }
+    return final_score
+}
+
+func SelectUtility(mut u: []mut UtilityEvaluator, bb: Blackboard) -> UtilityDecision {
+    var out: UtilityDecision
+    guard u.len >= 1 && u[0].count > 0u32 else {
+        return out
+    }
+    var best_idx: i32 = -1
+    var best_id: u32 = 0u32
+    var best_score = -1.0
+    var i: u32 = 0u32
+    while i < u[0].count && i < MAX_UTILITY_ACTIONS_U32 {
+        let a = u[0].actions[i as usize]
+        var s = ScoreUtilityAction(a, bb)
+        if u[0].has_current && a.id == u[0].current_id {
+            s += a.hysteresis_bonus
+        }
+        if best_idx < 0 || s > best_score {
+            best_idx = i as i32
+            best_id = a.id
+            best_score = s
+        }
+        i += 1u32
+    }
+    if best_idx < 0 {
+        return out
+    }
+    let switched = !u[0].has_current || u[0].current_id != best_id
+    u[0].has_current = true
+    u[0].current_id = best_id
+    return UtilityDecision.{ valid: true, action_id: best_id, index: best_idx, score: best_score, switched: switched }
+}
+
+// ---------- Behavior Tree (Fixed-Capacity, Iterative Stack) ----------
+
+struct BTNode {
+    kind: u32,
+    children: [8]u32,
+    child_count: u32,
+    // Condition fields.
+    key: u32,
+    cmp: u32,
+    value_kind: u32,
+    target_f64: f64,
+    target_i64: i64,
+    target_bool: bool,
+    // Action fields.
+    action_id: u32,
+    instant_success: bool,
+    // Runtime cursor for composite nodes.
+    resume_child: u32,
+}
+
+struct BTTickResult {
+    status: u32,
+    action_id: u32,
+    has_action: bool,
+    active_node: u32,
+}
+
+struct BehaviorTree {
+    nodes: [32]BTNode,
+    node_count: u32,
+    root: u32,
+    has_root: bool,
+    running_action: u32,
+    has_running_action: bool,
+}
+
+func BTInit(mut bt: []mut BehaviorTree) {
+    guard bt.len >= 1 else {
+        return
+    }
+    var empty: BehaviorTree
+    bt[0] = empty
+}
+
+func btAddNode(mut bt: []mut BehaviorTree, node: BTNode) -> i32 {
+    guard bt.len >= 1 && bt[0].node_count < MAX_BT_NODES_U32 else {
+        return -1
+    }
+    let idx = bt[0].node_count
+    var n = node
+    if n.child_count > MAX_BT_CHILDREN_U32 {
+        n.child_count = MAX_BT_CHILDREN_U32
+    }
+    bt[0].nodes[idx as usize] = n
+    bt[0].node_count = idx + 1u32
+    return idx as i32
+}
+
+func BTAddComposite(mut bt: []mut BehaviorTree, kind: u32) -> i32 {
+    return btAddNode(bt, BTNode.{ kind: kind })
+}
+
+func BTAddConditionF64(mut bt: []mut BehaviorTree, key: u32, cmp: u32, target: f64) -> i32 {
+    return btAddNode(bt, BTNode.{ kind: BT_CONDITION, key: key, cmp: cmp, value_kind: BB_F64, target_f64: target })
+}
+
+func BTAddConditionI64(mut bt: []mut BehaviorTree, key: u32, cmp: u32, target: i64) -> i32 {
+    return btAddNode(bt, BTNode.{ kind: BT_CONDITION, key: key, cmp: cmp, value_kind: BB_I64, target_i64: target })
+}
+
+func BTAddConditionBool(mut bt: []mut BehaviorTree, key: u32, expect_true: bool) -> i32 {
+    var cmp = CMP_TRUE
+    if !expect_true {
+        cmp = CMP_FALSE
+    }
+    return btAddNode(bt, BTNode.{ kind: BT_CONDITION, key: key, cmp: cmp, value_kind: BB_BOOL, target_bool: expect_true })
+}
+
+func BTAddAction(mut bt: []mut BehaviorTree, action_id: u32, instant_success: bool) -> i32 {
+    return btAddNode(bt, BTNode.{ kind: BT_ACTION, action_id: action_id, instant_success: instant_success })
+}
+
+func BTLinkChild(mut bt: []mut BehaviorTree, parent_idx: i32, child_idx: i32) -> bool {
+    guard bt.len >= 1 && parent_idx >= 0 && child_idx >= 0 else {
+        return false
+    }
+    let p = parent_idx as u32
+    let c = child_idx as u32
+    guard p < bt[0].node_count && c < bt[0].node_count && p != c else {
+        return false
+    }
+    let cc = bt[0].nodes[p as usize].child_count
+    if cc >= MAX_BT_CHILDREN_U32 {
+        return false
+    }
+    bt[0].nodes[p as usize].children[cc as usize] = c
+    bt[0].nodes[p as usize].child_count = cc + 1u32
+    return true
+}
+
+func BTSetRoot(mut bt: []mut BehaviorTree, root_idx: i32) -> bool {
+    guard bt.len >= 1 && root_idx >= 0 && (root_idx as u32) < bt[0].node_count else {
+        return false
+    }
+    bt[0].root = root_idx as u32
+    bt[0].has_root = true
+    return true
+}
+
+func BTReset(mut bt: []mut BehaviorTree) {
+    guard bt.len >= 1 else {
+        return
+    }
+    var i: u32 = 0u32
+    while i < bt[0].node_count && i < MAX_BT_NODES_U32 {
+        bt[0].nodes[i as usize].resume_child = 0u32
+        i += 1u32
+    }
+    bt[0].has_running_action = false
+    bt[0].running_action = 0u32
+}
+
+func evalCondition(node: BTNode, bb: Blackboard) -> bool {
+    if node.value_kind == BB_BOOL {
+        let r = BBGetBool(bb, node.key)
+        if !r.ok {
+            return false
+        }
+        if node.cmp == CMP_TRUE {
+            return r.value
+        }
+        if node.cmp == CMP_FALSE {
+            return !r.value
+        }
+        if node.cmp == CMP_EQ {
+            return r.value == node.target_bool
+        }
+        return r.value != node.target_bool
+    }
+    if node.value_kind == BB_I64 {
+        let r = BBGetI64(bb, node.key)
+        if !r.ok {
+            return false
+        }
+        if node.cmp == CMP_EQ {
+            return r.value == node.target_i64
+        }
+        if node.cmp == CMP_NE {
+            return r.value != node.target_i64
+        }
+        if node.cmp == CMP_LT {
+            return r.value < node.target_i64
+        }
+        if node.cmp == CMP_LE {
+            return r.value <= node.target_i64
+        }
+        if node.cmp == CMP_GT {
+            return r.value > node.target_i64
+        }
+        if node.cmp == CMP_GE {
+            return r.value >= node.target_i64
+        }
+        return false
+    }
+    if node.value_kind == BB_F64 {
+        let r = BBGetF64(bb, node.key)
+        if !r.ok {
+            return false
+        }
+        if node.cmp == CMP_EQ {
+            return r.value == node.target_f64
+        }
+        if node.cmp == CMP_NE {
+            return r.value != node.target_f64
+        }
+        if node.cmp == CMP_LT {
+            return r.value < node.target_f64
+        }
+        if node.cmp == CMP_LE {
+            return r.value <= node.target_f64
+        }
+        if node.cmp == CMP_GT {
+            return r.value > node.target_f64
+        }
+        if node.cmp == CMP_GE {
+            return r.value >= node.target_f64
+        }
+        return false
+    }
+    return false
+}
+
+// BTTick advances the behavior tree iteratively (bounded depth MAX_BT_DEPTH).
+// For multi-tick actions, pass feedback_id and feedback_status (BT_RUNNING,
+// BT_SUCCESS, or BT_FAILURE); pass feedback_status = BT_READY for none.
+func BTTick(mut bt: []mut BehaviorTree, bb: Blackboard, feedback_id: u32, feedback_status: u32) -> BTTickResult {
+    var out = BTTickResult.{ status: BT_FAILURE }
+    guard bt.len >= 1 && bt[0].has_root && bt[0].root < bt[0].node_count else {
+        return out
+    }
+    var stack_node: [16]u32
+    var stack_stage: [16]u32 // 0 = entering node, 1 = received child result
+    var sp: usize = 1
+    stack_node[0] = bt[0].root
+    stack_stage[0] = 0u32
+    var child_status: u32 = BT_READY
+    var emitted_action: u32 = 0u32
+    var has_emitted: bool = false
+    var active_node: u32 = bt[0].root
+    var guard_steps: u32 = 0u32
+    while sp > 0 && guard_steps < 256u32 {
+        guard_steps += 1u32
+        let top = sp - 1
+        let ni = stack_node[top]
+        if ni >= bt[0].node_count || ni >= MAX_BT_NODES_U32 {
+            child_status = BT_FAILURE
+            sp -= 1
+            continue
+        }
+        let stage = stack_stage[top]
+        let kind = bt[0].nodes[ni as usize].kind
+        active_node = ni
+        if kind == BT_CONDITION {
+            if evalCondition(bt[0].nodes[ni as usize], bb) {
+                child_status = BT_SUCCESS
+            } else {
+                child_status = BT_FAILURE
+            }
+            sp -= 1
+            continue
+        }
+        if kind == BT_ACTION {
+            let aid = bt[0].nodes[ni as usize].action_id
+            emitted_action = aid
+            has_emitted = true
+            if feedback_id == aid && (feedback_status == BT_SUCCESS || feedback_status == BT_FAILURE || feedback_status == BT_RUNNING) {
+                child_status = feedback_status
+                if feedback_status == BT_RUNNING {
+                    bt[0].has_running_action = true
+                    bt[0].running_action = aid
+                } else {
+                    bt[0].has_running_action = false
+                    bt[0].running_action = 0u32
+                }
+            } else if bt[0].nodes[ni as usize].instant_success {
+                child_status = BT_SUCCESS
+                bt[0].has_running_action = false
+                bt[0].running_action = 0u32
+            } else {
+                child_status = BT_RUNNING
+                bt[0].has_running_action = true
+                bt[0].running_action = aid
+            }
+            sp -= 1
+            continue
+        }
+        if kind == BT_INVERTER {
+            if stage == 0u32 {
+                if bt[0].nodes[ni as usize].child_count == 0u32 || sp >= MAX_BT_DEPTH {
+                    child_status = BT_FAILURE
+                    sp -= 1
+                } else {
+                    stack_stage[top] = 1u32
+                    stack_node[sp] = bt[0].nodes[ni as usize].children[0]
+                    stack_stage[sp] = 0u32
+                    sp += 1
+                }
+            } else {
+                if child_status == BT_SUCCESS {
+                    child_status = BT_FAILURE
+                } else if child_status == BT_FAILURE {
+                    child_status = BT_SUCCESS
+                }
+                sp -= 1
+            }
+            continue
+        }
+        if kind == BT_SELECTOR || kind == BT_SEQUENCE {
+            let cc = bt[0].nodes[ni as usize].child_count
+            if cc == 0u32 {
+                child_status = BT_FAILURE
+                if kind == BT_SEQUENCE {
+                    child_status = BT_SUCCESS
+                }
+                sp -= 1
+                continue
+            }
+            var cur_child = bt[0].nodes[ni as usize].resume_child
+            if stage == 1u32 {
+                if child_status == BT_RUNNING {
+                    // Keep resume_child pointing at the running child.
+                    sp -= 1
+                    continue
+                }
+                if kind == BT_SELECTOR && child_status == BT_SUCCESS {
+                    bt[0].nodes[ni as usize].resume_child = 0u32
+                    sp -= 1
+                    continue
+                }
+                if kind == BT_SEQUENCE && child_status == BT_FAILURE {
+                    bt[0].nodes[ni as usize].resume_child = 0u32
+                    sp -= 1
+                    continue
+                }
+                cur_child += 1u32
+                bt[0].nodes[ni as usize].resume_child = cur_child
+            }
+            if cur_child >= cc || cur_child >= MAX_BT_CHILDREN_U32 {
+                bt[0].nodes[ni as usize].resume_child = 0u32
+                if kind == BT_SELECTOR {
+                    child_status = BT_FAILURE
+                } else {
+                    child_status = BT_SUCCESS
+                }
+                sp -= 1
+                continue
+            }
+            if sp >= MAX_BT_DEPTH {
+                bt[0].nodes[ni as usize].resume_child = 0u32
+                child_status = BT_FAILURE
+                sp -= 1
+                continue
+            }
+            stack_stage[top] = 1u32
+            stack_node[sp] = bt[0].nodes[ni as usize].children[cur_child as usize]
+            stack_stage[sp] = 0u32
+            sp += 1
+            continue
+        }
+        child_status = BT_FAILURE
+        sp -= 1
+    }
+    if child_status == BT_READY {
+        child_status = BT_FAILURE
+    }
+    return BTTickResult.{ status: child_status, action_id: emitted_action, has_action: has_emitted, active_node: active_node }
+}

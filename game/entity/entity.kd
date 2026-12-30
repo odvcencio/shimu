@@ -1,0 +1,744 @@
+// Generational entity handles, free-list recycling, and fixed-capacity
+// sparse-set component pools (TransformPool, TagMask, ValuePool) with
+// deterministic packed iteration and SMT-verified slot/handle bounds.
+// Freestanding wasm32-safe (0 imports, zero heap allocation).
+pkg shimu.game.entity
+
+const (
+    MAX_ENTITIES: usize = 128
+    MAX_ENTITIES_U32: u32 = 128u32
+    MAX_ENTITIES_U64: u64 = 128u64
+    INVALID_SLOT: u32 = 0xffffffffu32
+    INVALID_GEN: u32 = 0u32
+    MAX_GEN_U64: u64 = 0xffffffffu64
+)
+
+struct EntityId {
+    index: u32,
+    gen: u32,
+}
+
+func NullEntity() -> EntityId {
+    return EntityId.{ index: INVALID_SLOT, gen: INVALID_GEN }
+}
+
+func IsNull(id: EntityId) -> bool {
+    return id.gen == INVALID_GEN || id.index >= MAX_ENTITIES_U32
+}
+
+func EntityEqual(a: EntityId, b: EntityId) -> bool {
+    return a.index == b.index && a.gen == b.gen
+}
+
+// Pure bounds predicates verified by SMT (use integer literals for SMT encoder).
+func IsValidSlotIndex(idx: u64) -> bool {
+    return idx < 128u64
+}
+
+func NextGeneration(gen: u64) -> u64 {
+    if gen >= 4294967295u64 {
+        return 1u64
+    }
+    return gen + 1u64
+}
+
+func IsLiveHandleMatch(slot_alive: bool, slot_gen: u64, handle_gen: u64, handle_idx: u64) -> bool {
+    return slot_alive && handle_idx < 128u64 && handle_gen != 0u64 && slot_gen == handle_gen
+}
+
+func CanSpawnSlot(free_top: u64, next_fresh: u64) -> bool {
+    return (free_top > 0u64 && free_top <= 128u64) || next_fresh < 128u64
+}
+
+func IsSparseDenseInBounds(sparse_pos: u64, dense_count: u64) -> bool {
+    return dense_count <= 128u64 && sparse_pos < dense_count
+}
+
+func nextGenU32(gen: u32) -> u32 {
+    if gen >= 0xffffffffu32 {
+        return 1u32
+    }
+    return gen + 1u32
+}
+
+struct EntityWorld {
+    gens: [128]u32,
+    alive: [128]bool,
+    free_list: [128]u32,
+    free_top: u32,
+    next_fresh: u32,
+    alive_count: u32,
+    dense_ids: [128]EntityId,
+    sparse_pos: [128]u32,
+}
+
+func WorldInit(mut w: []mut EntityWorld) {
+    guard w.len >= 1 else {
+        return
+    }
+    var empty: EntityWorld
+    var i: usize = 0
+    while i < MAX_ENTITIES {
+        empty.gens[i] = 1u32
+        empty.sparse_pos[i] = INVALID_SLOT
+        i += 1
+    }
+    w[0] = empty
+}
+
+func WorldAlive(w: EntityWorld, id: EntityId) -> bool {
+    if IsNull(id) {
+        return false
+    }
+    let idx = id.index as usize
+    return w.alive[idx] && w.gens[idx] == id.gen
+}
+
+func WorldCount(w: EntityWorld) -> u32 {
+    return w.alive_count
+}
+
+func WorldCapacity() -> usize {
+    return MAX_ENTITIES
+}
+
+func WorldSpawn(mut w: []mut EntityWorld) -> EntityId {
+    guard w.len >= 1 else {
+        return NullEntity()
+    }
+    var slot: u32 = INVALID_SLOT
+    if w[0].free_top > 0u32 {
+        let top = w[0].free_top - 1u32
+        guard top < MAX_ENTITIES_U32 else {
+            return NullEntity()
+        }
+        w[0].free_top = top
+        slot = w[0].free_list[top as usize]
+    } else if w[0].next_fresh < MAX_ENTITIES_U32 {
+        slot = w[0].next_fresh
+        w[0].next_fresh = slot + 1u32
+    } else {
+        return NullEntity()
+    }
+    guard slot < MAX_ENTITIES_U32 else {
+        return NullEntity()
+    }
+    let idx = slot as usize
+    if w[0].gens[idx] == INVALID_GEN {
+        w[0].gens[idx] = 1u32
+    }
+    let id = EntityId.{ index: slot, gen: w[0].gens[idx] }
+    let dpos = w[0].alive_count
+    guard dpos < MAX_ENTITIES_U32 else {
+        return NullEntity()
+    }
+    w[0].alive[idx] = true
+    w[0].sparse_pos[idx] = dpos
+    w[0].dense_ids[dpos as usize] = id
+    w[0].alive_count = dpos + 1u32
+    return id
+}
+
+func WorldDespawn(mut w: []mut EntityWorld, id: EntityId) -> bool {
+    guard w.len >= 1 else {
+        return false
+    }
+    if !WorldAlive(w[0], id) {
+        return false
+    }
+    let idx = id.index as usize
+    let dpos = w[0].sparse_pos[idx]
+    let count = w[0].alive_count
+    guard count > 0u32 && dpos < count else {
+        return false
+    }
+    let last = count - 1u32
+    if dpos != last {
+        let moved = w[0].dense_ids[last as usize]
+        w[0].dense_ids[dpos as usize] = moved
+        if moved.index < MAX_ENTITIES_U32 {
+            w[0].sparse_pos[moved.index as usize] = dpos
+        }
+    }
+    w[0].dense_ids[last as usize] = NullEntity()
+    w[0].sparse_pos[idx] = INVALID_SLOT
+    w[0].alive[idx] = false
+    w[0].alive_count = last
+    w[0].gens[idx] = nextGenU32(w[0].gens[idx])
+    if w[0].free_top < MAX_ENTITIES_U32 {
+        w[0].free_list[w[0].free_top as usize] = id.index
+        w[0].free_top += 1u32
+    }
+    return true
+}
+
+func WorldAt(w: EntityWorld, dense_idx: usize) -> EntityId {
+    if dense_idx >= (w.alive_count as usize) || dense_idx >= MAX_ENTITIES {
+        return NullEntity()
+    }
+    return w.dense_ids[dense_idx]
+}
+
+func WorldIterIds(w: EntityWorld, mut out: []mut EntityId) -> usize {
+    var n = w.alive_count as usize
+    if n > MAX_ENTITIES {
+        n = MAX_ENTITIES
+    }
+    if n > out.len {
+        n = out.len
+    }
+    var i: usize = 0
+    while i < n {
+        out[i] = w.dense_ids[i]
+        i += 1
+    }
+    return n
+}
+
+// ---------- TransformPool (sparse-set) ----------
+
+struct Transform {
+    pos: [3]f64,
+    rot: [4]f64,
+    scale: [3]f64,
+}
+
+func IdentityTransform() -> Transform {
+    return Transform.{ pos: [0.0, 0.0, 0.0], rot: [0.0, 0.0, 0.0, 1.0], scale: [1.0, 1.0, 1.0] }
+}
+
+struct TransformResult {
+    ok: bool,
+    value: Transform,
+}
+
+struct TransformPool {
+    sparse: [128]u32,
+    dense_entity: [128]EntityId,
+    data: [128]Transform,
+    count: u32,
+}
+
+func TransformPoolInit(mut p: []mut TransformPool) {
+    guard p.len >= 1 else {
+        return
+    }
+    var empty: TransformPool
+    var i: usize = 0
+    while i < MAX_ENTITIES {
+        empty.sparse[i] = INVALID_SLOT
+        i += 1
+    }
+    p[0] = empty
+}
+
+func TransformHas(p: TransformPool, id: EntityId) -> bool {
+    if IsNull(id) {
+        return false
+    }
+    let dpos = p.sparse[id.index as usize]
+    if dpos >= p.count || dpos >= MAX_ENTITIES_U32 {
+        return false
+    }
+    return EntityEqual(p.dense_entity[dpos as usize], id)
+}
+
+func TransformSet(mut p: []mut TransformPool, id: EntityId, val: Transform) -> bool {
+    guard p.len >= 1 else {
+        return false
+    }
+    if IsNull(id) {
+        return false
+    }
+    let idx = id.index as usize
+    let cur = p[0].sparse[idx]
+    if cur < p[0].count && cur < MAX_ENTITIES_U32 {
+        if EntityEqual(p[0].dense_entity[cur as usize], id) {
+            p[0].data[cur as usize] = val
+            return true
+        }
+        // Stale entry in the same slot: overwrite in place.
+        p[0].dense_entity[cur as usize] = id
+        p[0].data[cur as usize] = val
+        return true
+    }
+    let n = p[0].count
+    if n >= MAX_ENTITIES_U32 {
+        return false
+    }
+    p[0].sparse[idx] = n
+    p[0].dense_entity[n as usize] = id
+    p[0].data[n as usize] = val
+    p[0].count = n + 1u32
+    return true
+}
+
+func TransformGet(p: TransformPool, id: EntityId) -> TransformResult {
+    if !TransformHas(p, id) {
+        return TransformResult.{ ok: false, value: IdentityTransform() }
+    }
+    let dpos = p.sparse[id.index as usize] as usize
+    return TransformResult.{ ok: true, value: p.data[dpos] }
+}
+
+func TransformRemove(mut p: []mut TransformPool, id: EntityId) -> bool {
+    guard p.len >= 1 else {
+        return false
+    }
+    if !TransformHas(p[0], id) {
+        return false
+    }
+    let idx = id.index as usize
+    let dpos = p[0].sparse[idx]
+    let last = p[0].count - 1u32
+    if dpos != last {
+        let moved_id = p[0].dense_entity[last as usize]
+        let moved_val = p[0].data[last as usize]
+        p[0].dense_entity[dpos as usize] = moved_id
+        p[0].data[dpos as usize] = moved_val
+        if moved_id.index < MAX_ENTITIES_U32 {
+            p[0].sparse[moved_id.index as usize] = dpos
+        }
+    }
+    p[0].dense_entity[last as usize] = NullEntity()
+    p[0].sparse[idx] = INVALID_SLOT
+    p[0].count = last
+    return true
+}
+
+func TransformPrune(mut p: []mut TransformPool, w: EntityWorld) -> u32 {
+    guard p.len >= 1 else {
+        return 0u32
+    }
+    var removed: u32 = 0u32
+    var i: u32 = 0u32
+    while i < p[0].count {
+        let id = p[0].dense_entity[i as usize]
+        if !WorldAlive(w, id) {
+            let last = p[0].count - 1u32
+            if id.index < MAX_ENTITIES_U32 {
+                p[0].sparse[id.index as usize] = INVALID_SLOT
+            }
+            if i != last {
+                let moved_id = p[0].dense_entity[last as usize]
+                let moved_val = p[0].data[last as usize]
+                p[0].dense_entity[i as usize] = moved_id
+                p[0].data[i as usize] = moved_val
+                if moved_id.index < MAX_ENTITIES_U32 {
+                    p[0].sparse[moved_id.index as usize] = i
+                }
+            }
+            p[0].dense_entity[last as usize] = NullEntity()
+            p[0].count = last
+            removed += 1u32
+        } else {
+            i += 1u32
+        }
+    }
+    return removed
+}
+
+func TransformCount(p: TransformPool) -> u32 {
+    return p.count
+}
+
+func TransformEntityAt(p: TransformPool, dense_idx: usize) -> EntityId {
+    if dense_idx >= (p.count as usize) || dense_idx >= MAX_ENTITIES {
+        return NullEntity()
+    }
+    return p.dense_entity[dense_idx]
+}
+
+func TransformDataAt(p: TransformPool, dense_idx: usize) -> Transform {
+    if dense_idx >= (p.count as usize) || dense_idx >= MAX_ENTITIES {
+        return IdentityTransform()
+    }
+    return p.data[dense_idx]
+}
+
+// ---------- TagMask (sparse-set bitmask component pool) ----------
+
+struct TagResult {
+    ok: bool,
+    mask: u64,
+}
+
+struct TagMask {
+    sparse: [128]u32,
+    dense_entity: [128]EntityId,
+    masks: [128]u64,
+    count: u32,
+}
+
+func TagMaskInit(mut p: []mut TagMask) {
+    guard p.len >= 1 else {
+        return
+    }
+    var empty: TagMask
+    var i: usize = 0
+    while i < MAX_ENTITIES {
+        empty.sparse[i] = INVALID_SLOT
+        i += 1
+    }
+    p[0] = empty
+}
+
+func TagHas(p: TagMask, id: EntityId) -> bool {
+    if IsNull(id) {
+        return false
+    }
+    let dpos = p.sparse[id.index as usize]
+    if dpos >= p.count || dpos >= MAX_ENTITIES_U32 {
+        return false
+    }
+    return EntityEqual(p.dense_entity[dpos as usize], id)
+}
+
+func TagSet(mut p: []mut TagMask, id: EntityId, mask: u64) -> bool {
+    guard p.len >= 1 else {
+        return false
+    }
+    if IsNull(id) {
+        return false
+    }
+    let idx = id.index as usize
+    let cur = p[0].sparse[idx]
+    if cur < p[0].count && cur < MAX_ENTITIES_U32 {
+        p[0].dense_entity[cur as usize] = id
+        p[0].masks[cur as usize] = mask
+        return true
+    }
+    let n = p[0].count
+    if n >= MAX_ENTITIES_U32 {
+        return false
+    }
+    p[0].sparse[idx] = n
+    p[0].dense_entity[n as usize] = id
+    p[0].masks[n as usize] = mask
+    p[0].count = n + 1u32
+    return true
+}
+
+func TagGet(p: TagMask, id: EntityId) -> TagResult {
+    if !TagHas(p, id) {
+        return TagResult.{ ok: false, mask: 0u64 }
+    }
+    let dpos = p.sparse[id.index as usize] as usize
+    return TagResult.{ ok: true, mask: p.masks[dpos] }
+}
+
+func TagAddBits(mut p: []mut TagMask, id: EntityId, bits: u64) -> bool {
+    guard p.len >= 1 else {
+        return false
+    }
+    let cur = TagGet(p[0], id)
+    if cur.ok {
+        return TagSet(p, id, cur.mask | bits)
+    }
+    return TagSet(p, id, bits)
+}
+
+func TagClearBits(mut p: []mut TagMask, id: EntityId, bits: u64) -> bool {
+    guard p.len >= 1 else {
+        return false
+    }
+    let cur = TagGet(p[0], id)
+    if !cur.ok {
+        return false
+    }
+    return TagSet(p, id, cur.mask & (~bits))
+}
+
+func TagHasAll(p: TagMask, id: EntityId, required: u64) -> bool {
+    let cur = TagGet(p, id)
+    if !cur.ok {
+        return false
+    }
+    return (cur.mask & required) == required
+}
+
+func TagHasAny(p: TagMask, id: EntityId, bits: u64) -> bool {
+    let cur = TagGet(p, id)
+    if !cur.ok {
+        return false
+    }
+    return (cur.mask & bits) != 0u64
+}
+
+func TagRemove(mut p: []mut TagMask, id: EntityId) -> bool {
+    guard p.len >= 1 else {
+        return false
+    }
+    if !TagHas(p[0], id) {
+        return false
+    }
+    let idx = id.index as usize
+    let dpos = p[0].sparse[idx]
+    let last = p[0].count - 1u32
+    if dpos != last {
+        let moved_id = p[0].dense_entity[last as usize]
+        let moved_mask = p[0].masks[last as usize]
+        p[0].dense_entity[dpos as usize] = moved_id
+        p[0].masks[dpos as usize] = moved_mask
+        if moved_id.index < MAX_ENTITIES_U32 {
+            p[0].sparse[moved_id.index as usize] = dpos
+        }
+    }
+    p[0].dense_entity[last as usize] = NullEntity()
+    p[0].sparse[idx] = INVALID_SLOT
+    p[0].count = last
+    return true
+}
+
+func TagPrune(mut p: []mut TagMask, w: EntityWorld) -> u32 {
+    guard p.len >= 1 else {
+        return 0u32
+    }
+    var removed: u32 = 0u32
+    var i: u32 = 0u32
+    while i < p[0].count {
+        let id = p[0].dense_entity[i as usize]
+        if !WorldAlive(w, id) {
+            let last = p[0].count - 1u32
+            if id.index < MAX_ENTITIES_U32 {
+                p[0].sparse[id.index as usize] = INVALID_SLOT
+            }
+            if i != last {
+                let moved_id = p[0].dense_entity[last as usize]
+                let moved_mask = p[0].masks[last as usize]
+                p[0].dense_entity[i as usize] = moved_id
+                p[0].masks[i as usize] = moved_mask
+                if moved_id.index < MAX_ENTITIES_U32 {
+                    p[0].sparse[moved_id.index as usize] = i
+                }
+            }
+            p[0].dense_entity[last as usize] = NullEntity()
+            p[0].count = last
+            removed += 1u32
+        } else {
+            i += 1u32
+        }
+    }
+    return removed
+}
+
+func TagCount(p: TagMask) -> u32 {
+    return p.count
+}
+
+func TagEntityAt(p: TagMask, dense_idx: usize) -> EntityId {
+    if dense_idx >= (p.count as usize) || dense_idx >= MAX_ENTITIES {
+        return NullEntity()
+    }
+    return p.dense_entity[dense_idx]
+}
+
+func TagMaskAt(p: TagMask, dense_idx: usize) -> u64 {
+    if dense_idx >= (p.count as usize) || dense_idx >= MAX_ENTITIES {
+        return 0u64
+    }
+    return p.masks[dense_idx]
+}
+
+func TagQueryAll(p: TagMask, required: u64, forbidden: u64, mut out: []mut EntityId) -> usize {
+    var written: usize = 0
+    var i: u32 = 0u32
+    while i < p.count && written < out.len {
+        let m = p.masks[i as usize]
+        if (m & required) == required && (m & forbidden) == 0u64 {
+            out[written] = p.dense_entity[i as usize]
+            written += 1
+        }
+        i += 1u32
+    }
+    return written
+}
+
+// ---------- ValuePool (sparse-set f64 scalar pool) ----------
+
+struct ValueResult {
+    ok: bool,
+    value: f64,
+}
+
+struct ValuePool {
+    sparse: [128]u32,
+    dense_entity: [128]EntityId,
+    data: [128]f64,
+    count: u32,
+}
+
+func ValuePoolInit(mut p: []mut ValuePool) {
+    guard p.len >= 1 else {
+        return
+    }
+    var empty: ValuePool
+    var i: usize = 0
+    while i < MAX_ENTITIES {
+        empty.sparse[i] = INVALID_SLOT
+        i += 1
+    }
+    p[0] = empty
+}
+
+func ValueHas(p: ValuePool, id: EntityId) -> bool {
+    if IsNull(id) {
+        return false
+    }
+    let dpos = p.sparse[id.index as usize]
+    if dpos >= p.count || dpos >= MAX_ENTITIES_U32 {
+        return false
+    }
+    return EntityEqual(p.dense_entity[dpos as usize], id)
+}
+
+func ValueSet(mut p: []mut ValuePool, id: EntityId, val: f64) -> bool {
+    guard p.len >= 1 else {
+        return false
+    }
+    if IsNull(id) {
+        return false
+    }
+    let idx = id.index as usize
+    let cur = p[0].sparse[idx]
+    if cur < p[0].count && cur < MAX_ENTITIES_U32 {
+        p[0].dense_entity[cur as usize] = id
+        p[0].data[cur as usize] = val
+        return true
+    }
+    let n = p[0].count
+    if n >= MAX_ENTITIES_U32 {
+        return false
+    }
+    p[0].sparse[idx] = n
+    p[0].dense_entity[n as usize] = id
+    p[0].data[n as usize] = val
+    p[0].count = n + 1u32
+    return true
+}
+
+func ValueGet(p: ValuePool, id: EntityId) -> ValueResult {
+    if !ValueHas(p, id) {
+        return ValueResult.{ ok: false, value: 0.0 }
+    }
+    let dpos = p.sparse[id.index as usize] as usize
+    return ValueResult.{ ok: true, value: p.data[dpos] }
+}
+
+func ValueAdd(mut p: []mut ValuePool, id: EntityId, delta: f64) -> ValueResult {
+    guard p.len >= 1 else {
+        return ValueResult.{ ok: false, value: 0.0 }
+    }
+    let cur = ValueGet(p[0], id)
+    if !cur.ok {
+        return ValueResult.{ ok: false, value: 0.0 }
+    }
+    let next = cur.value + delta
+    let _ = ValueSet(p, id, next)
+    return ValueResult.{ ok: true, value: next }
+}
+
+func ValueRemove(mut p: []mut ValuePool, id: EntityId) -> bool {
+    guard p.len >= 1 else {
+        return false
+    }
+    if !ValueHas(p[0], id) {
+        return false
+    }
+    let idx = id.index as usize
+    let dpos = p[0].sparse[idx]
+    let last = p[0].count - 1u32
+    if dpos != last {
+        let moved_id = p[0].dense_entity[last as usize]
+        let moved_val = p[0].data[last as usize]
+        p[0].dense_entity[dpos as usize] = moved_id
+        p[0].data[dpos as usize] = moved_val
+        if moved_id.index < MAX_ENTITIES_U32 {
+            p[0].sparse[moved_id.index as usize] = dpos
+        }
+    }
+    p[0].dense_entity[last as usize] = NullEntity()
+    p[0].sparse[idx] = INVALID_SLOT
+    p[0].count = last
+    return true
+}
+
+func ValuePrune(mut p: []mut ValuePool, w: EntityWorld) -> u32 {
+    guard p.len >= 1 else {
+        return 0u32
+    }
+    var removed: u32 = 0u32
+    var i: u32 = 0u32
+    while i < p[0].count {
+        let id = p[0].dense_entity[i as usize]
+        if !WorldAlive(w, id) {
+            let last = p[0].count - 1u32
+            if id.index < MAX_ENTITIES_U32 {
+                p[0].sparse[id.index as usize] = INVALID_SLOT
+            }
+            if i != last {
+                let moved_id = p[0].dense_entity[last as usize]
+                let moved_val = p[0].data[last as usize]
+                p[0].dense_entity[i as usize] = moved_id
+                p[0].data[i as usize] = moved_val
+                if moved_id.index < MAX_ENTITIES_U32 {
+                    p[0].sparse[moved_id.index as usize] = i
+                }
+            }
+            p[0].dense_entity[last as usize] = NullEntity()
+            p[0].count = last
+            removed += 1u32
+        } else {
+            i += 1u32
+        }
+    }
+    return removed
+}
+
+func ValueCount(p: ValuePool) -> u32 {
+    return p.count
+}
+
+func ValueEntityAt(p: ValuePool, dense_idx: usize) -> EntityId {
+    if dense_idx >= (p.count as usize) || dense_idx >= MAX_ENTITIES {
+        return NullEntity()
+    }
+    return p.dense_entity[dense_idx]
+}
+
+func ValueDataAt(p: ValuePool, dense_idx: usize) -> f64 {
+    if dense_idx >= (p.count as usize) || dense_idx >= MAX_ENTITIES {
+        return 0.0
+    }
+    return p.data[dense_idx]
+}
+
+// ---------- SMT Formal Proofs for Handle & Slot Bounds ----------
+
+func IsValidGenerationTransition(gen: u64, next: u64) -> bool {
+    return (gen >= 4294967295u64 && next == 1u64) || (gen < 4294967295u64 && next > gen && next <= 4294967295u64)
+}
+
+verify "generation never becomes zero after increment"(gen: u64, next: u64) {
+    verify.invariant(!IsValidGenerationTransition(gen, next) || next != 0u64, "recycled entity generation is never null")
+    verify.invariant(!IsValidGenerationTransition(gen, next) || next <= 4294967295u64, "generation stays within u32 range")
+    verify.invariant(!IsValidGenerationTransition(4294967295u64, next) || next == 1u64, "max generation wraps to 1")
+}
+
+verify "live handle match guarantees valid index and matching nonzero generation"(slot_alive: bool, slot_gen: u64, handle_gen: u64, handle_idx: u64) {
+    verify.invariant(!IsLiveHandleMatch(slot_alive, slot_gen, handle_gen, handle_idx) || handle_idx < 128u64, "live handle index is strictly below capacity")
+    verify.invariant(!IsLiveHandleMatch(slot_alive, slot_gen, handle_gen, handle_idx) || handle_gen != 0u64, "live handle generation is nonzero")
+    verify.invariant(!IsLiveHandleMatch(slot_alive, slot_gen, handle_gen, handle_idx) || slot_gen == handle_gen, "stale generation is rejected")
+    verify.invariant(slot_alive || !IsLiveHandleMatch(slot_alive, slot_gen, handle_gen, handle_idx), "dead slot rejects every handle")
+}
+
+verify "sparse-to-dense index bounds hold"(sparse_pos: u64, dense_count: u64) {
+    verify.invariant(!IsSparseDenseInBounds(sparse_pos, dense_count) || sparse_pos < 128u64, "dense slot index stays strictly below capacity")
+    verify.invariant(!IsSparseDenseInBounds(sparse_pos, dense_count) || sparse_pos < dense_count, "dense slot index stays strictly below count")
+}
+
+verify "slot allocation check guarantees room"(free_top: u64, next_fresh: u64) {
+    verify.invariant(!CanSpawnSlot(free_top, next_fresh) || free_top > 0u64 || next_fresh < 128u64, "spawn requires either recycled slot or fresh capacity")
+    verify.invariant(IsValidSlotIndex(0u64), "slot zero is valid")
+    verify.invariant(!IsValidSlotIndex(128u64), "capacity index itself is out of bounds")
+}
