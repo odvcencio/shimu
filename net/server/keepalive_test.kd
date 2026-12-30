@@ -54,6 +54,106 @@ func testCountHandler(req: &http.Request) -> bool {
     return !text.Equal(req.path, b"/stop")
 }
 
+func testEchoKeepAliveHandler(req: &http.Request) -> bool uses /net:rw {
+    let pol = DefaultConnectionPolicy()
+    let keep = ShouldKeepAlive(req, 1, &pol)
+    if text.Equal(req.path, b"/one") {
+        return SendKeepAlivePlain(req.fd, 200, b"X-Test: 1\r\n", b"first", keep)
+    }
+    if text.Equal(req.path, b"/two") {
+        return SendKeepAlivePlain(req.fd, 200, b"", b"second", keep)
+    }
+    if text.Equal(req.path, b"/three") {
+        return SendKeepAlivePlain(req.fd, 200, b"", b"third", keep)
+    }
+    return SendKeepAlivePlain(req.fd, 404, b"", b"missing", keep)
+}
+
+func parseContentLengthForTest(hdrs: []u8) -> ?usize {
+    let needle = b"Content-Length: "
+    let idx = text.IndexOfSub(hdrs, needle)
+    guard idx >= 0 else {
+        return none
+    }
+    var pos = (idx as usize) + needle.len
+    var val: usize = 0
+    var seen = false
+    while pos < hdrs.len && hdrs[pos] >= 48u8 && hdrs[pos] <= 57u8 {
+        val = val * 10 + ((hdrs[pos] - 48u8) as usize)
+        pos += 1
+        seen = true
+    }
+    if !seen {
+        return none
+    }
+    return some(val)
+}
+
+func readOneFramedResponse(peer: i32, mut buf: []mut u8, buffered: &mut usize) -> usize uses /net:rw {
+    var hdrEnd: i64 = -1
+    var totalNeeded: usize = 0
+    while true {
+        if *buffered > 0 && hdrEnd < 0 {
+            hdrEnd = text.IndexOfSub(buf[0..*buffered], b"\r\n\r\n")
+            if hdrEnd >= 0 {
+                let bodyStart = (hdrEnd as usize) + 4
+                let clOpt = parseContentLengthForTest(buf[0..hdrEnd as usize])
+                assert(clOpt.is_some())
+                totalNeeded = bodyStart + clOpt.val
+            }
+        }
+        if hdrEnd >= 0 && *buffered >= totalNeeded {
+            return totalNeeded
+        }
+        assert(*buffered < buf.len)
+        let rd = net.read_timeout(peer, buf[*buffered..buf.len], 2000)
+        assert(rd.err == 0 && rd.val > 0)
+        *buffered += rd.val
+    }
+    return 0
+}
+
+func consumeBuffered(mut buf: []mut u8, buffered: &mut usize, used: usize) {
+    let rem = *buffered - used
+    for i in 0..rem {
+        buf[i] = buf[used + i]
+    }
+    *buffered = rem
+}
+
+test "SendKeepAliveBytes emits security headers, keep-alive vs close, and rejects CRLF injection" {
+    var out: [2048]u8
+    let kaLen = FormatKeepAliveResponse(200, b"text/plain; charset=utf-8", b"X-Req: 7\r\n", b"ok", true, out[..], true)
+    assert(kaLen > 0)
+    let ka = out[0..kaLen]
+    assert(text.IndexOfSub(ka, b"HTTP/1.1 200 OK\r\n") == 0)
+    assert(text.IndexOfSub(ka, b"X-Content-Type-Options: nosniff\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"Referrer-Policy: strict-origin-when-cross-origin\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"X-Frame-Options: DENY\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"X-Req: 7\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"Content-Type: text/plain; charset=utf-8\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"Content-Length: 2\r\n") >= 0)
+    assert(text.IndexOfSub(ka, b"Connection: keep-alive\r\n\r\nok") >= 0)
+
+    let clLen = FormatKeepAliveResponse(404, b"text/plain", b"", b"nope", false, out[..], true)
+    assert(clLen > 0)
+    let cl = out[0..clLen]
+    assert(text.IndexOfSub(cl, b"HTTP/1.1 404 Not Found\r\n") == 0)
+    assert(text.IndexOfSub(cl, b"Connection: close\r\n\r\nnope") >= 0)
+
+    // Reject CR/LF injection in mime and extraHeaders, bare LF, empty line, missing colon, empty mime, bad status.
+    assert(FormatKeepAliveResponse(200, b"text/plain\r\nInjected: 1", b"", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(200, b"text/plain\nInjected: 1", b"", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(200, b"", b"", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(200, b"text/plain", b"X-A: 1\r\n\r\nX-B: 2\r\n", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(200, b"text/plain", b"X-A: 1\n", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(200, b"text/plain", b"X-NoTrailing", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(200, b"text/plain", b"NoColon\r\n", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(200, b"text/plain", b"X-Bad: a\rb\r\n", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(99, b"text/plain", b"", b"x", true, out[..], true) == 0)
+    assert(FormatKeepAliveResponse(1000, b"text/plain", b"", b"x", true, out[..], true) == 0)
+}
+
 test "ServeKeepAlive serves multiple HTTP/1.1 requests and stops on Connection close" uses /net:rw {
     let l = http.Bind("127.0.0.1:0")?
     defer l.Close()
@@ -92,4 +192,157 @@ test "ServeKeepAlive serves multiple HTTP/1.1 requests and stops on Connection c
     let sent3 = net.write_timeout(peer, reqStop, 1000)
     assert(sent3.err == 0 && sent3.val == reqStop.len)
     assert(ServeKeepAlive(fd, buf[..], &pol2, testCountHandler) == 1)
+}
+
+test "SendKeepAlivePlain round-trips 3 sequential requests over one persistent TCP socket" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    let peer = dialListener(&l)?
+    defer net.close(peer)
+    let fd = l.AcceptClient(1000) ?? -1
+    assert(fd >= 0)
+    defer net.close(fd)
+
+    let pol = ConnectionPolicy.{
+        max_requests: 8,
+        idle_timeout_ms: 2000,
+        allow_http10_keepalive: true,
+    }
+
+    var served: usize = 0
+    var srvBuf: [2048]u8
+    var cliBuf: [2048]u8
+    var buffered: usize = 0
+    var largeOk = false
+
+    par {
+        {
+            // Direct keep-alive loop (no function value, so Kuda's par race checker accepts it).
+            while policy_active(&pol, served) {
+                let reqOpt = Receive(fd, srvBuf[..], pol.idle_timeout_ms)
+                guard reqOpt.is_some() else {
+                    break
+                }
+                let req = reqOpt.val
+                let keep = ShouldKeepAlive(&req, served + 1, &pol)
+                let ok = testEchoKeepAliveHandler(&req)
+                served += 1
+                if !ok || !keep {
+                    break
+                }
+            }
+        }
+        {
+            let r1 = b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            let w1 = net.write_timeout(peer, r1, 2000)
+            assert(w1.err == 0 && w1.val == r1.len)
+            let n1 = readOneFramedResponse(peer, cliBuf[..], &mut buffered)
+            assert(text.IndexOfSub(cliBuf[0..n1], b"X-Test: 1\r\n") >= 0)
+            assert(text.IndexOfSub(cliBuf[0..n1], b"Connection: keep-alive\r\n\r\nfirst") >= 0)
+            consumeBuffered(cliBuf[..], &mut buffered, n1)
+
+            let r2 = b"GET /two HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            let w2 = net.write_timeout(peer, r2, 2000)
+            assert(w2.err == 0 && w2.val == r2.len)
+            let n2 = readOneFramedResponse(peer, cliBuf[..], &mut buffered)
+            assert(text.IndexOfSub(cliBuf[0..n2], b"Connection: keep-alive\r\n\r\nsecond") >= 0)
+            consumeBuffered(cliBuf[..], &mut buffered, n2)
+
+            let r3 = b"GET /three HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let w3 = net.write_timeout(peer, r3, 2000)
+            assert(w3.err == 0 && w3.val == r3.len)
+            let n3 = readOneFramedResponse(peer, cliBuf[..], &mut buffered)
+            assert(text.IndexOfSub(cliBuf[0..n3], b"Connection: close\r\n\r\nthird") >= 0)
+            consumeBuffered(cliBuf[..], &mut buffered, n3)
+            largeOk = true
+        }
+    }
+    assert(largeOk)
+    assert(served == 3)
+}
+
+func policy_active(pol: &ConnectionPolicy, served: usize) -> bool {
+    return pol.max_requests == 0 || served < pol.max_requests
+}
+
+test "ServeKeepAlive invokes SendKeepAlivePlain handler over persistent socket" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    let peer = dialListener(&l)?
+    defer net.close(peer)
+    let fd = l.AcceptClient(1000) ?? -1
+    assert(fd >= 0)
+    defer net.close(fd)
+
+    let pol = ConnectionPolicy.{
+        max_requests: 2,
+        idle_timeout_ms: 1000,
+        allow_http10_keepalive: true,
+    }
+    var srvBuf: [2048]u8
+    var cliBuf: [2048]u8
+    var buffered: usize = 0
+
+    let r1 = b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let w1 = net.write_timeout(peer, r1, 1000)
+    assert(w1.err == 0 && w1.val == r1.len)
+    let r1Only = ConnectionPolicy.{
+        max_requests: 1,
+        idle_timeout_ms: 1000,
+        allow_http10_keepalive: true,
+    }
+    assert(ServeKeepAlive(fd, srvBuf[..], &r1Only, testEchoKeepAliveHandler) == 1)
+    let n1 = readOneFramedResponse(peer, cliBuf[..], &mut buffered)
+    assert(text.IndexOfSub(cliBuf[0..n1], b"Connection: keep-alive\r\n\r\nfirst") >= 0)
+    consumeBuffered(cliBuf[..], &mut buffered, n1)
+
+    let r2 = b"GET /two HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let w2 = net.write_timeout(peer, r2, 1000)
+    assert(w2.err == 0 && w2.val == r2.len)
+    let r3 = b"GET /three HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    assert(ServeKeepAlive(fd, srvBuf[..], &r1Only, testEchoKeepAliveHandler) == 1)
+    let n2 = readOneFramedResponse(peer, cliBuf[..], &mut buffered)
+    assert(text.IndexOfSub(cliBuf[0..n2], b"Connection: keep-alive\r\n\r\nsecond") >= 0)
+    consumeBuffered(cliBuf[..], &mut buffered, n2)
+
+    let w3 = net.write_timeout(peer, r3, 1000)
+    assert(w3.err == 0 && w3.val == r3.len)
+    assert(ServeKeepAlive(fd, srvBuf[..], &pol, testEchoKeepAliveHandler) == 1)
+    let n3 = readOneFramedResponse(peer, cliBuf[..], &mut buffered)
+    assert(text.IndexOfSub(cliBuf[0..n3], b"Connection: close\r\n\r\nthird") >= 0)
+    consumeBuffered(cliBuf[..], &mut buffered, n3)
+}
+
+test "SendKeepAliveBytes falls back cleanly for body exceeding 2048B coalesced buffer" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    let peer = dialListener(&l)?
+    defer net.close(peer)
+    let fd = l.AcceptClient(1000) ?? -1
+    assert(fd >= 0)
+    defer net.close(fd)
+
+    var bigBody: [3000]u8
+    for i in 0..bigBody.len {
+        bigBody[i] = (65 + (i % 26)) as u8
+    }
+    var recvBuf: [4096]u8
+    var sentOk = false
+    var buffered: usize = 0
+    par {
+        {
+            sentOk = SendKeepAliveBytes(fd, 200, b"application/octet-stream", b"", bigBody[..], false)
+        }
+        {
+            let used = readOneFramedResponse(peer, recvBuf[..], &mut buffered)
+            assert(text.IndexOfSub(recvBuf[0..used], b"Content-Length: 3000\r\n") >= 0)
+            assert(text.IndexOfSub(recvBuf[0..used], b"Connection: close\r\n\r\n") >= 0)
+            let hdrEnd = text.IndexOfSub(recvBuf[0..used], b"\r\n\r\n")
+            assert(hdrEnd >= 0)
+            let bodyStart = (hdrEnd as usize) + 4
+            assert(used - bodyStart == 3000)
+            assert(text.Equal(recvBuf[bodyStart..used], bigBody[..]))
+        }
+    }
+    assert(sentOk)
 }
