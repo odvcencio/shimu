@@ -354,16 +354,11 @@ func desktopBuildWriteAppRun(app_name: []u8, mut out: []mut u8) -> usize {
 
 func desktopBuildKudaArgs(spec: &DesktopBuildSpec, entry: str, want_seal: bool, want_io_uring: bool, want_tape: bool, want_facts: bool, mut dst: []mut str) -> usize {
     var n: usize = 0
-    if dst.len < 6 {
+    if dst.len < 5 {
         return dst.len + 1
     }
     dst[n] = "build"
     n += 1
-    dst[n] = "--target=native"
-    n += 1
-    var plat_arg_idx = n
-    // Store raw platform string; caller formats --platform=<os/arch> or passes spec flag.
-    let _ = plat_arg_idx
     dst[n] = match spec.target {
         DesktopBuildTarget.LinuxAmd64 => "--platform=linux/amd64",
         DesktopBuildTarget.LinuxArm64 => "--platform=linux/arm64",
@@ -410,6 +405,95 @@ func desktopBuildKudaArgs(spec: &DesktopBuildSpec, entry: str, want_seal: bool, 
     dst[n] = entry
     n += 1
     return n
+}
+
+func desktopBuildReadU32LE(src: []u8, off: usize) -> u32 {
+    if off + 4 > src.len {
+        return 0u32
+    }
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func desktopBuildIsPE64Sig(sig: []u8) -> bool {
+    return sig.len >= 6 && sig[0] == 0x50u8 && sig[1] == 0x45u8 && sig[2] == 0x00u8 && sig[3] == 0x00u8 && sig[4] == 0x64u8 && sig[5] == 0x86u8
+}
+
+// Validates emitted native executable header magic for each target platform:
+// - Linux amd64/arm64: \x7fELF, ELFCLASS64, little-endian, matching e_machine
+// - Darwin/iOS arm64:  \xcf\xfa\xed\xfe Mach-O 64-bit LE, CPU_TYPE_ARM64
+// - Windows amd64:     MZ DOS header + PE\0\0 + IMAGE_FILE_MACHINE_AMD64 (0x8664)
+func desktopBuildCheckBinaryMagicBytes(platform: DesktopBuildTarget, header: []u8) -> bool {
+    if platform == DesktopBuildTarget.LinuxAmd64 {
+        return header.len >= 20 && header[0] == 0x7fu8 && header[1] == 0x45u8 && header[2] == 0x4cu8 && header[3] == 0x46u8 && header[4] == 0x02u8 && header[5] == 0x01u8 && header[18] == 0x3eu8 && header[19] == 0x00u8
+    }
+    if platform == DesktopBuildTarget.LinuxArm64 {
+        return header.len >= 20 && header[0] == 0x7fu8 && header[1] == 0x45u8 && header[2] == 0x4cu8 && header[3] == 0x46u8 && header[4] == 0x02u8 && header[5] == 0x01u8 && header[18] == 0xb7u8 && header[19] == 0x00u8
+    }
+    if platform == DesktopBuildTarget.DarwinArm64 || platform == DesktopBuildTarget.IosArm64 {
+        return header.len >= 8 && header[0] == 0xcfu8 && header[1] == 0xfau8 && header[2] == 0xedu8 && header[3] == 0xfeu8 && header[4] == 0x0cu8 && header[5] == 0x00u8 && header[6] == 0x00u8 && header[7] == 0x01u8
+    }
+    // WindowsAmd64: MZ header + e_lfanew -> PE\0\0 + machine 0x8664 (LE).
+    if header.len < 64 || header[0] != 0x4du8 || header[1] != 0x5au8 {
+        return false
+    }
+    let pe_off = desktopBuildReadU32LE(header, 60) as usize
+    if pe_off < 64 || pe_off + 6 > header.len {
+        return false
+    }
+    return desktopBuildIsPE64Sig(header[pe_off..pe_off + 6])
+}
+
+func desktopBuildVerifyBinaryMagic(platform: DesktopBuildTarget, binPath: []u8) -> bool uses /fs:ro {
+    let f = fs.open_ro(binPath.as_str())
+    guard f.err == 0 else {
+        return false
+    }
+    let fd = f.val
+    defer fs.close(fd)
+    let sz_res = fs.fsize(fd)
+    guard sz_res.err == 0 && sz_res.val > 0u64 else {
+        return false
+    }
+    let file_size = sz_res.val
+    var buf: [4096]u8
+    let want: usize = if file_size < (buf.len as u64) {
+        file_size as usize
+    } else {
+        buf.len
+    }
+    var got: usize = 0
+    while got < want {
+        let r = fs.pread(fd, got as u64, buf[got..want])
+        guard r.err == 0 else {
+            return false
+        }
+        if r.val == 0 {
+            break
+        }
+        got += r.val
+    }
+    if platform == DesktopBuildTarget.WindowsAmd64 {
+        guard got >= 64 && buf[0] == 0x4du8 && buf[1] == 0x5au8 else {
+            return false
+        }
+        let pe_off = desktopBuildReadU32LE(buf[0..got], 60) as u64
+        guard pe_off >= 64u64 && pe_off + 6u64 <= file_size else {
+            return false
+        }
+        if (pe_off + 6u64) > (got as u64) {
+            var pe_sig: [6]u8
+            var pg: usize = 0
+            while pg < 6 {
+                let pr = fs.pread(fd, pe_off + (pg as u64), pe_sig[pg..6])
+                guard pr.err == 0 && pr.val > 0 else {
+                    return false
+                }
+                pg += pr.val
+            }
+            return desktopBuildIsPE64Sig(pe_sig[0..6])
+        }
+    }
+    return desktopBuildCheckBinaryMagicBytes(platform, buf[0..got])
 }
 
 func desktopBuildWriteFile(path: []u8, content: []u8) -> bool uses /fs:rw {
@@ -479,6 +563,10 @@ func desktopBuildPlatform(target: []u8) -> i32 uses /env:ro, /fs:rw, /io/stdout:
     let res = proc.spawn(exe[0..elen].as_str(), args[0..nargs])
     if res.err != 0 || res.val != 0 {
         println("Cross-compile failed for {}.", target.as_str())
+        return 1
+    }
+    guard desktopBuildVerifyBinaryMagic(parsed, spec.BinPath()) else {
+        println("Invalid binary header magic emitted for {} at {}.", target.as_str(), spec.BinPath().as_str())
         return 1
     }
     println("Built bundle {} ({})", spec.BundleDir().as_str(), spec.platform_str)
