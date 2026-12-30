@@ -1,0 +1,570 @@
+// shimu.web.islandtest — Pure-Kuda browserless island testing harness.
+//
+// Mounts SSR HTML containing [data-kdb] targets, dispatches events into
+// shimu.web.island.Frame (or applies raw KDB1 frames via shimu.web.kdb.Reader),
+// applies every KDB1 opcode to an in-memory DOM snapshot model, and asserts
+// text, attr, prop, class, style, html, remove, append_text, signal, and morph
+// mutations directly inside `kuda test` with zero browser and zero heap alloc.
+pkg shimu.web.islandtest
+
+import (
+    shimu.web.island
+    shimu.web.kdb
+    std.text
+)
+
+const MAX_NODES: usize = 16
+const MAX_KV: usize = 8
+const MAX_CLASSES: usize = 8
+const MAX_NAME: usize = 32
+const MAX_KEY: usize = 32
+const MAX_VAL: usize = 128
+const MAX_TEXT: usize = 256
+
+const BYTE_TAB: u8 = 9u8
+const BYTE_LF: u8 = 10u8
+const BYTE_CR: u8 = 13u8
+const BYTE_SPACE: u8 = 32u8
+const BYTE_DQUOTE: u8 = 34u8
+const BYTE_SQUOTE: u8 = 39u8
+const BYTE_SLASH: u8 = 47u8
+const BYTE_LT: u8 = 60u8
+const BYTE_EQ: u8 = 61u8
+const BYTE_GT: u8 = 62u8
+
+struct KVPair {
+    key: [32]u8,
+    key_len: usize,
+    val: [128]u8,
+    val_len: usize,
+}
+
+struct ClassItem {
+    name: [32]u8,
+    len: usize,
+}
+
+struct DomNode {
+    name: [32]u8,
+    name_len: usize,
+    target_id: u32,
+    text: [256]u8,
+    text_len: usize,
+    html: [256]u8,
+    html_len: usize,
+    attrs: [8]KVPair,
+    attr_count: usize,
+    props: [8]KVPair,
+    prop_count: usize,
+    styles: [8]KVPair,
+    style_count: usize,
+    classes: [8]ClassItem,
+    class_count: usize,
+    signal_key: [32]u8,
+    signal_key_len: usize,
+    signal_val: [128]u8,
+    signal_val_len: usize,
+    signal_count: u32,
+    morph_key: [32]u8,
+    morph_key_len: usize,
+    morph_val: [128]u8,
+    morph_val_len: usize,
+    morph_count: u32,
+    removed: bool,
+    active: bool,
+}
+
+struct IslandHarness {
+    nodes: [16]DomNode,
+    node_count: usize,
+    last_revision: u32,
+    has_revision: bool,
+    last_op_count: u16,
+    applied_ops: u32,
+    frame_count: u32,
+    missing_targets: u32,
+    parse_errors: u32,
+}
+
+func copyClamped(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func isWs(b: u8) -> bool {
+    return b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_LF || b == BYTE_CR
+}
+
+func isTruthyClassVal(v: []u8) -> bool {
+    return text.Equal(v, b"1") || text.EqIgnoreCaseASCII(v, b"true") || text.EqIgnoreCaseASCII(v, b"on") || text.EqIgnoreCaseASCII(v, b"add")
+}
+
+func setKV(mut items: []mut KVPair, count: usize, key: []u8, val: []u8) -> usize {
+    var i: usize = 0
+    while i < count {
+        if text.Equal(items[i].key[0..items[i].key_len], key) {
+            if val.len == 0 {
+                // Remove entry by shifting left.
+                var j = i
+                while j + 1 < count {
+                    items[j] = items[j + 1]
+                    j += 1
+                }
+                return count - 1
+            }
+            items[i].val_len = copyClamped(items[i].val[..], val)
+            return count
+        }
+        i += 1
+    }
+    if val.len == 0 {
+        return count
+    }
+    guard count < items.len else {
+        return count
+    }
+    items[count].key_len = copyClamped(items[count].key[..], key)
+    items[count].val_len = copyClamped(items[count].val[..], val)
+    return count + 1
+}
+
+func findKV(items: []KVPair, count: usize, key: []u8) -> ?[]u8 {
+    for i in 0..count {
+        if text.Equal(items[i].key[0..items[i].key_len], key) {
+            return some(items[i].val[0..items[i].val_len])
+        }
+    }
+    return none
+}
+
+func (n: &mut DomNode) setClass(name: []u8, active: bool) -> bool {
+    var i: usize = 0
+    while i < n.class_count {
+        if text.Equal(n.classes[i].name[0..n.classes[i].len], name) {
+            if !active {
+                var j = i
+                while j + 1 < n.class_count {
+                    n.classes[j] = n.classes[j + 1]
+                    j += 1
+                }
+                n.class_count -= 1
+            }
+            return true
+        }
+        i += 1
+    }
+    if !active {
+        return true
+    }
+    guard n.class_count < MAX_CLASSES else {
+        return false
+    }
+    let idx = n.class_count
+    n.classes[idx].len = copyClamped(n.classes[idx].name[..], name)
+    n.class_count += 1
+    return true
+}
+
+func (n: &DomNode) hasClass(name: []u8) -> bool {
+    for i in 0..n.class_count {
+        if text.Equal(n.classes[i].name[0..n.classes[i].len], name) {
+            return true
+        }
+    }
+    return false
+}
+
+// Init clears all harness state for reuse inside tests.
+func (h: &mut IslandHarness) Init() {
+    h.node_count = 0
+    h.last_revision = 0u32
+    h.has_revision = false
+    h.last_op_count = 0u16
+    h.applied_ops = 0u32
+    h.frame_count = 0u32
+    h.missing_targets = 0u32
+    h.parse_errors = 0u32
+    for i in 0..MAX_NODES {
+        h.nodes[i].active = false
+        h.nodes[i].removed = false
+        h.nodes[i].name_len = 0
+        h.nodes[i].text_len = 0
+        h.nodes[i].html_len = 0
+        h.nodes[i].attr_count = 0
+        h.nodes[i].prop_count = 0
+        h.nodes[i].style_count = 0
+        h.nodes[i].class_count = 0
+        h.nodes[i].signal_key_len = 0
+        h.nodes[i].signal_val_len = 0
+        h.nodes[i].signal_count = 0u32
+        h.nodes[i].morph_key_len = 0
+        h.nodes[i].morph_val_len = 0
+        h.nodes[i].morph_count = 0u32
+    }
+}
+
+func (h: &IslandHarness) findIndexByID(target_id: u32) -> ?usize {
+    for i in 0..h.node_count {
+        if h.nodes[i].active && h.nodes[i].target_id == target_id {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func (h: &IslandHarness) findIndexByName(name: []u8) -> ?usize {
+    return h.findIndexByID(kdb.HashID(name))
+}
+
+// MountTarget registers a [data-kdb] target directly with initial text content.
+func (h: &mut IslandHarness) MountTarget(name: []u8, initial_text: []u8) -> bool {
+    guard name.len > 0 else {
+        return false
+    }
+    let tid = kdb.HashID(name)
+    let existing = h.findIndexByID(tid)
+    if existing.is_some() {
+        let idx = existing.val
+        h.nodes[idx].text_len = copyClamped(h.nodes[idx].text[..], initial_text)
+        h.nodes[idx].removed = false
+        return true
+    }
+    guard h.node_count < MAX_NODES else {
+        return false
+    }
+    let idx = h.node_count
+    h.nodes[idx].active = true
+    h.nodes[idx].removed = false
+    h.nodes[idx].name_len = copyClamped(h.nodes[idx].name[..], name)
+    h.nodes[idx].target_id = tid
+    h.nodes[idx].text_len = copyClamped(h.nodes[idx].text[..], initial_text)
+    h.nodes[idx].html_len = 0
+    h.nodes[idx].attr_count = 0
+    h.nodes[idx].prop_count = 0
+    h.nodes[idx].style_count = 0
+    h.nodes[idx].class_count = 0
+    h.nodes[idx].signal_count = 0u32
+    h.nodes[idx].morph_count = 0u32
+    h.node_count += 1
+    return true
+}
+
+// Mount scans SSR HTML for elements bearing data-kdb="<target>" attributes
+// and populates the in-memory DOM snapshot with their initial text content.
+// Returns the number of mounted [data-kdb] targets.
+func (h: &mut IslandHarness) Mount(ssr_html: []u8) -> usize {
+    h.Init()
+    let marker = b"data-kdb"
+    var pos: usize = 0
+    var mounted: usize = 0
+    while pos + marker.len < ssr_html.len {
+        let found = text.Find(ssr_html[pos..], marker)
+        guard found.is_some() else {
+            break
+        }
+        var cur = pos + found.val + marker.len
+        while cur < ssr_html.len && isWs(ssr_html[cur]) {
+            cur += 1
+        }
+        if cur >= ssr_html.len || ssr_html[cur] != BYTE_EQ {
+            pos = cur
+            continue
+        }
+        cur += 1
+        while cur < ssr_html.len && isWs(ssr_html[cur]) {
+            cur += 1
+        }
+        if cur >= ssr_html.len || (ssr_html[cur] != BYTE_DQUOTE && ssr_html[cur] != BYTE_SQUOTE) {
+            pos = cur
+            continue
+        }
+        let quote = ssr_html[cur]
+        cur += 1
+        let valStart = cur
+        while cur < ssr_html.len && ssr_html[cur] != quote {
+            cur += 1
+        }
+        if cur >= ssr_html.len {
+            break
+        }
+        let targetName = ssr_html[valStart..cur]
+        cur += 1
+        // Find closing '>' of the opening tag, checking for self-closing '/>'.
+        var tagEnd = cur
+        var selfClosing = false
+        var inQuote: u8 = 0u8
+        while tagEnd < ssr_html.len {
+            let b = ssr_html[tagEnd]
+            if inQuote != 0u8 {
+                if b == inQuote {
+                    inQuote = 0u8
+                }
+            } else if b == BYTE_DQUOTE || b == BYTE_SQUOTE {
+                inQuote = b
+            } else if b == BYTE_GT {
+                if tagEnd > cur && ssr_html[tagEnd - 1] == BYTE_SLASH {
+                    selfClosing = true
+                }
+                break
+            }
+            tagEnd += 1
+        }
+        var initialText: []u8 = b""
+        if !selfClosing && tagEnd + 1 < ssr_html.len {
+            let textStart = tagEnd + 1
+            var textEnd = textStart
+            while textEnd < ssr_html.len && ssr_html[textEnd] != BYTE_LT {
+                textEnd += 1
+            }
+            initialText = ssr_html[textStart..textEnd]
+        }
+        if h.MountTarget(targetName, initialText) {
+            mounted += 1
+        }
+        pos = cur
+    }
+    return mounted
+}
+
+func (h: &mut IslandHarness) SetInitialAttr(target: []u8, key: []u8, val: []u8) -> bool {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    let idx = idxOpt.val
+    let c = h.nodes[idx].attr_count
+    h.nodes[idx].attr_count = setKV(h.nodes[idx].attrs[..], c, key, val)
+    return true
+}
+
+func (h: &mut IslandHarness) SetInitialClass(target: []u8, class_name: []u8) -> bool {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    return h.nodes[idxOpt.val].setClass(class_name, true)
+}
+
+// ApplyFrame decodes a raw KDB1 binary frame using shimu.web.kdb.Reader and
+// applies every op to the in-memory DOM snapshot. Returns true when the header
+// and all declared ops decoded cleanly.
+func (h: &mut IslandHarness) ApplyFrame(packet: []u8) -> bool {
+    var r: kdb.Reader
+    guard r.ParseHeader(packet) else {
+        h.parse_errors += 1u32
+        return false
+    }
+    h.last_revision = r.revision
+    h.has_revision = r.has_revision
+    h.last_op_count = r.op_count
+    h.frame_count += 1u32
+
+    var count: u16 = 0u16
+    while count < r.op_count {
+        var op: kdb.Op
+        guard kdb.NextOp(&mut r, &mut op) else {
+            h.parse_errors += 1u32
+            return false
+        }
+        count += 1u16
+        let key = kdb.OpKey(packet, &op)
+        let val = kdb.OpVal(packet, &op)
+        let idxOpt = h.findIndexByID(op.target_id)
+        guard idxOpt.is_some() else {
+            h.missing_targets += 1u32
+            continue
+        }
+        let idx = idxOpt.val
+        if op.op == kdb.KDB_TEXT {
+            h.nodes[idx].text_len = copyClamped(h.nodes[idx].text[..], val)
+        } else if op.op == kdb.KDB_ATTR {
+            let c = h.nodes[idx].attr_count
+            h.nodes[idx].attr_count = setKV(h.nodes[idx].attrs[..], c, key, val)
+        } else if op.op == kdb.KDB_PROP {
+            let c = h.nodes[idx].prop_count
+            h.nodes[idx].prop_count = setKV(h.nodes[idx].props[..], c, key, val)
+        } else if op.op == kdb.KDB_CLASS {
+            h.nodes[idx].setClass(key, isTruthyClassVal(val))
+        } else if op.op == kdb.KDB_STYLE {
+            let c = h.nodes[idx].style_count
+            h.nodes[idx].style_count = setKV(h.nodes[idx].styles[..], c, key, val)
+        } else if op.op == kdb.KDB_HTML {
+            h.nodes[idx].html_len = copyClamped(h.nodes[idx].html[..], val)
+            h.nodes[idx].text_len = copyClamped(h.nodes[idx].text[..], val)
+        } else if op.op == kdb.KDB_REMOVE {
+            h.nodes[idx].removed = true
+        } else if op.op == kdb.KDB_APPEND_TEXT {
+            let cur = h.nodes[idx].text_len
+            if cur < MAX_TEXT {
+                var take = val.len
+                if take > MAX_TEXT - cur {
+                    take = MAX_TEXT - cur
+                }
+                for j in 0..take {
+                    h.nodes[idx].text[cur + j] = val[j]
+                }
+                h.nodes[idx].text_len = cur + take
+            }
+        } else if op.op == kdb.KDB_SIGNAL {
+            h.nodes[idx].signal_key_len = copyClamped(h.nodes[idx].signal_key[..], key)
+            h.nodes[idx].signal_val_len = copyClamped(h.nodes[idx].signal_val[..], val)
+            h.nodes[idx].signal_count += 1u32
+        } else if op.op == kdb.KDB_MORPH_LIST {
+            h.nodes[idx].morph_key_len = copyClamped(h.nodes[idx].morph_key[..], key)
+            h.nodes[idx].morph_val_len = copyClamped(h.nodes[idx].morph_val[..], val)
+            h.nodes[idx].morph_count += 1u32
+        }
+        h.applied_ops += 1u32
+    }
+    return true
+}
+
+// DispatchFrame applies a completed shimu.web.island.Frame directly.
+func (h: &mut IslandHarness) DispatchFrame(frame: &island.Frame) -> bool {
+    return h.ApplyFrame(frame.Packet())
+}
+
+// DispatchEvent invokes an island event handler with a fresh Frame, seals the
+// frame with End(), and applies its KDB1 mutations into the DOM snapshot.
+func (h: &mut IslandHarness) DispatchEvent(
+    frame: &mut island.Frame,
+    handler: func(&mut island.Frame, u32, []u8),
+    action: u32,
+    payload: []u8,
+) -> bool {
+    frame.Begin()
+    handler(frame, action, payload)
+    let size = frame.End()
+    guard size >= (kdb.KDB_HEADER_SIZE as u32) else {
+        h.parse_errors += 1u32
+        return false
+    }
+    return h.DispatchFrame(frame)
+}
+
+func (h: &IslandHarness) HasTarget(target: []u8) -> bool {
+    return h.findIndexByName(target).is_some()
+}
+
+func (h: &IslandHarness) Text(target: []u8) -> ?[]u8 {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return none
+    }
+    let idx = idxOpt.val
+    return some(h.nodes[idx].text[0..h.nodes[idx].text_len])
+}
+
+func (h: &IslandHarness) HTML(target: []u8) -> ?[]u8 {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return none
+    }
+    let idx = idxOpt.val
+    return some(h.nodes[idx].html[0..h.nodes[idx].html_len])
+}
+
+func (h: &IslandHarness) Attr(target: []u8, key: []u8) -> ?[]u8 {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return none
+    }
+    let idx = idxOpt.val
+    return findKV(h.nodes[idx].attrs[..], h.nodes[idx].attr_count, key)
+}
+
+func (h: &IslandHarness) Prop(target: []u8, key: []u8) -> ?[]u8 {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return none
+    }
+    let idx = idxOpt.val
+    return findKV(h.nodes[idx].props[..], h.nodes[idx].prop_count, key)
+}
+
+func (h: &IslandHarness) Style(target: []u8, key: []u8) -> ?[]u8 {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return none
+    }
+    let idx = idxOpt.val
+    return findKV(h.nodes[idx].styles[..], h.nodes[idx].style_count, key)
+}
+
+func (h: &IslandHarness) HasClass(target: []u8, class_name: []u8) -> bool {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    return h.nodes[idxOpt.val].hasClass(class_name)
+}
+
+func (h: &IslandHarness) IsRemoved(target: []u8) -> bool {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return false
+    }
+    return h.nodes[idxOpt.val].removed
+}
+
+func (h: &IslandHarness) SignalVal(target: []u8) -> ?[]u8 {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return none
+    }
+    let idx = idxOpt.val
+    guard h.nodes[idx].signal_count > 0u32 else {
+        return none
+    }
+    return some(h.nodes[idx].signal_val[0..h.nodes[idx].signal_val_len])
+}
+
+func (h: &IslandHarness) MorphVal(target: []u8) -> ?[]u8 {
+    let idxOpt = h.findIndexByName(target)
+    guard idxOpt.is_some() else {
+        return none
+    }
+    let idx = idxOpt.val
+    guard h.nodes[idx].morph_count > 0u32 else {
+        return none
+    }
+    return some(h.nodes[idx].morph_val[0..h.nodes[idx].morph_val_len])
+}
+
+func (h: &IslandHarness) AssertText(target: []u8, want: []u8) -> bool {
+    let got = h.Text(target)
+    return got.is_some() && text.Equal(got.val, want)
+}
+
+func (h: &IslandHarness) AssertAttr(target: []u8, key: []u8, want: []u8) -> bool {
+    let got = h.Attr(target, key)
+    return got.is_some() && text.Equal(got.val, want)
+}
+
+func (h: &IslandHarness) AssertProp(target: []u8, key: []u8, want: []u8) -> bool {
+    let got = h.Prop(target, key)
+    return got.is_some() && text.Equal(got.val, want)
+}
+
+func (h: &IslandHarness) AssertStyle(target: []u8, key: []u8, want: []u8) -> bool {
+    let got = h.Style(target, key)
+    return got.is_some() && text.Equal(got.val, want)
+}
+
+func (h: &IslandHarness) AssertClass(target: []u8, class_name: []u8, want_active: bool) -> bool {
+    return h.HasTarget(target) && h.HasClass(target, class_name) == want_active
+}
+
+func (h: &IslandHarness) AssertRemoved(target: []u8) -> bool {
+    return h.HasTarget(target) && h.IsRemoved(target)
+}
+
+func (h: &IslandHarness) AssertNotRemoved(target: []u8) -> bool {
+    return h.HasTarget(target) && !h.IsRemoved(target)
+}
