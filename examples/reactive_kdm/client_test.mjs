@@ -218,4 +218,40 @@ function b64ToBytes(b64) {
   }
 }
 
+// 11. Revision gap detection (rev 3 arriving while at rev 1) skips gapped delta and triggers /api/state resync.
+{
+  const { root, get } = makeDom(["2", "2", "even"]);
+  let resyncCalls = 0;
+  const c = mod.createReactiveClient({
+    root,
+    csrf: "t",
+    fetch: async (url) => {
+      if (url.endsWith("/api/state")) {
+        resyncCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            revision: 3,
+            nodes: { tasks_total: "6", open_count: "6", parity: "even" },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, revision: 1, kdb_b64: "" }) };
+    },
+  });
+  // Seed client at rev 1 via no-op response.
+  await c.submitAction("create_task", "2", {});
+  if (c.state().rev !== 1) throw new Error("expected rev=1 seed, got " + c.state().rev);
+  // Frame B is rev 3 -> gap (3 > 1 + 1)! Must NOT apply delta directly; must trigger /api/state resync.
+  const gapRes = c.reconcileKdb(b64ToBytes(kdbRevBB64));
+  if (!gapRes.gap || gapRes.applied !== 0 || resyncCalls !== 1) {
+    throw new Error("expected gap detection + resync, got " + JSON.stringify(gapRes) + " calls=" + resyncCalls);
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  if (c.state().rev !== 3 || get("tasks_total") !== "6" || get("parity") !== "even") {
+    throw new Error("resync did not restore authoritative rev 3 state");
+  }
+}
+
 console.log("REACTIVE_CLIENT_OK");

@@ -1026,17 +1026,15 @@ func isAllowedMetadataKey(key: []u8) -> bool {
 // checkClientLeakedServerSym uses a stateful lexical scanner handling line
 // comments, block comments, escaped characters, and multiline strings with no
 // fixed-line truncation fallback. Quote exemptions apply ONLY to parsed
-// string values of allowed declarative metadata keys (`target`, `preview`,
-// `rollback`) inside non-function `@optimistic` / `@live` shorthand blocks.
+// quoted string values of approved declarative metadata keys (`target`,
+// `preview`, `rollback`) inside non-function `@optimistic` / `@live` blocks;
+// any other quoted token (e.g. `extra: "LoadVault"`) is scanned strictly.
 func checkClientLeakedServerSym(plan: &SplitPlan, block_src: []u8, kind: SplitBlockKind, has_func: bool, out_sym: &mut [48]u8, out_len: &mut usize) -> (bool, bool) {
     *out_len = 0
     if plan.server_sym_count == 0 {
         return (false, true)
     }
     if (kind == SplitBlockKind.Optimistic || kind == SplitBlockKind.Live) && !has_func {
-        // Shorthand metadata block: exempt ONLY parsed quoted values of
-        // `target`/`preview`/`rollback`. Any non-metadata or invalid line is
-        // scanned lexically with full string/comment awareness.
         var pos: usize = 0
         while pos < block_src.len {
             let end = findByteFrom(block_src, pos, BYTE_LF)
@@ -1049,10 +1047,26 @@ func checkClientLeakedServerSym(plan: &SplitPlan, block_src: []u8, kind: SplitBl
             if ok && isAllowedMetadataKey(key) && val.len >= 2 && (val[0] == BYTE_QUOTE || val[0] == BYTE_SQUOTE) {
                 continue
             }
-            // Fall through to strict lexical scan of the raw line (no quote exemption).
-            let (lk, lok) = scanLexicalForServerSym(plan, raw, out_sym, out_len)
-            if lk || !lok {
-                return (lk, lok)
+            // Scan raw identifiers directly (including inside non-metadata quotes)
+            // so non-approved keys cannot smuggle server symbol names.
+            var li: usize = 0
+            while li < raw.len {
+                if raw[li] == BYTE_SLASH && li + 1 < raw.len && raw[li + 1] == BYTE_SLASH {
+                    break
+                }
+                if isIdentStart(raw[li]) {
+                    let st = li
+                    li += 1
+                    while li < raw.len && isIdent(raw[li]) {
+                        li += 1
+                    }
+                    let (lk, lok) = scanIdentForServerSym(plan, raw[st..li], out_sym, out_len)
+                    if lk || !lok {
+                        return (lk, lok)
+                    }
+                    continue
+                }
+                li += 1
             }
         }
         return (false, true)
@@ -1225,158 +1239,165 @@ func parseSingleArgClause(header: []u8, open_paren: usize, mut out: []mut u8, ou
 }
 
 // parseReactiveHeaderClauses extracts declarative reactive clauses from a
-// directive header and enforces strict ownership, non-emptiness, and no duplicates.
+// directive header and enforces strict ownership, non-emptiness, no duplicates,
+// and NO unconsumed tokens (rejects bare `role` without `(...)`, etc.).
 func parseReactiveHeaderClauses(plan: &mut SplitPlan, block_idx: usize, header: []u8) {
     let bkind = plan.blocks[block_idx].kind
-    // Skip legacy function signature headers (`func Foo(...)` or `@export(...)`)
-    // when checking reactive clauses so function names like `reads()` never
-    // trigger false reactive syntax errors.
     if plan.blocks[block_idx].has_func_decl && (startsWith(header, b"func ") || startsWith(header, b"@export(")) {
         return
     }
-    var pos: usize = 0
-    var quote: u8 = 0u8
+    // Skip leading block symbol identifier (if present).
+    var pos: usize = skipWs(header, 0)
+    if pos < header.len && isIdentStart(header[pos]) {
+        while pos < header.len && isIdent(header[pos]) {
+            pos += 1
+        }
+    }
     while pos < header.len {
-        let c = header[pos]
-        if quote != 0u8 {
-            if c == BYTE_BACKSLASH && pos + 1 < header.len {
-                pos += 2
-                continue
+        pos = skipWs(header, pos)
+        if pos >= header.len {
+            break
+        }
+        let rest = header[pos..header.len]
+        if startsWith(rest, b"invalidates") && (pos + 11 >= header.len || !isIdent(header[pos + 11])) {
+            let lp = skipHorizWs(header, pos + 11)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"invalidates clause requires '(...)'")
+                return
             }
-            if c == quote {
-                quote = 0u8
+            guard bkind == SplitBlockKind.Action && !plan.blocks[block_idx].has_invalidates else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"invalidates(...) allowed once on @action only")
+                return
             }
-            pos += 1
+            let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Invalidates)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed invalidates(...) clause")
+                return
+            }
+            plan.blocks[block_idx].has_invalidates = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"reads") && (pos + 5 >= header.len || !isIdent(header[pos + 5])) {
+            let lp = skipHorizWs(header, pos + 5)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"reads clause requires '(...)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Derive && !plan.blocks[block_idx].has_reads else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"reads(...) allowed once on @derive only")
+                return
+            }
+            let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Reads)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed reads(...) clause")
+                return
+            }
+            plan.blocks[block_idx].has_reads = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"subscribes") && (pos + 10 >= header.len || !isIdent(header[pos + 10])) {
+            let lp = skipHorizWs(header, pos + 10)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"subscribes clause requires '(...)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Live && !plan.blocks[block_idx].has_subscribes else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"subscribes(...) allowed once on @live only")
+                return
+            }
+            let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Subscribes)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed subscribes(...) clause")
+                return
+            }
+            plan.blocks[block_idx].has_subscribes = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"role") && (pos + 4 >= header.len || !isIdent(header[pos + 4])) {
+            let lp = skipHorizWs(header, pos + 4)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"role clause requires '(role_name)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Action && !plan.blocks[block_idx].has_role else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"role(...) allowed once on @action only")
+                return
+            }
+            let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].role[..], &mut plan.blocks[block_idx].role_len)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty role(...) clause")
+                return
+            }
+            if !copy_ok {
+                plan.truncated = true
+            }
+            plan.blocks[block_idx].has_role = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"for") && (pos + 3 >= header.len || !isIdent(header[pos + 3])) {
+            let lp = skipHorizWs(header, pos + 3)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"for clause requires '(action_name)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Optimistic && !plan.blocks[block_idx].has_explicit_opt_target else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"for(...) allowed once on @optimistic only")
+                return
+            }
+            let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].optimistic_target[..], &mut plan.blocks[block_idx].optimistic_target_len)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty for(...) clause on @optimistic")
+                return
+            }
+            if !copy_ok {
+                plan.truncated = true
+            }
+            plan.blocks[block_idx].has_explicit_opt_target = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"action") && (pos + 6 >= header.len || !isIdent(header[pos + 6])) {
+            let lp = skipHorizWs(header, pos + 6)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"action clause requires '(action_name)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Optimistic && !plan.blocks[block_idx].has_explicit_opt_target else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"action(...) allowed once on @optimistic only")
+                return
+            }
+            let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].optimistic_target[..], &mut plan.blocks[block_idx].optimistic_target_len)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty action(...) clause on @optimistic")
+                return
+            }
+            if !copy_ok {
+                plan.truncated = true
+            }
+            plan.blocks[block_idx].has_explicit_opt_target = true
+            pos = next
             continue
         }
-        if c == BYTE_QUOTE || c == BYTE_SQUOTE {
-            quote = c
-            pos += 1
-            continue
-        }
-        let left_ok = pos == 0 || !isIdent(header[pos - 1])
-        if left_ok {
-            let rest = header[pos..header.len]
-            if startsWith(rest, b"invalidates") {
-                let lp = skipHorizWs(header, pos + 11)
-                if lp < header.len && header[lp] == BYTE_LPAREN {
-                    guard bkind == SplitBlockKind.Action && !plan.blocks[block_idx].has_invalidates else {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"invalidates(...) allowed once on @action only")
-                        return
-                    }
-                    let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Invalidates)
-                    if !ok {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed invalidates(...) clause")
-                        return
-                    }
-                    plan.blocks[block_idx].has_invalidates = true
-                    pos = next
-                    continue
-                }
-            } else if startsWith(rest, b"reads") {
-                let lp = skipHorizWs(header, pos + 5)
-                if lp < header.len && header[lp] == BYTE_LPAREN {
-                    guard bkind == SplitBlockKind.Derive && !plan.blocks[block_idx].has_reads else {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"reads(...) allowed once on @derive only")
-                        return
-                    }
-                    let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Reads)
-                    if !ok {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed reads(...) clause")
-                        return
-                    }
-                    plan.blocks[block_idx].has_reads = true
-                    pos = next
-                    continue
-                }
-            } else if startsWith(rest, b"subscribes") {
-                let lp = skipHorizWs(header, pos + 10)
-                if lp < header.len && header[lp] == BYTE_LPAREN {
-                    guard bkind == SplitBlockKind.Live && !plan.blocks[block_idx].has_subscribes else {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"subscribes(...) allowed once on @live only")
-                        return
-                    }
-                    let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Subscribes)
-                    if !ok {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed subscribes(...) clause")
-                        return
-                    }
-                    plan.blocks[block_idx].has_subscribes = true
-                    pos = next
-                    continue
-                }
-            } else if startsWith(rest, b"role") {
-                let lp = skipHorizWs(header, pos + 4)
-                if lp < header.len && header[lp] == BYTE_LPAREN {
-                    guard bkind == SplitBlockKind.Action && !plan.blocks[block_idx].has_role else {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"role(...) allowed once on @action only")
-                        return
-                    }
-                    let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].role[..], &mut plan.blocks[block_idx].role_len)
-                    if !ok {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty role(...) clause")
-                        return
-                    }
-                    if !copy_ok {
-                        plan.truncated = true
-                    }
-                    plan.blocks[block_idx].has_role = true
-                    pos = next
-                    continue
-                }
-            } else if startsWith(rest, b"for") && (pos + 3 >= header.len || !isIdent(header[pos + 3])) {
-                let lp = skipHorizWs(header, pos + 3)
-                if lp < header.len && header[lp] == BYTE_LPAREN {
-                    guard bkind == SplitBlockKind.Optimistic && !plan.blocks[block_idx].has_explicit_opt_target else {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"for(...) allowed once on @optimistic only")
-                        return
-                    }
-                    let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].optimistic_target[..], &mut plan.blocks[block_idx].optimistic_target_len)
-                    if !ok {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty for(...) clause on @optimistic")
-                        return
-                    }
-                    if !copy_ok {
-                        plan.truncated = true
-                    }
-                    plan.blocks[block_idx].has_explicit_opt_target = true
-                    pos = next
-                    continue
-                }
-            } else if startsWith(rest, b"action") && (pos + 6 >= header.len || !isIdent(header[pos + 6])) {
-                let lp = skipHorizWs(header, pos + 6)
-                if lp < header.len && header[lp] == BYTE_LPAREN {
-                    guard bkind == SplitBlockKind.Optimistic && !plan.blocks[block_idx].has_explicit_opt_target else {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"action(...) allowed once on @optimistic only")
-                        return
-                    }
-                    let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].optimistic_target[..], &mut plan.blocks[block_idx].optimistic_target_len)
-                    if !ok {
-                        plan.syntax_error = true
-                        setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty action(...) clause on @optimistic")
-                        return
-                    }
-                    if !copy_ok {
-                        plan.truncated = true
-                    }
-                    plan.blocks[block_idx].has_explicit_opt_target = true
-                    pos = next
-                    continue
-                }
-            }
-        }
-        pos += 1
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"unexpected token in directive header")
+        return
     }
 }
 
@@ -2390,11 +2411,17 @@ func validateShorthandBlocks(plan: &mut SplitPlan, src: []u8) {
             }
         }
     }
-    // Reject unsupported executable function bodies on @optimistic after cap/leak checks.
+    // Reject unsupported executable function bodies on @optimistic (after cap/leak
+    // checks) and on reactive @derive (where explicit derive ops are required).
     for i in 0..plan.block_count {
         if plan.blocks[i].kind == SplitBlockKind.Optimistic && plan.blocks[i].has_func_decl {
             plan.syntax_error = true
             setPlanError(plan, ERR_SPLIT_SYNTAX, b"executable func body not supported on @optimistic; use target/preview/rollback")
+            return
+        }
+        if plan.is_reactive && plan.blocks[i].kind == SplitBlockKind.Derive && plan.blocks[i].has_func_decl {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"executable func body not supported on reactive @derive; use explicit derive op")
             return
         }
     }
@@ -2541,6 +2568,11 @@ func validateReactiveGraphBounds(plan: &mut SplitPlan, src: []u8) {
         if k == SplitBlockKind.Static {
             static_bytes += plan.blocks[i].body_end - plan.blocks[i].body_start
         } else if k == SplitBlockKind.Query {
+            if plan.blocks[i].symbol_len > 44 {
+                plan.has_graph_overflow = true
+                setPlanError(plan, ERR_SPLIT_NOSPC, b"@query symbol exceeds 44B limit (src_ prefix consumes 4B of 48B node limit)")
+                return
+            }
             q_count += 1
         } else if k == SplitBlockKind.Derive {
             d_count += 1
@@ -3285,7 +3317,7 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
 
     // Emit EncodeSseEvent and EncodeSseReplay (replays missed revs or full snapshot on gap).
     n = text.Put(out, n, b"func encodeSseOne(mut out: []mut u8, pos: usize, rev: u64, frame: []u8) -> usize {\n    var b64: [1400]u8\n    let enc = text.EncodeBase64(frame, b64[..])\n    guard enc.is_some() else { return text.Bad() }\n    var nb: [24]u8\n    let rs = text.FormatU64(rev, nb[..]) ?? b\"0\"\n    var p = text.Put(out, pos, b\"retry: 250\\nevent: kdb\\nid: \")\n    p = text.Put(out, p, rs)\n    p = text.Put(out, p, b\"\\ndata: \")\n    p = text.Put(out, p, enc.val)\n    p = text.Put(out, p, b\"\\n\\n\")\n    return if p <= out.len { p } else { text.Bad() }\n}\n\n")
-    n = text.Put(out, n, b"func EncodeSseReplay(st: &ReactiveState, since_rev: u64, mut out: []mut u8) -> usize {\n    let cur = st.g.revision\n    if since_rev > 0u64 && since_rev == cur {\n        return 0\n    }\n    if since_rev > 0u64 && cur > since_rev && (cur - since_rev) <= (FRAME_HISTORY_CAP as u64) {\n        var p: usize = 0\n        var all_found = true\n        var r = since_rev + 1u64\n        while r <= cur {\n            let idx = findHistFrame(st, r)\n            if idx.is_none() {\n                all_found = false\n                break\n            }\n            let hi = idx.val\n            p = encodeSseOne(out, p, r, st.hist[hi].data[0..st.hist[hi].len])\n            if p == text.Bad() { return text.Bad() }\n            r += 1u64\n        }\n        if all_found && p > 0 { return p }\n    }\n    var snap: [1024]u8\n    let sn = BuildSnapshotKdbFrame(st, snap[..])\n    guard sn > 0 else { return text.Bad() }\n    return encodeSseOne(out, 0, cur, snap[0..sn])\n}\n\n")
+    n = text.Put(out, n, b"func EncodeSseReplay(st: &ReactiveState, since_rev: u64, mut out: []mut u8) -> usize {\n    let cur = st.g.revision\n    if since_rev > 0u64 && since_rev == cur {\n        return 0\n    }\n    if since_rev > 0u64 && cur > since_rev && (cur - since_rev) <= (FRAME_HISTORY_CAP as u64) {\n        var p: usize = 0\n        var all_found = true\n        var r = since_rev + 1u64\n        while r <= cur {\n            let idx = findHistFrame(st, r)\n            if idx.is_none() {\n                all_found = false\n                break\n            }\n            let hi = idx.val\n            p = encodeSseOne(out, p, r, st.hist[hi].data[0..st.hist[hi].len])\n            if p == text.Bad() {\n                all_found = false\n                break\n            }\n            r += 1u64\n        }\n        if all_found && p > 0 { return p }\n    }\n    var snap: [1024]u8\n    let sn = BuildSnapshotKdbFrame(st, snap[..])\n    guard sn > 0 else { return text.Bad() }\n    return encodeSseOne(out, 0, cur, snap[0..sn])\n}\n\n")
 
     // Emit InitReactiveState using single atomic PropagateBatchCommitted for initial seeds.
     n = text.Put(out, n, b"func InitReactiveState(st: &mut ReactiveState) -> bool {\n    st.g.Init()\n    st.hub.Init()\n    st.hist_count = 0\n    st.hist_head = 0\n    st.last_kdb_len = 0\n    st.tick_ms = 1u64\n")
@@ -3540,7 +3572,7 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     }
     var n = text.Put(out, 0, b"// Generated by shimu.web.split (ServerNative tier — capability-checked RPC).\n")
     if plan.is_reactive {
-        n = text.Put(out, n, b"pkg main\n\nimport (\n    std.http\n    std.text\n    shimu.net.server as kserver\n    shimu.web.action\n    shimu.web.auth\n    shimu.web.stream\n)\n\n")
+        n = text.Put(out, n, b"pkg main\n\nimport (\n    std.http\n    std.json\n    std.text\n    shimu.net.server as kserver\n    shimu.web.action\n    shimu.web.auth\n    shimu.web.stream\n)\n\n")
     } else {
         n = text.Put(out, n, b"pkg servergen\n\n")
         if plan.server_count > 0 {
@@ -3595,7 +3627,7 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
         }
     }
     if plan.is_reactive {
-        n = text.Put(out, n, b"\n// Zero-glue HTTP server wired to static_gen.kd + graph_gen.kd.\n// RBAC resolves roles strictly from server-side authenticated session principals\n// bound to HMAC-signed session cookies (never from client-supplied role headers).\nconst MAX_SESSIONS: usize = 64\nconst MAX_ACTION_BODY: usize = 256\nstruct SessionPrincipal {\n    active: bool,\n    id: [16]u8,\n    roles: [64]u8,\n    roles_len: usize,\n}\nvar gReactive: ReactiveState\nvar gKeyBuf: [64]u8\nvar gKeys: auth.Keys\nvar gSessions: [64]SessionPrincipal\nvar gSessCursor: usize\nvar gIslandBuf: [32768]u8\nvar gIslandLen: usize\n\nfunc nowSec() -> i64 uses /clock:ro { return clock.mono_ns() / 1000000000i64 }\n\nfunc BindSessionPrincipal(sid: []u8, roles: []u8) -> bool {\n    guard sid.len == 16 && roles.len > 0 && roles.len <= 64 else { return false }\n    let slot = gSessCursor\n    gSessCursor = (gSessCursor + 1) % MAX_SESSIONS\n    gSessions[slot].active = true\n    for i in 0..16 { gSessions[slot].id[i] = sid[i] }\n    let rl = text.Put(gSessions[slot].roles[..], 0, roles)\n    gSessions[slot].roles_len = rl\n    return rl == roles.len\n}\n\nfunc LookupSessionRoles(sid: []u8) -> []u8 {\n    guard sid.len == 16 else { return b\"\" }\n    for i in 0..MAX_SESSIONS {\n        if gSessions[i].active && text.Equal(gSessions[i].id[..], sid) {\n            return gSessions[i].roles[0..gSessions[i].roles_len]\n        }\n    }\n    return b\"\"\n}\n\nfunc loadIslandAsset(path: str) uses /fs:ro {\n    gIslandLen = 0\n    let fd = fs.open_ro(path)\n    guard fd.err == 0 else { return }\n    defer fs.close(fd.val)\n    let sz = fs.fsize(fd.val)\n    guard sz.err == 0 && sz.val > 0u64 && (sz.val as usize) <= gIslandBuf.len else { return }\n    var total: usize = 0\n    let need = sz.val as usize\n    while total < need {\n        let rd = fs.pread(fd.val, total as u64, gIslandBuf[total..need])\n        if rd.err != 0 || rd.val == 0 { return }\n        total += rd.val\n    }\n    gIslandLen = total\n}\n\nfunc InitServer(secret: str) -> bool uses /rand:ro {\n    let ko = auth.FromSecretOrRandom(secret, gKeyBuf[..], false)\n    guard ko.is_some() else { return false }\n    gKeys = ko.val\n    for i in 0..MAX_SESSIONS { gSessions[i].active = false; gSessions[i].roles_len = 0 }\n    gSessCursor = 0\n    return InitReactiveState(&mut gReactive)\n}\n\nfunc parseServerPort(raw: []u8) -> (u16, bool) {\n    guard raw.len > 0 else { return (8080u16, true) }\n    var acc: u32 = 0u32\n    for b in raw {\n        guard b >= 48u8 && b <= 57u8 else { return (0u16, false) }\n        acc = acc * 10u32 + ((b - 48u8) as u32)\n        guard acc <= 65535u32 else { return (0u16, false) }\n    }\n    return (acc as u16, true)\n}\n\nfunc parseU64Ascii(raw: []u8) -> (u64, bool) {\n    let s = text.TrimAscii(raw)\n    guard s.len > 0 else { return (0u64, false) }\n    var acc: u64 = 0u64\n    for b in s {\n        guard b >= 48u8 && b <= 57u8 else { return (0u64, false) }\n        let d = (b - 48u8) as u64\n        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else { return (0u64, false) }\n        acc = acc * 10u64 + d\n    }\n    return (acc, true)\n}\n\nfunc parseSinceRev(req: &http.Request) -> u64 {\n    let lei = req.Header(b\"Last-Event-ID\")\n    if lei.len > 0 {\n        let (v, ok) = parseU64Ascii(lei)\n        if ok { return v }\n    }\n    let q = text.Find(req.target, b\"since=\")\n    if q.is_some() {\n        let rest = req.target[q.val + 6..req.target.len]\n        var end: usize = 0\n        while end < rest.len && rest[end] >= 48u8 && rest[end] <= 57u8 { end += 1 }\n        if end > 0 {\n            let (v, ok) = parseU64Ascii(rest[0..end])\n            if ok { return v }\n        }\n    }\n    return 0u64\n}\n\nfunc HandleHttpRequest(req: &http.Request) -> usize uses /env:ro, /net:rw, /clock:ro, /rand:ro {\n    let now = nowSec()\n    let is_get = req.method == http.Method.Get\n    let is_post = req.method == http.Method.Post\n    if is_get && text.Equal(req.path, b\"/island.js\") {\n        if gIslandLen == 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"island_not_loaded\\\"}\")\n            return 404\n        }\n        http.SendBytes(req.fd, 200, b\"text/javascript; charset=utf-8\", b\"Cache-Control: no-store\\r\\n\", gIslandBuf[0..gIslandLen])\n        return 200\n    }\n    if is_post && text.Equal(req.path, b\"/api/session\") {\n        let auth_hdr = req.Header(b\"Authorization\")\n        guard auth_hdr.len > 7 && text.Equal(auth_hdr[0..7], b\"Bearer \") else {\n            http.SendJSON(req.fd, 401, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"missing_token\\\"}\")\n            return 401\n        }\n        let presented = auth_hdr[7..auth_hdr.len]\n        let ed_tok = str.as_bytes(os.env(\"SHIMU_EDITOR_TOKEN\") ?? \"\")\n        let vw_tok = str.as_bytes(os.env(\"SHIMU_VIEWER_TOKEN\") ?? \"\")\n        var role: []u8 = b\"\"\n        if ed_tok.len > 0 && auth.SecretEqual(presented, ed_tok) {\n            role = b\"editor\"\n        } else if vw_tok.len > 0 && auth.SecretEqual(presented, vw_tok) {\n            role = b\"viewer\"\n        } else {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_token\\\"}\")\n            return 403\n        }\n        var sid: [16]u8\n        guard os.random(sid[..]).err == 0 && BindSessionPrincipal(sid[..], role) else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"session_error\\\"}\")\n            return 500\n        }\n        var cookie_buf: [256]u8\n        let cn = gKeys.SetSession(cookie_buf[..], 0, sid[..], now)\n        var csrf_buf: [128]u8\n        let cl = if cn > 12 && cn <= cookie_buf.len { gKeys.RenewCsrf(cookie_buf[12..cn], now, csrf_buf[..]) } else { 0 }\n        guard cn > 0 && cn <= cookie_buf.len && cl > 0 else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"cookie_error\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        hn = text.Put(hdrs[..], hn, cookie_buf[0..cn])\n        hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n        var body: [256]u8\n        var bn = text.Put(body[..], 0, b\"{\\\"ok\\\":true,\\\"role\\\":\\\"\")\n        bn = text.Put(body[..], bn, role)\n        bn = text.Put(body[..], bn, b\"\\\",\\\"csrf\\\":\\\"\")\n        bn = text.Put(body[..], bn, csrf_buf[0..cl])\n        bn = text.Put(body[..], bn, b\"\\\"}\")\n        guard hn <= hdrs.len && bn <= body.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, hdrs[0..hn], body[0..bn])\n        return 200\n    }\n    if is_get && (text.Equal(req.path, b\"/\") || text.Equal(req.path, b\"/index.html\")) {\n        var csrf_buf: [128]u8\n        var cookie_buf: [256]u8\n        let sc = gKeys.EnsureCsrf(req.Cookies(), now, csrf_buf[..], cookie_buf[..])\n        var snap_buf: [2048]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var html_buf: [16384]u8\n        var p = text.Put(html_buf[..], 0, b\"<!doctype html><html><head><meta charset=\\\"utf-8\\\">\")\n        if sc.ok {\n            p = text.Put(html_buf[..], p, b\"<meta name=\\\"csrf-token\\\" content=\\\"\")\n            p = stream.EscapeSlotText(html_buf[..], p, csrf_buf[0..sc.csrfLen])\n            p = text.Put(html_buf[..], p, b\"\\\">\")\n        }\n        p = text.Put(html_buf[..], p, b\"</head><body>\")\n        p = text.Put(html_buf[..], p, StaticHTML())\n        p = text.Put(html_buf[..], p, b\"<section id=\\\"shimu-reactive\\\">\")\n")
+        n = text.Put(out, n, b"\n// Zero-glue HTTP server wired to static_gen.kd + graph_gen.kd.\n// RBAC resolves roles strictly from server-side authenticated session principals\n// bound to HMAC-signed session cookies (never from client-supplied role headers).\nconst MAX_SESSIONS: usize = 64\nconst MAX_ACTION_BODY: usize = 256\nstruct SessionPrincipal {\n    active: bool,\n    id: [16]u8,\n    roles: [64]u8,\n    roles_len: usize,\n}\nvar gReactive: ReactiveState\nvar gKeyBuf: [64]u8\nvar gKeys: auth.Keys\nvar gSessions: [64]SessionPrincipal\nvar gSessCursor: usize\nvar gIslandBuf: [32768]u8\nvar gIslandLen: usize\n\nfunc nowSec() -> i64 uses /clock:ro { return clock.mono_ns() / 1000000000i64 }\n\nfunc BindSessionPrincipal(sid: []u8, roles: []u8) -> bool {\n    guard sid.len == 16 && roles.len > 0 && roles.len <= 64 else { return false }\n    let slot = gSessCursor\n    gSessCursor = (gSessCursor + 1) % MAX_SESSIONS\n    gSessions[slot].active = true\n    for i in 0..16 { gSessions[slot].id[i] = sid[i] }\n    let rl = text.Put(gSessions[slot].roles[..], 0, roles)\n    gSessions[slot].roles_len = rl\n    return rl == roles.len\n}\n\nfunc LookupSessionRoles(sid: []u8) -> []u8 {\n    guard sid.len == 16 else { return b\"\" }\n    for i in 0..MAX_SESSIONS {\n        if gSessions[i].active && text.Equal(gSessions[i].id[..], sid) {\n            return gSessions[i].roles[0..gSessions[i].roles_len]\n        }\n    }\n    return b\"\"\n}\n\nfunc loadIslandAsset(path: str) uses /fs:ro {\n    gIslandLen = 0\n    let fd = fs.open_ro(path)\n    guard fd.err == 0 else { return }\n    defer fs.close(fd.val)\n    let sz = fs.fsize(fd.val)\n    guard sz.err == 0 && sz.val > 0u64 && (sz.val as usize) <= gIslandBuf.len else { return }\n    var total: usize = 0\n    let need = sz.val as usize\n    while total < need {\n        let rd = fs.pread(fd.val, total as u64, gIslandBuf[total..need])\n        if rd.err != 0 || rd.val == 0 { return }\n        total += rd.val\n    }\n    gIslandLen = total\n}\n\nfunc InitServer(secret: str) -> bool uses /rand:ro {\n    let ko = auth.FromSecretOrRandom(secret, gKeyBuf[..], false)\n    guard ko.is_some() else { return false }\n    gKeys = ko.val\n    for i in 0..MAX_SESSIONS { gSessions[i].active = false; gSessions[i].roles_len = 0 }\n    gSessCursor = 0\n    return InitReactiveState(&mut gReactive)\n}\n\nfunc parseServerPort(raw: []u8) -> (u16, bool) {\n    guard raw.len > 0 else { return (8080u16, true) }\n    var acc: u32 = 0u32\n    for b in raw {\n        guard b >= 48u8 && b <= 57u8 else { return (0u16, false) }\n        acc = acc * 10u32 + ((b - 48u8) as u32)\n        guard acc <= 65535u32 else { return (0u16, false) }\n    }\n    return (acc as u16, true)\n}\n\nfunc parseU64Ascii(raw: []u8) -> (u64, bool) {\n    let s = text.TrimAscii(raw)\n    guard s.len > 0 else { return (0u64, false) }\n    var acc: u64 = 0u64\n    for b in s {\n        guard b >= 48u8 && b <= 57u8 else { return (0u64, false) }\n        let d = (b - 48u8) as u64\n        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else { return (0u64, false) }\n        acc = acc * 10u64 + d\n    }\n    return (acc, true)\n}\n\nfunc parseSinceRev(req: &http.Request) -> u64 {\n    let lei = req.Header(b\"Last-Event-ID\")\n    if lei.len > 0 {\n        let (v, ok) = parseU64Ascii(lei)\n        if ok { return v }\n    }\n    let q = text.Find(req.target, b\"since=\")\n    if q.is_some() {\n        let rest = req.target[q.val + 6..req.target.len]\n        var end: usize = 0\n        while end < rest.len && rest[end] >= 48u8 && rest[end] <= 57u8 { end += 1 }\n        if end > 0 {\n            let (v, ok) = parseU64Ascii(rest[0..end])\n            if ok { return v }\n        }\n    }\n    return 0u64\n}\n\nfunc parseActionJsonStrict(body: []u8, mut op_out: []mut u8, op_len: &mut usize, mut val_out: []mut u8, val_len: &mut usize, mut tx_out: []mut u8, tx_len: &mut usize) -> bool {\n    *op_len = 0\n    *val_len = 0\n    *tx_len = 0\n    guard text.ValidUTF8(body) else { return false }\n    var p = json.SkipWs(body, 0)\n    guard p < body.len && body[p] == 123u8 else { return false }\n    p = json.SkipWs(body, p + 1)\n    guard p < body.len && body[p] != 125u8 else { return false }\n    var seen_op = false\n    var seen_val = false\n    var seen_tx = false\n    var kbuf: [64]u8\n    while p < body.len {\n        let ks = json.ReadString(body, p)\n        guard ks.err == 0 else { return false }\n        let ku = json.UnescapeString(body[ks.val.start..ks.val.end], kbuf[..])\n        guard ku.err == 0 else { return false }\n        let key = ku.val\n        p = json.SkipWs(body, ks.val.end)\n        guard p < body.len && body[p] == 58u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n        guard p < body.len && body[p] == 34u8 else { return false }\n        let vs = json.ReadString(body, p)\n        guard vs.err == 0 else { return false }\n        p = json.SkipWs(body, vs.val.end)\n        if text.Equal(key, b\"op\") {\n            guard !seen_op else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], op_out)\n            guard vu.err == 0 && vu.val.len > 0 else { return false }\n            *op_len = vu.val.len\n            seen_op = true\n        } else if text.Equal(key, b\"value\") {\n            guard !seen_val else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], val_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 120 else { return false }\n            *val_len = vu.val.len\n            seen_val = true\n        } else if text.Equal(key, b\"txId\") {\n            guard !seen_tx else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], tx_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 32 else { return false }\n            *tx_len = vu.val.len\n            seen_tx = true\n        } else {\n            return false\n        }\n        if p < body.len && body[p] == 125u8 {\n            guard json.SkipWs(body, p + 1) == body.len else { return false }\n            return (seen_op || seen_val) && !(seen_op && seen_val)\n        }\n        guard p < body.len && body[p] == 44u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n    }\n    return false\n}\n\nfunc HandleHttpRequest(req: &http.Request) -> usize uses /env:ro, /net:rw, /clock:ro, /rand:ro {\n    let now = nowSec()\n    let is_get = req.method == http.Method.Get\n    let is_post = req.method == http.Method.Post\n    if is_get && text.Equal(req.path, b\"/island.js\") {\n        if gIslandLen == 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"island_not_loaded\\\"}\")\n            return 404\n        }\n        http.SendBytes(req.fd, 200, b\"text/javascript; charset=utf-8\", b\"Cache-Control: no-store\\r\\n\", gIslandBuf[0..gIslandLen])\n        return 200\n    }\n    if is_post && text.Equal(req.path, b\"/api/session\") {\n        let auth_hdr = req.Header(b\"Authorization\")\n        guard auth_hdr.len > 7 && text.Equal(auth_hdr[0..7], b\"Bearer \") else {\n            http.SendJSON(req.fd, 401, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"missing_token\\\"}\")\n            return 401\n        }\n        let presented = auth_hdr[7..auth_hdr.len]\n        let ed_tok = str.as_bytes(os.env(\"SHIMU_EDITOR_TOKEN\") ?? \"\")\n        let vw_tok = str.as_bytes(os.env(\"SHIMU_VIEWER_TOKEN\") ?? \"\")\n        var role: []u8 = b\"\"\n        if ed_tok.len > 0 && auth.SecretEqual(presented, ed_tok) {\n            role = b\"editor\"\n        } else if vw_tok.len > 0 && auth.SecretEqual(presented, vw_tok) {\n            role = b\"viewer\"\n        } else {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_token\\\"}\")\n            return 403\n        }\n        var sid: [16]u8\n        guard os.random(sid[..]).err == 0 && BindSessionPrincipal(sid[..], role) else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"session_error\\\"}\")\n            return 500\n        }\n        var cookie_buf: [256]u8\n        let cn = gKeys.SetSession(cookie_buf[..], 0, sid[..], now)\n        var csrf_buf: [128]u8\n        let cl = if cn > 12 && cn <= cookie_buf.len { gKeys.RenewCsrf(cookie_buf[12..cn], now, csrf_buf[..]) } else { 0 }\n        guard cn > 0 && cn <= cookie_buf.len && cl > 0 else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"cookie_error\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        hn = text.Put(hdrs[..], hn, cookie_buf[0..cn])\n        var body: [256]u8\n        var bn = text.Put(body[..], 0, b\"{\\\"ok\\\":true,\\\"role\\\":\\\"\")\n        bn = text.Put(body[..], bn, role)\n        bn = text.Put(body[..], bn, b\"\\\",\\\"csrf\\\":\\\"\")\n        bn = text.Put(body[..], bn, csrf_buf[0..cl])\n        bn = text.Put(body[..], bn, b\"\\\"}\")\n        guard hn <= hdrs.len && bn <= body.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, hdrs[0..hn], body[0..bn])\n        return 200\n    }\n    if is_get && (text.Equal(req.path, b\"/\") || text.Equal(req.path, b\"/index.html\")) {\n        var csrf_buf: [128]u8\n        var cookie_buf: [256]u8\n        let sc = gKeys.EnsureCsrf(req.Cookies(), now, csrf_buf[..], cookie_buf[..])\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var html_buf: [16384]u8\n        var p = text.Put(html_buf[..], 0, b\"<!doctype html><html><head><meta charset=\\\"utf-8\\\">\")\n        if sc.ok {\n            p = text.Put(html_buf[..], p, b\"<meta name=\\\"csrf-token\\\" content=\\\"\")\n            p = stream.EscapeSlotText(html_buf[..], p, csrf_buf[0..sc.csrfLen])\n            p = text.Put(html_buf[..], p, b\"\\\">\")\n        }\n        p = text.Put(html_buf[..], p, b\"</head><body>\")\n        p = text.Put(html_buf[..], p, StaticHTML())\n        p = text.Put(html_buf[..], p, b\"<section id=\\\"shimu-reactive\\\">\")\n")
         for i in 0..plan.block_count {
             let b = &plan.blocks[i]
             if b.kind != SplitBlockKind.Query && b.kind != SplitBlockKind.Derive {
@@ -3608,7 +3640,7 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             n = putKudaBytesLit(out, n, sym)
             n = text.Put(out, n, b"))\n        p = text.Put(html_buf[..], p, b\"</span>\")\n        if p == text.Bad() || p > html_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"html_overflow\\\"}\")\n            return 500\n        }\n")
         }
-        n = text.Put(out, n, b"        p = text.Put(html_buf[..], p, b\"</section><script type=\\\"application/json\\\" id=\\\"shimu-state\\\">\")\n        p = text.Put(html_buf[..], p, snap_buf[0..sn])\n        p = text.Put(html_buf[..], p, b\"</script><script type=\\\"module\\\">import{createReactiveClient}from'/island.js';const m=document.querySelector('meta[name=csrf-token]');const c=createReactiveClient({root:document,csrf:m?m.content:''});window.__shimuClient=c;c.connectLive('/api/live');</script></body></html>\")\n        if p == text.Bad() || p > html_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"html_overflow\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        if sc.cookieLen > 0 {\n            hn = text.Put(hdrs[..], hn, cookie_buf[0..sc.cookieLen])\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n        }\n        guard hn <= hdrs.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"header_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/html; charset=utf-8\", hdrs[0..hn], html_buf[0..p])\n        return 200\n    }\n    if is_get && text.Equal(req.path, b\"/api/state\") {\n        var snap_buf: [2048]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", snap_buf[0..sn])\n        return 200\n    }\n    if is_get && text.Equal(req.path, b\"/api/live\") {\n        let accept = req.Header(b\"Accept\")\n        let wants_bin = text.Find(accept, b\"application/octet-stream\").is_some() || text.Find(req.target, b\"format=kdb\").is_some()\n        if wants_bin {\n            var snap_kdb: [1024]u8\n            let kf_len = BuildSnapshotKdbFrame(&gReactive, snap_kdb[..])\n            if kf_len == 0 {\n                http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"kdb_overflow\\\"}\")\n                return 500\n            }\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], snap_kdb[0..kf_len])\n            return 200\n        }\n        let since_rev = parseSinceRev(req)\n        var sse_buf: [16384]u8\n        let slen = EncodeSseReplay(&gReactive, since_rev, sse_buf[..])\n        if slen == text.Bad() || slen > sse_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"sse_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/event-stream\", b\"Cache-Control: no-cache\\r\\n\", sse_buf[0..slen])\n        return 200\n    }\n    if is_post && req.path.len > 12 && text.Equal(req.path[0..12], b\"/api/action/\") {\n        let act_name = req.path[12..req.path.len]\n        let act_id = ActionIdByName(act_name)\n        if act_id < 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unknown_action\\\"}\")\n            return 404\n        }\n        var tok_buf: [128]u8\n        let tok = auth.CsrfToken(req, tok_buf[..])\n        if !gKeys.Guard(req.Cookies(), tok, now) {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"csrf_invalid\\\"}\")\n            return 403\n        }\n        let req_role = ActionRequiredRole(act_id as u32)\n        if req_role.len > 0 {\n            var sid: [16]u8\n            if !gKeys.Session(req.Cookies(), now, sid[..]) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n            let trusted_roles = LookupSessionRoles(sid[..])\n            if !auth.RequireRole(trusted_roles, req_role) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n        }\n        let enc = action.Encoding(req.Header(b\"Content-Type\"))\n        if enc == 0 {\n            http.SendJSON(req.fd, 415, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unsupported_content_type\\\"}\")\n            return 415\n        }\n        if req.body.len == 0 || req.body.len > MAX_ACTION_BODY {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_body\\\"}\")\n            return 400\n        }\n        var op_buf: [16]u8\n        let op_len = action.Field(req.body, enc, b\"op\", op_buf[..])\n        var val_buf: [128]u8\n        let vl = action.Field(req.body, enc, b\"value\", val_buf[..])\n        var mode: u8 = 0u8\n        var val: []u8 = b\"\"\n        if op_len != text.Bad() {\n            if op_len <= op_buf.len && text.Equal(op_buf[0..op_len], b\"inc\") && vl == text.Bad() {\n                mode = ACTION_MODE_INC\n            } else {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_op\\\"}\")\n                return 400\n            }\n        } else if vl != text.Bad() && vl > 0 && vl <= 120 {\n            mode = ACTION_MODE_SET\n            val = val_buf[0..vl]\n        } else {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n            return 400\n        }\n        var kdb_buf: [1024]u8\n        let kres = ApplyAction(&mut gReactive, act_id as u32, mode, val, kdb_buf[..])\n        if kres.err != 0 {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"apply_failed\\\"}\")\n            return 500\n        }\n        let klen = kres.val\n        let accept = req.Header(b\"Accept\")\n        if text.Find(accept, b\"application/octet-stream\").is_some() {\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], kdb_buf[0..klen])\n            return 200\n        }\n        var b64_buf: [1400]u8\n        let b64 = if klen > 0 { text.EncodeBase64(kdb_buf[0..klen], b64_buf[..]) } else { some(b\"\") }\n        if b64.is_none() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"encode_failed\\\"}\")\n            return 500\n        }\n        var snap_buf: [2048]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var resp: [4096]u8\n        var nb: [24]u8\n        var p = text.Put(resp[..], 0, b\"{\\\"ok\\\":true,\\\"revision\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n        p = text.Put(resp[..], p, b\",\\\"kdb_bytes\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(klen as u64, nb[..]) ?? b\"0\")\n        p = text.Put(resp[..], p, b\",\\\"kdb_b64\\\":\\\"\")\n        p = text.Put(resp[..], p, b64.val)\n        p = text.Put(resp[..], p, b\"\\\",\\\"state\\\":\")\n        p = text.Put(resp[..], p, snap_buf[0..sn])\n        p = text.Put(resp[..], p, b\"}\")\n        if p == text.Bad() || p > resp.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"resp_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", resp[0..p])\n        return 200\n    }\n    http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"not_found\\\"}\")\n    return 404\n}\n\nfunc main() -> i32 uses /env:ro, /fs:ro, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {\n    let (port, pok) = parseServerPort(str.as_bytes(os.env(\"PORT\") ?? \"\"))\n    var use_port: u16 = if pok { port } else { 8080u16 }\n    if os.argc() >= 3 && text.Equal(str.as_bytes(os.argv(1)), b\"--port\") {\n        let (ap, aok) = parseServerPort(str.as_bytes(os.argv(2)))\n        guard aok else {\n            println(\"BAD_PORT\")\n            return 2\n        }\n        use_port = ap\n    }\n    let secret = os.env(\"SHIMU_SECRET\") ?? \"\"\n    guard InitServer(secret) else {\n        println(\"INIT_FAIL\")\n        return 1\n    }\n    let island_path = os.env(\"SHIMU_ISLAND_JS\") ?? \"island.js\"\n    loadIslandAsset(island_path)\n    var bind_buf: [32]u8\n    var blen = text.Put(bind_buf[..], 0, b\"127.0.0.1:\")\n    var nb: [16]u8\n    blen = text.Put(bind_buf[..], blen, text.FormatU64(use_port as u64, nb[..]) ?? b\"0\")\n    let ln_res = http.Bind(bind_buf[0..blen].as_str())\n    guard ln_res.err == 0 else {\n        println(\"BIND_FAIL err={}\", ln_res.err)\n        return 1\n    }\n    let ln = ln_res.val\n    defer ln.Close()\n    let actual_port = ln.LocalPort()\n    let lp = if actual_port.err == 0 { actual_port.val } else { use_port }\n    println(\"READY http://127.0.0.1:{}\", lp)\n    var req_buf: [16384]u8\n    while true {\n        let fd_res = ln.AcceptClient(1000)\n        if fd_res.err != 0 { continue }\n        let fd = fd_res.val\n        let req_opt = kserver.Receive(fd, req_buf[..], 5000)\n        if req_opt.is_some() {\n            let req = req_opt.val\n            let _ = HandleHttpRequest(&req)\n        }\n        net.close(fd)\n    }\n    return 0\n}\n")
+        n = text.Put(out, n, b"        p = text.Put(html_buf[..], p, b\"</section><script type=\\\"application/json\\\" id=\\\"shimu-state\\\">\")\n        p = text.Put(html_buf[..], p, snap_buf[0..sn])\n        p = text.Put(html_buf[..], p, b\"</script><script type=\\\"module\\\">import{createReactiveClient}from'/island.js';const m=document.querySelector('meta[name=csrf-token]');const c=createReactiveClient({root:document,csrf:m?m.content:''});window.__shimuClient=c;c.connectLive('/api/live');</script></body></html>\")\n        if p == text.Bad() || p > html_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"html_overflow\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        if sc.cookieLen > 0 {\n            hn = text.Put(hdrs[..], hn, cookie_buf[0..sc.cookieLen])\n        }\n        guard hn <= hdrs.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"header_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/html; charset=utf-8\", hdrs[0..hn], html_buf[0..p])\n        return 200\n    }\n    if is_get && text.Equal(req.path, b\"/api/state\") {\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", snap_buf[0..sn])\n        return 200\n    }\n    if is_get && text.Equal(req.path, b\"/api/live\") {\n        let accept = req.Header(b\"Accept\")\n        let wants_bin = text.Find(accept, b\"application/octet-stream\").is_some() || text.Find(req.target, b\"format=kdb\").is_some()\n        if wants_bin {\n            var snap_kdb: [1024]u8\n            let kf_len = BuildSnapshotKdbFrame(&gReactive, snap_kdb[..])\n            if kf_len == 0 {\n                http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"kdb_overflow\\\"}\")\n                return 500\n            }\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], snap_kdb[0..kf_len])\n            return 200\n        }\n        let since_rev = parseSinceRev(req)\n        var sse_buf: [16384]u8\n        let slen = EncodeSseReplay(&gReactive, since_rev, sse_buf[..])\n        if slen == text.Bad() || slen > sse_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"sse_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/event-stream\", b\"Cache-Control: no-cache\\r\\n\", sse_buf[0..slen])\n        return 200\n    }\n    if is_post && req.path.len > 12 && text.Equal(req.path[0..12], b\"/api/action/\") {\n        let act_name = req.path[12..req.path.len]\n        let act_id = ActionIdByName(act_name)\n        if act_id < 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unknown_action\\\"}\")\n            return 404\n        }\n        var tok_buf: [128]u8\n        let tok = auth.CsrfToken(req, tok_buf[..])\n        if !gKeys.Guard(req.Cookies(), tok, now) {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"csrf_invalid\\\"}\")\n            return 403\n        }\n        let req_role = ActionRequiredRole(act_id as u32)\n        if req_role.len > 0 {\n            var sid: [16]u8\n            if !gKeys.Session(req.Cookies(), now, sid[..]) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n            let trusted_roles = LookupSessionRoles(sid[..])\n            if !auth.RequireRole(trusted_roles, req_role) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n        }\n        let enc = action.Encoding(req.Header(b\"Content-Type\"))\n        if enc == 0 {\n            http.SendJSON(req.fd, 415, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unsupported_content_type\\\"}\")\n            return 415\n        }\n        if req.body.len == 0 || req.body.len > MAX_ACTION_BODY {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_body\\\"}\")\n            return 400\n        }\n        var op_buf: [16]u8\n        var op_len: usize = 0\n        var val_buf: [128]u8\n        var vl: usize = 0\n        var tx_buf: [32]u8\n        var tx_len: usize = 0\n        var parsed_ok = false\n        if enc == 2 {\n            parsed_ok = parseActionJsonStrict(req.body, op_buf[..], &mut op_len, val_buf[..], &mut vl, tx_buf[..], &mut tx_len)\n        } else {\n            let fo = action.Field(req.body, enc, b\"op\", op_buf[..])\n            let fv = action.Field(req.body, enc, b\"value\", val_buf[..])\n            let ft = action.Field(req.body, enc, b\"txId\", tx_buf[..])\n            if fo != text.Bad() && fo > 0 && fo <= op_buf.len && fv == text.Bad() {\n                op_len = fo\n                parsed_ok = true\n            } else if fv != text.Bad() && fv > 0 && fv <= 120 && fo == text.Bad() {\n                vl = fv\n                parsed_ok = true\n            }\n            if ft != text.Bad() && ft > 0 && ft <= tx_buf.len {\n                tx_len = ft\n            }\n        }\n        if tx_len == 0 {\n            let tx_hdr = req.Header(b\"X-Shimu-Tx\")\n            if tx_hdr.len > 0 && tx_hdr.len <= tx_buf.len {\n                tx_len = text.Put(tx_buf[..], 0, tx_hdr)\n            }\n        }\n        var mode: u8 = 0u8\n        var val: []u8 = b\"\"\n        if parsed_ok && op_len > 0 {\n            if text.Equal(op_buf[0..op_len], b\"inc\") {\n                mode = ACTION_MODE_INC\n            } else {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_op\\\"}\")\n                return 400\n            }\n        } else if parsed_ok && vl > 0 && vl <= 120 {\n            mode = ACTION_MODE_SET\n            val = val_buf[0..vl]\n        } else {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n            return 400\n        }\n        var kdb_buf: [1024]u8\n        let kres = ApplyAction(&mut gReactive, act_id as u32, mode, val, kdb_buf[..])\n        if kres.err != 0 {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"apply_failed\\\"}\")\n            return 500\n        }\n        let klen = kres.val\n        let accept = req.Header(b\"Accept\")\n        if text.Find(accept, b\"application/octet-stream\").is_some() {\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], kdb_buf[0..klen])\n            return 200\n        }\n        var b64_buf: [1400]u8\n        let b64 = if klen > 0 { text.EncodeBase64(kdb_buf[0..klen], b64_buf[..]) } else { some(b\"\") }\n        if b64.is_none() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"encode_failed\\\"}\")\n            return 500\n        }\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var resp: [12288]u8\n        var nb: [24]u8\n        var p = text.Put(resp[..], 0, b\"{\\\"ok\\\":true,\\\"revision\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n        if tx_len > 0 {\n            p = text.Put(resp[..], p, b\",\\\"txId\\\":\")\n            p = putJsonScriptEsc(resp[..], p, tx_buf[0..tx_len])\n        }\n        p = text.Put(resp[..], p, b\",\\\"kdb_bytes\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(klen as u64, nb[..]) ?? b\"0\")\n        p = text.Put(resp[..], p, b\",\\\"kdb_b64\\\":\\\"\")\n        p = text.Put(resp[..], p, b64.val)\n        p = text.Put(resp[..], p, b\"\\\",\\\"state\\\":\")\n        p = text.Put(resp[..], p, snap_buf[0..sn])\n        p = text.Put(resp[..], p, b\"}\")\n        if p == text.Bad() || p > resp.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"resp_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", resp[0..p])\n        return 200\n    }\n    http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"not_found\\\"}\")\n    return 404\n}\n\nfunc main() -> i32 uses /env:ro, /fs:ro, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {\n    let (port, pok) = parseServerPort(str.as_bytes(os.env(\"PORT\") ?? \"\"))\n    var use_port: u16 = if pok { port } else { 8080u16 }\n    if os.argc() >= 3 && text.Equal(str.as_bytes(os.argv(1)), b\"--port\") {\n        let (ap, aok) = parseServerPort(str.as_bytes(os.argv(2)))\n        guard aok else {\n            println(\"BAD_PORT\")\n            return 2\n        }\n        use_port = ap\n    }\n    let secret = os.env(\"SHIMU_SECRET\") ?? \"\"\n    guard InitServer(secret) else {\n        println(\"INIT_FAIL\")\n        return 1\n    }\n    let island_path = os.env(\"SHIMU_ISLAND_JS\") ?? \"island.js\"\n    loadIslandAsset(island_path)\n    var bind_buf: [32]u8\n    var blen = text.Put(bind_buf[..], 0, b\"127.0.0.1:\")\n    var nb: [16]u8\n    blen = text.Put(bind_buf[..], blen, text.FormatU64(use_port as u64, nb[..]) ?? b\"0\")\n    let ln_res = http.Bind(bind_buf[0..blen].as_str())\n    guard ln_res.err == 0 else {\n        println(\"BIND_FAIL err={}\", ln_res.err)\n        return 1\n    }\n    let ln = ln_res.val\n    defer ln.Close()\n    let actual_port = ln.LocalPort()\n    let lp = if actual_port.err == 0 { actual_port.val } else { use_port }\n    println(\"READY http://127.0.0.1:{}\", lp)\n    var req_buf: [16384]u8\n    while true {\n        let fd_res = ln.AcceptClient(1000)\n        if fd_res.err != 0 { continue }\n        let fd = fd_res.val\n        let req_opt = kserver.Receive(fd, req_buf[..], 5000)\n        if req_opt.is_some() {\n            let req = req_opt.val\n            let _ = HandleHttpRequest(&req)\n        }\n        net.close(fd)\n    }\n    return 0\n}\n")
     }
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
@@ -3736,7 +3768,7 @@ func EmitIslandGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             n = putJsonStr(out, n, rbk_buf[0..rbk_len])
             n = text.Put(out, n, b" })\n")
         }
-        n = text.Put(out, n, b"    var lastRev: f64 = -1\n    var txSeq: f64 = 0\n    var rolledBack = false\n    var lastStatus: f64 = 0\n    var lastError = \"\"\n    let activeTx = browser.New(browser.Global().Map)\n    let applyOptimistic = |actionName: browser.Value, val: browser.Value| {\n        let rule = rules.get(actionName)\n        if !rule || !rule.target { return 0 }\n        let el = findKdbNode(root, rule.target)\n        if !el { return 0 }\n        let existing = activeTx.get(rule.target)\n        let baseText = if existing { existing.baseText } else { el.textContent }\n        txSeq += 1\n        let tok = browser.Object.{ id: txSeq, action: actionName, target: rule.target, targetId: HashId(rule.target), baseText: baseText, rollbackCfg: rule.rollback, baseRev: lastRev, active: true }\n        activeTx.set(rule.target, tok)\n        el.textContent = if val && val != \"\" { val } else { rule.preview }\n        return tok\n    }\n    let settleTx = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if cur && cur.id == tok.id { activeTx.delete(tok.target) }\n        return true\n    }\n    let doRollback = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if !cur || cur.id != tok.id { return false }\n        activeTx.delete(tok.target)\n        let el = findKdbNode(root, tok.target)\n        if el {\n            el.textContent = if tok.rollbackCfg && tok.rollbackCfg != \"\" && tok.rollbackCfg != \"previous\" { tok.rollbackCfg } else { tok.baseText }\n        }\n        rolledBack = true\n        return true\n    }\n    let reconcileKdb = |bytes: browser.Value| {\n        if !bytes { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_b64\" } }\n        let u = browser.New(browser.Global().Uint8Array, bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength)\n        let rev = peekKdbRev(u)\n        if rev < -1 { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_kdb\" } }\n        if rev >= 0 && lastRev >= 0 && rev <= lastRev {\n            return browser.Object.{ ok: true, applied: 0, rev: rev, stale: true }\n        }\n        let res = ApplyKdb(u, root, cfg)\n        if !res.ok { return res }\n        if rev >= 0 { lastRev = rev }\n        // Settle ONLY targets actually updated by this authoritative frame.\n        if res.touched {\n            for tid in res.touched {\n                for entry in activeTx.values() {\n                    if entry.targetId == tid && (rev < 0 || rev >= entry.baseRev) {\n                        settleTx(entry)\n                    }\n                }\n            }\n        }\n        rolledBack = false\n        return res\n    }\n    let submitAction = |actionName: browser.Value, value: browser.Value, extra: browser.Value| {\n        let tok = applyOptimistic(actionName, value)\n        let csrf = cfg.csrf ?? \"\"\n        let hdrs = browser.Object.{}\n        hdrs[\"Content-Type\"] = \"application/json\"\n        if csrf { hdrs[\"X-CSRF-Token\"] = csrf }\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        let bodyObj = if extra && extra.op { browser.Object.{ op: extra.op } } else { browser.Object.{ value: value } }\n        let onNetErr = |_e: browser.Value| {\n            lastStatus = 0\n            lastError = \"network_error\"\n            let didRb = doRollback(tok)\n            return browser.Object.{ ok: false, status: 0, rolledBack: didRb }\n        }\n        return fetchFn(baseUrl + \"/api/action/\" + actionName, browser.Object.{ method: \"POST\", headers: hdrs, body: browser.Global().JSON.stringify(bodyObj) }).then(|res: browser.Value| {\n            lastStatus = res.status\n            if !res.ok {\n                lastError = \"http_error\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            }\n            return res.json().then(|data: browser.Value| {\n                if !data || !data.ok {\n                    lastError = \"bad_response\"\n                    let didRb = doRollback(tok)\n                    return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n                }\n                if data.kdb_b64 && data.kdb_b64 != \"\" {\n                    let raw = decodeB64(data.kdb_b64)\n                    let rec = reconcileKdb(raw)\n                    if !rec.ok {\n                        lastError = \"reconcile_failed\"\n                        let didRb = doRollback(tok)\n                        return browser.Object.{ ok: false, status: res.status, error: rec.error, rolledBack: didRb }\n                    }\n                } else {\n                    if data.revision && data.revision > lastRev { lastRev = data.revision }\n                    settleTx(tok)\n                }\n                lastError = \"\"\n                return browser.Object.{ ok: true, status: res.status, rev: lastRev, rolledBack: false }\n            }, |_je: browser.Value| {\n                lastError = \"bad_json\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            })\n        }, onNetErr)\n    }\n    let connectLive = |url: browser.Value| {\n        let es = browser.New(browser.Global().EventSource, url ?? \"/api/live\")\n        es.addEventListener(\"kdb\", |ev: browser.Value| {\n            if ev && ev.data {\n                let raw = decodeB64(ev.data)\n                reconcileKdb(raw)\n            }\n        })\n        return es\n    }\n    let getState = |_x: browser.Value| {\n        return browser.Object.{ rev: lastRev, pending: activeTx.size, rolledBack: rolledBack, lastStatus: lastStatus, lastError: lastError }\n    }\n    return browser.Object.{ optimistic: applyOptimistic, rollback: doRollback, reconcileKdb: reconcileKdb, submitAction: submitAction, connectLive: connectLive, state: getState, rules: rules }\n}\n")
+        n = text.Put(out, n, b"    var lastRev: f64 = -1\n    var txSeq: f64 = 0\n    var rolledBack = false\n    var lastStatus: f64 = 0\n    var lastError = \"\"\n    let activeTx = browser.New(browser.Global().Map)\n    let applyOptimistic = |actionName: browser.Value, val: browser.Value| {\n        let rule = rules.get(actionName)\n        if !rule || !rule.target { return 0 }\n        let el = findKdbNode(root, rule.target)\n        if !el { return 0 }\n        let existing = activeTx.get(rule.target)\n        let baseText = if existing { existing.baseText } else { el.textContent }\n        txSeq += 1\n        let tok = browser.Object.{ id: txSeq, action: actionName, target: rule.target, targetId: HashId(rule.target), baseText: baseText, rollbackCfg: rule.rollback, baseRev: lastRev, active: true }\n        activeTx.set(rule.target, tok)\n        el.textContent = if val && val != \"\" { val } else { rule.preview }\n        return tok\n    }\n    let settleTx = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if cur && cur.id == tok.id { activeTx.delete(tok.target) }\n        return true\n    }\n    let doRollback = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if !cur || cur.id != tok.id { return false }\n        activeTx.delete(tok.target)\n        let el = findKdbNode(root, tok.target)\n        if el {\n            el.textContent = if tok.rollbackCfg && tok.rollbackCfg != \"\" && tok.rollbackCfg != \"previous\" { tok.rollbackCfg } else { tok.baseText }\n        }\n        rolledBack = true\n        return true\n    }\n    let applySnapshot = |snap: browser.Value| {\n        if !snap || !snap.nodes { return false }\n        let keys = browser.Global().Object.keys(snap.nodes)\n        for k in keys {\n            let el = findKdbNode(root, k)\n            if el { el.textContent = snap.nodes[k] }\n        }\n        if snap.revision >= 0 && snap.revision > lastRev { lastRev = snap.revision }\n        for entry in activeTx.values() {\n            if snap.revision >= entry.baseRev { settleTx(entry) }\n        }\n        rolledBack = false\n        return true\n    }\n    let resyncSnapshot = |_x: browser.Value| {\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        if !fetchFn { return 0 }\n        return fetchFn(baseUrl + \"/api/state\", browser.Object.{ method: \"GET\" }).then(|r: browser.Value| {\n            if !r || !r.ok { return browser.Object.{ ok: false, error: \"resync_failed\" } }\n            return r.json().then(|snap: browser.Value| {\n                let applied = applySnapshot(snap)\n                return browser.Object.{ ok: applied, resynced: applied, rev: lastRev }\n            }, |_e: browser.Value| { return browser.Object.{ ok: false, error: \"resync_bad_json\" } })\n        }, |_e: browser.Value| { return browser.Object.{ ok: false, error: \"resync_net\" } })\n    }\n    let reconcileKdb = |bytes: browser.Value| {\n        if !bytes { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_b64\" } }\n        let u = browser.New(browser.Global().Uint8Array, bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength)\n        let rev = peekKdbRev(u)\n        if rev < -1 { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_kdb\" } }\n        if rev >= 0 && lastRev >= 0 && rev <= lastRev {\n            return browser.Object.{ ok: true, applied: 0, rev: rev, stale: true }\n        }\n        if rev >= 0 && lastRev >= 0 && rev > lastRev + 1 {\n            // Revision gap detected: do NOT apply gapped delta; trigger full snapshot resync.\n            let _ = resyncSnapshot(0)\n            return browser.Object.{ ok: true, applied: 0, rev: rev, gap: true, resyncing: true }\n        }\n        let res = ApplyKdb(u, root, cfg)\n        if !res.ok { return res }\n        if rev >= 0 { lastRev = rev }\n        if res.touched {\n            for tid in res.touched {\n                for entry in activeTx.values() {\n                    if entry.targetId == tid && (rev < 0 || rev >= entry.baseRev) {\n                        settleTx(entry)\n                    }\n                }\n            }\n        }\n        rolledBack = false\n        return res\n    }\n    let submitAction = |actionName: browser.Value, value: browser.Value, extra: browser.Value| {\n        let tok = applyOptimistic(actionName, value)\n        let txIdStr = if tok { \"\" + tok.id } else { \"\" }\n        let csrf = cfg.csrf ?? \"\"\n        let hdrs = browser.Object.{}\n        hdrs[\"Content-Type\"] = \"application/json\"\n        if csrf { hdrs[\"X-CSRF-Token\"] = csrf }\n        if txIdStr != \"\" { hdrs[\"X-Shimu-Tx\"] = txIdStr }\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        let bodyObj = if extra && extra.op { browser.Object.{ op: extra.op } } else { browser.Object.{ value: value } }\n        if txIdStr != \"\" { bodyObj.txId = txIdStr }\n        let onNetErr = |_e: browser.Value| {\n            lastStatus = 0\n            lastError = \"network_error\"\n            let didRb = doRollback(tok)\n            return browser.Object.{ ok: false, status: 0, rolledBack: didRb }\n        }\n        return fetchFn(baseUrl + \"/api/action/\" + actionName, browser.Object.{ method: \"POST\", headers: hdrs, body: browser.Global().JSON.stringify(bodyObj) }).then(|res: browser.Value| {\n            lastStatus = res.status\n            if !res.ok {\n                lastError = \"http_error\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            }\n            return res.json().then(|data: browser.Value| {\n                if !data || !data.ok {\n                    lastError = \"bad_response\"\n                    let didRb = doRollback(tok)\n                    return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n                }\n                // Only settle the exact tx echoed by the server (never clobber a newer pending preview).\n                let txMatch = !tok || !data.txId || data.txId == txIdStr\n                if data.kdb_b64 && data.kdb_b64 != \"\" {\n                    let raw = decodeB64(data.kdb_b64)\n                    let rec = reconcileKdb(raw)\n                    if !rec.ok {\n                        lastError = \"reconcile_failed\"\n                        let didRb = if txMatch { doRollback(tok) } else { false }\n                        return browser.Object.{ ok: false, status: res.status, error: rec.error, rolledBack: didRb }\n                    }\n                } else {\n                    if data.revision && data.revision > lastRev { lastRev = data.revision }\n                    if txMatch { settleTx(tok) }\n                }\n                if txMatch { settleTx(tok) }\n                lastError = \"\"\n                return browser.Object.{ ok: true, status: res.status, rev: lastRev, txId: data.txId ?? txIdStr, rolledBack: false }\n            }, |_je: browser.Value| {\n                lastError = \"bad_json\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            })\n        }, onNetErr)\n    }\n    let connectLive = |url: browser.Value| {\n        let es = browser.New(browser.Global().EventSource, url ?? \"/api/live\")\n        es.addEventListener(\"kdb\", |ev: browser.Value| {\n            if ev && ev.data {\n                let raw = decodeB64(ev.data)\n                reconcileKdb(raw)\n            }\n        })\n        return es\n    }\n    let getState = |_x: browser.Value| {\n        return browser.Object.{ rev: lastRev, pending: activeTx.size, rolledBack: rolledBack, lastStatus: lastStatus, lastError: lastError }\n    }\n    return browser.Object.{ optimistic: applyOptimistic, rollback: doRollback, reconcileKdb: reconcileKdb, resyncSnapshot: resyncSnapshot, submitAction: submitAction, connectLive: connectLive, state: getState, rules: rules }\n}\n")
     }
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
