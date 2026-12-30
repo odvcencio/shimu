@@ -1,0 +1,566 @@
+// Pure-Kuda HTTP/SSE/WebMCP/SHA-256 live server tests for cmd/shimu-slides.
+// Mirrors cmd/shimu-slides/serve_test.mjs over real loopback sockets with zero JS.
+pkg main
+
+import (
+    std.fs as stdfs
+    std.json
+    std.text
+)
+
+struct SlideHttpReply {
+    status: i32,
+    headers_end: usize,
+    body_start: usize,
+    total_len: usize,
+}
+
+func slideTestJoin(base: []u8, name: []u8, mut out: []mut u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    n = text.Put(out, n, name)
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+func slideTestMakeTempDir(mut out: []mut u8) -> usize uses /env:ro, /fs:rw, /rand:ro {
+    var base = (os.env("TMPDIR") ?? "/tmp").bytes()
+    if base.len == 0 {
+        base = b"/tmp"
+    }
+    var randHex: [16]u8
+    let _ = os.random(randHex[..])
+    var digits: [24]u8
+    let rval = (randHex[0] as u64) | ((randHex[1] as u64) << 8) | ((randHex[2] as u64) << 16) | ((randHex[3] as u64) << 24)
+    let ds = text.FormatU64(rval, digits[..]) ?? b"1"
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    n = text.Put(out, n, b"shimu-slides-kd-")
+    n = text.Put(out, n, ds)
+    guard n <= out.len else {
+        return 0
+    }
+    guard fs.mkdir_all(out[0..n].as_str()).err == 0 else {
+        return 0
+    }
+    return n
+}
+
+func slideTestRemoveTree(dir: []u8) uses /fs:rw {
+    var entries: [16384]u8
+    let listed = fs.list(dir.as_str(), entries[..])
+    if listed.err == 0 && listed.val > 0 {
+        var pos: usize = 0
+        while pos + 20 <= listed.val {
+            let width = (entries[pos + 16] as usize) + (entries[pos + 17] as usize) * 256
+            guard width >= 20 && width <= listed.val - pos else {
+                break
+            }
+            let kind = entries[pos + 18]
+            let start = pos + 19
+            var end = start
+            while end < pos + width && entries[end] != 0u8 {
+                end += 1
+            }
+            pos += width
+            let name = entries[start..end]
+            if text.Equal(name, b".") || text.Equal(name, b"..") {
+                continue
+            }
+            var child: [4096]u8
+            let cn = slideTestJoin(dir, name, child[..])
+            if cn == 0 {
+                continue
+            }
+            if kind == 4u8 {
+                slideTestRemoveTree(child[0..cn])
+            } else {
+                fs.unlink(child[0..cn].as_str())
+            }
+        }
+    }
+    fs.rmdir(dir.as_str())
+}
+
+func slideTestBuildBinary(tmpDir: []u8, mut binOut: []mut u8) -> usize uses /env:ro, /fs:rw, /proc:exec {
+    var kudaBuf: [4096]u8
+    let kn = resolveKudaBin(kudaBuf[..])
+    guard kn > 0 else {
+        return 0
+    }
+    let bn = slideTestJoin(tmpDir, b"shimu-slides", binOut)
+    guard bn > 0 else {
+        return 0
+    }
+    var args: [4]str = ["build", "-o", binOut[0..bn].as_str(), "cmd/shimu-slides"]
+    var out: [8192]u8
+    var written: usize = 0
+    let r = proc.run(kudaBuf[0..kn].as_str(), args[..], b"", out[..], &mut written, 60000)
+    guard r.err == 0 && r.val == 0 else {
+        return 0
+    }
+    return bn
+}
+
+func slideTestParsePort(logPath: str) -> u16 uses /fs:ro {
+    var buf: [4096]u8
+    let r = stdfs.ReadFileAll(logPath, buf[..])
+    guard r.err == 0 && r.val > 0 else {
+        return 0u16
+    }
+    let marker = b"Listening on port "
+    let hit = text.Find(buf[0..r.val], marker)
+    guard hit.is_some() else {
+        return 0u16
+    }
+    let start = hit.val + marker.len
+    var end = start
+    while end < r.val && buf[end] >= 48u8 && buf[end] <= 57u8 {
+        end += 1
+    }
+    guard end > start else {
+        return 0u16
+    }
+    let parsed = text.ParseUint(buf[start..end])
+    guard parsed.err == 0 && parsed.val > 0u64 && parsed.val <= 65535u64 else {
+        return 0u16
+    }
+    return parsed.val as u16
+}
+
+func slideTestStartServer(bin: str, args: []str, logPath: str, outPid: &mut i32) -> u16 uses /fs:rw, /proc:exec, /clock:ro {
+    fs.unlink(logPath)
+    var env: [0]str
+    let started = proc.start(bin, args, env[..], "", "", logPath, logPath)
+    guard started.err == 0 && started.val > 0 else {
+        return 0u16
+    }
+    *outPid = started.val
+    var elapsed: i32 = 0
+    while elapsed < 5000 {
+        let port = slideTestParsePort(logPath)
+        if port > 0u16 {
+            return port
+        }
+        clock.sleep_ms(50)
+        elapsed += 50
+    }
+    return 0u16
+}
+
+func slideTestStopServer(pid: i32) uses /proc:exec {
+    guard pid > 0 else {
+        return
+    }
+    proc.kill(pid, 15)
+    var status: i32 = 0
+    var tries: usize = 0
+    while tries < 40 {
+        let w = proc.wait_nb(pid, &mut status)
+        if w.err == 0 && w.val {
+            return
+        }
+        tries += 1
+    }
+    proc.kill(pid, 9)
+    let _ = proc.wait_nb(pid, &mut status)
+}
+
+func slideTestFormatAddr(port: u16, mut out: []mut u8) -> usize {
+    var digits: [10]u8
+    let ds = text.FormatU64(port as u64, digits[..]) ?? b"0"
+    var n = text.Put(out, 0, b"127.0.0.1:")
+    n = text.Put(out, n, ds)
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+func slideTestParseStatus(buf: []u8) -> i32 {
+    let sp1 = text.FindByte(buf, 32u8)
+    guard sp1.is_some() else {
+        return 0
+    }
+    let start = sp1.val + 1
+    var end = start
+    while end < buf.len && buf[end] >= 48u8 && buf[end] <= 57u8 {
+        end += 1
+    }
+    guard end > start else {
+        return 0
+    }
+    let p = text.ParseUint(buf[start..end])
+    if p.err != 0 {
+        return 0
+    }
+    return p.val as i32
+}
+
+func slideTestHttpRequest(
+    port: u16,
+    method: []u8,
+    target: []u8,
+    content_type: []u8,
+    body: []u8,
+    mut resp: []mut u8,
+) -> SlideHttpReply uses /net:rw {
+    var reply = SlideHttpReply.{ status: 0, headers_end: 0, body_start: 0, total_len: 0 }
+    var addrBuf: [64]u8
+    let an = slideTestFormatAddr(port, addrBuf[..])
+    guard an > 0 else {
+        return reply
+    }
+    let d = net.dial_timeout(addrBuf[0..an].as_str(), 2000)
+    guard d.err == 0 else {
+        return reply
+    }
+    let fd = d.val
+    defer net.close(fd)
+
+    var hdrBuf: [1024]u8
+    var hn = text.Put(hdrBuf[..], 0, method)
+    hn = text.Byte(hdrBuf[..], hn, 32u8)
+    hn = text.Put(hdrBuf[..], hn, target)
+    hn = text.Put(hdrBuf[..], hn, b" HTTP/1.1\r\nHost: ")
+    hn = text.Put(hdrBuf[..], hn, addrBuf[0..an])
+    hn = text.Put(hdrBuf[..], hn, b"\r\nConnection: close\r\n")
+    if content_type.len > 0 {
+        hn = text.Put(hdrBuf[..], hn, b"Content-Type: ")
+        hn = text.Put(hdrBuf[..], hn, content_type)
+        hn = text.Put(hdrBuf[..], hn, b"\r\n")
+    }
+    if body.len > 0 {
+        var digits: [24]u8
+        let ds = text.FormatU64(body.len as u64, digits[..]) ?? b"0"
+        hn = text.Put(hdrBuf[..], hn, b"Content-Length: ")
+        hn = text.Put(hdrBuf[..], hn, ds)
+        hn = text.Put(hdrBuf[..], hn, b"\r\n")
+    }
+    hn = text.Put(hdrBuf[..], hn, b"\r\n")
+    guard hn <= hdrBuf.len && writeAllNet(fd, hdrBuf[0..hn]) else {
+        return reply
+    }
+    if body.len > 0 && !writeAllNet(fd, body) {
+        return reply
+    }
+    var have: usize = 0
+    while have < resp.len {
+        let rd = net.read_timeout(fd, resp[have..], 3000)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        have += rd.val
+    }
+    reply.total_len = have
+    reply.status = slideTestParseStatus(resp[0..have])
+    let sep = text.Find(resp[0..have], b"\r\n\r\n")
+    if sep.is_some() {
+        reply.headers_end = sep.val
+        reply.body_start = sep.val + 4
+    }
+    return reply
+}
+
+func slideTestReadUntil(fd: i32, mut buf: []mut u8, needle: []u8, timeoutMs: i32) -> usize uses /net:rw {
+    var total: usize = 0
+    while total < buf.len {
+        let rd = net.read_timeout(fd, buf[total..], timeoutMs)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        if rd.val > buf.len - total {
+            total = buf.len
+        } else {
+            total += rd.val
+        }
+        if text.Find(buf[0..total], needle).is_some() {
+            break
+        }
+    }
+    return total
+}
+
+func slideTestCountToolNames(body: []u8) -> usize {
+    let key = b"\"name\":\""
+    var count: usize = 0
+    var pos: usize = 0
+    while pos < body.len {
+        let hit = text.Find(body[pos..], key)
+        if hit.is_none() {
+            break
+        }
+        count += 1
+        pos += hit.val + key.len
+    }
+    return count
+}
+
+func slideTestExtractJsonStr(obj: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(s) => s,
+        _ => {
+            return 0
+        },
+    }
+    return match json.UnescapeString(obj[sp.start..sp.end], dst) {
+        Result.Ok(s) => s.len,
+        _ => 0,
+    }
+}
+
+test "serve --edit serves deck with MathML and SVG chart, notes gating, audio, WebMCP, MCP, and SSE sync" {
+    var tmpBuf: [512]u8
+    let tn = slideTestMakeTempDir(tmpBuf[..])
+    assert(tn > 0)
+    let tmpDir = tmpBuf[0..tn]
+    defer slideTestRemoveTree(tmpDir)
+
+    var binBuf: [512]u8
+    let bn = slideTestBuildBinary(tmpDir, binBuf[..])
+    assert(bn > 0)
+    let bin = binBuf[0..bn].as_str()
+
+    var logBuf: [512]u8
+    let ln = slideTestJoin(tmpDir, b"serve-edit.log", logBuf[..])
+    assert(ln > 0)
+
+    var args: [5]str = ["serve", "--port", "0", "--edit", "examples/slides/deck.md"]
+    var pid: i32 = 0
+    let port = slideTestStartServer(bin, args[..], logBuf[0..ln].as_str(), &mut pid)
+    defer slideTestStopServer(pid)
+    assert(port > 0u16)
+
+    var resp: [262144]u8
+
+    // GET / strips speaker notes and renders MathML + SVG chart + deck module.
+    let home = slideTestHttpRequest(port, b"GET", b"/", b"", b"", resp[..])
+    assert(home.status == 200)
+    let homeHdr = resp[0..home.headers_end]
+    let homeBody = resp[home.body_start..home.total_len]
+    assert(text.Find(homeHdr, b"text/html").is_some())
+    assert(text.Find(homeBody, b"/_slides/browser/deck.mjs").is_some())
+    assert(text.Find(homeBody, b"<math").is_some())
+    assert(text.Find(homeBody, b"<svg").is_some())
+    assert(text.Find(homeBody, b"slides-chart").is_some())
+    assert(text.Find(homeBody, b"slides-notes").is_none())
+    assert(text.Find(homeBody, b"Welcome! Point out that transitions animate").is_none())
+
+    // GET /?present reveals presenter console and speaker notes.
+    let present = slideTestHttpRequest(port, b"GET", b"/?present", b"", b"", resp[..])
+    assert(present.status == 200)
+    let presentBody = resp[present.body_start..present.total_len]
+    assert(text.Find(presentBody, b"shimu-presenter-console").is_some())
+    assert(text.Find(presentBody, b"Welcome! Point out that transitions animate").is_some())
+
+    // GET /remote returns mobile remote controller.
+    let remote = slideTestHttpRequest(port, b"GET", b"/remote", b"", b"", resp[..])
+    assert(remote.status == 200)
+    assert(text.Find(resp[remote.body_start..remote.total_len], b"data-shimu-remote=\"1\"").is_some())
+
+    // GET /_slides/audio/chime.wav emits valid RIFF/WAVE bytes; unknown returns 404.
+    let wav = slideTestHttpRequest(port, b"GET", b"/_slides/audio/chime.wav", b"", b"", resp[..])
+    assert(wav.status == 200)
+    assert(text.Find(resp[0..wav.headers_end], b"audio/wav").is_some())
+    let wavBody = resp[wav.body_start..wav.total_len]
+    assert(wavBody.len > 44)
+    assert(text.Equal(wavBody[0..4], b"RIFF"))
+    assert(text.Equal(wavBody[8..12], b"WAVE"))
+    let nope = slideTestHttpRequest(port, b"GET", b"/_slides/audio/nope.wav", b"", b"", resp[..])
+    assert(nope.status == 404)
+
+    // Path traversal and unallowlisted browser module are rejected.
+    assert(slideTestHttpRequest(port, b"GET", b"/_slides/browser/../../kuda.toml", b"", b"", resp[..]).status == 404)
+    assert(slideTestHttpRequest(port, b"GET", b"/_slides/browser/evil.mjs", b"", b"", resp[..]).status == 404)
+
+    // WebMCP manifest and MCP tools/list expose all 16 tools.
+    let man = slideTestHttpRequest(port, b"GET", b"/.well-known/webmcp", b"", b"", resp[..])
+    assert(man.status == 200)
+    let manBody = resp[man.body_start..man.total_len]
+    assert(text.Find(manBody, b"\"mcpEndpoint\":\"/_slides/mcp\"").is_some())
+    assert(text.Find(manBody, b"\"name\":\"list_files\"").is_some())
+    assert(text.Find(manBody, b"\"name\":\"list_expressive_catalog\"").is_some())
+    assert(slideTestCountToolNames(manBody) == 16)
+
+    let mcp = slideTestHttpRequest(
+        port,
+        b"POST",
+        b"/_slides/mcp",
+        b"application/json",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
+        resp[..],
+    )
+    assert(mcp.status == 200)
+    assert(slideTestCountToolNames(resp[mcp.body_start..mcp.total_len]) == 16)
+
+    // Open live SSE stream on /presenter/events and verify POST /presenter/state broadcast.
+    var addrBuf: [64]u8
+    let an = slideTestFormatAddr(port, addrBuf[..])
+    assert(an > 0)
+    let sseDial = net.dial_timeout(addrBuf[0..an].as_str(), 2000)
+    assert(sseDial.err == 0)
+    let sseFd = sseDial.val
+    defer net.close(sseFd)
+
+    var sseReq: [256]u8
+    var srn = text.Put(sseReq[..], 0, b"GET /presenter/events HTTP/1.1\r\nHost: ")
+    srn = text.Put(sseReq[..], srn, addrBuf[0..an])
+    srn = text.Put(sseReq[..], srn, b"\r\n\r\n")
+    assert(writeAllNet(sseFd, sseReq[0..srn]))
+
+    var sseBuf: [4096]u8
+    let n1 = slideTestReadUntil(sseFd, sseBuf[..], b"\"slide\":0", 3000)
+    assert(n1 > 0)
+    let sseInit = sseBuf[0..n1]
+    assert(text.Find(sseInit, b"text/event-stream").is_some())
+    assert(text.Find(sseInit, b"event: slide").is_some())
+    assert(text.Find(sseInit, b"\"slide\":0").is_some())
+
+    let step = slideTestHttpRequest(port, b"POST", b"/presenter/state", b"application/json", b"{\"cmd\":\"next\"}", resp[..])
+    assert(step.status == 200)
+    let stepBody = resp[step.body_start..step.total_len]
+    assert(text.Find(stepBody, b"\"ok\":true").is_some())
+    assert(text.Find(stepBody, b"\"slide\":1").is_some())
+
+    let n2 = slideTestReadUntil(sseFd, sseBuf[..], b"\"slide\":1", 3000)
+    assert(n2 > 0)
+    let sseNext = sseBuf[0..n2]
+    assert(text.Find(sseNext, b"\"slide\":1").is_some())
+
+    // Audience role cannot control presenter state.
+    let forbid = slideTestHttpRequest(port, b"POST", b"/presenter/state", b"application/json", b"{\"cmd\":\"next\",\"role\":\"audience\"}", resp[..])
+    assert(forbid.status == 403)
+}
+
+test "serve fails closed with 403 on edit endpoints when --edit is omitted" {
+    var tmpBuf: [512]u8
+    let tn = slideTestMakeTempDir(tmpBuf[..])
+    assert(tn > 0)
+    let tmpDir = tmpBuf[0..tn]
+    defer slideTestRemoveTree(tmpDir)
+
+    var binBuf: [512]u8
+    let bn = slideTestBuildBinary(tmpDir, binBuf[..])
+    assert(bn > 0)
+
+    var logBuf: [512]u8
+    let ln = slideTestJoin(tmpDir, b"serve-ro.log", logBuf[..])
+    assert(ln > 0)
+
+    var args: [5]str = ["serve", "--port", "0", "--deck", "examples/slides/deck.md"]
+    var pid: i32 = 0
+    let port = slideTestStartServer(binBuf[0..bn].as_str(), args[..], logBuf[0..ln].as_str(), &mut pid)
+    defer slideTestStopServer(pid)
+    assert(port > 0u16)
+
+    var resp: [262144]u8
+    assert(slideTestHttpRequest(port, b"GET", b"/", b"", b"", resp[..]).status == 200)
+    assert(slideTestHttpRequest(port, b"GET", b"/_slides/source", b"", b"", resp[..]).status == 403)
+    assert(slideTestHttpRequest(port, b"PUT", b"/_slides/source", b"application/json", b"{}", resp[..]).status == 403)
+    assert(slideTestHttpRequest(port, b"POST", b"/_slides/mcp", b"application/json", b"{}", resp[..]).status == 403)
+    assert(slideTestHttpRequest(port, b"GET", b"/.well-known/webmcp", b"", b"", resp[..]).status == 403)
+}
+
+test "serve --edit --watch enforces SHA-256 PUT /_slides/source conflict guard and reloads disk edits" {
+    var tmpBuf: [512]u8
+    let tn = slideTestMakeTempDir(tmpBuf[..])
+    assert(tn > 0)
+    let tmpDir = tmpBuf[0..tn]
+    defer slideTestRemoveTree(tmpDir)
+
+    var deckBuf: [512]u8
+    let dn = slideTestJoin(tmpDir, b"live.md", deckBuf[..])
+    assert(dn > 0)
+    let deckPath = deckBuf[0..dn].as_str()
+    let initial = b"---\ntitle: Live Deck\ntheme: aurora\n---\n# Slide One\n\n<notes>Private note</notes>\n"
+    assert(fs.write_file(deckPath, initial).err == 0)
+
+    var binBuf: [512]u8
+    let bn = slideTestBuildBinary(tmpDir, binBuf[..])
+    assert(bn > 0)
+
+    var logBuf: [512]u8
+    let ln = slideTestJoin(tmpDir, b"serve-watch.log", logBuf[..])
+    assert(ln > 0)
+
+    var args: [7]str = ["serve", "--port", "0", "--edit", "--watch", "--deck", deckPath]
+    var pid: i32 = 0
+    let port = slideTestStartServer(binBuf[0..bn].as_str(), args[..], logBuf[0..ln].as_str(), &mut pid)
+    defer slideTestStopServer(pid)
+    assert(port > 0u16)
+
+    var resp: [262144]u8
+    let srcReply = slideTestHttpRequest(port, b"GET", b"/_slides/source", b"", b"", resp[..])
+    assert(srcReply.status == 200)
+    let srcBody = resp[srcReply.body_start..srcReply.total_len]
+    var revBuf: [64]u8
+    var ctxBuf: [64]u8
+    let revLen = slideTestExtractJsonStr(srcBody, b"revision", revBuf[..])
+    let ctxLen = slideTestExtractJsonStr(srcBody, b"contextRevision", ctxBuf[..])
+    assert(revLen == 64 && ctxLen == 64)
+
+    // Wrong SHA-256 revision must fail with 409 Conflict.
+    var badBody: [512]u8
+    var bbn = text.Put(badBody[..], 0, b"{\"source\":\"# Clobbered\",\"revision\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"contextRevision\":\"")
+    bbn = text.Put(badBody[..], bbn, ctxBuf[0..ctxLen])
+    bbn = text.Put(badBody[..], bbn, b"\"}")
+    assert(slideTestHttpRequest(port, b"PUT", b"/_slides/source", b"application/json", badBody[0..bbn], resp[..]).status == 409)
+
+    // Matching SHA-256 revision succeeds and updates rendered GET /.
+    var okBody: [512]u8
+    var obn = text.Put(okBody[..], 0, b"{\"source\":\"---\\ntitle: Live Deck\\ntheme: aurora\\n---\\n# Updated Via PUT\\n\\n<notes>Private note</notes>\\n\",\"revision\":\"")
+    obn = text.Put(okBody[..], obn, revBuf[0..revLen])
+    obn = text.Put(okBody[..], obn, b"\",\"contextRevision\":\"")
+    obn = text.Put(okBody[..], obn, ctxBuf[0..ctxLen])
+    obn = text.Put(okBody[..], obn, b"\"}")
+    assert(slideTestHttpRequest(port, b"PUT", b"/_slides/source", b"application/json", okBody[0..obn], resp[..]).status == 200)
+
+    let html1 = slideTestHttpRequest(port, b"GET", b"/", b"", b"", resp[..])
+    assert(html1.status == 200)
+    assert(text.Find(resp[html1.body_start..html1.total_len], b"Updated Via PUT").is_some())
+    assert(text.Find(resp[html1.body_start..html1.total_len], b"Private note").is_none())
+
+    // Disk edit is picked up by --watch on GET /.
+    let onDisk = b"---\ntitle: Live Deck\ntheme: aurora\n---\n# Updated On Disk\n"
+    assert(fs.write_file(deckPath, onDisk).err == 0)
+    let html2 = slideTestHttpRequest(port, b"GET", b"/", b"", b"", resp[..])
+    assert(html2.status == 200)
+    assert(text.Find(resp[html2.body_start..html2.total_len], b"Updated On Disk").is_some())
+}
+
+test "check and preview accept positional and --deck paths identically" {
+    var tmpBuf: [512]u8
+    let tn = slideTestMakeTempDir(tmpBuf[..])
+    assert(tn > 0)
+    let tmpDir = tmpBuf[0..tn]
+    defer slideTestRemoveTree(tmpDir)
+
+    var binBuf: [512]u8
+    let bn = slideTestBuildBinary(tmpDir, binBuf[..])
+    assert(bn > 0)
+    let bin = binBuf[0..bn].as_str()
+
+    var o1: [4096]u8
+    var o2: [4096]u8
+    var n1: usize = 0
+    var n2: usize = 0
+    var a1: [2]str = ["check", "examples/slides/deck.md"]
+    var a2: [3]str = ["check", "--deck", "examples/slides/deck.md"]
+    assert(proc.run(bin, a1[..], b"", o1[..], &mut n1, 10000).val == 0)
+    assert(proc.run(bin, a2[..], b"", o2[..], &mut n2, 10000).val == 0)
+    assert(text.Equal(o1[0..n1], o2[0..n2]))
+    assert(text.Find(o1[0..n1], b"SLIDES_CHECK slides=6").is_some())
+
+    var p1: [2]str = ["preview", "examples/slides/deck.md"]
+    var p2: [3]str = ["preview", "--deck", "examples/slides/deck.md"]
+    assert(proc.run(bin, p1[..], b"", o1[..], &mut n1, 10000).val == 0)
+    assert(proc.run(bin, p2[..], b"", o2[..], &mut n2, 10000).val == 0)
+    assert(text.Equal(o1[0..n1], o2[0..n2]))
+    assert(text.Find(o1[0..n1], b"SLIDES_PREVIEW ").is_some())
+}

@@ -16,6 +16,121 @@ const BYTE_BACKSLASH: u8 = 92u8
 
 const BYTE_DEL: u8 = 127u8
 
+const SYMLINK_ERR_NOENT: i32 = 2
+
+const SYMLINK_ERR_INVAL: i32 = 22
+
+const SYMLINK_PATH_CAP: usize = 1024
+
+func hasNullByte(s: []u8) -> bool {
+    for b in s {
+        if b == 0u8 {
+            return true
+        }
+    }
+    return false
+}
+
+func probeReadlinkSafe(path: []u8) -> bool uses /fs:ro {
+    guard path.len > 0 && path.len < SYMLINK_PATH_CAP else {
+        return false
+    }
+    var linkBuf: [1024]u8
+    let r = fs.readlink(path.as_str(), linkBuf[..])
+    if r.err == 0 {
+        return false
+    }
+    return r.err == SYMLINK_ERR_NOENT || r.err == SYMLINK_ERR_INVAL
+}
+
+// HasSymlinkComponent walks base and every path prefix segment of rel under base
+// calling fs.readlink. Accepts rel with or without a leading '/'. Returns true
+// (fail closed) if base or any segment is a symlink, invalid, or errors unexpectedly.
+func HasSymlinkComponent(base: []u8, rel: []u8) -> bool uses /fs:ro {
+    guard base.len > 0 && rel.len > 0 else {
+        return true
+    }
+    guard !hasNullByte(base) && !hasNullByte(rel) else {
+        return true
+    }
+    var baseEnd = base.len
+    while baseEnd > 0 && base[baseEnd - 1] == BYTE_SLASH {
+        baseEnd -= 1
+    }
+    if baseEnd > 0 {
+        if !probeReadlinkSafe(base[0..baseEnd]) {
+            return true
+        }
+    }
+    var start: usize = 0
+    if rel[0] == BYTE_SLASH {
+        start = 1
+    }
+    guard start < rel.len else {
+        return true
+    }
+    var prefix: [1024]u8
+    var pos: usize = 0
+    if baseEnd > 0 {
+        guard baseEnd < prefix.len else {
+            return true
+        }
+        for i in 0..baseEnd {
+            prefix[i] = base[i]
+        }
+        pos = baseEnd
+    }
+    var i = start
+    while i < rel.len {
+        while i < rel.len && rel[i] == BYTE_SLASH {
+            i += 1
+        }
+        if i >= rel.len {
+            break
+        }
+        let segStart = i
+        while i < rel.len && rel[i] != BYTE_SLASH {
+            if rel[i] == BYTE_BACKSLASH {
+                return true
+            }
+            i += 1
+        }
+        let segLen = i - segStart
+        if segLen == 0 {
+            continue
+        }
+        if segLen == 2 && rel[segStart] == BYTE_DOT && rel[segStart + 1] == BYTE_DOT {
+            return true
+        }
+        guard pos + 1 + segLen < prefix.len else {
+            return true
+        }
+        prefix[pos] = BYTE_SLASH
+        pos += 1
+        for j in 0..segLen {
+            prefix[pos + j] = rel[segStart + j]
+        }
+        pos += segLen
+        if !probeReadlinkSafe(prefix[0..pos]) {
+            return true
+        }
+    }
+    return false
+}
+
+// SafeJoinNoSymlink combines SafeJoin with segment-by-segment fs.readlink verification.
+// Returns 0 if the path is invalid, out of space, or traverses any symbolic link.
+func SafeJoinNoSymlink(base: []u8, reqPath: []u8, mut out: []mut u8) -> usize uses /fs:ro {
+    let n = SafeJoin(base, reqPath, out)
+    guard n > 0 else {
+        return 0
+    }
+    if HasSymlinkComponent(base, reqPath) {
+        return 0
+    }
+    return n
+}
+
 func endsWithExt(path: []u8, ext: []u8) -> bool {
     guard path.len >= ext.len else {
         return false
@@ -175,7 +290,7 @@ func ServeDir(fd: i32, req: []u8, headers: usize, method: usize, baseDir: []u8, 
         return false
     }
     var pathBuf: [512]u8
-    let baseLen = SafeJoin(baseDir, reqPath, pathBuf[..])
+    let baseLen = SafeJoinNoSymlink(baseDir, reqPath, pathBuf[..])
     guard baseLen > 0 && baseLen <= pathBuf.len - 3 else {
         return false
     }
@@ -185,13 +300,17 @@ func ServeDir(fd: i32, req: []u8, headers: usize, method: usize, baseDir: []u8, 
     var useLen = baseLen
     if tryPrecompressed && http.AcceptsEncoding(req, headers, b"br") {
         useLen = text.Put(pathBuf[..], baseLen, b".br")
-        size = readAsset(pathBuf[0..useLen].as_str(), body[..])
-        encoding = b"br"
+        if probeReadlinkSafe(pathBuf[0..useLen]) {
+            size = readAsset(pathBuf[0..useLen].as_str(), body[..])
+            encoding = b"br"
+        }
     }
     if size.is_none() && tryPrecompressed && http.AcceptsEncoding(req, headers, b"gzip") {
         useLen = text.Put(pathBuf[..], baseLen, b".gz")
-        size = readAsset(pathBuf[0..useLen].as_str(), body[..])
-        encoding = b"gzip"
+        if probeReadlinkSafe(pathBuf[0..useLen]) {
+            size = readAsset(pathBuf[0..useLen].as_str(), body[..])
+            encoding = b"gzip"
+        }
     }
     if size.is_none() {
         useLen = baseLen

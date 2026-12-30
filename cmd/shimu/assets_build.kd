@@ -1,0 +1,1013 @@
+pkg main
+
+import (
+    "github.com/odvcencio/shimu/assetpipe/bcn"
+    "github.com/odvcencio/shimu/assetpipe/dag"
+    "github.com/odvcencio/shimu/assetpipe/impostor"
+    "github.com/odvcencio/shimu/assetpipe/meshsimplify"
+    "github.com/odvcencio/shimu/assetpipe/navbake"
+    "github.com/odvcencio/shimu/assetpipe/worldstream"
+    std.crypto
+    std.json
+    std.text
+)
+
+const ASSETS_BUILD_FMT_BC1: u8 = 0u8
+
+const ASSETS_BUILD_FMT_BC7: u8 = 1u8
+
+const ASSETS_BUILD_FMT_ETC2: u8 = 2u8
+
+const ASSETS_BUILD_NODE_COUNT: usize = 5
+
+const ASSETS_BUILD_TEX_W: usize = 16
+
+const ASSETS_BUILD_TEX_H: usize = 16
+
+const ASSETS_BUILD_TEX_BYTES: usize = 1024
+
+const ASSETS_BUILD_BLOCK_W: usize = 4
+
+const ASSETS_BUILD_BLOCK_H: usize = 4
+
+const ASSETS_BUILD_BLOCKS: usize = 16
+
+const ASSETS_BUILD_CACHE_MAGIC: u32 = 0x4B444147u32
+
+const ASSETS_BUILD_CACHE_VER: u32 = 1u32
+
+const ASSETS_BUILD_CACHE_BYTES: usize = 168
+
+const ASSETS_BUILD_MESH_VERTS: usize = 25
+
+const ASSETS_BUILD_MESH_TRIS: usize = 32
+
+const ASSETS_BUILD_NAV_N: usize = 8
+
+const ASSETS_BUILD_WORLD_CHUNKS: usize = 4
+
+const ASSETS_BUILD_HEX_CHARS: []u8 = b"0123456789abcdef"
+
+struct assetsBuildOptions {
+    inDir: []u8,
+    outDir: []u8,
+    format: u8,
+    simplifyPct: u32,
+    checkOnly: bool,
+}
+
+var gAssetsBuildTexRgba: [1024]u8
+
+var gAssetsBuildTexEnc: [256]u8
+
+var gAssetsBuildIoBuf: [4096]u8
+
+var gAssetsBuildManifestBuf: [4096]u8
+
+var gAssetsBuildKwldBuf: [512]u8
+
+var gAssetsBuildMeshBuf: [1024]u8
+
+var gAssetsBuildListBuf: [8192]u8
+
+var gAssetsBuildInNames: [1024]u8
+
+func assetsBuildDefaultOptions() -> assetsBuildOptions {
+    return assetsBuildOptions.{
+        inDir: b"",
+        outDir: b"dist/assets",
+        format: ASSETS_BUILD_FMT_BC7,
+        simplifyPct: 50u32,
+        checkOnly: false,
+    }
+}
+
+func assetsBuildFormatName(fmt: u8) -> []u8 {
+    if fmt == ASSETS_BUILD_FMT_BC1 {
+        return b"bc1"
+    }
+    if fmt == ASSETS_BUILD_FMT_ETC2 {
+        return b"etc2"
+    }
+    return b"bc7"
+}
+
+func assetsBuildFormatFile(fmt: u8) -> []u8 {
+    if fmt == ASSETS_BUILD_FMT_BC1 {
+        return b"albedo.bc1"
+    }
+    if fmt == ASSETS_BUILD_FMT_ETC2 {
+        return b"albedo.etc2"
+    }
+    return b"albedo.bc7"
+}
+
+func assetsBuildSafeDir(s: []u8) -> bool {
+    guard s.len > 0 && s.len <= 512 else {
+        return false
+    }
+    for b in s {
+        if b < 32u8 || b == 127u8 || b == 34u8 || b == 92u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func assetsBuildParseFormat(s: []u8) -> ?u8 {
+    if text.Equal(s, b"bc1") {
+        return some(ASSETS_BUILD_FMT_BC1)
+    }
+    if text.Equal(s, b"bc7") {
+        return some(ASSETS_BUILD_FMT_BC7)
+    }
+    if text.Equal(s, b"etc2") {
+        return some(ASSETS_BUILD_FMT_ETC2)
+    }
+    return none
+}
+
+// Parses decimal simplify ratio in (0, 1] into integer percentage [1, 100].
+func assetsBuildParseRatioPct(raw: []u8) -> ?u32 {
+    guard raw.len > 0 && raw.len <= 16 else {
+        return none
+    }
+    var intPart: u64 = 0u64
+    var fracPart: u64 = 0u64
+    var fracScale: u64 = 1u64
+    var sawDot = false
+    var sawDigit = false
+    for b in raw {
+        if b == 46u8 {
+            if sawDot {
+                return none
+            }
+            sawDot = true
+            continue
+        }
+        guard b >= 48u8 && b <= 57u8 else {
+            return none
+        }
+        sawDigit = true
+        let d = (b - 48u8) as u64
+        if !sawDot {
+            if intPart > 10u64 {
+                return none
+            }
+            intPart = intPart * 10u64 + d
+        } else if fracScale < 10000u64 {
+            fracPart = fracPart * 10u64 + d
+            fracScale *= 10u64
+        }
+    }
+    guard sawDigit else {
+        return none
+    }
+    if intPart > 1u64 || (intPart == 1u64 && fracPart > 0u64) {
+        return none
+    }
+    if intPart == 1u64 {
+        return some(100u32)
+    }
+    // Round (fracPart * 100) / fracScale to nearest integer percent.
+    let scaled = (fracPart * 100u64 + fracScale / 2u64) / fracScale
+    guard scaled >= 1u64 && scaled <= 100u64 else {
+        return none
+    }
+    return some(scaled as u32)
+}
+
+func assetsBuildParseArgs(args: []str, opts: &mut assetsBuildOptions) -> bool {
+    *opts = assetsBuildDefaultOptions()
+    var i: usize = 0
+    while i < args.len {
+        let arg = str.as_bytes(args[i])
+        i += 1
+        if text.Equal(arg, b"--check") {
+            opts.checkOnly = true
+            continue
+        }
+        guard i < args.len else {
+            return false
+        }
+        let val = str.as_bytes(args[i])
+        i += 1
+        if text.Equal(arg, b"--in") {
+            guard assetsBuildSafeDir(val) else {
+                return false
+            }
+            opts.inDir = val
+        } else if text.Equal(arg, b"--out") {
+            guard assetsBuildSafeDir(val) else {
+                return false
+            }
+            opts.outDir = val
+        } else if text.Equal(arg, b"--format") {
+            let f = assetsBuildParseFormat(val)
+            guard f.is_some() else {
+                return false
+            }
+            opts.format = f.val
+        } else if text.Equal(arg, b"--simplify") {
+            let pct = assetsBuildParseRatioPct(val)
+            guard pct.is_some() else {
+                return false
+            }
+            opts.simplifyPct = pct.val
+        } else {
+            return false
+        }
+    }
+    return assetsBuildSafeDir(opts.outDir)
+}
+
+func assetsBuildPutU32LE(mut out: []mut u8, off: usize, v: u32) {
+    guard off <= out.len && out.len - off >= 4 else {
+        return
+    }
+    out[off] = (v & 0xFFu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xFFu32) as u8
+    out[off + 2] = ((v >> 16u32) & 0xFFu32) as u8
+    out[off + 3] = ((v >> 24u32) & 0xFFu32) as u8
+}
+
+func assetsBuildGetU32LE(src: []u8, off: usize) -> u32 {
+    guard off <= src.len && src.len - off >= 4 else {
+        return 0u32
+    }
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func assetsBuildHex32(digest: [32]u8, mut out: []mut u8) -> usize {
+    if out.len < 64 {
+        return 0
+    }
+    for i in 0..32 {
+        let b = digest[i]
+        out[i * 2] = ASSETS_BUILD_HEX_CHARS[((b >> 4u8) & 0x0Fu8) as usize]
+        out[i * 2 + 1] = ASSETS_BUILD_HEX_CHARS[(b & 0x0Fu8) as usize]
+    }
+    return 64
+}
+
+func assetsBuildWriteFile(dir: []u8, name: []u8, data: []u8) -> bool uses /fs:rw {
+    var path: [1024]u8
+    let n = join(path[..], dir, name)
+    guard n <= path.len else {
+        return false
+    }
+    let res = fs.write_file(path[0..n].as_str(), data)
+    return res.err == 0 && res.val == data.len
+}
+
+func assetsBuildReadFile(dir: []u8, name: []u8, mut out: []mut u8) -> usize uses /fs:ro {
+    var path: [1024]u8
+    let n = join(path[..], dir, name)
+    guard n <= path.len else {
+        return 0
+    }
+    let fd = fs.open_ro(path[0..n].as_str())
+    guard fd.err == 0 else {
+        return 0
+    }
+    defer fs.close(fd.val)
+    let sz = fs.fsize(fd.val)
+    guard sz.err == 0 && sz.val > 0u64 && sz.val <= (out.len as u64) else {
+        return 0
+    }
+    var pos: usize = 0
+    let target = sz.val as usize
+    while pos < target {
+        let r = fs.pread(fd.val, pos as u64, out[pos..target])
+        guard r.err == 0 && r.val > 0 else {
+            return 0
+        }
+        pos += r.val
+    }
+    return pos
+}
+
+func assetsBuildFileExists(dir: []u8, name: []u8) -> bool uses /fs:ro {
+    var path: [1024]u8
+    let n = join(path[..], dir, name)
+    guard n <= path.len else {
+        return false
+    }
+    return exists(path[0..n])
+}
+
+func assetsBuildHashBytesLexLess(a: []u8, b: []u8) -> bool {
+    var lim = a.len
+    if b.len < lim {
+        lim = b.len
+    }
+    for i in 0..lim {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+// Computes deterministic SHA-256 over --in directory entries (sorted names + contents).
+// Falls back to hashing a fixed procedural tag when --in is omitted.
+func assetsBuildHashInputDir(inDir: []u8) -> [32]u8 uses /fs:ro {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    if inDir.len == 0 {
+        crypto.Sha256Update(&mut st, b"shimu-procedural-scene-v1")
+        var d: crypto.Sha256Digest
+        crypto.Sha256Final(&mut st, &mut d)
+        return d.bytes
+    }
+    crypto.Sha256Update(&mut st, b"shimu-indir-v1")
+    let listed = fs.list(inDir.as_str(), gAssetsBuildListBuf[..])
+    if listed.err != 0 {
+        crypto.Sha256Update(&mut st, b":missing")
+        var d: crypto.Sha256Digest
+        crypto.Sha256Final(&mut st, &mut d)
+        return d.bytes
+    }
+    var starts: [32]usize
+    var lens: [32]usize
+    var count: usize = 0
+    var pos: usize = 0
+    var nameOff: usize = 0
+    while pos < listed.val && count < 32 {
+        let entry = dirEntry(gAssetsBuildListBuf[0..listed.val], pos)
+        if entry.err != 0 {
+            break
+        }
+        let e = entry.val
+        pos = e.next
+        let name = gAssetsBuildListBuf[e.start..e.end]
+        if name.len == 0 || name[0] == 46u8 || e.kind != 8 {
+            continue
+        }
+        if nameOff + name.len > gAssetsBuildInNames.len {
+            break
+        }
+        for k in 0..name.len {
+            gAssetsBuildInNames[nameOff + k] = name[k]
+        }
+        starts[count] = nameOff
+        lens[count] = name.len
+        nameOff += name.len
+        count += 1
+    }
+    // Insertion sort file names so hashing is independent of filesystem order.
+    for i in 1..count {
+        let s = starts[i]
+        let l = lens[i]
+        var j = i
+        while j > 0 {
+            let prev = gAssetsBuildInNames[starts[j - 1]..(starts[j - 1] + lens[j - 1])]
+            let cur = gAssetsBuildInNames[s..(s + l)]
+            if assetsBuildHashBytesLexLess(cur, prev) {
+                starts[j] = starts[j - 1]
+                lens[j] = lens[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        starts[j] = s
+        lens[j] = l
+    }
+    var hdr: [4]u8
+    assetsBuildPutU32LE(hdr[..], 0, count as u32)
+    crypto.Sha256Update(&mut st, hdr[..])
+    for i in 0..count {
+        let name = gAssetsBuildInNames[starts[i]..(starts[i] + lens[i])]
+        assetsBuildPutU32LE(hdr[..], 0, name.len as u32)
+        crypto.Sha256Update(&mut st, hdr[..])
+        crypto.Sha256Update(&mut st, name)
+        var path: [1024]u8
+        let pn = join(path[..], inDir, name)
+        if pn <= path.len {
+            let fd = fs.open_ro(path[0..pn].as_str())
+            if fd.err == 0 {
+                var off: u64 = 0u64
+                while true {
+                    let rn = fs.pread(fd.val, off, gAssetsBuildIoBuf[..])
+                    if rn.err != 0 || rn.val == 0 {
+                        break
+                    }
+                    crypto.Sha256Update(&mut st, gAssetsBuildIoBuf[0..rn.val])
+                    off += rn.val as u64
+                }
+                fs.close(fd.val)
+            }
+        }
+    }
+    var d: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut d)
+    return d.bytes
+}
+
+func assetsBuildFillProceduralTexture() {
+    for y in 0..ASSETS_BUILD_TEX_H {
+        for x in 0..ASSETS_BUILD_TEX_W {
+            let off = (y * ASSETS_BUILD_TEX_W + x) * 4
+            let r = 32 + x * 10 + y * 3
+            let g = 88 + y * 9 + x * 2
+            let b = 152 + ((x * 5 + y * 7) % 80)
+            gAssetsBuildTexRgba[off] = r as u8
+            gAssetsBuildTexRgba[off + 1] = g as u8
+            gAssetsBuildTexRgba[off + 2] = b as u8
+            gAssetsBuildTexRgba[off + 3] = 255u8
+        }
+    }
+}
+
+func assetsBuildEncodeTexture(fmt: u8, inDir: []u8) -> usize uses /fs:ro {
+    assetsBuildFillProceduralTexture()
+    if inDir.len > 0 {
+        let got = assetsBuildReadFile(inDir, b"albedo.rgba", gAssetsBuildTexRgba[..])
+        if got != ASSETS_BUILD_TEX_BYTES {
+            assetsBuildFillProceduralTexture()
+        }
+    }
+    let blockBytes: usize = if fmt == ASSETS_BUILD_FMT_BC7 { 16 } else { 8 }
+    var blk: [64]u8
+    var outPos: usize = 0
+    for by in 0..ASSETS_BUILD_BLOCK_H {
+        for bx in 0..ASSETS_BUILD_BLOCK_W {
+            for py in 0..4 {
+                for px in 0..4 {
+                    let sy = by * 4 + py
+                    let sx = bx * 4 + px
+                    let srcOff = (sy * ASSETS_BUILD_TEX_W + sx) * 4
+                    let dstOff = (py * 4 + px) * 4
+                    blk[dstOff] = gAssetsBuildTexRgba[srcOff]
+                    blk[dstOff + 1] = gAssetsBuildTexRgba[srcOff + 1]
+                    blk[dstOff + 2] = gAssetsBuildTexRgba[srcOff + 2]
+                    blk[dstOff + 3] = gAssetsBuildTexRgba[srcOff + 3]
+                }
+            }
+            if fmt == ASSETS_BUILD_FMT_BC1 {
+                bcn.EncodeBC1Block(blk[..], gAssetsBuildTexEnc[outPos..(outPos + 8)])
+            } else if fmt == ASSETS_BUILD_FMT_ETC2 {
+                bcn.EncodeETC2Block(blk[..], gAssetsBuildTexEnc[outPos..(outPos + 8)])
+            } else {
+                bcn.EncodeBC7Mode6Block(blk[..], gAssetsBuildTexEnc[outPos..(outPos + 16)])
+            }
+            outPos += blockBytes
+        }
+    }
+    return outPos
+}
+
+func assetsBuildCheckManifold(idx: []u32, triCount: usize) -> bool {
+    for t in 0..triCount {
+        for k in 0..3 {
+            let u = idx[t * 3 + k]
+            let v = idx[t * 3 + ((k + 1) % 3)]
+            var hits: usize = 0
+            for s in 0..triCount {
+                let a = idx[s * 3]
+                let b = idx[s * 3 + 1]
+                let c = idx[s * 3 + 2]
+                if (a == u && b == v) || (b == u && c == v) || (c == u && a == v) || (a == v && b == u) || (b == v && c == u) || (c == v && a == u) {
+                    hits += 1
+                }
+            }
+            if hits > 2 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+struct assetsBuildMeshStats {
+    ok: bool,
+    outVerts: usize,
+    outTris: usize,
+    collapses: usize,
+    manifold: bool,
+    bytes: usize,
+}
+
+func assetsBuildSimplifyGrid(simplifyPct: u32) -> assetsBuildMeshStats {
+    var pos: [75]f32
+    var idx: [96]u32
+    for y in 0..5 {
+        for x in 0..5 {
+            let v = y * 5 + x
+            pos[v * 3] = x as f32
+            pos[v * 3 + 1] = 0.0f32
+            pos[v * 3 + 2] = y as f32
+        }
+    }
+    var ti: usize = 0
+    for y in 0..4 {
+        for x in 0..4 {
+            let v00 = (y * 5 + x) as u32
+            let v10 = (y * 5 + x + 1) as u32
+            let v01 = ((y + 1) * 5 + x) as u32
+            let v11 = ((y + 1) * 5 + x + 1) as u32
+            idx[ti * 3] = v00
+            idx[ti * 3 + 1] = v01
+            idx[ti * 3 + 2] = v10
+            ti += 1
+            idx[ti * 3] = v10
+            idx[ti * 3 + 1] = v01
+            idx[ti * 3 + 2] = v11
+            ti += 1
+        }
+    }
+    var target = ((ASSETS_BUILD_MESH_TRIS as u32) * simplifyPct + 50u32) / 100u32
+    if target < 4u32 {
+        target = 4u32
+    }
+    if target > (ASSETS_BUILD_MESH_TRIS as u32) {
+        target = ASSETS_BUILD_MESH_TRIS as u32
+    }
+    var posOut: [75]f32
+    var idxOut: [96]u32
+    var quadrics: [25]meshsimplify.Quadric
+    var remap: [25]u32
+    var boundary: [25]u8
+    var aliveTri: [32]u8
+    var aliveVert: [25]u8
+    let cfg = meshsimplify.SimplifyConfig.{
+        target_tris: target as usize,
+        max_error: 0.05,
+        preserve_boundary: true,
+        boundary_weight: 100.0,
+    }
+    let res = meshsimplify.SimplifyMesh(
+        pos[..],
+        ASSETS_BUILD_MESH_VERTS,
+        idx[..],
+        ASSETS_BUILD_MESH_TRIS,
+        cfg,
+        posOut[..],
+        idxOut[..],
+        quadrics[..],
+        remap[..],
+        boundary[..],
+        aliveTri[..],
+        aliveVert[..],
+    )
+    let manifold = res.ok && assetsBuildCheckManifold(idxOut[..], res.out_tris)
+    // Encode compact binary KMSH: "KMSH"(4) + vertCount(4) + triCount(4) + pos f32 + idx u32.
+    var off: usize = 0
+    gAssetsBuildMeshBuf[0] = 75u8
+    gAssetsBuildMeshBuf[1] = 77u8
+    gAssetsBuildMeshBuf[2] = 83u8
+    gAssetsBuildMeshBuf[3] = 72u8
+    assetsBuildPutU32LE(gAssetsBuildMeshBuf[..], 4, res.out_verts as u32)
+    assetsBuildPutU32LE(gAssetsBuildMeshBuf[..], 8, res.out_tris as u32)
+    off = 12
+    for v in 0..(res.out_verts * 3) {
+        assetsBuildPutU32LE(gAssetsBuildMeshBuf[..], off, math.f32_bits(posOut[v]))
+        off += 4
+    }
+    for k in 0..(res.out_tris * 3) {
+        assetsBuildPutU32LE(gAssetsBuildMeshBuf[..], off, idxOut[k])
+        off += 4
+    }
+    return assetsBuildMeshStats.{
+        ok: res.ok,
+        outVerts: res.out_verts,
+        outTris: res.out_tris,
+        collapses: res.collapses,
+        manifold: manifold,
+        bytes: off,
+    }
+}
+
+struct assetsBuildNavStats {
+    walkable: usize,
+    polyCount: usize,
+    pathLen: usize,
+}
+
+func assetsBuildBakeNav() -> assetsBuildNavStats {
+    var heights: [64]f32
+    var blocked: [64]u8
+    var walkable: [64]u8
+    var used: [64]u8
+    var polys: [32]navbake.NavPoly
+    for z in 0..ASSETS_BUILD_NAV_N {
+        for x in 0..ASSETS_BUILD_NAV_N {
+            let idx = z * ASSETS_BUILD_NAV_N + x
+            heights[idx] = ((x as f32) * 0.05f32) + ((z as f32) * 0.04f32)
+            if x == 3 && z >= 2 && z <= 5 {
+                blocked[idx] = 1u8
+            } else {
+                blocked[idx] = 0u8
+            }
+        }
+    }
+    let cfg = navbake.HeightfieldConfig.{
+        nx: ASSETS_BUILD_NAV_N,
+        nz: ASSETS_BUILD_NAV_N,
+        cell_size: 1.0f32,
+        origin_x: 0.0f32,
+        origin_z: 0.0f32,
+        max_slope_cos: 0.7f32,
+        max_step_height: 0.5f32,
+    }
+    var walkCount: usize = 0
+    if navbake.RasterizeWalkable(heights[..], blocked[..], cfg, walkable[..]) {
+        for i in 0..64 {
+            if walkable[i] != 0u8 {
+                walkCount += 1
+            }
+        }
+    }
+    let polyCount = navbake.BuildNavMesh(heights[..], walkable[..], cfg, used[..], polys[..])
+    var pathLen: usize = 0
+    if polyCount > 0 {
+        let start = navbake.LocatePoly(polys[..], polyCount, cfg, 0.5f32, 0.5f32)
+        let goal = navbake.LocatePoly(polys[..], polyCount, cfg, 7.5f32, 7.5f32)
+        var path: [32]u32
+        var gScore: [32]f32
+        var fScore: [32]f32
+        var cameFrom: [32]u32
+        var state: [32]u8
+        if start < polyCount && goal < polyCount {
+            pathLen = navbake.FindPathAStar(polys[..], polyCount, start, goal, path[..], gScore[..], fScore[..], cameFrom[..], state[..])
+        }
+    }
+    return assetsBuildNavStats.{
+        walkable: walkCount,
+        polyCount: polyCount,
+        pathLen: pathLen,
+    }
+}
+
+struct assetsBuildImpostorStats {
+    meta: impostor.ImpostorAtlasMeta,
+    uvMaxX: f32,
+    uvMaxY: f32,
+    blendCount: usize,
+}
+
+func assetsBuildImpostor() -> assetsBuildImpostorStats {
+    let meta = impostor.ImpostorAtlasMeta.{
+        grid_x: 4,
+        grid_y: 4,
+        tex_width: 256,
+        tex_height: 256,
+        hemi: true,
+        radius: 2.0f32,
+        center_x: 0.0f32,
+        center_y: 1.0f32,
+        center_z: 0.0f32,
+    }
+    let f0 = impostor.BakeFrame(meta, 0, 0)
+    let blend = impostor.SelectFrames(meta, 0.5f32, 0.7f32, 0.5f32)
+    return assetsBuildImpostorStats.{
+        meta: meta,
+        uvMaxX: f0.uv_max_x,
+        uvMaxY: f0.uv_max_y,
+        blendCount: blend.count,
+    }
+}
+
+struct assetsBuildWorldStats {
+    kwldBytes: usize,
+    queued: usize,
+    crcValid: bool,
+}
+
+func assetsBuildWorldStream(texBytes: usize, meshBytes: usize) -> assetsBuildWorldStats {
+    var chunks: [4]worldstream.ChunkRecord
+    for cz in 0..2 {
+        for cx in 0..2 {
+            let i = cz * 2 + cx
+            chunks[i] = worldstream.ChunkRecord.{
+                coord: worldstream.ChunkCoord.{ cx: cx as i32, cy: 0, cz: cz as i32 },
+                lod: 0u8,
+                state: worldstream.CHUNK_UNLOADED,
+                flags: 1u8,
+                priority: 0.0f32,
+                byte_offset: (i * (texBytes + meshBytes)) as u64,
+                byte_len: (texBytes + meshBytes) as u32,
+                content_hash: (0x53480001u32 + (i as u32) * 17u32),
+            }
+        }
+    }
+    let cfg = worldstream.StreamConfig.{
+        chunk_size: 32.0f32,
+        lod_distances: [48.0f32, 96.0f32, 160.0f32, 240.0f32],
+        unload_distance: 300.0f32,
+        hysteresis: 4.0f32,
+    }
+    let vp: [16]f32 = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.01f32, 0.0f32,
+        0.0f32, 0.0f32, 0.5f32, 1.0f32,
+    ]
+    var queue: [4]usize
+    let queued = worldstream.UpdateStreamingQueue(chunks[..], ASSETS_BUILD_WORLD_CHUNKS, 0.0f32, 0.0f32, 0.0f32, vp, cfg, queue[..])
+    let n = worldstream.EncodeManifest(gAssetsBuildKwldBuf[..], 1u16, 32.0f32, 0.0f32, 0.0f32, 0.0f32, chunks[..], ASSETS_BUILD_WORLD_CHUNKS)
+    let hdr = worldstream.DecodeManifest(gAssetsBuildKwldBuf[0..n])
+    return assetsBuildWorldStats.{
+        kwldBytes: n,
+        queued: queued,
+        crcValid: hdr.ok && hdr.chunk_count == ASSETS_BUILD_WORLD_CHUNKS,
+    }
+}
+
+func assetsBuildLoadCache(outDir: []u8, mut prevKeys: []mut u8) -> bool uses /fs:ro {
+    for i in 0..prevKeys.len {
+        prevKeys[i] = 0u8
+    }
+    var buf: [168]u8
+    let got = assetsBuildReadFile(outDir, b"dag.cache", buf[..])
+    guard got == ASSETS_BUILD_CACHE_BYTES else {
+        return false
+    }
+    guard assetsBuildGetU32LE(buf[..], 0) == ASSETS_BUILD_CACHE_MAGIC && assetsBuildGetU32LE(buf[..], 4) == ASSETS_BUILD_CACHE_VER else {
+        return false
+    }
+    for i in 0..(ASSETS_BUILD_NODE_COUNT * 32) {
+        prevKeys[i] = buf[8 + i]
+    }
+    return true
+}
+
+func assetsBuildSaveCache(outDir: []u8, prevKeys: []u8) -> bool uses /fs:rw {
+    var buf: [168]u8
+    assetsBuildPutU32LE(buf[..], 0, ASSETS_BUILD_CACHE_MAGIC)
+    assetsBuildPutU32LE(buf[..], 4, ASSETS_BUILD_CACHE_VER)
+    for i in 0..(ASSETS_BUILD_NODE_COUNT * 32) {
+        buf[8 + i] = prevKeys[i]
+    }
+    return assetsBuildWriteFile(outDir, b"dag.cache", buf[..])
+}
+
+func assetsBuildSetupDag(
+    opts: &assetsBuildOptions,
+    inputDigest: [32]u8,
+    prevKeys: []u8,
+    mut nodes: []mut dag.Node,
+    mut dirtyCount: &mut usize,
+) -> bool {
+    var edges: [8]dag.Edge
+    var nodeCount: usize = 0
+    var edgeCount: usize = 0
+    var fmtParam: [1]u8
+    fmtParam[0] = opts.format
+    var simpParam: [4]u8
+    assetsBuildPutU32LE(simpParam[..], 0, opts.simplifyPct)
+    let kTex = dag.ComputeStageKey(b"texture.bcn", fmtParam[..], inputDigest[..])
+    let kMesh = dag.ComputeStageKey(b"mesh.simplify", simpParam[..], inputDigest[..])
+    let kNav = dag.ComputeStageKey(b"nav.bake", b"8x8-v1", inputDigest[..])
+    let kImp = dag.ComputeStageKey(b"impostor.atlas", b"4x4-hemi-v1", inputDigest[..])
+    let kWorld = dag.ComputeStageKey(b"world.stream", b"kwld-2x2-v1", inputDigest[..])
+    let i0 = dag.AddNode(nodes, &mut nodeCount, 1u32, kTex, inputDigest)
+    let i1 = dag.AddNode(nodes, &mut nodeCount, 2u32, kMesh, inputDigest)
+    let i2 = dag.AddNode(nodes, &mut nodeCount, 3u32, kNav, inputDigest)
+    let i3 = dag.AddNode(nodes, &mut nodeCount, 4u32, kImp, inputDigest)
+    let i4 = dag.AddNode(nodes, &mut nodeCount, 5u32, kWorld, inputDigest)
+    guard nodeCount == ASSETS_BUILD_NODE_COUNT else {
+        return false
+    }
+    guard dag.AddEdge(edges[..], &mut edgeCount, nodeCount, i0, i4) else { return false }
+    guard dag.AddEdge(edges[..], &mut edgeCount, nodeCount, i1, i4) else { return false }
+    guard dag.AddEdge(edges[..], &mut edgeCount, nodeCount, i2, i4) else { return false }
+    guard dag.AddEdge(edges[..], &mut edgeCount, nodeCount, i3, i4) else { return false }
+    var order: [5]usize
+    var inDeg: [5]usize
+    guard dag.PlanRebuild(nodes, nodeCount, edges[..], edgeCount, prevKeys, order[..], inDeg[..]) else {
+        return false
+    }
+    *dirtyCount = dag.CountDirty(nodes, nodeCount)
+    return true
+}
+
+func assetsBuildFormatManifest(
+    opts: &assetsBuildOptions,
+    inputDigest: [32]u8,
+    texBytes: usize,
+    texDigest: [32]u8,
+    mesh: &assetsBuildMeshStats,
+    nav: &assetsBuildNavStats,
+    imp: &assetsBuildImpostorStats,
+    world: &assetsBuildWorldStats,
+    dirtyCount: usize,
+    cacheHit: bool,
+    mut out: []mut u8,
+) -> usize {
+    var inHex: [64]u8
+    var texHex: [64]u8
+    let inHexLen = assetsBuildHex32(inputDigest, inHex[..])
+    let texHexLen = assetsBuildHex32(texDigest, texHex[..])
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"version")
+    json.U64Val(&mut w, out, 1u64)
+    json.Key(&mut w, out, b"format")
+    json.StrVal(&mut w, out, assetsBuildFormatName(opts.format))
+    json.Key(&mut w, out, b"simplifyPct")
+    json.U64Val(&mut w, out, opts.simplifyPct as u64)
+    json.Key(&mut w, out, b"dagNodes")
+    json.U64Val(&mut w, out, ASSETS_BUILD_NODE_COUNT as u64)
+    json.Key(&mut w, out, b"dagDirty")
+    json.U64Val(&mut w, out, dirtyCount as u64)
+    json.Key(&mut w, out, b"cacheHit")
+    json.BoolVal(&mut w, out, cacheHit)
+    json.Key(&mut w, out, b"inputDigest")
+    json.StrVal(&mut w, out, inHex[0..inHexLen])
+
+    json.Key(&mut w, out, b"texture")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"file")
+    json.StrVal(&mut w, out, assetsBuildFormatFile(opts.format))
+    json.Key(&mut w, out, b"width")
+    json.U64Val(&mut w, out, ASSETS_BUILD_TEX_W as u64)
+    json.Key(&mut w, out, b"height")
+    json.U64Val(&mut w, out, ASSETS_BUILD_TEX_H as u64)
+    json.Key(&mut w, out, b"blocks")
+    json.U64Val(&mut w, out, ASSETS_BUILD_BLOCKS as u64)
+    json.Key(&mut w, out, b"bytes")
+    json.U64Val(&mut w, out, texBytes as u64)
+    json.Key(&mut w, out, b"sha256")
+    json.StrVal(&mut w, out, texHex[0..texHexLen])
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"mesh")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"file")
+    json.StrVal(&mut w, out, b"terrain.mesh")
+    json.Key(&mut w, out, b"inputVerts")
+    json.U64Val(&mut w, out, ASSETS_BUILD_MESH_VERTS as u64)
+    json.Key(&mut w, out, b"inputTris")
+    json.U64Val(&mut w, out, ASSETS_BUILD_MESH_TRIS as u64)
+    json.Key(&mut w, out, b"outVerts")
+    json.U64Val(&mut w, out, mesh.outVerts as u64)
+    json.Key(&mut w, out, b"outTris")
+    json.U64Val(&mut w, out, mesh.outTris as u64)
+    json.Key(&mut w, out, b"collapses")
+    json.U64Val(&mut w, out, mesh.collapses as u64)
+    json.Key(&mut w, out, b"manifold")
+    json.BoolVal(&mut w, out, mesh.manifold)
+    json.Key(&mut w, out, b"bytes")
+    json.U64Val(&mut w, out, mesh.bytes as u64)
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"navmesh")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"gridX")
+    json.U64Val(&mut w, out, ASSETS_BUILD_NAV_N as u64)
+    json.Key(&mut w, out, b"gridZ")
+    json.U64Val(&mut w, out, ASSETS_BUILD_NAV_N as u64)
+    json.Key(&mut w, out, b"walkableCells")
+    json.U64Val(&mut w, out, nav.walkable as u64)
+    json.Key(&mut w, out, b"polyCount")
+    json.U64Val(&mut w, out, nav.polyCount as u64)
+    json.Key(&mut w, out, b"pathLen")
+    json.U64Val(&mut w, out, nav.pathLen as u64)
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"impostor")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"gridX")
+    json.U64Val(&mut w, out, imp.meta.grid_x as u64)
+    json.Key(&mut w, out, b"gridY")
+    json.U64Val(&mut w, out, imp.meta.grid_y as u64)
+    json.Key(&mut w, out, b"texWidth")
+    json.U64Val(&mut w, out, imp.meta.tex_width as u64)
+    json.Key(&mut w, out, b"texHeight")
+    json.U64Val(&mut w, out, imp.meta.tex_height as u64)
+    json.Key(&mut w, out, b"hemi")
+    json.BoolVal(&mut w, out, imp.meta.hemi)
+    json.Key(&mut w, out, b"blendFrames")
+    json.U64Val(&mut w, out, imp.blendCount as u64)
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"world")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"file")
+    json.StrVal(&mut w, out, b"world.kwld")
+    json.Key(&mut w, out, b"chunks")
+    json.U64Val(&mut w, out, ASSETS_BUILD_WORLD_CHUNKS as u64)
+    json.Key(&mut w, out, b"queued")
+    json.U64Val(&mut w, out, world.queued as u64)
+    json.Key(&mut w, out, b"kwldBytes")
+    json.U64Val(&mut w, out, world.kwldBytes as u64)
+    json.Key(&mut w, out, b"crcValid")
+    json.BoolVal(&mut w, out, world.crcValid)
+    json.ObjEnd(&mut w, out)
+
+    json.ObjEnd(&mut w, out)
+    guard !w.overflow else {
+        return text.Bad()
+    }
+    return w.pos
+}
+
+func assetsBuildOutputsPresent(outDir: []u8, fmt: u8) -> bool uses /fs:ro {
+    return assetsBuildFileExists(outDir, b"manifest.json") &&
+        assetsBuildFileExists(outDir, b"world.kwld") &&
+        assetsBuildFileExists(outDir, b"terrain.mesh") &&
+        assetsBuildFileExists(outDir, assetsBuildFormatFile(fmt))
+}
+
+func assetsBuildRun(args: []str) -> i32 uses /fs:rw, /io/stdout:wo {
+    var opts: assetsBuildOptions
+    guard assetsBuildParseArgs(args, &mut opts) else {
+        println("usage: shimu assets build [--in <dir>] [--out <dir>] [--format bc1|bc7|etc2] [--simplify <ratio>] [--check]")
+        return 2
+    }
+    let inputDigest = assetsBuildHashInputDir(opts.inDir)
+    var prevKeys: [160]u8
+    let hadCache = assetsBuildLoadCache(opts.outDir, prevKeys[..])
+    var nodes: [5]dag.Node
+    var dirtyCount: usize = 0
+    guard assetsBuildSetupDag(&opts, inputDigest, prevKeys[..], nodes[..], &mut dirtyCount) else {
+        println("assets build: DAG cycle or setup failed")
+        return 1
+    }
+    let outputsOk = assetsBuildOutputsPresent(opts.outDir, opts.format)
+    let clean = hadCache && dirtyCount == 0 && outputsOk
+    if opts.checkOnly {
+        if clean {
+            println("assets build --check: up to date (0 dirty)")
+            return 0
+        }
+        println("assets build --check: stale ({dirtyCount} dirty)")
+        return 1
+    }
+    if clean {
+        println("assets build: cache hit (0 dirty, skipped)")
+        return 0
+    }
+    let mk = fs.mkdir_all(opts.outDir.as_str())
+    guard mk.err == 0 else {
+        println("assets build: cannot create output directory")
+        return 1
+    }
+    let texBytes = assetsBuildEncodeTexture(opts.format, opts.inDir)
+    guard texBytes > 0 else {
+        println("assets build: texture encode failed")
+        return 1
+    }
+    let texDigest = dag.HashBytes(gAssetsBuildTexEnc[0..texBytes])
+    let mesh = assetsBuildSimplifyGrid(opts.simplifyPct)
+    guard mesh.ok && mesh.manifold else {
+        println("assets build: mesh simplify failed manifold invariant")
+        return 1
+    }
+    let nav = assetsBuildBakeNav()
+    guard nav.polyCount > 0 && nav.pathLen > 0 else {
+        println("assets build: navmesh bake failed")
+        return 1
+    }
+    let imp = assetsBuildImpostor()
+    let world = assetsBuildWorldStream(texBytes, mesh.bytes)
+    guard world.kwldBytes > 0 && world.crcValid else {
+        println("assets build: KWLD manifest validation failed")
+        return 1
+    }
+    guard assetsBuildWriteFile(opts.outDir, assetsBuildFormatFile(opts.format), gAssetsBuildTexEnc[0..texBytes]) else {
+        println("assets build: failed writing texture artifact")
+        return 1
+    }
+    guard assetsBuildWriteFile(opts.outDir, b"terrain.mesh", gAssetsBuildMeshBuf[0..mesh.bytes]) else {
+        println("assets build: failed writing mesh artifact")
+        return 1
+    }
+    guard assetsBuildWriteFile(opts.outDir, b"world.kwld", gAssetsBuildKwldBuf[0..world.kwldBytes]) else {
+        println("assets build: failed writing world.kwld")
+        return 1
+    }
+    let manLen = assetsBuildFormatManifest(
+        &opts,
+        inputDigest,
+        texBytes,
+        texDigest,
+        &mesh,
+        &nav,
+        &imp,
+        &world,
+        dirtyCount,
+        false,
+        gAssetsBuildManifestBuf[..],
+    )
+    guard manLen <= gAssetsBuildManifestBuf.len else {
+        println("assets build: manifest overflow")
+        return 1
+    }
+    guard assetsBuildWriteFile(opts.outDir, b"manifest.json", gAssetsBuildManifestBuf[0..manLen]) else {
+        println("assets build: failed writing manifest.json")
+        return 1
+    }
+    guard dag.CommitCacheKeys(nodes[..], ASSETS_BUILD_NODE_COUNT, prevKeys[..]) else {
+        return 1
+    }
+    guard assetsBuildSaveCache(opts.outDir, prevKeys[..]) else {
+        println("assets build: failed writing dag.cache")
+        return 1
+    }
+    let fmtLabel = assetsBuildFormatName(opts.format).as_str()
+    println("assets build: ok format={fmtLabel} dirty={dirtyCount} tex={texBytes}B tris={mesh.outTris} polys={nav.polyCount} kwld={world.kwldBytes}B")
+    return 0
+}
