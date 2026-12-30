@@ -2,6 +2,8 @@
 
 KDB, short for Kuda DOM Binary, changes parts of a page that is already open. The server or a WebAssembly module writes a small binary frame, and a short script applies it. The [KDB studio](/kdb) lets you press every operation and see its bytes.
 
+To start from a working client, try [browser code and islands](/docs/browser-islands). For exact reader and writer signatures, use the [KDB API](/docs/api/web/kdb).
+
 ## Write a frame
 
 Mark the elements that may change with `data-kdb`:

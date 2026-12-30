@@ -1,6 +1,21 @@
 # Slides framework
 
-`shimu.slides` is a pure-Kuda presentation engine that turns Markdown++ decks into single-pass streamed HTML with zero Node.js and zero external LaTeX subprocesses. Open the interactive [Slides playground](/slides) to step through a live deck.
+Open the [slides playground](/slides) and step through a deck. You can build the same kind of presentation from a Markdown++ file.
+
+## Build a deck
+
+From your projects directory, run these commands with `SHIMU_PATH` set to a Shimu checkout.
+
+```sh
+shimu new talk --template slides
+cd talk
+shimu slides check
+shimu slides build
+```
+
+Open `dist/index.html`. The starter has three slides. Edit the title in `deck.md` and rebuild to see the change. A line of three hyphens separates slides. The front matter at the top sets the title, theme, transition and aspect ratio.
+
+The project also includes a [Kuda Markup](/docs/kdm-components) home page in `app/page.kdm`. Run `shimu routes` to inspect those routes and `shimu test` to check the application. The deck command reads `deck.md` separately.
 
 ## What is included
 

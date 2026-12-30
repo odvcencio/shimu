@@ -1,57 +1,58 @@
-# Shimu's website
+# Shimu’s website
 
-This folder is the source of [shimu.m31labs.dev](https://shimu.m31labs.dev): a landing page, the chapters of the docs, and two demos.
+Build the [Shimu site](https://shimu.m31labs.dev) with native Kuda. The landing page, guides and searchable API use HTML and CSS. The demos load the modules they need.
 
-| Address | What it is | Where to edit it |
-| --- | --- | --- |
-| `/` | Landing page | `pages/views.kdm`, `pages/render.kd` |
-| `/docs`, `/docs/<name>` | Nine chapters | `pages/content/*.md`, with the titles in `pages/docs.kd` |
-| `/kdb` | KDB studio | `pages/views.kdm`, `scene/kdb/`, `browser/inspector.kd` |
-| `/kdb/islands` | Independent counters | `pages/views.kdm`, `client/islands.kd` |
-| `/scene3d` | Galaxy | `pages/views.kdm`, `scene/galaxy/`, `public/galaxy-host.js` |
-| `/selena.html` | Animated WebGPU rosette | `scene/selena/` and `../scene3d/shaders/sample_*.sel` |
+## Run locally
 
-The server also answers `/healthz`, `/readyz`, `/robots.txt` and `/sitemap.xml`. The landing page and the chapters load no script.
-
-## Build and run
-
-Use native Kuda with [package support for Kuda Markup](https://github.com/odvcencio/kuda/pull/398). From `site/`, run
+From the Shimu repository root, use a compiler with Kuda Markup, browser modules, Wasm and WebGPU support. The [CI workflow](../.github/workflows/ci.yml) pins a working revision.
 
 ```sh
+kuda get --https
+cd site
 kuda run scripts/deploy.kd -- --build-only
 (cd dist && ./shimu-site 127.0.0.1:8080)
 ```
 
-Open http://127.0.0.1:8080/. The script builds the server, embeds all nine Markdown chapters and copies the browser assets into `dist/public/`. It compiles fresh WebAssembly modules for the inspector, the counters and the galaxy. The server reads `public/` from its working directory, so start it inside `dist/`.
+Open http://127.0.0.1:8080/. The server reads `public/` and `api.catalog` from the working directory. The build copies the browser assets, compiles fresh WebAssembly modules and generates the standalone Selena demo. It embeds the chapters into the server with `@mdpp_file`.
 
-Open `/scene3d` and choose **Try Selena in WebGPU**. Drag to rotate the
-rosette and scroll to zoom. The build generates one mesh using Shimu's
-local primitives. Kuda compiles the camera to WebAssembly and the three
-Selena passes into a self-contained `dist/public/selena.html`. To rebuild
-just this demo from `site/`, choose a new output filename and run
+## Find a feature
+
+| Address | What it does | Where to edit it |
+| --- | --- | --- |
+| `/` | Landing page and tutorial links | `pages/views.kdm` and `pages/render.kd` |
+| `/docs`, `/docs/<name>` | Chapter navigation and section links | `pages/content/*.md` and `pages/docs.kd` |
+| `/docs/api`, `/docs/api/web/auth` | Package list, signatures and source links | `scripts/reference.kd`, `../web/apiref/` and `pages/reference.kd` |
+| `/docs/search?q=SetNumber` | Search guides and API symbols | `pages/reference.kd` |
+| `/ui` and `/slides` | Theme gallery and deck playground | `pages/ui_gallery.kd` and `pages/slides_playground.kd` |
+| `/kdb` | Inspect binary patches | `scene/kdb/` and `browser/inspector.kd` |
+| `/kdb/islands` | Two independent counter instances | `pages/views.kdm` and `client/islands.kd` |
+| `/scene3d` | Galaxy | `scene/galaxy/` and `public/galaxy-host.js` |
+| `/selena.html` | Animated WebGPU rosette | `scene/selena/` and `../scene3d/shaders/sample_*.sel` |
+
+The server also answers `/healthz`, `/readyz`, `/robots.txt` and `/sitemap.xml`.
+
+## Check your changes
+
+From `site/` run the focused Kuda tests. Regenerate the catalog after changing an exported declaration, then restart the server. The generator reads the checked-out sources and compiler documentation output.
 
 ```sh
+kuda test pages
 kuda test scene/selena
+kuda run scripts/reference.kd
+```
+
+On `/docs/search?q=SetNumber`, open the island package result and check that the browser jumps to the right symbol. On `/kdb/islands`, increment one counter and confirm the other stays at three. Both instances share a component and each gets its own WebAssembly state.
+
+To rebuild just the standalone WebGPU demo, choose a fresh output name and run these commands in `site/`.
+
+```sh
+mkdir -p dist
 kuda run scene/selena -- dist/selena-assets
 kuda build --target=webgpu --assets dist/selena-assets --motion scene/selena/motion.kd -o dist/rosette.html ../scene3d/shaders/sample_graph.sel
 ```
 
-On `/kdb/islands`, both counters render through the same streamed component in `pages/views.kdm`. Each gets its own title through a slot and a starting number through a typed prop. The browser loads `client.wasm` when a counter comes into view. Each instance keeps its own state in `client/islands.kd`.
-
-Run the local checks from `site/` to rebuild, visit every chapter over loopback and exercise the WebAssembly modules.
-
-```sh
-node --test scene/wasm.test.mjs
-```
+Drag to rotate the rosette and scroll to zoom. The [Selena guide](pages/content/selena-graph.md) explains the three GPU passes and how to change one motion parameter.
 
 ## Deploy
 
-Without `--build-only` or `--dry-run`, `scripts/deploy.kd` also builds and pushes the container image, applies `k8s/` to the cluster, waits for rollout and fetches `/healthz` from the live site. **The later steps change the live site**, so read the file before you run any of them.
-
-The script does not start from this folder today. It needs the capabilities `/proc:exec` and `/env:ro`, and `kuda.toml` here does not allow them:
-
-```text
-KD4202: function main requires /proc:exec, which exceeds kuda.toml [capabilities]
-```
-
-`k8s/deployment.yaml` names the image by its digest. Put the digest of a new image there before you apply it, or the cluster keeps the old one.
+Use `--build-only` for local builds. Without that flag or `--dry-run`, `scripts/deploy.kd` also builds and pushes a container image, applies `k8s/`, waits for rollout and checks the live health endpoint. Before applying a new image, update the digest in `k8s/deployment.yaml`.

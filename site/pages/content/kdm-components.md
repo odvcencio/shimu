@@ -1,6 +1,39 @@
 # Templates and components
 
-Pages in a Shimu app can be written as native **Kuda Markup (`.kdm`)** components or HTML templates. At build time, `shimu` compiles both into checked Kuda code — nothing parses templates while the server runs.
+Kuda Markup (`.kdm`) lets you give a component typed inputs, insert child markup into a slot and write to the HTTP response as you go. Use a plain HTML template for pages that only need a few fields.
+
+## Run a component
+
+From the Shimu checkout, build the example. Its output reports the sizes of the font markup and rendered counter in bytes.
+
+```sh
+mkdir -p dist
+kuda test examples/kdm_app
+kuda build -o dist/kdm-app examples/kdm_app
+./dist/kdm-app
+```
+
+Open `examples/kdm_app/views.kdm`. In `StatusBadge`, `@match` chooses a label from the numeric `state`. The list component loops over records with `@for item in items key={item.id}`. The layout inserts its child at `<Slot />`.
+
+For a second example, look at [the counters](/kdb/islands). Their shared component in `site/pages/views.kdm` accepts a number and a slot. This reduced version renders the starting value.
+
+```kdm
+pkg pages
+
+stream component Counter(initial: u32) {
+  <section>
+    <h3><Slot /></h3>
+    <output data-kdb="count">{initial}</output>
+  </section>
+}
+
+stream component Counters() {
+  <Counter initial={3u32}>First counter</Counter>
+  <Counter initial={7u32}>Second counter</Counter>
+}
+```
+
+The titles come from child content. Each value comes from a typed prop. Continue with [browser islands](/docs/browser-islands) to attach events and change one output at a time.
 
 ## File-based routes (`.kdm` and `.html`)
 
@@ -73,6 +106,7 @@ Start a `.kdm`-first slide deck with:
 
 ```sh
 shimu new my-deck --template slides
+cd my-deck
 shimu slides themes
 shimu slides layouts
 shimu slides check

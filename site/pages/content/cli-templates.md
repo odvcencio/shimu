@@ -13,6 +13,7 @@ shimu new nightwatch --template dashboard --name nightwatch
 | `fullstack` | A journal with a JSON API. This is the default. |
 | `dashboard` | Nightwatch: file routes, layouts, a signed form, a cache and a chart |
 | `game` | Air Mail: a browser game with a tested simulation |
+| `slides` | A `deck.md` starter and a Kuda Markup home page |
 | `api` | A JSON API without pages |
 
 | Option | What it does |
@@ -33,9 +34,8 @@ The new app builds against your checkout: its `kuda.toml` has a `[replace]` entr
 | --- | --- |
 | `shimu doctor` | Checks the compiler, the templates and the types of the server |
 | `shimu check` | Turns the pages into Kuda, builds the browser package and checks the types |
-| `shimu test` | Does the same, then runs the tests in the project folder, `server/`, `pages/` and `client/` |
 | `shimu build [--platform=<os/arch>]` | Writes the server to `bin/app` and the browser package to `public/client.wasm`, or packages a desktop/mobile bundle (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `ios/arm64`) |
-| `shimu dev [--watch\|--studio]` | Builds once and starts the app, watches for edits (`--watch`), or launches the 2-way visual studio (`--studio`) |
+| `shimu dev`, `shimu dev --watch`, `shimu dev --studio` | Builds once and starts the app, watches for edits (`--watch`), or launches the 2-way visual studio (`--studio`) |
 | `shimu test [--browser]` | Runs native tests in `.`, `server/`, `pages/` and `client/`, or headless Chrome E2E QA with `--browser` |
 | `shimu visual --check` | Audits viewport overflow/errors in headless Chrome and writes a PNG screenshot |
 | `shimu routes` | Lists the pages, with the size of their HTML and CSS |
@@ -44,11 +44,18 @@ The new app builds against your checkout: its `kuda.toml` has a `[replace]` entr
 | `shimu ui add <name>` | Copies any of the 76 components (and dependencies) from `shimu.ui.registry` into the app. Browse them at [/ui](/ui). |
 | `shimu ui diff <name>` | Compares your copy with the original |
 | `shimu slides` | Builds, serves, or exports Markdown++ decks (`x.mdpp` + MathML, SVG charts, 22 directives, 16-tool WebMCP studio) |
+| `shimu plan --json` | Prints where the project runs each unit and why. Add `--strict` for a stricter audit. |
+| `shimu verify --app` | Checks routes, actions, live streams, stages and resource budgets. Use `--facts` for compiler facts or `--emit-protocol` for the protocol report. |
+| `shimu bench /healthz 100 4 250` | Starts a local build and measures 100 requests on four workers. See [Tests and CI](/docs/testing-ci). |
+| `shimu generate resource Note title:str` | Generates model, view, tool and migration sources. Run in a clean project and review the generated code. |
+| `shimu generate migration --check` | Checks migrations and their checksums. |
+| `shimu assets build` | Builds [textures, meshes and world assets](/docs/scenes-and-assets). |
+| `shimu release` | Writes a build receipt. Use `shimu release --verify <receipt.json>` to compare it with the files on disk. |
 | `shimu deploy check` | Builds the app and checks the files for a container |
 | `shimu deploy bundle` | Emits hardened `app.service`, `Containerfile` and `manifest.json` into `dist/deploy/` |
 | `shimu version`, `shimu help` | Print the version and the options |
 
-`routes`, `export` and `ui` work in an app with file routes, which is what the `dashboard` template makes.
+`routes`, `export` and `ui` work in an app with file routes, which is what the `dashboard` and `slides` templates provide.
 
 `export` leaves out pages with captures, loaders, fields, fragments or scripts, because those need the server. It does not delete files from an earlier export. `shimu export --check` names them.
 
@@ -66,9 +73,9 @@ Local build and deployment inputs checked. No cluster changes.
 
 Each limit applies to the sum of all files of that type.
 
-## Kuda vNext build and runtime flags
+## Choose a build mode
 
-When compiling or running Shimu servers with native Kuda, pass these flags as needed:
+These options belong to `shimu build`. Use `shimu help` to see the full list for your checkout.
 
 | Flag | What it does |
 | --- | --- |
@@ -95,11 +102,11 @@ Shimu also ships `shimu.web.perf` (wire-byte and `kuda facts --json` budgets), `
 
 ## Use the items API
 
-Every template answers at `/api/v1/items`. It keeps a list of JSON objects of up to 256 bytes in total, in memory or in DeltaDB.
+The journal, dashboard and API templates answer at `/api/v1/items`. It keeps a list of JSON objects of up to 256 bytes in total, in memory or in DeltaDB.
 
 ```text
 $ curl -d '{"name":"atlas"}' http://127.0.0.1:8080/api/v1/items
 [{"name":"atlas"}]
 ```
 
-All templates also have `/healthz`, `/readyz` and `/api/v1/status`.
+Those templates also have `/healthz`, `/readyz` and `/api/v1/status`.

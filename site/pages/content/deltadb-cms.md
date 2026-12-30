@@ -2,6 +2,8 @@
 
 An app from a template keeps its data in memory, which is enough to start. When data must survive a restart, use [DeltaDB](https://github.com/odvcencio/deltadb), a database server that is also written in Kuda.
 
+See the [posts API](/docs/api/web/cms) and [cache API](/docs/api/web/cache) for package details.
+
 ## Connect an app
 
 DeltaDB listens on two addresses: one for keys and values (RESP, the protocol of Redis) and one for SQL (the protocol of PostgreSQL). Start it, then tell the app where it is.

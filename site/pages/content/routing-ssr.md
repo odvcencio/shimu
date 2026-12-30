@@ -2,6 +2,8 @@
 
 Shimu turns the folders under `app/` into URLs, and it gives you the request itself when a page is not enough. This chapter covers both, then streaming, files and live connections.
 
+Browse the [router](/docs/api/net/router) and [static file](/docs/api/net/static) APIs as you work.
+
 ## Map folders to URLs
 
 | File | Answers |
