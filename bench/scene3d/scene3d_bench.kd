@@ -1,0 +1,1288 @@
+// shimu.bench.scene3d — 3D / Selena / <Stage> Competitive Benchmark Suite.
+//
+// Measures real host values across 4 sections (zero hardcoded/synthetic numbers):
+//   1. Wire Payload Sizes (exact disk bytes of stage_runtime.js + web/scene3d/*.mjs)
+//   2. Native Scene3D Compute Throughput (scene3d/bvh, scene3d/cull, scene3d/ocean)
+//   3. Unified <Stage> Sync Throughput (128B KSTG IEEE CRC32 + fused KDB1 patch)
+//   4. Live Headless Chrome <Stage> Startup, First Frame & KSTG Encode/Decode Ops/s
+pkg shimu.bench.scene3d
+
+import (
+    std.http
+    std.json
+    std.text
+    shimu.net.server
+    shimu.scene3d.bvh
+    shimu.scene3d.cull
+    shimu.scene3d.ocean
+    shimu.web.browsertest
+    shimu.web.stage
+)
+
+const ERR_OK: i32 = 0
+const FRAME_BUDGET_60FPS_US: u64 = 16667u64
+const WIRE_COUNT: usize = 7
+const BVH_GRID_DIM: usize = 16 // 16 * 16 * 2 = 512 tris
+const BVH_TRI_COUNT: usize = 512
+const BVH_NODE_CAP: usize = 1024
+const BVH_RAY_COUNT: usize = 256
+const CULL_OBJ_COUNT: usize = 1024
+const OCEAN_BANDS: usize = 16
+const OCEAN_GRID_DIM: usize = 32 // 32 * 32 = 1024 vertices
+
+struct Options {
+    quick: bool,
+    json_mode: bool,
+    root: [512]u8,
+    root_len: usize,
+}
+
+struct WireEntry {
+    label: [48]u8,
+    label_len: usize,
+    path: [96]u8,
+    path_len: usize,
+    in_core: bool,
+    present: bool,
+    bytes: u64,
+}
+
+struct WireResult {
+    entries: [7]WireEntry,
+    count: usize,
+    present_count: usize,
+    core_bytes: u64,
+    total_bytes: u64,
+}
+
+struct ComputeResult {
+    ok: bool,
+    bvh_tris: usize,
+    bvh_nodes: u32,
+    bvh_builds: usize,
+    bvh_build_elapsed_ns: u64,
+    bvh_build_us: u64,
+    bvh_builds_per_sec: u64,
+    bvh_refits: usize,
+    bvh_refit_elapsed_ns: u64,
+    bvh_refit_us: u64,
+    bvh_refits_per_sec: u64,
+    bvh_rays: usize,
+    bvh_ray_hits: usize,
+    bvh_ray_elapsed_ns: u64,
+    bvh_rays_per_sec: u64,
+    bvh_ray_us: u64,
+    cull_objects: usize,
+    cull_frames: usize,
+    cull_visible_spheres: u32,
+    cull_visible_aabbs: u32,
+    cull_elapsed_ns: u64,
+    cull_frames_per_sec: u64,
+    cull_frame_us: u64,
+    ocean_bands: usize,
+    ocean_vertices: usize,
+    ocean_frames: usize,
+    ocean_elapsed_ns: u64,
+    ocean_frames_per_sec: u64,
+    ocean_frame_us: u64,
+    ocean_samples_per_sec: u64,
+}
+
+struct StageSyncResult {
+    ok: bool,
+    frames: usize,
+    elapsed_ns: u64,
+    frames_per_sec: u64,
+    frame_us: u64,
+    budget_pct_x100: u64,
+    kstg_bytes: usize,
+    kdb_bytes: usize,
+    crc32_ok: bool,
+}
+
+struct ChromeStageResult {
+    available: bool,
+    ok: bool,
+    backend: [32]u8,
+    backend_len: usize,
+    module_load_us: u64,
+    first_frame_us: u64,
+    codec_ops: usize,
+    encode_ops_per_sec: u64,
+    decode_ops_per_sec: u64,
+    crc_roundtrip_ok: bool,
+    note: [128]u8,
+    note_len: usize,
+}
+
+struct Report {
+    quick: bool,
+    wire: WireResult,
+    compute: ComputeResult,
+    stage_sync: StageSyncResult,
+    chrome: ChromeStageResult,
+}
+
+// ── Zero-alloc buffer writer ─────────────────────────────────────────────────
+
+struct BufWriter {
+    buf: []mut u8,
+    pos: usize,
+    failed: bool,
+}
+
+func (w: &mut BufWriter) Init(mut buf: []mut u8) {
+    w.buf = buf
+    w.pos = 0
+    w.failed = false
+}
+
+func (w: &mut BufWriter) Byte(b: u8) {
+    if w.failed || w.pos >= w.buf.len {
+        w.failed = true
+        return
+    }
+    w.buf[w.pos] = b
+    w.pos += 1
+}
+
+func (w: &mut BufWriter) Bytes(data: []u8) {
+    if w.failed || data.len > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..data.len {
+        w.buf[w.pos + i] = data[i]
+    }
+    w.pos += data.len
+}
+
+func (w: &mut BufWriter) U64(v: u64) {
+    var digits: [24]u8
+    var n: usize = 0
+    var cur = v
+    if cur == 0u64 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while cur > 0u64 {
+            digits[n] = (48u64 + (cur % 10u64)) as u8
+            cur = cur / 10u64
+            n += 1
+        }
+    }
+    if w.failed || n > w.buf.len - w.pos {
+        w.failed = true
+        return
+    }
+    for i in 0..n {
+        w.buf[w.pos + i] = digits[n - 1 - i]
+    }
+    w.pos += n
+}
+
+func (w: &mut BufWriter) Fixed2(x100: u64) {
+    w.U64(x100 / 100u64)
+    w.Byte(46u8)
+    let frac = x100 % 100u64
+    w.Byte((48u64 + (frac / 10u64)) as u8)
+    w.Byte((48u64 + (frac % 10u64)) as u8)
+}
+
+func (w: &mut BufWriter) Bool(v: bool) {
+    if v {
+        w.Bytes(b"true")
+    } else {
+        w.Bytes(b"false")
+    }
+}
+
+func (w: &mut BufWriter) JSONString(s: []u8) {
+    w.Byte(34u8)
+    for b in s {
+        if b == 34u8 {
+            w.Bytes(b"\\\"")
+        } else if b == 92u8 {
+            w.Bytes(b"\\\\")
+        } else if b == 10u8 {
+            w.Bytes(b"\\n")
+        } else if b == 13u8 {
+            w.Bytes(b"\\r")
+        } else if b == 9u8 {
+            w.Bytes(b"\\t")
+        } else {
+            w.Byte(b)
+        }
+    }
+    w.Byte(34u8)
+}
+
+func (w: &BufWriter) Finish() -> usize {
+    if w.failed {
+        return 0
+    }
+    return w.pos
+}
+
+// ── General helpers ──────────────────────────────────────────────────────────
+
+func copyBytes(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func joinPath(root: []u8, rel: []u8, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    var rEnd = root.len
+    while rEnd > 1 && root[rEnd - 1] == 47u8 {
+        rEnd -= 1
+    }
+    w.Bytes(root[0..rEnd])
+    if rEnd > 0 && root[rEnd - 1] != 47u8 && rel.len > 0 && rel[0] != 47u8 {
+        w.Byte(47u8)
+    }
+    w.Bytes(rel)
+    return w.Finish()
+}
+
+func statFileSize(path: []u8, out_size: &mut u64) -> bool uses /fs:ro {
+    guard path.len > 0 else {
+        *out_size = 0u64
+        return false
+    }
+    let f = fs.open_ro(path.as_str())
+    guard f.err == ERR_OK else {
+        *out_size = 0u64
+        return false
+    }
+    let fd = f.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    guard sz.err == ERR_OK && sz.val >= 0 else {
+        *out_size = 0u64
+        return false
+    }
+    *out_size = sz.val as u64
+    return true
+}
+
+func readFileAll(path: []u8, mut out: []mut u8) -> usize uses /fs:ro {
+    guard path.len > 0 else {
+        return 0
+    }
+    let f = fs.open_ro(path.as_str())
+    guard f.err == ERR_OK else {
+        return 0
+    }
+    let fd = f.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    guard sz.err == ERR_OK && sz.val >= 0 else {
+        return 0
+    }
+    let want = sz.val as usize
+    guard want <= out.len else {
+        return 0
+    }
+    var got: usize = 0
+    while got < want {
+        let rd = fs.pread(fd, got as u64, out[got..want])
+        if rd.err != ERR_OK || rd.val == 0 {
+            return 0
+        }
+        got += rd.val
+    }
+    return got
+}
+
+func removeDirRecursive(path: []u8) uses /proc:exec {
+    guard path.len > 0 else {
+        return
+    }
+    var args: [2]str = ["-rf", path.as_str()]
+    var out: [64]u8
+    var written: usize = 0
+    let _ = proc.run("/bin/rm", args[..], b"", out[..], &mut written, 3000)
+}
+
+func pickFreePort() -> u16 uses /net:rw {
+    let lnRes = http.Bind("127.0.0.1:0")
+    guard lnRes.err == 0 else {
+        return 0u16
+    }
+    let ln = lnRes.val
+    let portRes = ln.LocalPort()
+    ln.Close()
+    guard portRes.err == 0 else {
+        return 0u16
+    }
+    return portRes.val
+}
+
+func writeAll(fd: i32, data: []u8, timeout_ms: i32) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < data.len {
+        let r = net.write_timeout(fd, data[sent..data.len], timeout_ms)
+        if r.err != 0 || r.val == 0 {
+            return false
+        }
+        sent += r.val
+    }
+    return true
+}
+
+func ratePerSec(count: u64, elapsed_ns: u64) -> u64 {
+    guard elapsed_ns > 0u64 else {
+        return 0u64
+    }
+    return (count * 1000000000u64) / elapsed_ns
+}
+
+func avgUs(count: u64, elapsed_ns: u64) -> u64 {
+    guard count > 0u64 else {
+        return 0u64
+    }
+    return (elapsed_ns / 1000u64) / count
+}
+
+func InitOptions(opt: &mut Options, root: []u8, quick: bool, json_mode: bool) -> bool {
+    opt.quick = quick
+    opt.json_mode = json_mode
+    opt.root_len = copyBytes(opt.root[..], root)
+    return opt.root_len > 0 && opt.root_len == root.len
+}
+
+// ── 1. Wire Payload Sizes ────────────────────────────────────────────────────
+
+func statWireEntry(res: &mut WireResult, root: []u8, label: []u8, rel: []u8, in_core: bool) uses /fs:ro {
+    let idx = res.count
+    guard idx < WIRE_COUNT else {
+        return
+    }
+    var pbuf: [512]u8
+    let pn = joinPath(root, rel, pbuf[..])
+    var sz: u64 = 0u64
+    let ok = statFileSize(pbuf[0..pn], &mut sz)
+    res.entries[idx].label_len = copyBytes(res.entries[idx].label[..], label)
+    res.entries[idx].path_len = copyBytes(res.entries[idx].path[..], rel)
+    res.entries[idx].in_core = in_core
+    res.entries[idx].present = ok
+    res.entries[idx].bytes = sz
+    res.count += 1
+    if ok {
+        res.present_count += 1
+        res.total_bytes += sz
+        if in_core {
+            res.core_bytes += sz
+        }
+    }
+}
+
+func BenchWirePayloads(root: []u8) -> WireResult uses /fs:ro {
+    var res: WireResult
+    res.count = 0
+    res.present_count = 0
+    res.core_bytes = 0u64
+    res.total_bytes = 0u64
+    statWireEntry(&mut res, root, b"stage_runtime.js", b"web/stage/stage_runtime.js", true)
+    statWireEntry(&mut res, root, b"transforms.mjs", b"web/scene3d/transforms.mjs", true)
+    statWireEntry(&mut res, root, b"graph.mjs", b"web/scene3d/graph.mjs", true)
+    statWireEntry(&mut res, root, b"selena_bridge.mjs", b"web/scene3d/selena_bridge.mjs", true)
+    statWireEntry(&mut res, root, b"selena_graph.mjs", b"web/scene3d/selena_graph.mjs", false)
+    statWireEntry(&mut res, root, b"frame.mjs", b"web/scene3d/frame.mjs", false)
+    statWireEntry(&mut res, root, b"gpu.mjs", b"web/scene3d/gpu.mjs", false)
+    return res
+}
+
+// ── 2. Native Scene3D Compute Throughput ─────────────────────────────────────
+
+func makeIdentityProjView() -> [16]f32 {
+    // Symmetric orthographic-like WebGPU [0,1] frustum covering [-10,10] x [-10,10] x [0,100].
+    var vp: [16]f32
+    for i in 0..16 {
+        vp[i] = 0.0f32
+    }
+    vp[0] = 0.1f32  // x in [-10, 10]
+    vp[5] = 0.1f32  // y in [-10, 10]
+    vp[10] = -0.01f32 // z in [-100, 0] -> clip z in [0, 1]
+    vp[14] = 0.0f32
+    vp[15] = 1.0f32
+    return vp
+}
+
+func BenchCompute(quick: bool) -> ComputeResult uses /clock:ro {
+    var res: ComputeResult
+    res.ok = false
+    let bvhBuilds: usize = if quick { 20 } else { 100 }
+    let bvhRefits: usize = if quick { 50 } else { 200 }
+    let bvhRayRounds: usize = if quick { 8 } else { 32 }
+    let cullFrames: usize = if quick { 50 } else { 200 }
+    let oceanFrames: usize = if quick { 20 } else { 80 }
+
+    // ── BVH build / refit / closest-hit ray traversal ──
+    var tris: [512]bvh.BVHTri
+    var order: [512]u32
+    var nodes: [1024]bvh.BVHNode
+    var stack: [64]bvh.BVHBuildFrame
+    var ti: usize = 0
+    for gz in 0..BVH_GRID_DIM {
+        for gx in 0..BVH_GRID_DIM {
+            let x0 = (gx as f32) - 8.0f32
+            let z0 = (gz as f32) - 8.0f32
+            let h = ((gx + gz) as f32) * 0.05f32
+            tris[ti] = bvh.BVHTri.{
+                a: [x0, h, z0],
+                b: [x0 + 1.0f32, h, z0],
+                c: [x0, h + 0.1f32, z0 + 1.0f32],
+                face_id: ti as u32,
+            }
+            ti += 1
+            tris[ti] = bvh.BVHTri.{
+                a: [x0 + 1.0f32, h, z0],
+                b: [x0 + 1.0f32, h + 0.1f32, z0 + 1.0f32],
+                c: [x0, h + 0.1f32, z0 + 1.0f32],
+                face_id: ti as u32,
+            }
+            ti += 1
+        }
+    }
+
+    var builtNodes: u32 = 0u32
+    let tb0 = clock.mono_ns()
+    for _ in 0..bvhBuilds {
+        let _ = bvh.InitBVHOrder(order[..], BVH_TRI_COUNT)
+        builtNodes = bvh.BuildBVH(tris[..], order[..], nodes[..], stack[..])
+    }
+    let tb1 = clock.mono_ns()
+
+    var refitOk = builtNodes > 0u32
+    let tr0 = clock.mono_ns()
+    for _ in 0..bvhRefits {
+        if !bvh.RefitBVH(tris[..], order[..], nodes[..], builtNodes) {
+            refitOk = false
+        }
+    }
+    let tr1 = clock.mono_ns()
+
+    var totalHits: usize = 0
+    let totalRays = bvhRayRounds * BVH_RAY_COUNT
+    let tq0 = clock.mono_ns()
+    for _ in 0..bvhRayRounds {
+        for r in 0..BVH_RAY_COUNT {
+            let rx = ((r % 16) as f32) - 7.5f32
+            let rz = ((r / 16) as f32) - 7.5f32
+            let hit = bvh.ClosestBVH(tris[..], order[..], nodes[..], builtNodes, [rx, 10.0f32, rz], [0.0f32, -1.0f32, 0.0f32], 0.0f32, 50.0f32)
+            if hit.valid {
+                totalHits += 1
+            }
+        }
+    }
+    let tq1 = clock.mono_ns()
+
+    res.bvh_tris = BVH_TRI_COUNT
+    res.bvh_nodes = builtNodes
+    res.bvh_builds = bvhBuilds
+    res.bvh_build_elapsed_ns = tb1 - tb0
+    res.bvh_build_us = avgUs(bvhBuilds as u64, res.bvh_build_elapsed_ns)
+    res.bvh_builds_per_sec = ratePerSec(bvhBuilds as u64, res.bvh_build_elapsed_ns)
+    res.bvh_refits = bvhRefits
+    res.bvh_refit_elapsed_ns = tr1 - tr0
+    res.bvh_refit_us = avgUs(bvhRefits as u64, res.bvh_refit_elapsed_ns)
+    res.bvh_refits_per_sec = ratePerSec(bvhRefits as u64, res.bvh_refit_elapsed_ns)
+    res.bvh_rays = totalRays
+    res.bvh_ray_hits = totalHits
+    res.bvh_ray_elapsed_ns = tq1 - tq0
+    res.bvh_rays_per_sec = ratePerSec(totalRays as u64, res.bvh_ray_elapsed_ns)
+    res.bvh_ray_us = avgUs(totalRays as u64, res.bvh_ray_elapsed_ns)
+
+    // ── Frustum culling (spheres + AABBs) ──
+    let vp = makeIdentityProjView()
+    let frustum = cull.ExtractFrustum(vp)
+    var spheres: [4096]f32
+    var visibleMask: [1024]u8
+    var aabbMin: [3072]f32
+    var aabbMax: [3072]f32
+    for i in 0..CULL_OBJ_COUNT {
+        // Spread half inside [-9, 9], half outside [-30, -15] / [15, 30]
+        let cx = if (i & 1) == 0 {
+            ((i % 18) as f32) - 8.5f32
+        } else {
+            20.0f32 + ((i % 10) as f32)
+        }
+        let cy = (((i / 18) % 16) as f32) - 7.5f32
+        let cz = -((i % 80) as f32) - 5.0f32
+        spheres[i * 4 + 0] = cx
+        spheres[i * 4 + 1] = cy
+        spheres[i * 4 + 2] = cz
+        spheres[i * 4 + 3] = 0.75f32
+        aabbMin[i * 3 + 0] = cx - 0.5f32
+        aabbMin[i * 3 + 1] = cy - 0.5f32
+        aabbMin[i * 3 + 2] = cz - 0.5f32
+        aabbMax[i * 3 + 0] = cx + 0.5f32
+        aabbMax[i * 3 + 1] = cy + 0.5f32
+        aabbMax[i * 3 + 2] = cz + 0.5f32
+    }
+
+    var visSpheres: u32 = 0u32
+    var visAabbs: u32 = 0u32
+    let tc0 = clock.mono_ns()
+    for _ in 0..cullFrames {
+        visSpheres = cull.BatchCullBounds(frustum, spheres[..], visibleMask[..], CULL_OBJ_COUNT)
+        var va: u32 = 0u32
+        for i in 0..CULL_OBJ_COUNT {
+            let b = i * 3
+            if cull.FrustumContainsAABB(frustum, aabbMin[b], aabbMin[b + 1], aabbMin[b + 2], aabbMax[b], aabbMax[b + 1], aabbMax[b + 2]) {
+                va += 1u32
+            }
+        }
+        visAabbs = va
+    }
+    let tc1 = clock.mono_ns()
+
+    res.cull_objects = CULL_OBJ_COUNT
+    res.cull_frames = cullFrames
+    res.cull_visible_spheres = visSpheres
+    res.cull_visible_aabbs = visAabbs
+    res.cull_elapsed_ns = tc1 - tc0
+    res.cull_frames_per_sec = ratePerSec(cullFrames as u64, res.cull_elapsed_ns)
+    res.cull_frame_us = avgUs(cullFrames as u64, res.cull_elapsed_ns)
+
+    // ── Ocean Phillips + Gerstner grid evaluation ──
+    var bands: [16]ocean.WaveBand
+    let params = ocean.PhillipsParams.{
+        wind_speed: 12.0f32,
+        wind_dir_x: 0.8f32,
+        wind_dir_z: 0.6f32,
+        amplitude_scale: 0.002f32,
+        min_wavelength: 2.0f32,
+        max_wavelength: 60.0f32,
+        loop_period: 16.0f32,
+        seed: 2026u32,
+    }
+    let bandCount = ocean.BuildPhillipsBands(params, bands[..])
+    var heightAccum: f32 = 0.0f32
+    let to0 = clock.mono_ns()
+    for f in 0..oceanFrames {
+        let t = (f as f32) * 0.0166667f32
+        for gz in 0..OCEAN_GRID_DIM {
+            let z = (gz as f32) * 1.5f32
+            for gx in 0..OCEAN_GRID_DIM {
+                let x = (gx as f32) * 1.5f32
+                let s = ocean.EvaluateOcean(bands[..], bandCount, x, z, t)
+                heightAccum += s.dy
+            }
+        }
+    }
+    let to1 = clock.mono_ns()
+    let oceanVerts = OCEAN_GRID_DIM * OCEAN_GRID_DIM
+    let oceanSamples = (oceanFrames as u64) * (oceanVerts as u64)
+
+    res.ocean_bands = bandCount
+    res.ocean_vertices = oceanVerts
+    res.ocean_frames = oceanFrames
+    res.ocean_elapsed_ns = to1 - to0
+    res.ocean_frames_per_sec = ratePerSec(oceanFrames as u64, res.ocean_elapsed_ns)
+    res.ocean_frame_us = avgUs(oceanFrames as u64, res.ocean_elapsed_ns)
+    res.ocean_samples_per_sec = ratePerSec(oceanSamples, res.ocean_elapsed_ns)
+    res.ok = builtNodes > 0u32 && refitOk && totalHits > 0 && visSpheres > 0u32 && visAabbs > 0u32 && bandCount == OCEAN_BANDS && heightAccum == heightAccum
+    return res
+}
+
+// ── 3. Unified <Stage> Sync Throughput ───────────────────────────────────────
+
+func BenchStageSync(frames: usize) -> StageSyncResult uses /clock:ro {
+    var res: StageSyncResult
+    res.ok = false
+    res.frames = frames
+    res.elapsed_ns = 0u64
+    res.frames_per_sec = 0u64
+    res.frame_us = 0u64
+    res.budget_pct_x100 = 0u64
+    res.kstg_bytes = 0
+    res.kdb_bytes = 0
+    res.crc32_ok = false
+
+    var hub = stage.NewSurfaceHub(b"bench-stage", stage.SURFACE_ALL)
+    guard hub.Mount() && hub.Activate() else {
+        return res
+    }
+    let _ = hub.SetF32(b"wave_amp", 1.0f32)
+    let _ = hub.SetF32(b"sun_elev", 0.5f32)
+
+    var kstgBuf: [128]u8
+    var kdbBuf: [1024]u8
+    var lastKstg: usize = 0
+    var lastKdb: usize = 0
+    let svgPath = b"M0,40 Q25,20 50,40 T100,40"
+
+    let t0 = clock.mono_ns()
+    for i in 0..frames {
+        hub.time_s = (i as f32) * 0.0166667f32
+        let amp = 0.5f32 + ((i % 20) as f32) * 0.05f32
+        let (kl, bl) = stage.SyncFrame(&mut hub, b"wave_amp", amp, b"wave-svg", svgPath, kstgBuf[..], kdbBuf[..])
+        lastKstg = kl
+        lastKdb = bl
+    }
+    let t1 = clock.mono_ns()
+
+    var decoded: stage.UniformPacket
+    let decErr = stage.DecodeUniformPacket(kstgBuf[0..lastKstg], &mut decoded)
+
+    res.elapsed_ns = t1 - t0
+    res.frames_per_sec = ratePerSec(frames as u64, res.elapsed_ns)
+    res.frame_us = avgUs(frames as u64, res.elapsed_ns)
+    res.budget_pct_x100 = (res.frame_us * 10000u64) / FRAME_BUDGET_60FPS_US
+    res.kstg_bytes = lastKstg
+    res.kdb_bytes = lastKdb
+    res.crc32_ok = decErr == stage.PacketError.Ok
+    res.ok = lastKstg == stage.KSTG_PACKET_SIZE && lastKdb > 0 && res.crc32_ok
+    return res
+}
+
+// ── 4. Live Headless Chrome <Stage> Startup & Render Benchmark ───────────────
+
+func buildStageBenchHTML(codec_ops: usize, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"<!doctype html><html><head><meta charset=\"utf-8\"><title>stage-bench</title></head><body><div data-shimu-stage=\"bench\"><canvas width=\"640\" height=\"360\"></canvas></div><span data-stage-bind=\"wave_amp\">1</span><script type=\"module\">\n")
+    w.Bytes(b"async function run(){\n")
+    w.Bytes(b"const t0=performance.now();\n")
+    w.Bytes(b"const [sr,tr,gr,sb]=await Promise.all([import('/stage_runtime.js'),import('/transforms.mjs'),import('/graph.mjs'),import('/selena_bridge.mjs')]);\n")
+    w.Bytes(b"const t1=performance.now();\n")
+    w.Bytes(b"const el=document.querySelector('[data-shimu-stage]');\n")
+    w.Bytes(b"const st=sr.mountStage(el,{preferWebGpu:true,autoStart:false});\n")
+    w.Bytes(b"st.renderOnce(16.6);\n")
+    w.Bytes(b"const t2=performance.now();\n")
+    w.Bytes(b"const n=")
+    w.U64(codec_ops as u64)
+    w.Bytes(b";\n")
+    w.Bytes(b"let pkt=null;\n")
+    w.Bytes(b"const te0=performance.now();\n")
+    w.Bytes(b"for(let i=0;i<n;i++){pkt=sr.encodeKstg({revision:i,time_s:i*0.016,viewport_w:640,viewport_h:360,dpr:1,signals:[1.2,0.5,0],signal_count:3,surface_mask:31});}\n")
+    w.Bytes(b"const te1=performance.now();\n")
+    w.Bytes(b"let dec=null;let ok=true;\n")
+    w.Bytes(b"const td0=performance.now();\n")
+    w.Bytes(b"for(let i=0;i<n;i++){dec=sr.decodeKstg(pkt);if(!dec)ok=false;}\n")
+    w.Bytes(b"const td1=performance.now();\n")
+    w.Bytes(b"const encUs=Math.max(1,Math.round((te1-te0)*1000));\n")
+    w.Bytes(b"const decUs=Math.max(1,Math.round((td1-td0)*1000));\n")
+    w.Bytes(b"const payload=JSON.stringify({backend:st.backend(),mod_us:Math.round((t1-t0)*1000),frame_us:Math.round((t2-t1)*1000),ops:n,enc_ops:Math.round(n*1000000/encUs),dec_ops:Math.round(n*1000000/decUs),ok:ok&&!!dec&&typeof tr.mat4Mul==='function'&&typeof gr.validateSelenaGraphPlan==='function'&&typeof sb.createSelenaBVHBuffers==='function'});\n")
+    w.Bytes(b"st.dispose();\n")
+    w.Bytes(b"window.__stageBench=payload;\n")
+    w.Bytes(b"fetch('/result?d='+encodeURIComponent(payload));\n")
+    w.Bytes(b"}\nrun().catch(e=>{fetch('/result?d='+encodeURIComponent(JSON.stringify({ok:false,backend:'error',mod_us:0,frame_us:0,ops:0,enc_ops:0,dec_ops:0,err:String(e)})));});\n")
+    w.Bytes(b"</script></body></html>")
+    return w.Finish()
+}
+
+func sendHttpBytes(fd: i32, status: []u8, ctype: []u8, body: []u8) uses /net:rw {
+    var hdr: [512]u8
+    var hw: BufWriter
+    hw.Init(hdr[..])
+    hw.Bytes(b"HTTP/1.1 ")
+    hw.Bytes(status)
+    hw.Bytes(b"\r\nContent-Type: ")
+    hw.Bytes(ctype)
+    hw.Bytes(b"\r\nCache-Control: no-store\r\nContent-Length: ")
+    hw.U64(body.len as u64)
+    hw.Bytes(b"\r\nConnection: close\r\n\r\n")
+    let hn = hw.Finish()
+    if hn > 0 {
+        let _ = writeAll(fd, hdr[0..hn], 3000)
+        if body.len > 0 {
+            let _ = writeAll(fd, body, 3000)
+        }
+    }
+}
+
+func hexVal(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8) as i32 }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8) as i32 }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8) as i32 }
+    return -1
+}
+
+func urlDecode(src: []u8, mut dst: []mut u8) -> usize {
+    var i: usize = 0
+    var o: usize = 0
+    while i < src.len && o < dst.len {
+        let c = src[i]
+        if c == 37u8 && i + 2 < src.len {
+            let hi = hexVal(src[i + 1])
+            let lo = hexVal(src[i + 2])
+            if hi >= 0 && lo >= 0 {
+                dst[o] = ((hi * 16) + lo) as u8
+                o += 1
+                i += 3
+                continue
+            }
+        }
+        if c == 43u8 {
+            dst[o] = 32u8
+        } else {
+            dst[o] = c
+        }
+        o += 1
+        i += 1
+    }
+    return o
+}
+
+func parseJSONU64(obj: []u8, key: []u8) -> u64 {
+    return match json.Field(obj, key) {
+        Result.Ok(sp) => {
+            let v = json.ReadI64(text.TrimAscii(obj[sp.start..sp.end]), 0)
+            if v.err == 0 && v.val.val >= 0 {
+                v.val.val as u64
+            } else {
+                0u64
+            }
+        },
+        _ => 0u64,
+    }
+}
+
+func parseChromeResultJSON(raw: []u8, out: &mut ChromeStageResult) -> bool {
+    let trimmed = text.TrimAscii(raw)
+    guard trimmed.len >= 2 && trimmed[0] == 123u8 else {
+        return false
+    }
+    out.module_load_us = parseJSONU64(trimmed, b"mod_us")
+    out.first_frame_us = parseJSONU64(trimmed, b"frame_us")
+    out.codec_ops = parseJSONU64(trimmed, b"ops") as usize
+    out.encode_ops_per_sec = parseJSONU64(trimmed, b"enc_ops")
+    out.decode_ops_per_sec = parseJSONU64(trimmed, b"dec_ops")
+    out.crc_roundtrip_ok = text.Find(trimmed, b"\"ok\":true").is_some()
+    match json.Field(trimmed, b"backend") {
+        Result.Ok(sp) => {
+            let slice = trimmed[sp.start..sp.end]
+            out.backend_len = match json.UnescapeString(slice, out.backend[..]) {
+                Result.Ok(s) => s.len,
+                _ => 0,
+            }
+        },
+        _ => {},
+    }
+    out.ok = out.crc_roundtrip_ok && out.encode_ops_per_sec > 0u64 && out.decode_ops_per_sec > 0u64
+    return true
+}
+
+func extractRequestTarget(raw: []u8) -> []u8 {
+    let sp1 = text.FindByte(raw, 32u8)
+    guard sp1.is_some() else {
+        return b""
+    }
+    let rest = raw[sp1.val + 1..]
+    let sp2 = text.FindByte(rest, 32u8)
+    guard sp2.is_some() else {
+        return b""
+    }
+    return rest[0..sp2.val]
+}
+
+func stageHttpServer(
+    listen_fd: i32,
+    html: []u8,
+    js_stage: []u8,
+    js_trans: []u8,
+    js_graph: []u8,
+    js_bridge: []u8,
+    done_ch: chan<i32>,
+    out: &mut ChromeStageResult,
+) uses /net:rw {
+    let ln = http.Listener.{ fd: listen_fd }
+    var reqBuf: [4096]u8
+    var decBuf: [1024]u8
+    var running = true
+    var idle: usize = 0
+    while running && idle < 12 {
+        let conn = ln.AcceptClient(1000)
+        if conn.err != 0 {
+            idle += 1
+            continue
+        }
+        idle = 0
+        let fd = conn.val
+        let reqOpt = server.Receive(fd, reqBuf[..], 2000)
+        if !reqOpt.is_some() {
+            net.close(fd)
+            continue
+        }
+        let req = reqOpt.val
+        let p = req.path
+        let target = extractRequestTarget(req.raw)
+        if text.Equal(p, b"/") {
+            sendHttpBytes(fd, b"200 OK", b"text/html; charset=utf-8", html)
+        } else if text.Equal(p, b"/stage_runtime.js") {
+            sendHttpBytes(fd, b"200 OK", b"text/javascript; charset=utf-8", js_stage)
+        } else if text.Equal(p, b"/transforms.mjs") {
+            sendHttpBytes(fd, b"200 OK", b"text/javascript; charset=utf-8", js_trans)
+        } else if text.Equal(p, b"/graph.mjs") {
+            sendHttpBytes(fd, b"200 OK", b"text/javascript; charset=utf-8", js_graph)
+        } else if text.Equal(p, b"/selena_bridge.mjs") {
+            sendHttpBytes(fd, b"200 OK", b"text/javascript; charset=utf-8", js_bridge)
+        } else if text.Equal(p, b"/result") && target.len > 10 && text.Equal(target[0..10], b"/result?d=") {
+            let dn = urlDecode(target[10..], decBuf[..])
+            let _ = parseChromeResultJSON(decBuf[0..dn], out)
+            sendHttpBytes(fd, b"200 OK", b"text/plain", b"ok")
+            done_ch <- 1
+            running = false
+        } else if text.Equal(p, b"/quit") {
+            sendHttpBytes(fd, b"200 OK", b"text/plain", b"bye")
+            running = false
+        } else {
+            sendHttpBytes(fd, b"404 Not Found", b"text/plain", b"nf")
+        }
+        net.close(fd)
+    }
+    if running {
+        done_ch <- 0
+    }
+}
+
+func sendQuit(port: u16) uses /net:rw {
+    var addrBuf: [64]u8
+    var aw: BufWriter
+    aw.Init(addrBuf[..])
+    aw.Bytes(b"127.0.0.1:")
+    aw.U64(port as u64)
+    let an = aw.Finish()
+    let dial = net.dial_timeout(addrBuf[0..an].as_str(), 1000)
+    guard dial.err == 0 else {
+        return
+    }
+    let fd = dial.val
+    defer net.close(fd)
+    let req = b"GET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    let _ = writeAll(fd, req, 1000)
+}
+
+func stageChromeDriver(
+    http_port: u16,
+    cdp_port: u16,
+    done_ch: chan<i32>,
+    out: &mut ChromeStageResult,
+) uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    defer sendQuit(http_port)
+
+    var urlBuf: [96]u8
+    var uw: BufWriter
+    uw.Init(urlBuf[..])
+    uw.Bytes(b"http://127.0.0.1:")
+    uw.U64(http_port as u64)
+    uw.Byte(47u8)
+    let un = uw.Finish()
+
+    var cdpDirBuf: [96]u8
+    var cdw: BufWriter
+    cdw.Init(cdpDirBuf[..])
+    cdw.Bytes(b"/tmp/shimu-cdp-")
+    cdw.U64(cdp_port as u64)
+    let cdpn = cdw.Finish()
+    defer removeDirRecursive(cdpDirBuf[0..cdpn])
+
+    var cfg = browsertest.DefaultConfig()
+    cfg.debug_port = cdp_port
+    cfg.timeout_ms = 10000
+    var sess: browsertest.HeadlessSession
+    if !browsertest.LaunchHeadless(cfg, urlBuf[0..un], &mut sess) {
+        out.available = false
+        out.note_len = copyBytes(out.note[..], b"Chrome LaunchHeadless failed")
+        return
+    }
+    defer browsertest.CloseSession(&mut sess)
+    out.available = true
+
+    // Wait for /result callback or idle timeout from stageHttpServer.
+    let resCode = <-done_ch
+    if resCode == 0 {
+        out.note_len = copyBytes(out.note[..], b"timed out waiting for Chrome stage result")
+    }
+}
+
+func BenchChromeStage(root: []u8, codec_ops: usize) -> ChromeStageResult uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    var res: ChromeStageResult
+    res.available = false
+    res.ok = false
+    res.backend_len = 0
+    res.module_load_us = 0u64
+    res.first_frame_us = 0u64
+    res.codec_ops = 0
+    res.encode_ops_per_sec = 0u64
+    res.decode_ops_per_sec = 0u64
+    res.crc_roundtrip_ok = false
+    res.note_len = 0
+
+    var chromePath: [256]u8
+    if browsertest.FindChrome(chromePath[..]) == 0 {
+        res.note_len = copyBytes(res.note[..], b"Chrome not found")
+        return res
+    }
+
+    var pbuf: [512]u8
+    var jsStage: [16384]u8
+    var jsTrans: [8192]u8
+    var jsGraph: [16384]u8
+    var jsBridge: [24576]u8
+
+    let n1 = readFileAll(pbuf[0..joinPath(root, b"web/stage/stage_runtime.js", pbuf[..])], jsStage[..])
+    let n2 = readFileAll(pbuf[0..joinPath(root, b"web/scene3d/transforms.mjs", pbuf[..])], jsTrans[..])
+    let n3 = readFileAll(pbuf[0..joinPath(root, b"web/scene3d/graph.mjs", pbuf[..])], jsGraph[..])
+    let n4 = readFileAll(pbuf[0..joinPath(root, b"web/scene3d/selena_bridge.mjs", pbuf[..])], jsBridge[..])
+    if n1 == 0 || n2 == 0 || n3 == 0 || n4 == 0 {
+        res.note_len = copyBytes(res.note[..], b"missing stage/scene3d JS modules")
+        return res
+    }
+
+    var htmlBuf: [4096]u8
+    let hn = buildStageBenchHTML(codec_ops, htmlBuf[..])
+    guard hn > 0 else {
+        res.note_len = copyBytes(res.note[..], b"html format overflow")
+        return res
+    }
+
+    let cdpPort = pickFreePort()
+    let lnRes = http.Bind("127.0.0.1:0")
+    if cdpPort == 0u16 || lnRes.err != 0 {
+        if lnRes.err == 0 {
+            lnRes.val.Close()
+        }
+        res.note_len = copyBytes(res.note[..], b"could not allocate loopback ports")
+        return res
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let portRes = ln.LocalPort()
+    guard portRes.err == 0 else {
+        res.note_len = copyBytes(res.note[..], b"local port failed")
+        return res
+    }
+    let httpPort = portRes.val
+    let lfd = ln.fd
+    let doneCh = chan<i32>(1)
+
+    var srvRes: ChromeStageResult
+    srvRes.available = false
+    srvRes.ok = false
+    srvRes.backend_len = 0
+    srvRes.module_load_us = 0u64
+    srvRes.first_frame_us = 0u64
+    srvRes.codec_ops = 0
+    srvRes.encode_ops_per_sec = 0u64
+    srvRes.decode_ops_per_sec = 0u64
+    srvRes.crc_roundtrip_ok = false
+    srvRes.note_len = 0
+
+    var drvRes: ChromeStageResult
+    drvRes.available = false
+    drvRes.ok = false
+    drvRes.backend_len = 0
+    drvRes.module_load_us = 0u64
+    drvRes.first_frame_us = 0u64
+    drvRes.codec_ops = 0
+    drvRes.encode_ops_per_sec = 0u64
+    drvRes.decode_ops_per_sec = 0u64
+    drvRes.crc_roundtrip_ok = false
+    drvRes.note_len = 0
+
+    par {
+        { stageHttpServer(lfd, htmlBuf[0..hn], jsStage[0..n1], jsTrans[0..n2], jsGraph[0..n3], jsBridge[0..n4], doneCh, &mut srvRes) }
+        { stageChromeDriver(httpPort, cdpPort, doneCh, &mut drvRes) }
+    }
+    res.available = drvRes.available
+    res.ok = srvRes.ok
+    res.backend_len = copyBytes(res.backend[..], srvRes.backend[0..srvRes.backend_len])
+    res.module_load_us = srvRes.module_load_us
+    res.first_frame_us = srvRes.first_frame_us
+    res.codec_ops = srvRes.codec_ops
+    res.encode_ops_per_sec = srvRes.encode_ops_per_sec
+    res.decode_ops_per_sec = srvRes.decode_ops_per_sec
+    res.crc_roundtrip_ok = srvRes.crc_roundtrip_ok
+    if drvRes.note_len > 0 {
+        res.note_len = copyBytes(res.note[..], drvRes.note[0..drvRes.note_len])
+    } else if srvRes.note_len > 0 {
+        res.note_len = copyBytes(res.note[..], srvRes.note[0..srvRes.note_len])
+    }
+    return res
+}
+
+// ── Suite Runner & Formatters ────────────────────────────────────────────────
+
+func RunAll(opt: &Options) -> Report uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    let root = opt.root[0..opt.root_len]
+    let syncFrames: usize = if opt.quick { 500 } else { 5000 }
+    let codecOps: usize = if opt.quick { 2000 } else { 10000 }
+    var rep: Report
+    rep.quick = opt.quick
+    rep.wire = BenchWirePayloads(root)
+    rep.compute = BenchCompute(opt.quick)
+    rep.stage_sync = BenchStageSync(syncFrames)
+    rep.chrome = BenchChromeStage(root, codecOps)
+    return rep
+}
+
+func FormatReportMarkdown(rep: &Report, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"# Shimu 3D / Selena / <Stage> Competitive Benchmark\n\n")
+    w.Bytes(b"Mode: ")
+    if rep.quick {
+        w.Bytes(b"quick\n\n")
+    } else {
+        w.Bytes(b"full\n\n")
+    }
+
+    w.Bytes(b"## 1. Wire Payload Sizes (exact disk bytes)\n\n")
+    w.Bytes(b"| Module | Core | Bytes | Status |\n")
+    w.Bytes(b"| --- | --- | --- | --- |\n")
+    for i in 0..rep.wire.count {
+        let e = rep.wire.entries[i]
+        w.Bytes(b"| `")
+        w.Bytes(e.label[0..e.label_len])
+        w.Bytes(b"` | ")
+        if e.in_core {
+            w.Bytes(b"yes | ")
+        } else {
+            w.Bytes(b"no | ")
+        }
+        if e.present {
+            w.U64(e.bytes)
+            w.Bytes(b" | present |\n")
+        } else {
+            w.Bytes(b"- | missing |\n")
+        }
+    }
+    w.Bytes(b"\nCore subset total: ")
+    w.U64(rep.wire.core_bytes)
+    w.Bytes(b" B | Full 7-module total: ")
+    w.U64(rep.wire.total_bytes)
+    w.Bytes(b" B\n\n")
+
+    w.Bytes(b"## 2. Native Scene3D Compute Throughput\n\n")
+    w.Bytes(b"| Kernel | Work | Throughput | Avg Time |\n")
+    w.Bytes(b"| --- | --- | --- | --- |\n")
+    w.Bytes(b"| `scene3d/bvh` Build | ")
+    w.U64(rep.compute.bvh_tris as u64)
+    w.Bytes(b" tris (")
+    w.U64(rep.compute.bvh_nodes as u64)
+    w.Bytes(b" nodes) | ")
+    w.U64(rep.compute.bvh_builds_per_sec)
+    w.Bytes(b" builds/s | ")
+    w.U64(rep.compute.bvh_build_us)
+    w.Bytes(b" us/build |\n")
+
+    w.Bytes(b"| `scene3d/bvh` Refit | ")
+    w.U64(rep.compute.bvh_tris as u64)
+    w.Bytes(b" tris | ")
+    w.U64(rep.compute.bvh_refits_per_sec)
+    w.Bytes(b" refits/s | ")
+    w.U64(rep.compute.bvh_refit_us)
+    w.Bytes(b" us/refit |\n")
+
+    w.Bytes(b"| `scene3d/bvh` ClosestHit | ")
+    w.U64(rep.compute.bvh_rays as u64)
+    w.Bytes(b" rays (hits=")
+    w.U64(rep.compute.bvh_ray_hits as u64)
+    w.Bytes(b") | ")
+    w.U64(rep.compute.bvh_rays_per_sec)
+    w.Bytes(b" rays/s | ")
+    w.U64(rep.compute.bvh_ray_us)
+    w.Bytes(b" us/ray |\n")
+
+    w.Bytes(b"| `scene3d/cull` Spheres+AABB | ")
+    w.U64(rep.compute.cull_objects as u64)
+    w.Bytes(b" objs (vis=")
+    w.U64(rep.compute.cull_visible_spheres as u64)
+    w.Bytes(b"/")
+    w.U64(rep.compute.cull_visible_aabbs as u64)
+    w.Bytes(b") | ")
+    w.U64(rep.compute.cull_frames_per_sec)
+    w.Bytes(b" frames/s | ")
+    w.U64(rep.compute.cull_frame_us)
+    w.Bytes(b" us/frame |\n")
+
+    w.Bytes(b"| `scene3d/ocean` Phillips+Gerstner | ")
+    w.U64(rep.compute.ocean_bands as u64)
+    w.Bytes(b" bands x ")
+    w.U64(rep.compute.ocean_vertices as u64)
+    w.Bytes(b" verts | ")
+    w.U64(rep.compute.ocean_frames_per_sec)
+    w.Bytes(b" frames/s (")
+    w.U64(rep.compute.ocean_samples_per_sec)
+    w.Bytes(b" samp/s) | ")
+    w.U64(rep.compute.ocean_frame_us)
+    w.Bytes(b" us/frame |\n\n")
+
+    w.Bytes(b"## 3. Unified `<Stage>` Sync Throughput\n\n")
+    w.Bytes(b"- `web/stage.SyncFrame`: ")
+    w.U64(rep.stage_sync.frames_per_sec)
+    w.Bytes(b" frames/s | ")
+    w.U64(rep.stage_sync.frame_us)
+    w.Bytes(b" us/frame (")
+    w.Fixed2(rep.stage_sync.budget_pct_x100)
+    w.Bytes(b"% of 16667 us 60 FPS budget) | KSTG=")
+    w.U64(rep.stage_sync.kstg_bytes as u64)
+    w.Bytes(b" B, KDB1=")
+    w.U64(rep.stage_sync.kdb_bytes as u64)
+    w.Bytes(b" B, crc32_ok=")
+    w.Bool(rep.stage_sync.crc32_ok)
+    w.Bytes(b"\n\n")
+
+    w.Bytes(b"## 4. Headless Chrome `<Stage>` Startup & KSTG Codec\n\n")
+    if !rep.chrome.available {
+        w.Bytes(b"- Status: unavailable (")
+        if rep.chrome.note_len > 0 {
+            w.Bytes(rep.chrome.note[0..rep.chrome.note_len])
+        } else {
+            w.Bytes(b"skipped")
+        }
+        w.Bytes(b")\n")
+    } else if !rep.chrome.ok {
+        w.Bytes(b"- Status: failed (")
+        w.Bytes(rep.chrome.note[0..rep.chrome.note_len])
+        w.Bytes(b")\n")
+    } else {
+        w.Bytes(b"- Backend: `")
+        w.Bytes(rep.chrome.backend[0..rep.chrome.backend_len])
+        w.Bytes(b"` | module_load=")
+        w.Fixed2(rep.chrome.module_load_us / 10u64)
+        w.Bytes(b" ms | first_frame=")
+        w.Fixed2(rep.chrome.first_frame_us / 10u64)
+        w.Bytes(b" ms | encodeKstg=")
+        w.U64(rep.chrome.encode_ops_per_sec)
+        w.Bytes(b" ops/s | decodeKstg=")
+        w.U64(rep.chrome.decode_ops_per_sec)
+        w.Bytes(b" ops/s (n=")
+        w.U64(rep.chrome.codec_ops as u64)
+        w.Bytes(b")\n")
+    }
+
+    w.Bytes(b"\nBENCH_SCENE3D_OK\n")
+    return w.Finish()
+}
+
+func FormatReportJSON(rep: &Report, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"{\"mode\":")
+    if rep.quick {
+        w.JSONString(b"quick")
+    } else {
+        w.JSONString(b"full")
+    }
+    w.Bytes(b",\"wire\":{\"core_bytes\":")
+    w.U64(rep.wire.core_bytes)
+    w.Bytes(b",\"total_bytes\":")
+    w.U64(rep.wire.total_bytes)
+    w.Bytes(b",\"items\":[")
+    for i in 0..rep.wire.count {
+        if i > 0 {
+            w.Byte(44u8)
+        }
+        let e = rep.wire.entries[i]
+        w.Bytes(b"{\"label\":")
+        w.JSONString(e.label[0..e.label_len])
+        w.Bytes(b",\"path\":")
+        w.JSONString(e.path[0..e.path_len])
+        w.Bytes(b",\"in_core\":")
+        w.Bool(e.in_core)
+        w.Bytes(b",\"present\":")
+        w.Bool(e.present)
+        w.Bytes(b",\"bytes\":")
+        w.U64(e.bytes)
+        w.Byte(125u8)
+    }
+    w.Bytes(b"]}")
+
+    w.Bytes(b",\"compute\":{\"ok\":")
+    w.Bool(rep.compute.ok)
+    w.Bytes(b",\"bvh_tris\":")
+    w.U64(rep.compute.bvh_tris as u64)
+    w.Bytes(b",\"bvh_nodes\":")
+    w.U64(rep.compute.bvh_nodes as u64)
+    w.Bytes(b",\"bvh_builds_per_sec\":")
+    w.U64(rep.compute.bvh_builds_per_sec)
+    w.Bytes(b",\"bvh_build_us\":")
+    w.U64(rep.compute.bvh_build_us)
+    w.Bytes(b",\"bvh_refits_per_sec\":")
+    w.U64(rep.compute.bvh_refits_per_sec)
+    w.Bytes(b",\"bvh_refit_us\":")
+    w.U64(rep.compute.bvh_refit_us)
+    w.Bytes(b",\"bvh_rays_per_sec\":")
+    w.U64(rep.compute.bvh_rays_per_sec)
+    w.Bytes(b",\"bvh_ray_us\":")
+    w.U64(rep.compute.bvh_ray_us)
+    w.Bytes(b",\"bvh_ray_hits\":")
+    w.U64(rep.compute.bvh_ray_hits as u64)
+    w.Bytes(b",\"cull_objects\":")
+    w.U64(rep.compute.cull_objects as u64)
+    w.Bytes(b",\"cull_visible_spheres\":")
+    w.U64(rep.compute.cull_visible_spheres as u64)
+    w.Bytes(b",\"cull_visible_aabbs\":")
+    w.U64(rep.compute.cull_visible_aabbs as u64)
+    w.Bytes(b",\"cull_frames_per_sec\":")
+    w.U64(rep.compute.cull_frames_per_sec)
+    w.Bytes(b",\"cull_frame_us\":")
+    w.U64(rep.compute.cull_frame_us)
+    w.Bytes(b",\"ocean_bands\":")
+    w.U64(rep.compute.ocean_bands as u64)
+    w.Bytes(b",\"ocean_vertices\":")
+    w.U64(rep.compute.ocean_vertices as u64)
+    w.Bytes(b",\"ocean_frames_per_sec\":")
+    w.U64(rep.compute.ocean_frames_per_sec)
+    w.Bytes(b",\"ocean_frame_us\":")
+    w.U64(rep.compute.ocean_frame_us)
+    w.Bytes(b",\"ocean_samples_per_sec\":")
+    w.U64(rep.compute.ocean_samples_per_sec)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"stage_sync\":{\"ok\":")
+    w.Bool(rep.stage_sync.ok)
+    w.Bytes(b",\"frames\":")
+    w.U64(rep.stage_sync.frames as u64)
+    w.Bytes(b",\"frames_per_sec\":")
+    w.U64(rep.stage_sync.frames_per_sec)
+    w.Bytes(b",\"frame_us\":")
+    w.U64(rep.stage_sync.frame_us)
+    w.Bytes(b",\"budget_pct_x100\":")
+    w.U64(rep.stage_sync.budget_pct_x100)
+    w.Bytes(b",\"kstg_bytes\":")
+    w.U64(rep.stage_sync.kstg_bytes as u64)
+    w.Bytes(b",\"kdb_bytes\":")
+    w.U64(rep.stage_sync.kdb_bytes as u64)
+    w.Bytes(b",\"crc32_ok\":")
+    w.Bool(rep.stage_sync.crc32_ok)
+    w.Byte(125u8)
+
+    w.Bytes(b",\"chrome\":{\"chrome_available\":")
+    w.Bool(rep.chrome.available)
+    w.Bytes(b",\"ok\":")
+    w.Bool(rep.chrome.ok)
+    w.Bytes(b",\"backend\":")
+    w.JSONString(rep.chrome.backend[0..rep.chrome.backend_len])
+    w.Bytes(b",\"module_load_us\":")
+    w.U64(rep.chrome.module_load_us)
+    w.Bytes(b",\"first_frame_us\":")
+    w.U64(rep.chrome.first_frame_us)
+    w.Bytes(b",\"codec_ops\":")
+    w.U64(rep.chrome.codec_ops as u64)
+    w.Bytes(b",\"encode_ops_per_sec\":")
+    w.U64(rep.chrome.encode_ops_per_sec)
+    w.Bytes(b",\"decode_ops_per_sec\":")
+    w.U64(rep.chrome.decode_ops_per_sec)
+    w.Bytes(b",\"crc_roundtrip_ok\":")
+    w.Bool(rep.chrome.crc_roundtrip_ok)
+    w.Bytes(b",\"note\":")
+    w.JSONString(rep.chrome.note[0..rep.chrome.note_len])
+    w.Byte(125u8)
+
+    w.Bytes(b",\"status\":\"BENCH_SCENE3D_OK\"}\n")
+    return w.Finish()
+}
