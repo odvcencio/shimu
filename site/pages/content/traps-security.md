@@ -8,7 +8,7 @@ Programs on the internet try the same paths on every server, such as `/.env` and
 
 ```kuda
 import (
-    "std/http"
+    std.http
     "github.com/odvcencio/deltadb/client" as deltadb
     shimu.web.traps
 )

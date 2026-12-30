@@ -1,10 +1,10 @@
 # Shimu’s website
 
-Build the [Shimu site](https://shimu.m31labs.dev) with native Kuda. The guides and searchable API use HTML and CSS alone. The homepage starts as a KDM document with vector illustrations. A Kuda browser module adds a KDB signal control and, on WebGPU devices, two interactive Selena scenes.
+Build the [Shimu site](https://shimu.m31labs.dev) with native Kuda `v0.21.0` (`std.*` layout). The guides and searchable API use HTML and CSS alone. The homepage starts as a KDM document with vector illustrations. A Kuda browser module adds a KDB signal control and, on WebGPU devices, two interactive Selena scenes.
 
 ## Run locally
 
-From the Shimu repository root, use a compiler with Kuda Markup, browser modules, Wasm and WebGPU support. The [CI workflow](../.github/workflows/ci.yml) pins a working revision.
+From the Shimu repository root, use Kuda `v0.21.0` (`std.*`, Kuda Markup, browser modules, Wasm, and WebGPU support). The [CI workflow](../.github/workflows/ci.yml) pins a working revision.
 
 ```sh
 kuda get --https

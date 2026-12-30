@@ -43,7 +43,9 @@ The new app builds against your checkout: its `kuda.toml` has a `[replace]` entr
 | `shimu export --check` | Fails when a file in `dist/` is missing, changed or left over |
 | `shimu ui add <name>` | Copies any of the 76 components (and dependencies) from `shimu.ui.registry` into the app. Browse them at [/ui](/ui). |
 | `shimu ui diff <name>` | Compares your copy with the original |
-| `shimu slides` | Builds, serves, or exports Markdown++ decks (`x.mdpp` + MathML, SVG charts, 22 directives, 16-tool WebMCP studio) |
+| `shimu slides` | Builds, serves, or exports Markdown++ decks (`std.mdpp` + MathML, SVG charts, 22 directives, 16-tool WebMCP studio) |
+| `shimu split <file.kdm> [--out <dir>] [--json]` | Splits a single-file `.kdm` component into 5 tiers (`static_gen.kd`, `server_gen.kd`, `browser/island_gen.kd`, `wasm_gen.kd`, `stage_manifest_gen.kd`, `split_manifest.json`) with SMT-proved capability gates |
+| `shimu replay <verify|scrub> <trace.shrp> [--seq N]` | Verifies or scrubs a deterministic SHA-256 chained `SHRP` replay trace |
 | `shimu plan --json` | Prints where the project runs each unit and why. Add `--strict` for a stricter audit. |
 | `shimu verify --app` | Checks routes, actions, live streams, stages and resource budgets. Use `--facts` for compiler facts or `--emit-protocol` for the protocol report. |
 | `shimu bench /healthz 100 4 250` | Starts a local build and measures 100 requests on four workers. See [Tests and CI](/docs/testing-ci). |
