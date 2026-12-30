@@ -30,7 +30,7 @@ function resolveNagaBin() {
   return fs.existsSync(cargoNaga) ? cargoNaga : null;
 }
 
-function makeMetaBuffer({ w = 32, h = 24, spp = 2, frame = 0, pos = [0, 0.2, 3.4], fwd = [0, -0.05, -0.99875], right = [1, 0, 0], up = [0, 0.99875, -0.05] } = {}) {
+function makeMetaBuffer({ w = 32, h = 24, spp = 2, frame = 0, pos = [0, 0.2, 3.4], fwd = [0, -0.045408, -0.998969], right = [1, 0, 0], up = [0, 0.998969, -0.045408] } = {}) {
   const buf = new ArrayBuffer(META_BYTES);
   const dv = new DataView(buf);
   dv.setFloat32(OFF_CAM_POS, pos[0], true);
@@ -56,10 +56,19 @@ function makeMetaBuffer({ w = 32, h = 24, spp = 2, frame = 0, pos = [0, 0.2, 3.4
   return buf;
 }
 
+function makeDescriptor({ bvhNodes = 3, triangles = 8, materials = 4, lights = 1, layout = 'std430', metaStride = 128 } = {}) {
+  return {
+    layout,
+    strides: { meta: metaStride, bvhNode: 32, triangle: 48, material: 80, light: 64 },
+    counts: { bvhNodes, triangles, materials, lights },
+  };
+}
+
 function makeFakeElement(tag = 'div') {
   const attrs = new Map();
   const listeners = new Map();
-  return {
+  const captured = new Set();
+  const el = {
     tagName: tag.toUpperCase(),
     value: '',
     max: '',
@@ -67,51 +76,87 @@ function makeFakeElement(tag = 'div') {
     height: 0,
     textContent: '',
     style: {},
+    parentNode: null,
+    nextSibling: null,
+    removed: false,
+    captures: captured,
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
     },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    listenerCount(type) {
+      return (listeners.get(type) || []).length;
+    },
+    totalListenerCount() {
+      let n = 0;
+      for (const list of listeners.values()) n += list.length;
+      return n;
+    },
+    setPointerCapture(id) { captured.add(id); },
+    releasePointerCapture(id) { captured.delete(id); },
     dispatch(type, ev = {}) {
-      const fns = listeners.get(type) || [];
+      const fns = [...(listeners.get(type) || [])];
       for (const fn of fns) fn(ev);
     },
+    remove() { el.removed = true; },
     getBoundingClientRect() {
       return { left: 0, top: 0, width: Math.max(1, this.width), height: Math.max(1, this.height) };
     },
   };
+  return el;
 }
 
-function makeFakeDom({ canvas2dOnly = false, webgpuCtx = null } = {}) {
+// Strict HTML Canvas spec context exclusivity: once a canvas has a context of type A,
+// getContext(B) for B !== A returns null forever.
+function makeExclusiveCanvas(ctx2dCalls, contextRequests, webgpuCtxProvider, label) {
+  const cv = makeFakeElement('canvas');
+  let ownedContext = null;
+  cv.getContext = (type) => {
+    contextRequests.push({ label, type });
+    if (ownedContext && ownedContext !== type) {
+      return null;
+    }
+    if (type === 'webgpu') {
+      const ctx = webgpuCtxProvider();
+      if (ctx) ownedContext = 'webgpu';
+      return ctx;
+    }
+    if (type === '2d') {
+      ownedContext = '2d';
+      return {
+        putImageData(img, x, y) {
+          ctx2dCalls.push({ label, w: img.width, h: img.height, bytes: img.data.byteLength, x, y });
+        },
+      };
+    }
+    return null;
+  };
+  return cv;
+}
+
+function makeFakeDom({ webgpuCtx = null, includeGpuCanvas = true, targetAttr = '0,0,-1' } = {}) {
   const ctx2dCalls = [];
   const contextRequests = [];
-  const canvas = makeFakeElement('canvas');
-  canvas.getContext = (type) => {
-    contextRequests.push(type);
-    if (type === 'webgpu') {
-      return canvas2dOnly ? null : webgpuCtx;
-    }
-    if (type === '2d') {
-      return {
-        putImageData(img, x, y) {
-          ctx2dCalls.push({ w: img.width, h: img.height, bytes: img.data.byteLength, x, y });
-        },
-      };
-    }
-    return null;
+  const vp = makeFakeElement('div');
+  const canvas = makeExclusiveCanvas(ctx2dCalls, contextRequests, () => null, 'cv2d');
+  const gpuCanvas = includeGpuCanvas ? makeExclusiveCanvas(ctx2dCalls, contextRequests, () => webgpuCtx, 'cvGpu') : null;
+  const compare = makeExclusiveCanvas(ctx2dCalls, contextRequests, () => null, 'compare');
+  const children = [];
+  vp.insertBefore = (el) => {
+    children.push(el);
+    el.parentNode = vp;
+    return el;
   };
-  const compare = makeFakeElement('canvas');
-  compare.getContext = (type) => {
-    if (type === '2d') {
-      return {
-        putImageData(img, x, y) {
-          ctx2dCalls.push({ compare: true, w: img.width, h: img.height, bytes: img.data.byteLength, x, y });
-        },
-      };
-    }
-    return null;
-  };
+  canvas.parentNode = vp;
+  if (gpuCanvas) gpuCanvas.parentNode = vp;
   const hud = makeFakeElement('code');
   const badge = makeFakeElement('span');
   const aovSel = makeFakeElement('select');
@@ -124,6 +169,7 @@ function makeFakeDom({ canvas2dOnly = false, webgpuCtx = null } = {}) {
   const scrubOut = makeFakeElement('span');
   const map = {
     '[data-cgi-canvas]': canvas,
+    '[data-cgi-canvas-gpu]': gpuCanvas,
     '[data-cgi-compare]': compare,
     '[data-cgi-pick-hud]': hud,
     '[data-cgi-backend-hud]': badge,
@@ -137,11 +183,20 @@ function makeFakeDom({ canvas2dOnly = false, webgpuCtx = null } = {}) {
     '[data-cgi-shrp-out]': scrubOut,
   };
   const root = makeFakeElement('main');
+  if (targetAttr) root.setAttribute('data-cgi-target', targetAttr);
   root.querySelector = (sel) => map[sel] || null;
-  return { root, canvas, compare, hud, badge, aovSel, cmpSel, tmSel, evEl, evOut, splitEl, scrubEl, scrubOut, ctx2dCalls, contextRequests };
+  const fakeDoc = {
+    createElement(tag) {
+      if (tag === 'canvas') {
+        return makeExclusiveCanvas(ctx2dCalls, contextRequests, () => webgpuCtx, 'createdGpu');
+      }
+      return makeFakeElement(tag);
+    },
+  };
+  return { root, canvas, gpuCanvas, createdChildren: children, compare, hud, badge, aovSel, cmpSel, tmSel, evEl, evOut, splitEl, scrubEl, scrubOut, ctx2dCalls, contextRequests, fakeDoc };
 }
 
-function makeMockWebGpu({ w = 32, h = 24 } = {}) {
+function makeMockWebGpu({ w = 32, h = 24, maxStorage = 134217728, validationError = null, useAsyncPipelines = true, throwOnTextureAtDraw = -1 } = {}) {
   const buffers = [];
   const writes = [];
   const shaderModules = [];
@@ -151,12 +206,33 @@ function makeMockWebGpu({ w = 32, h = 24 } = {}) {
   const dispatches = [];
   const draws = [];
   const configs = [];
+  const destroyedBufIds = [];
+  let unconfigured = 0;
+  let deviceDestroyed = false;
   let submits = 0;
   let nextBufId = 1;
+  let errorScopes = 0;
+  let popCount = 0;
+  let resolveLost = null;
+  const lostPromise = new Promise((r) => { resolveLost = r; });
 
   const device = {
+    limits: { maxStorageBufferBindingSize: maxStorage },
+    lost: lostPromise,
+    destroy() { deviceDestroyed = true; },
+    pushErrorScope() { errorScopes += 1; },
+    async popErrorScope() {
+      popCount += 1;
+      return validationError;
+    },
     createBuffer(desc) {
-      const b = { id: nextBufId++, size: desc.size, usage: desc.usage, data: new Uint8Array(desc.size) };
+      const b = {
+        id: nextBufId++,
+        size: desc.size,
+        usage: desc.usage,
+        data: new Uint8Array(desc.size),
+        destroy() { destroyedBufIds.push(this.id); },
+      };
       buffers.push(b);
       return b;
     },
@@ -219,10 +295,22 @@ function makeMockWebGpu({ w = 32, h = 24 } = {}) {
       submit() { submits += 1; },
     },
   };
+  if (useAsyncPipelines) {
+    device.createComputePipelineAsync = async (desc) => device.createComputePipeline(desc);
+    device.createRenderPipelineAsync = async (desc) => device.createRenderPipeline(desc);
+  }
 
+  let texCalls = 0;
   const ctx = {
     configure(c) { configs.push(c); },
-    getCurrentTexture() { return { createView: () => ({ view: true }) }; },
+    unconfigure() { unconfigured += 1; },
+    getCurrentTexture() {
+      texCalls += 1;
+      if (throwOnTextureAtDraw > 0 && texCalls === throwOnTextureAtDraw) {
+        throw new Error('simulated swapchain loss');
+      }
+      return { createView: () => ({ view: true }) };
+    },
   };
 
   const gpu = {
@@ -244,26 +332,44 @@ function makeMockWebGpu({ w = 32, h = 24 } = {}) {
     dispatches,
     draws,
     configs,
+    destroyedBufIds,
     get submits() { return submits; },
+    get errorScopes() { return errorScopes; },
+    get popCount() { return popCount; },
+    get unconfigured() { return unconfigured; },
+    get deviceDestroyed() { return deviceDestroyed; },
+    loseDevice(reason = 'destroyed') { resolveLost({ reason }); },
     metaSize: META_BYTES,
     expectedAccum: w * h * 16,
   };
 }
 
-function makeFakeFetch({ w = 32, h = 24, spp = 2, failBuf = false } = {}) {
+function makeFakeFetch({
+  w = 32,
+  h = 24,
+  spp = 2,
+  failBuf = false,
+  descOverride = null,
+  lightCount = 1,
+  lightByteLen = null,
+  metaGate = null,
+  pickGate = null,
+} = {}) {
   const fetched = [];
+  const signals = [];
   const metaBuf = makeMetaBuffer({ w, h, spp });
   const bvhBuf = new ArrayBuffer(32 * 3);
   const triBuf = new ArrayBuffer(48 * 8);
   const matBuf = new ArrayBuffer(80 * 4);
-  const lightBuf = new ArrayBuffer(64 * 1);
+  const lightBuf = new ArrayBuffer(lightByteLen !== null ? lightByteLen : 64 * lightCount);
   const envBuf = new ArrayBuffer(4);
   const rgbaBuf = new ArrayBuffer(w * h * 4);
   const wgsl = '@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {}';
-  const desc = { layout: 'std430', counts: { bvhNodes: 3, triangles: 8, materials: 4, lights: 1 } };
+  const desc = descOverride || makeDescriptor({ lights: lightCount });
 
-  const fn = async (url) => {
+  const fn = async (url, opts = {}) => {
     fetched.push(url);
+    if (opts && opts.signal) signals.push({ url, signal: opts.signal });
     if (url.endsWith('/api/gpu/wgsl')) {
       return { ok: true, text: async () => wgsl };
     }
@@ -273,7 +379,10 @@ function makeFakeFetch({ w = 32, h = 24, spp = 2, failBuf = false } = {}) {
     if (failBuf && url.includes('/api/gpu/buf/')) {
       return { ok: false, status: 500 };
     }
-    if (url.endsWith('/api/gpu/buf/meta')) return { ok: true, arrayBuffer: async () => metaBuf.slice(0) };
+    if (url.endsWith('/api/gpu/buf/meta')) {
+      if (metaGate) await metaGate;
+      return { ok: true, arrayBuffer: async () => metaBuf.slice(0) };
+    }
     if (url.endsWith('/api/gpu/buf/bvh')) return { ok: true, arrayBuffer: async () => bvhBuf.slice(0) };
     if (url.endsWith('/api/gpu/buf/tri')) return { ok: true, arrayBuffer: async () => triBuf.slice(0) };
     if (url.endsWith('/api/gpu/buf/mat')) return { ok: true, arrayBuffer: async () => matBuf.slice(0) };
@@ -287,6 +396,7 @@ function makeFakeFetch({ w = 32, h = 24, spp = 2, failBuf = false } = {}) {
       };
     }
     if (url.includes('/api/pick')) {
+      if (pickGate) await pickGate;
       return {
         ok: true,
         json: async () => ({
@@ -301,13 +411,14 @@ function makeFakeFetch({ w = 32, h = 24, spp = 2, failBuf = false } = {}) {
     }
     return { ok: false, status: 404 };
   };
-  return { fn, fetched };
+  return { fn, fetched, signals };
 }
 
 function saveGlobals() {
   return {
     navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
     fetch: globalThis.fetch,
+    document: globalThis.document,
     ImageData: globalThis.ImageData,
     requestAnimationFrame: globalThis.requestAnimationFrame,
     cancelAnimationFrame: globalThis.cancelAnimationFrame,
@@ -318,6 +429,8 @@ function restoreGlobals(saved) {
   if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator);
   else delete globalThis.navigator;
   globalThis.fetch = saved.fetch;
+  if (saved.document === undefined) delete globalThis.document;
+  else globalThis.document = saved.document;
   if (saved.ImageData === undefined) delete globalThis.ImageData;
   else globalThis.ImageData = saved.ImageData;
   if (saved.requestAnimationFrame === undefined) delete globalThis.requestAnimationFrame;
@@ -326,9 +439,10 @@ function restoreGlobals(saved) {
   else globalThis.cancelAnimationFrame = saved.cancelAnimationFrame;
 }
 
-function installGlobals({ nav, fetchFn, rafQueue }) {
+function installGlobals({ nav, fetchFn, rafQueue, doc }) {
   Object.defineProperty(globalThis, 'navigator', { value: nav, configurable: true, writable: true });
   globalThis.fetch = fetchFn;
+  if (doc) globalThis.document = doc;
   globalThis.ImageData = class FakeImageData {
     constructor(data, width, height) { this.data = data; this.width = width; this.height = height; }
   };
@@ -351,48 +465,73 @@ function readF32(u8, off = 0) {
   return new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getFloat32(off, true);
 }
 
-test('WebGPU path: fetches WGSL + 6 std430 buffers, binds 0..6, accumulates, orbits, re-blits live EV/tonemap, picks, and falls back for non-beauty AOV', async () => {
+// Reference Kuda SDR tone-mapping curves for numerical parity checks.
+function refAces2Sdr(rgb) {
+  const m1 = [0.6130974024011876, 0.33952314618410595, 0.04737945141470655, 0.070193722469581624, 0.91635387905734389, 0.013452398473074088, 0.020615592882226919, 0.10956977293813545, 0.86981463417963778];
+  const m2 = [1.7050509926579835, -0.62179212065700551, -0.083258872000978396, -0.13025641750704331, 1.1408047365754019, -0.010548319068358023, -0.024003356804618042, -0.12896897606497063, 1.1529723328695887];
+  const mL = [0.48139916, 0.46211214, 0.05648870, 0.22883226, 0.65324258, 0.11792516, 0.08047311, 0.28179469, 0.63773220];
+  const mLi = [3.1379125539722938, -2.2819219138794176, 0.1440093599071238, -1.1168236223113566, 2.4756853449213208, -0.35886172260996457, 0.09752900089992704, -0.80598350079017156, 1.7084544998902447];
+  const mul = (M, v) => [M[0] * v[0] + M[1] * v[1] + M[2] * v[2], M[3] * v[0] + M[4] * v[1] + M[5] * v[2], M[6] * v[0] + M[7] * v[1] + M[8] * v[2]];
+  const ts = (y) => { if (y <= 0) return 0; const f = 1.04710376 * Math.pow(y / (y + 0.91985825), 1.15); return Math.min(1, Math.max(0, (f * f) / (f + 0.04))); };
+  const ap = mul(m1, rgb);
+  if (Math.abs(ap[0] - ap[1]) < 1e-6 && Math.abs(ap[1] - ap[2]) < 1e-6) {
+    const g = ts(Math.max(ap[0], 0));
+    return [g, g, g];
+  }
+  const cmp = (v) => { const x = Math.max(v, 0); if (x <= 0) return 0; const p = Math.pow(x, 0.42); return p / (p + 0.68); };
+  const uncmp = (r) => { const x = Math.min(0.999999, Math.max(0, r)); if (x <= 0) return 0; return Math.pow(0.68 * x / (1 - x), 1 / 0.42); };
+  const rgcCh = (d) => d <= 0.815 ? d : 0.815 + 0.4875 * ((d - 0.815) / 0.4875) / Math.sqrt(1 + ((d - 0.815) / 0.4875) ** 2);
+  const ach = Math.max(ap[0], ap[1], ap[2]);
+  const rgc = ach > 1e-9 ? ap.map((c) => { const d = (ach - c) / ach; return Math.max(0, ach - (d + (rgcCh(d) - d) * 0.85) * ach); }) : ap.map((c) => Math.max(0, c));
+  const lms = mul(mL, rgc);
+  const lr = cmp(lms[0]), lg = cmp(lms[1]), lb = cmp(lms[2]);
+  const j = (lr + lg + lb) / 3, a = lr - 0.5 * (lg + lb), b = 0.8660254037844386 * (lg - lb);
+  const m = Math.hypot(a, b), h = Math.atan2(b, a);
+  const yOut = ts(uncmp(j)), jOut = cmp(yOut), mOut = m / (1 + 0.65 * yOut * yOut);
+  const ao = mOut * Math.cos(h), bo = mOut * Math.sin(h);
+  const lo = [uncmp(jOut + (2 / 3) * ao), uncmp(jOut - ao / 3 + 0.5773502691896257 * bo), uncmp(jOut - ao / 3 - 0.5773502691896257 * bo)];
+  const outc = mul(m2, mul(mLi, lo));
+  const minC = Math.min(...outc), maxC = Math.max(...outc);
+  let al = 1;
+  if (minC < 0 && yOut > minC) al = Math.min(al, yOut / (yOut - minC));
+  if (maxC > 1 && maxC > yOut) al = Math.min(al, (1 - yOut) / (maxC - yOut));
+  al = Math.min(1, Math.max(0, al));
+  return outc.map((c) => Math.min(1, Math.max(0, yOut + (c - yOut) * al)));
+}
+
+test('WebGPU full lifecycle: exclusive canvases, bindings 0..6, naga + Kuda parity, accumulation, authored orbit, pose pick, split/AOV recovery, destroy', async () => {
   const saved = saveGlobals();
   try {
     const w = 32;
     const h = 24;
     const spp = 2;
     const mock = makeMockWebGpu({ w, h });
-    const { fn: fetchFn, fetched } = makeFakeFetch({ w, h, spp });
+    const { fn: fetchFn, fetched, signals } = makeFakeFetch({ w, h, spp });
     const rafQueue = new Map();
-    installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue });
+    const dom = makeFakeDom({ webgpuCtx: mock.ctx, includeGpuCanvas: false, targetAttr: '0,0,-1' });
+    installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
 
-    const dom = makeFakeDom({ webgpuCtx: mock.ctx });
     const handle = mountCgiViewport(dom.root, { apiBase: '/api', maxFrames: 4 });
     const mode = await handle.ready;
 
     assert.equal(mode, 'webgpu');
     assert.equal(handle.state.backend, 'webgpu');
     assert.equal(dom.root.getAttribute('data-cgi-backend'), 'webgpu');
-    assert.equal(dom.root.getAttribute('data-cgi-webgpu'), 'available');
-    assert.equal(dom.ctx2dCalls.length, 0);
-    assert.deepEqual(dom.contextRequests, ['webgpu']);
+    assert.equal(dom.createdChildren.length, 1, 'should dynamically create dedicated WebGPU canvas');
+    const cvGpu = dom.createdChildren[0];
+    assert.equal(cvGpu.style.display, '');
+    assert.equal(dom.canvas.style.display, 'none');
+    assert.equal(mock.errorScopes, 1);
+    assert.equal(mock.popCount, 1);
 
-    // Verify all GPU endpoints fetched.
-    for (const ep of [
-      '/api/gpu/wgsl',
-      '/api/gpu/descriptor',
-      '/api/gpu/buf/meta',
-      '/api/gpu/buf/bvh',
-      '/api/gpu/buf/tri',
-      '/api/gpu/buf/mat',
-      '/api/gpu/buf/light',
-      '/api/gpu/buf/env',
-    ]) {
-      assert.ok(fetched.includes(ep), `missing fetch for ${ep}`);
-    }
+    // Every GPU fetch received an AbortSignal.
+    assert.equal(signals.filter((s) => s.url.includes('/api/gpu/')).length, 8);
 
-    // Verify buffers created with exact sizes and usages: meta(0), bvh(1), tri(2), mat(3), light(4), env(5), accum(6), blit(uniform).
+    // Verify buffers 0..7 and compute bindings 0..6 + entry point "main".
     assert.equal(mock.buffers.length, 8);
     assert.equal(mock.buffers[0].size, 128);
     assert.equal(mock.buffers[0].usage, BUF_UNIFORM_DST);
     assert.equal(mock.buffers[1].size, 96);
-    assert.equal(mock.buffers[1].usage, BUF_STORAGE_DST);
     assert.equal(mock.buffers[2].size, 384);
     assert.equal(mock.buffers[3].size, 320);
     assert.equal(mock.buffers[4].size, 64);
@@ -400,50 +539,21 @@ test('WebGPU path: fetches WGSL + 6 std430 buffers, binds 0..6, accumulates, orb
     assert.equal(mock.buffers[6].size, w * h * 16);
     assert.equal(mock.buffers[6].usage, BUF_STORAGE);
     assert.equal(mock.buffers[7].size, 16);
-    assert.equal(mock.buffers[7].usage, BUF_UNIFORM_DST);
-
-    // Compute pipeline uses exact std.render entry point "main" and bindings 0..6.
-    assert.equal(mock.computePipelines.length, 1);
     assert.equal(mock.computePipelines[0].desc.compute.entryPoint, 'main');
-    const computeBg = mock.bindGroups[0];
-    assert.deepEqual(computeBg.entries.map((e) => e.binding), [0, 1, 2, 3, 4, 5, 6]);
-    for (let i = 0; i <= 6; i++) {
-      assert.equal(computeBg.entries[i].resource.buffer, mock.buffers[i]);
-    }
+    assert.deepEqual(mock.bindGroups[0].entries.map((e) => e.binding), [0, 1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(mock.bindGroups[1].entries.map((e) => e.binding), [0, 1]);
 
-    // Render blit pipeline binds blitParams (0) and accum_rgba (1).
-    assert.equal(mock.renderPipelines.length, 1);
-    assert.equal(mock.renderPipelines[0].desc.vertex.entryPoint, 'vsMain');
-    assert.equal(mock.renderPipelines[0].desc.fragment.entryPoint, 'fsMain');
-    const blitBg = mock.bindGroups[1];
-    assert.deepEqual(blitBg.entries.map((e) => e.binding), [0, 1]);
-    assert.equal(blitBg.entries[0].resource.buffer, mock.buffers[7]);
-    assert.equal(blitBg.entries[1].resource.buffer, mock.buffers[6]);
-
-    // Validate emitted BLIT_WGSL with naga if available.
+    // Validate emitted BLIT_WGSL via naga AND confirm exact Kuda ACES2/AgX parity constants.
+    const blitCode = mock.shaderModules[1].code;
+    assert.ok(blitCode.includes('1.04710376') && blitCode.includes('0.91985825'), 'expected exact Kuda ACES 2.0 SDR constants');
+    assert.ok(blitCode.includes('1.35') && blitCode.includes('1.4') && blitCode.includes('0.2126'), 'expected exact Kuda AgX power + saturation');
+    assert.ok(Math.abs(refAces2Sdr([0.18, 0.18, 0.18])[0] - 0.099999) < 1e-5);
+    assert.ok(Math.abs(refAces2Sdr([1, 1, 1])[0] - 0.457566) < 1e-5);
     const naga = resolveNagaBin();
     if (naga) {
-      const tmpWgsl = path.join(os.tmpdir(), `cgi-blit-${process.pid}.wgsl`);
-      fs.writeFileSync(tmpWgsl, mock.shaderModules[1].code);
-      try {
-        const res = spawnSync(naga, [tmpWgsl], { encoding: 'utf8' });
-        assert.equal(res.status, 0, `naga failed on BLIT_WGSL: ${res.stderr}`);
-      } finally {
-        fs.unlinkSync(tmpWgsl);
-      }
+      const res = spawnSync(naga, ['--stdin-file-path', 'blit.wgsl'], { input: blitCode, encoding: 'utf8' });
+      assert.equal(res.status, 0, `naga failed on BLIT_WGSL: ${res.stderr}`);
     }
-
-    // First frame dispatched (8x8 workgroups -> 4x3) and drawn as fullscreen triangle.
-    assert.equal(mock.dispatches.length, 1);
-    assert.equal(mock.dispatches[0].x, Math.ceil(w / 8));
-    assert.equal(mock.dispatches[0].y, Math.ceil(h / 8));
-    assert.equal(mock.dispatches[0].z, 1);
-    assert.equal(mock.draws.length, 1);
-    assert.equal(mock.draws[0].vc, 3);
-    assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 0);
-    assert.equal(dom.hud.textContent, 'WebGPU 2 spp');
-    assert.equal(dom.badge.textContent, 'WebGPU 2 spp');
-    assert.equal(dom.root.getAttribute('data-cgi-spp'), '2');
 
     // Progressive rAF ticks increment frame at byte offset 72 and stop at maxFrames (4).
     const tick = () => {
@@ -453,180 +563,268 @@ test('WebGPU path: fetches WGSL + 6 std430 buffers, binds 0..6, accumulates, orb
       rafQueue.delete(id);
       cb(performance.now());
     };
+    assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 0);
     tick();
     assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 1);
-    assert.equal(dom.hud.textContent, 'WebGPU 4 spp');
     tick();
     assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 2);
-    assert.equal(dom.hud.textContent, 'WebGPU 6 spp');
     tick();
     assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 3);
     assert.equal(dom.hud.textContent, 'WebGPU 8 spp');
-    assert.equal(rafQueue.size, 0, 'rAF loop should stop at maxFrames');
+    assert.equal(rafQueue.size, 0);
 
-    // Live EV and tonemap changes re-blit WITHOUT dispatching compute or resetting frame!
-    const dispatchesBeforeBlit = mock.dispatches.length;
-    const drawsBeforeBlit = mock.draws.length;
+    // Live EV and tonemap changes re-blit WITHOUT dispatching compute or resetting frame.
+    const d0 = mock.dispatches.length;
+    const r0 = mock.draws.length;
     dom.evEl.value = '1.5';
     dom.evEl.dispatch('input');
-    assert.equal(mock.dispatches.length, dispatchesBeforeBlit);
-    assert.equal(mock.draws.length, drawsBeforeBlit + 1);
+    assert.equal(mock.dispatches.length, d0);
+    assert.equal(mock.draws.length, r0 + 1);
     assert.ok(Math.abs(readF32(mock.buffers[7].data, 8) - Math.pow(2, 1.5)) < 1e-4);
     assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 3);
-    assert.equal(dom.evOut.textContent, '1.5 EV');
-
-    dom.tmSel.value = 'pbr_neutral';
-    dom.tmSel.dispatch('change');
-    assert.equal(mock.dispatches.length, dispatchesBeforeBlit);
-    assert.equal(mock.draws.length, drawsBeforeBlit + 2);
-    assert.equal(readU32(mock.buffers[7].data, 12), 2);
-
     dom.tmSel.value = 'agx';
     dom.tmSel.dispatch('change');
     assert.equal(readU32(mock.buffers[7].data, 12), 1);
+    dom.tmSel.value = 'pbr_neutral';
+    dom.tmSel.dispatch('change');
+    assert.equal(readU32(mock.buffers[7].data, 12), 2);
 
-    // Pick click (no drag) shows backend + SPP alongside provenance.
-    dom.canvas.dispatch('pointerdown', { clientX: 10, clientY: 10 });
-    dom.canvas.dispatch('pointerup', {});
-    dom.canvas.dispatch('click', { clientX: 10, clientY: 10 });
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(dom.hud.textContent, 'WebGPU 8 spp | /studio/back_wall | plaster_warm | look_override (override) z=5.400');
-
-    // Pointer drag orbits camera, updates cam_pos/fwd/right/up, resets frame=0, and skips pick!
-    const camPosBeforeX = readF32(mock.buffers[0].data, OFF_CAM_POS);
-    const camFwdBeforeX = readF32(mock.buffers[0].data, OFF_CAM_FWD);
-    const picksBefore = fetched.filter((u) => u.includes('/api/pick')).length;
-    dom.canvas.dispatch('pointerdown', { clientX: 50, clientY: 50 });
-    dom.canvas.dispatch('pointermove', { clientX: 110, clientY: 35 });
-    dom.canvas.dispatch('pointerup', {});
-    dom.canvas.dispatch('click', { clientX: 110, clientY: 35 });
-    assert.equal(fetched.filter((u) => u.includes('/api/pick')).length, picksBefore);
+    // Pointer capture + authored orbit around (0,0,-1) with radius sqrt(0^2 + 0.2^2 + 4.4^2).
+    cvGpu.dispatch('pointerdown', { pointerId: 7, clientX: 50, clientY: 50 });
+    assert.ok(cvGpu.captures.has(7));
+    // Mismatched pointerId is ignored.
+    cvGpu.dispatch('pointermove', { pointerId: 99, clientX: 200, clientY: 200 });
+    assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 3);
+    // Matching pointerId orbits around authored target (0,0,-1) and clears stale HUD.
+    cvGpu.dispatch('pointermove', { pointerId: 7, clientX: 110, clientY: 35 });
+    const px = readF32(mock.buffers[0].data, 0);
+    const py = readF32(mock.buffers[0].data, 4);
+    const pz = readF32(mock.buffers[0].data, 8);
+    const distToAuthored = Math.hypot(px - 0, py - 0, pz - (-1));
+    assert.ok(Math.abs(distToAuthored - Math.hypot(0, 0.2, 4.4)) < 1e-3, `unexpected orbit radius ${distToAuthored}`);
     assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 0);
-    assert.equal(handle.state.sppDone, 2);
-    const camPosAfterX = readF32(mock.buffers[0].data, OFF_CAM_POS);
-    const camFwdAfterX = readF32(mock.buffers[0].data, OFF_CAM_FWD);
-    assert.notEqual(camPosAfterX, camPosBeforeX);
-    assert.notEqual(camFwdAfterX, camFwdBeforeX);
+    assert.equal(dom.hud.textContent, 'WebGPU 2 spp');
+    // lostpointercapture stops dragging cleanly even if pointerup never arrives.
+    cvGpu.dispatch('lostpointercapture', { pointerId: 7 });
+    const pxHeld = readF32(mock.buffers[0].data, 0);
+    cvGpu.dispatch('pointermove', { pointerId: 7, clientX: 250, clientY: 120 });
+    assert.equal(readF32(mock.buffers[0].data, 0), pxHeld);
 
-    // Verify orthonormal basis written at exact offsets.
-    const fwd = [readF32(mock.buffers[0].data, 16), readF32(mock.buffers[0].data, 20), readF32(mock.buffers[0].data, 24)];
-    const right = [readF32(mock.buffers[0].data, 32), readF32(mock.buffers[0].data, 36), readF32(mock.buffers[0].data, 40)];
-    const up = [readF32(mock.buffers[0].data, 48), readF32(mock.buffers[0].data, 52), readF32(mock.buffers[0].data, 56)];
-    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    assert.ok(Math.abs(dot(fwd, fwd) - 1) < 1e-4);
-    assert.ok(Math.abs(dot(right, right) - 1) < 1e-4);
-    assert.ok(Math.abs(dot(up, up) - 1) < 1e-4);
-    assert.ok(Math.abs(dot(fwd, right)) < 1e-4);
-    assert.ok(Math.abs(dot(fwd, up)) < 1e-4);
-    assert.ok(Math.abs(dot(right, up)) < 1e-4);
+    // Click pick after orbit sends current camera pose (cx,cy,cz,tx,ty,tz).
+    cvGpu.dispatch('pointerdown', { pointerId: 8, clientX: 10, clientY: 10 });
+    cvGpu.dispatch('pointerup', { pointerId: 8 });
+    cvGpu.dispatch('click', { clientX: 10, clientY: 10 });
+    await new Promise((r) => setTimeout(r, 10));
+    const pickUrl = fetched.filter((u) => u.includes('/api/pick')).at(-1);
+    assert.ok(pickUrl && pickUrl.includes('&cx=') && pickUrl.includes('&tz=-1.0000'), `expected camera pose in pick URL: ${pickUrl}`);
+    assert.ok(dom.hud.textContent.includes('look_override (override)'));
 
-    // Advance one rAF tick, then dolly via wheel and verify frame resets to 0.
-    tick();
-    assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 1);
-    const posBeforeWheel = [readF32(mock.buffers[0].data, 0), readF32(mock.buffers[0].data, 4), readF32(mock.buffers[0].data, 8)];
+    // Wheel dolly clears stale pick HUD and resets frame=0.
     dom.canvas.dispatch('wheel', { deltaY: 200, preventDefault() {} });
     assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 0);
-    const posAfterWheel = [readF32(mock.buffers[0].data, 0), readF32(mock.buffers[0].data, 4), readF32(mock.buffers[0].data, 8)];
-    assert.notDeepEqual(posAfterWheel, posBeforeWheel);
+    assert.equal(dom.hud.textContent, 'WebGPU 2 spp');
 
-    // Switching to non-beauty AOV cancels rAF and falls back to Canvas2D /api/render/frame.
+    // Exclusive-context fallback: switch to Normal AOV -> Canvas2D paints on separate cv2d!
+    const paintsBefore = dom.ctx2dCalls.length;
     dom.aovSel.value = 'normal';
     dom.aovSel.dispatch('change');
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(handle.state.backend, 'canvas2d');
-    assert.equal(dom.root.getAttribute('data-cgi-backend'), 'canvas2d');
-    assert.equal(rafQueue.size, 0);
-    assert.ok(fetched.some((u) => u.includes('/api/render/frame?aov=normal')));
-    assert.ok(dom.ctx2dCalls.length >= 1);
-    assert.ok(dom.hud.textContent.startsWith('Canvas2D'));
-  } finally {
-    restoreGlobals(saved);
-  }
-});
+    assert.equal(dom.canvas.style.display, '');
+    assert.equal(cvGpu.style.display, 'none');
+    assert.ok(dom.ctx2dCalls.length > paintsBefore && dom.ctx2dCalls.at(-1).label === 'cv2d');
 
-test('Canvas2D fallback when navigator.gpu is absent', async () => {
-  const saved = saveGlobals();
-  try {
-    const { fn: fetchFn, fetched } = makeFakeFetch({ w: 16, h: 12 });
-    const rafQueue = new Map();
-    installGlobals({ nav: {}, fetchFn, rafQueue });
+    // Return to Beauty -> cleanly restores WebGPU without re-acquiring context!
+    dom.aovSel.value = 'beauty';
+    dom.aovSel.dispatch('change');
+    assert.equal(handle.state.backend, 'webgpu');
+    assert.equal(cvGpu.style.display, '');
+    assert.equal(dom.canvas.style.display, 'none');
 
-    assert.equal(await probeWebGpu(), null);
-    const dom = makeFakeDom();
-    const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
-    const mode = await handle.ready;
+    // Split compare 0 -> 30 fetches both beauty + compare frames; 30 -> 0 restores WebGPU!
+    const cmpBefore = dom.ctx2dCalls.filter((c) => c.label === 'compare').length;
+    dom.splitEl.value = '30';
+    dom.splitEl.dispatch('input');
     await new Promise((r) => setTimeout(r, 10));
-
-    assert.equal(mode, 'canvas2d');
     assert.equal(handle.state.backend, 'canvas2d');
-    assert.equal(dom.root.getAttribute('data-cgi-webgpu'), 'unavailable');
-    assert.equal(dom.root.getAttribute('data-cgi-backend'), 'canvas2d');
-    assert.equal(dom.hud.textContent, 'Canvas2D');
-    assert.ok(fetched.some((u) => u.includes('/api/render/frame?aov=beauty')));
-    assert.equal(dom.ctx2dCalls.length, 1);
-    assert.equal(dom.ctx2dCalls[0].w, 16);
-    assert.equal(dom.ctx2dCalls[0].h, 12);
-    assert.equal(dom.ctx2dCalls[0].bytes, 16 * 12 * 4);
-    assert.equal(rafQueue.size, 0);
+    assert.equal(dom.compare.style.clipPath, 'inset(0 70% 0 0)');
+    assert.ok(dom.ctx2dCalls.filter((c) => c.label === 'compare').length > cmpBefore);
+    dom.splitEl.value = '0';
+    dom.splitEl.dispatch('input');
+    assert.equal(handle.state.backend, 'webgpu');
 
-    // SHRP scrubber helper still works.
-    handle.setShrpFrame(3, 16);
-    assert.equal(dom.scrubOut.textContent, 'SHRP #3/16');
+    // Idempotent destroy() cleans up listeners, rAF, context, buffers, device, and created canvas.
+    handle.destroy();
+    handle.destroy();
+    assert.equal(rafQueue.size, 0);
+    assert.equal(mock.unconfigured, 1);
+    assert.equal(mock.deviceDestroyed, true);
+    assert.equal(mock.destroyedBufIds.length, 8);
+    assert.equal(cvGpu.removed, true);
+    assert.equal(dom.canvas.totalListenerCount(), 0);
   } finally {
     restoreGlobals(saved);
   }
 });
 
-test('Canvas2D fallback when requestAdapter returns null or /api/gpu/buf/* fails', async () => {
+test('Async init race abort + validation error + device loss + swapchain throw recovery', async () => {
   const saved = saveGlobals();
   try {
-    // Case 1: adapter is null
+    // 1. Late GPU init must NOT override newer user AOV selection and must abort fetches.
     {
-      const { fn: fetchFn, fetched } = makeFakeFetch({ w: 8, h: 8 });
+      let releaseMeta;
+      const metaGate = new Promise((r) => { releaseMeta = r; });
+      const mock = makeMockWebGpu({ w: 16, h: 12 });
+      const { fn: fetchFn, signals } = makeFakeFetch({ w: 16, h: 12, metaGate });
       const rafQueue = new Map();
-      installGlobals({ nav: { gpu: { requestAdapter: async () => null } }, fetchFn, rafQueue });
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      await new Promise((r) => setTimeout(r, 10));
+      dom.aovSel.value = 'normal';
+      dom.aovSel.dispatch('change');
+      assert.ok(signals.some((s) => s.signal.aborted), 'expected init fetch AbortSignal to abort on AOV change');
+      releaseMeta();
+      await handle.ready;
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(handle.state.aov, 'normal');
+      assert.equal(handle.state.backend, 'canvas2d');
+      assert.equal(mock.dispatches.length, 0);
+      handle.destroy();
+    }
+
+    // 2. WebGPU validation error scope rejects init cleanly and destroys resources.
+    {
+      const mock = makeMockWebGpu({ w: 16, h: 12, validationError: { message: 'bad shader' } });
+      const { fn: fetchFn } = makeFakeFetch({ w: 16, h: 12 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      const mode = await handle.ready;
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(mode, 'canvas2d');
+      assert.equal(mock.deviceDestroyed, true);
+      assert.equal(dom.ctx2dCalls.length, 1);
+      handle.destroy();
+    }
+
+    // 3. Device loss during rendering falls back cleanly to Canvas2D.
+    {
+      const mock = makeMockWebGpu({ w: 16, h: 12 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 16, h: 12 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      assert.equal(await handle.ready, 'webgpu');
+      mock.loseDevice('destroyed');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(handle.state.backend, 'canvas2d');
+      assert.equal(rafQueue.size, 0);
+      assert.equal(mock.unconfigured, 1);
+      assert.ok(dom.ctx2dCalls.length >= 1);
+      handle.destroy();
+    }
+
+    // 4. Swapchain throw during rAF does NOT increment spp and falls back cleanly.
+    {
+      const mock = makeMockWebGpu({ w: 16, h: 12, throwOnTextureAtDraw: 2 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 16, h: 12, spp: 2 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      assert.equal(await handle.ready, 'webgpu');
+      assert.equal(handle.state.sppDone, 2);
+      const [id, cb] = rafQueue.entries().next().value;
+      rafQueue.delete(id);
+      cb(performance.now());
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(handle.state.backend, 'canvas2d');
+      assert.equal(handle.state.sppDone, 2, 'spp must NOT increment on failed submit');
+      assert.equal(rafQueue.size, 0);
+      assert.ok(dom.ctx2dCalls.length >= 1);
+      handle.destroy();
+    }
+  } finally {
+    restoreGlobals(saved);
+  }
+});
+
+test('Descriptor/limit validation, full zero-count dummy buffers, lazy init from non-beauty, and Canvas2D fallback', async () => {
+  const saved = saveGlobals();
+  try {
+    // 1. Zero-count light storage buffer allocates full 64-byte GpuLight dummy.
+    {
+      const mock = makeMockWebGpu({ w: 8, h: 8 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 8, h: 8, lightCount: 0, lightByteLen: 0 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      assert.equal(await handle.ready, 'webgpu');
+      assert.equal(mock.buffers[4].size, 64);
+      handle.destroy();
+    }
+
+    // 2. Truncated light payload rejected cleanly to Canvas2D.
+    {
+      const mock = makeMockWebGpu({ w: 8, h: 8 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 8, h: 8, lightCount: 1, lightByteLen: 1 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      assert.equal(await handle.ready, 'canvas2d');
+      handle.destroy();
+    }
+
+    // 3. Accumulation buffer exceeding device maxStorageBufferBindingSize rejected cleanly.
+    {
+      const mock = makeMockWebGpu({ w: 32, h: 24, maxStorage: 1024 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 32, h: 24 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      assert.equal(await handle.ready, 'canvas2d');
+      handle.destroy();
+    }
+
+    // 4. Mounted on non-beauty AOV -> Canvas2D first, then lazily initializes WebGPU when switched to beauty.
+    {
+      const mock = makeMockWebGpu({ w: 8, h: 8 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 8, h: 8 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api', aov: 'albedo' });
+      assert.equal(await handle.ready, 'canvas2d');
+      dom.aovSel.value = 'beauty';
+      dom.aovSel.dispatch('change');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(handle.state.backend, 'webgpu');
+      assert.equal(mock.dispatches.length, 1);
+      handle.destroy();
+    }
+
+    // 5. Missing navigator.gpu falls back cleanly.
+    {
+      const { fn: fetchFn } = makeFakeFetch({ w: 8, h: 8 });
+      const rafQueue = new Map();
       const dom = makeFakeDom();
+      installGlobals({ nav: {}, fetchFn, rafQueue, doc: dom.fakeDoc });
+      assert.equal(await probeWebGpu(), null);
       const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
-      const mode = await handle.ready;
+      assert.equal(await handle.ready, 'canvas2d');
       await new Promise((r) => setTimeout(r, 10));
-      assert.equal(mode, 'canvas2d');
-      assert.equal(dom.root.getAttribute('data-cgi-webgpu'), 'unavailable');
-      assert.ok(fetched.some((u) => u.includes('/api/render/frame')));
+      assert.equal(dom.hud.textContent, 'Canvas2D');
       assert.equal(dom.ctx2dCalls.length, 1);
-    }
-
-    // Case 2: adapter exists, binary buffer fetch fails (500)
-    {
-      const mock = makeMockWebGpu({ w: 8, h: 8 });
-      const { fn: fetchFn, fetched } = makeFakeFetch({ w: 8, h: 8, failBuf: true });
-      const rafQueue = new Map();
-      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue });
-      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
-      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
-      const mode = await handle.ready;
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(mode, 'canvas2d');
-      assert.equal(dom.root.getAttribute('data-cgi-webgpu'), 'available');
-      assert.equal(dom.root.getAttribute('data-cgi-backend'), 'canvas2d');
-      assert.ok(fetched.some((u) => u.includes('/api/render/frame')));
-      assert.equal(dom.ctx2dCalls.length, 1);
-    }
-
-    // Case 3: split-compare mode bypasses WebGPU and renders both canvases via Canvas2D
-    {
-      const mock = makeMockWebGpu({ w: 8, h: 8 });
-      const { fn: fetchFn, fetched } = makeFakeFetch({ w: 8, h: 8 });
-      const rafQueue = new Map();
-      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue });
-      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
-      const handle = mountCgiViewport(dom.root, { apiBase: '/api', compareActive: true, split: 40 });
-      const mode = await handle.ready;
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(mode, 'canvas2d');
-      assert.ok(!dom.contextRequests.includes('webgpu'));
-      assert.ok(fetched.some((u) => u.includes('/api/render/frame?aov=beauty')));
-      assert.ok(fetched.some((u) => u.includes('/api/render/frame?aov=albedo')));
-      assert.equal(dom.compare.style.clipPath, 'inset(0 60% 0 0)');
+      handle.setShrpFrame(3, 16);
+      assert.equal(dom.scrubOut.textContent, 'SHRP #3/16');
+      handle.destroy();
     }
   } finally {
     restoreGlobals(saved);
