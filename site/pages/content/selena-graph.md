@@ -95,6 +95,7 @@ Tap the pig or focus its canvas and press **W** to wink. The wink runs independe
 | 2 | Natural, Aurora or Rose, numbered 0 to 2 | 136 |
 | 3 | Light position, x and y from −1 to 1 | 144 and 148 |
 | 4 | Eyelid closure from 0 to 1 | 152 |
+| 5 | Cartoon or Studio, 0 or 1 | 156 |
 
 To change the cadence, open `site/scene/flight/motion.kd` and replace `let beat = phase * 8.0` with `let beat = phase * 12.0`. The loop lasts eight seconds, so twelve beats produce 1.5 beats per second. Build from `site/` with a fresh output name.
 
@@ -103,7 +104,15 @@ kuda run scene/flight -- dist/flight-assets
 kuda build --target=webgpu --assets dist/flight-assets --motion scene/flight/motion.kd -o dist/flight.html scene/flight/graph.sel
 ```
 
-The homepage requests `/flight.html?paused&embed&transparent&size=768`. The graph clears the background to transparent black. The browser composites the pig over the orbit ribbon. Shimu waits for a completed frame and the player's transparency flag before hiding the illustration.
+The homepage requests `/flight.html?paused&embed&transparent&size=768&v=2` on narrow screens. At 821 CSS pixels and wider it starts with a 1280-pixel render target to resolve individual strands in close-up. The graph clears the background to transparent black. The browser composites the pig over the orbit ribbon. Shimu waits for a completed frame and the player's transparency flag before hiding the illustration.
+
+## See light scatter and bounce
+
+Expand the piglet, pause the motion and choose **Studio**. Drag **Key light** to either end to lower the lamp and rake light across the cheek. Compare the glow of the ear with the shadow below the wing. Switch to **Cartoon** for the pearl finish and star eyes. The camera, pose and lighting stay in place.
+
+Kuda measures the depth and curvature of the skin while building the mesh. The Selena material uses curvature to approximate how light spreads through the skin at four distances. It attenuates transmitted light according to how much tissue the light crosses. The groom follows the surface in short arcs. Each strand carries a tangent and a distance along its length for the fiber shader.
+
+The second pass reads color and depth from the current frame. It estimates the surface normal and samples eight directions at two distances. A nearby fold masks the part of a farther surface it hides. Light from the visible samples tints the receiving surface before tone mapping. This one-bounce estimate misses sources outside the frame and surfaces behind the visible layer.
 
 ## Pick the right example
 
