@@ -30,7 +30,23 @@ function resolveNagaBin() {
   return fs.existsSync(cargoNaga) ? cargoNaga : null;
 }
 
-function makeMetaBuffer({ w = 32, h = 24, spp = 2, frame = 0, pos = [0, 0.2, 3.4], fwd = [0, -0.045408, -0.998969], right = [1, 0, 0], up = [0, 0.998969, -0.045408] } = {}) {
+function makeMetaBuffer({
+  w = 32,
+  h = 24,
+  spp = 2,
+  frame = 0,
+  bvhNodes = 3,
+  triangles = 8,
+  materials = 4,
+  lights = 1,
+  envWidth = 0,
+  envHeight = 0,
+  envFlags = 0,
+  pos = [0, 0.2, 3.4],
+  fwd = [0, -0.045408, -0.998969],
+  right = [1, 0, 0],
+  up = [0, 0.998969, -0.045408],
+} = {}) {
   const buf = new ArrayBuffer(META_BYTES);
   const dv = new DataView(buf);
   dv.setFloat32(OFF_CAM_POS, pos[0], true);
@@ -53,14 +69,22 @@ function makeMetaBuffer({ w = 32, h = 24, spp = 2, frame = 0, pos = [0, 0.2, 3.4
   dv.setUint32(68, 2, true);
   dv.setUint32(OFF_FRAME, frame, true);
   dv.setUint32(76, 1337, true);
+  dv.setUint32(80, bvhNodes, true);
+  dv.setUint32(84, triangles, true);
+  dv.setUint32(88, materials, true);
+  dv.setUint32(92, lights, true);
+  dv.setUint32(108, envWidth, true);
+  dv.setUint32(112, envHeight, true);
+  dv.setUint32(116, envFlags, true);
   return buf;
 }
 
-function makeDescriptor({ bvhNodes = 3, triangles = 8, materials = 4, lights = 1, layout = 'std430', metaStride = 128 } = {}) {
+function makeDescriptor({ bvhNodes = 3, triangles = 8, materials = 4, lights = 1, envWidth = 0, envHeight = 0, layout = 'std430', metaStride = 128 } = {}) {
   return {
     layout,
     strides: { meta: metaStride, bvhNode: 32, triangle: 48, material: 80, light: 64 },
     counts: { bvhNodes, triangles, materials, lights },
+    env: { width: envWidth, height: envHeight },
   };
 }
 
@@ -213,6 +237,7 @@ function makeMockWebGpu({ w = 32, h = 24, maxStorage = 134217728, validationErro
   let nextBufId = 1;
   let errorScopes = 0;
   let popCount = 0;
+  let scopeAtSubmit = [];
   let resolveLost = null;
   const lostPromise = new Promise((r) => { resolveLost = r; });
 
@@ -223,7 +248,7 @@ function makeMockWebGpu({ w = 32, h = 24, maxStorage = 134217728, validationErro
     pushErrorScope() { errorScopes += 1; },
     async popErrorScope() {
       popCount += 1;
-      return validationError;
+      return typeof validationError === 'function' ? validationError(popCount) : validationError;
     },
     createBuffer(desc) {
       const b = {
@@ -292,7 +317,7 @@ function makeMockWebGpu({ w = 32, h = 24, maxStorage = 134217728, validationErro
         buf.data.set(copy, offset);
         writes.push({ bufId: buf.id, offset, data: copy });
       },
-      submit() { submits += 1; },
+      submit() { submits += 1; scopeAtSubmit.push(errorScopes - popCount); },
     },
   };
   if (useAsyncPipelines) {
@@ -336,6 +361,7 @@ function makeMockWebGpu({ w = 32, h = 24, maxStorage = 134217728, validationErro
     get submits() { return submits; },
     get errorScopes() { return errorScopes; },
     get popCount() { return popCount; },
+    get scopeAtSubmit() { return scopeAtSubmit; },
     get unconfigured() { return unconfigured; },
     get deviceDestroyed() { return deviceDestroyed; },
     loseDevice(reason = 'destroyed') { resolveLost({ reason }); },
@@ -351,21 +377,34 @@ function makeFakeFetch({
   failBuf = false,
   descOverride = null,
   lightCount = 1,
+  metaLightCount = null,
   lightByteLen = null,
+  envWidth = 0,
+  envHeight = 0,
+  envFlags = 0,
+  envByteLen = null,
   metaGate = null,
   pickGate = null,
 } = {}) {
   const fetched = [];
   const signals = [];
-  const metaBuf = makeMetaBuffer({ w, h, spp });
+  const metaBuf = makeMetaBuffer({
+    w,
+    h,
+    spp,
+    lights: metaLightCount !== null ? metaLightCount : lightCount,
+    envWidth,
+    envHeight,
+    envFlags,
+  });
   const bvhBuf = new ArrayBuffer(32 * 3);
   const triBuf = new ArrayBuffer(48 * 8);
   const matBuf = new ArrayBuffer(80 * 4);
   const lightBuf = new ArrayBuffer(lightByteLen !== null ? lightByteLen : 64 * lightCount);
-  const envBuf = new ArrayBuffer(4);
+  const envBuf = new ArrayBuffer(envByteLen !== null ? envByteLen : 4);
   const rgbaBuf = new ArrayBuffer(w * h * 4);
   const wgsl = '@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {}';
-  const desc = descOverride || makeDescriptor({ lights: lightCount });
+  const desc = descOverride || makeDescriptor({ lights: lightCount, envWidth, envHeight });
 
   const fn = async (url, opts = {}) => {
     fetched.push(url);
@@ -521,6 +560,8 @@ test('WebGPU full lifecycle: exclusive canvases, bindings 0..6, naga + Kuda pari
     const cvGpu = dom.createdChildren[0];
     assert.equal(cvGpu.style.display, '');
     assert.equal(dom.canvas.style.display, 'none');
+    // Init error scope stayed open through bind groups AND initial submit, then closed cleanly.
+    assert.equal(mock.scopeAtSubmit[0], 1, 'validation error scope must cover bind groups and initial submit');
     assert.equal(mock.errorScopes, 1);
     assert.equal(mock.popCount, 1);
 
@@ -604,7 +645,11 @@ test('WebGPU full lifecycle: exclusive canvases, bindings 0..6, naga + Kuda pari
     assert.ok(Math.abs(distToAuthored - Math.hypot(0, 0.2, 4.4)) < 1e-3, `unexpected orbit radius ${distToAuthored}`);
     assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 0);
     assert.equal(dom.hud.textContent, 'WebGPU 2 spp');
-    // lostpointercapture stops dragging cleanly even if pointerup never arrives.
+    // Mismatched lostpointercapture does NOT clear active drag; matching one does.
+    cvGpu.dispatch('lostpointercapture', { pointerId: 99 });
+    const pxBeforeGoodOrbit = readF32(mock.buffers[0].data, 0);
+    cvGpu.dispatch('pointermove', { pointerId: 7, clientX: 120, clientY: 36 });
+    assert.notEqual(readF32(mock.buffers[0].data, 0), pxBeforeGoodOrbit);
     cvGpu.dispatch('lostpointercapture', { pointerId: 7 });
     const pxHeld = readF32(mock.buffers[0].data, 0);
     cvGpu.dispatch('pointermove', { pointerId: 7, clientX: 250, clientY: 120 });
@@ -624,12 +669,14 @@ test('WebGPU full lifecycle: exclusive canvases, bindings 0..6, naga + Kuda pari
     assert.equal(readU32(mock.buffers[0].data, OFF_FRAME), 0);
     assert.equal(dom.hud.textContent, 'WebGPU 2 spp');
 
-    // Exclusive-context fallback: switch to Normal AOV -> Canvas2D paints on separate cv2d!
+    // Exclusive-context fallback: switch to Normal AOV -> clears pick HUD and paints on separate cv2d!
     const paintsBefore = dom.ctx2dCalls.length;
     dom.aovSel.value = 'normal';
     dom.aovSel.dispatch('change');
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(handle.state.backend, 'canvas2d');
+    assert.equal(handle.state.lastPick, null);
+    assert.equal(dom.hud.textContent, 'Canvas2D');
     assert.equal(dom.canvas.style.display, '');
     assert.equal(cvGpu.style.display, 'none');
     assert.ok(dom.ctx2dCalls.length > paintsBefore && dom.ctx2dCalls.at(-1).label === 'cv2d');
@@ -640,6 +687,14 @@ test('WebGPU full lifecycle: exclusive canvases, bindings 0..6, naga + Kuda pari
     assert.equal(handle.state.backend, 'webgpu');
     assert.equal(cvGpu.style.display, '');
     assert.equal(dom.canvas.style.display, 'none');
+
+    // Changing compare selector while split is 0 keeps WebGPU active (compareActive = split > 0).
+    dom.splitEl.value = '0';
+    dom.splitEl.dispatch('input');
+    dom.cmpSel.value = 'depth';
+    dom.cmpSel.dispatch('change');
+    assert.equal(handle.state.compareActive, false);
+    assert.equal(handle.state.backend, 'webgpu');
 
     // Split compare 0 -> 30 fetches both beauty + compare frames; 30 -> 0 restores WebGPU!
     const cmpBefore = dom.ctx2dCalls.filter((c) => c.label === 'compare').length;
@@ -653,9 +708,14 @@ test('WebGPU full lifecycle: exclusive canvases, bindings 0..6, naga + Kuda pari
     dom.splitEl.dispatch('input');
     assert.equal(handle.state.backend, 'webgpu');
 
-    // Idempotent destroy() cleans up listeners, rAF, context, buffers, device, and created canvas.
+    // Hold an active pointer capture and confirm destroy() releases it cleanly.
+    cvGpu.dispatch('pointerdown', { pointerId: 12, clientX: 5, clientY: 5 });
+    assert.ok(cvGpu.captures.has(12));
+
+    // Idempotent destroy() cleans up listeners, capture, rAF, context, buffers, device, and created canvas.
     handle.destroy();
     handle.destroy();
+    assert.equal(cvGpu.captures.has(12), false, 'destroy must release active pointer capture');
     assert.equal(rafQueue.size, 0);
     assert.equal(mock.unconfigured, 1);
     assert.equal(mock.deviceDestroyed, true);
@@ -748,6 +808,46 @@ test('Async init race abort + validation error + device loss + swapchain throw r
       assert.ok(dom.ctx2dCalls.length >= 1);
       handle.destroy();
     }
+
+    // 5. Device loss DURING init (before holder.gpu is assigned) cleans up and falls back.
+    {
+      let releaseMeta;
+      const metaGate = new Promise((r) => { releaseMeta = r; });
+      const mock = makeMockWebGpu({ w: 16, h: 12 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 16, h: 12, metaGate });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      await new Promise((r) => setTimeout(r, 10));
+      mock.loseDevice('init-lost');
+      releaseMeta();
+      const mode = await handle.ready;
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(mode, 'canvas2d');
+      assert.equal(mock.deviceDestroyed, true);
+      assert.equal(mock.dispatches.length, 0);
+      handle.destroy();
+    }
+
+    // 6. Validation error on subsequent frame stops accumulation and falls back cleanly.
+    {
+      const mock = makeMockWebGpu({ w: 16, h: 12, validationError: (n) => (n === 2 ? { message: 'frame2 invalid' } : null) });
+      const { fn: fetchFn } = makeFakeFetch({ w: 16, h: 12 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      assert.equal(await handle.ready, 'webgpu');
+      const [id, cb] = rafQueue.entries().next().value;
+      rafQueue.delete(id);
+      cb(performance.now());
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(handle.state.backend, 'canvas2d');
+      assert.equal(rafQueue.size, 0);
+      assert.equal(mock.deviceDestroyed, true);
+      handle.destroy();
+    }
   } finally {
     restoreGlobals(saved);
   }
@@ -785,6 +885,30 @@ test('Descriptor/limit validation, full zero-count dummy buffers, lazy init from
     {
       const mock = makeMockWebGpu({ w: 32, h: 24, maxStorage: 1024 });
       const { fn: fetchFn } = makeFakeFetch({ w: 32, h: 24 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      assert.equal(await handle.ready, 'canvas2d');
+      handle.destroy();
+    }
+
+    // 3b. Mismatched meta lightCount vs descriptor rejected cleanly to Canvas2D.
+    {
+      const mock = makeMockWebGpu({ w: 8, h: 8 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 8, h: 8, lightCount: 1, metaLightCount: 2 });
+      const rafQueue = new Map();
+      const dom = makeFakeDom({ webgpuCtx: mock.ctx });
+      installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
+      const handle = mountCgiViewport(dom.root, { apiBase: '/api' });
+      assert.equal(await handle.ready, 'canvas2d');
+      handle.destroy();
+    }
+
+    // 3c. Present env map (envFlags=1) with wrong byteLength (!= envW * envH * 12) rejected cleanly.
+    {
+      const mock = makeMockWebGpu({ w: 8, h: 8 });
+      const { fn: fetchFn } = makeFakeFetch({ w: 8, h: 8, envWidth: 2, envHeight: 2, envFlags: 1, envByteLen: 16 });
       const rafQueue = new Map();
       const dom = makeFakeDom({ webgpuCtx: mock.ctx });
       installGlobals({ nav: { gpu: mock.gpu }, fetchFn, rafQueue, doc: dom.fakeDoc });
