@@ -2,6 +2,8 @@
 
 Shimu renders interactive 3D and simulation surfaces through declarative `.kdm` **`@stage` / `<Stage>`** elements backed by composable, zero-allocation pure-Kuda packages (`scene3d/*`, `sim/*`, `field`, and `assetpipe/*`) and the offline `shimu assets build` pipeline.
 
+For a standalone WebGPU page with embedded shaders, build the [Selena rosette](/docs/selena-graph). Use the [stage API](/docs/api/web/stage) when embedding a surface into a page.
+
 ## Declarative `<Stage>` in `.kdm`
 
 Embed a progressive WebGPU stage directly inside a `.kdm` component:

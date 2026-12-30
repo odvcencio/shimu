@@ -6,6 +6,7 @@ WORKDIR /app
 
 COPY --chmod=0755 shimu-site /app/shimu-site
 COPY public /app/public
+COPY api.catalog /app/api.catalog
 
 RUN chown -R 10001:10001 /app
 

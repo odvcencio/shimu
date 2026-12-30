@@ -1,6 +1,8 @@
 # Getting started
 
-In this chapter you start a small app, change a page, and add a page that loads its own data. You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda), and a checkout of [Shimu](https://github.com/odvcencio/shimu). The README of the checkout names the Kuda version.
+Build Nightwatch, a small observing log. You’ll save a sighting, add an HTML page and load data from a Kuda function. If you already have a project, jump to [the API reference](/docs/api) or [find a guide](/docs/search).
+
+You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) on your path and a checkout of [Shimu](https://github.com/odvcencio/shimu). Use the compiler revision pinned in [Shimu’s CI workflow](https://github.com/odvcencio/shimu/blob/main/.github/workflows/ci.yml) to reproduce its build.
 
 ## Start the app
 
@@ -36,10 +38,11 @@ Open http://127.0.0.1:8080/, choose a target and save an observation. The guide 
 | `pages/data.kd` | `Data`, the record that pages read their values from |
 | `server/` | The request handler, the form action and the JSON API, with a test |
 | `client/` | Kuda that runs in the browser. It becomes `public/client.wasm`. |
+| `browser/` | Source for the chart controls. Kuda builds `browser/chart.kd` into `public/chart.js`. |
 | `public/` | Scripts and other files for the browser. `server/dashboard.kd` names each one that it serves. |
 | `main.kd` | Reads the environment and starts the server |
 
-Edit all of these freely. Shimu writes two things itself and replaces them on each build: `pages/routes_gen.kd` and `public/_shimu/`.
+Edit all of these freely. Keep your changes out of `pages/routes_gen.kd`, `public/_shimu/` and the browser build outputs. [Project structure](/docs/projects) maps each source to its output.
 
 ## Add a page
 
@@ -101,13 +104,13 @@ shimu test
 shimu dev
 ```
 
-Change the route in `client/route.kd` and the drawing in `public/flight.js`. The simulation runs 60 steps per second, and the tests fly the whole route with the same Kuda code that the browser loads.
+Change the route in `client/route.kd` and the drawing in `browser/flight.kd`. The simulation runs 60 steps per second, and the tests fly the whole route with the same Kuda code that the browser loads.
 
 ## Build something to ship
 
 - `shimu build` writes the server to `bin/app`. Run it from the project folder, because it serves `public/`.
 - `shimu export` writes the pages that need no server to `dist/`.
 - `shimu deploy check` builds the app and checks the files that a container needs.
-- Author typed HTML components in `.kdm` files (`stream component`), browse 76 components in the [UI design system](/docs/ui-design-system) ([live gallery](/ui)), and build Markdown++ decks with native `x.mdpp.RenderMath` TeX-to-MathML in the [Slides framework](/docs/slides-framework) ([playground](/slides)).
+- Try a [typed component](/docs/kdm-components), open the [UI gallery](/ui) or make a [slide deck](/docs/slides-framework).
 
 [Commands and templates](/docs/cli-templates) lists every option.

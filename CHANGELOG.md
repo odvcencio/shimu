@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- The [Shimu site](site/README.md) now searches guides and public declarations together. Open `/docs/search?q=SetNumber` for the matching guide and a direct link to the symbol. The new `web/apiref` package reads a catalog generated with `kuda doc --json`.
 - The [Shimu site](site/README.md) builds an interactive WebGPU rosette from Shimu primitives, a Kuda camera and three Selena passes. Open `/selena.html` or follow the link from the galaxy.
 - `client/islands.kd` opts into the Kuda island runtime. Each root owns a separate WebAssembly instance and publishes one KDB packet per event. `shimu build` installs the browser modules.
 

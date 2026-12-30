@@ -4,7 +4,7 @@ Open [Shimu's Selena demo](/selena.html) in a browser with WebGPU. Drag to turn 
 
 ## Draw eight instances with Selena
 
-Kuda compiles `scene3d/shaders/sample_graph.sel` into a WebGPU player. Shimu serves the result as one HTML file. The graph connects three passes.
+Kuda compiles `scene3d/shaders/sample_graph.sel` into a WebGPU player. Shimu serves the result as one HTML file. The graph connects three passes. [Build this scene](/docs/selena-graph) or check the [mesh API](/docs/api/scene3d/mesh).
 
 1. **Arrange.** A compute shader places eight copies of one mesh around a ring. It writes their positions and the draw arguments into GPU buffers.
 2. **Shade.** An indirect draw reads those arguments on the GPU. One draw call shades all eight instances into a floating-point image, preserving bright highlights.

@@ -1,6 +1,6 @@
 # Forms and sign-in
 
-Shimu signs its cookies and form tokens with HMAC-SHA256, so a visitor cannot forge them. This chapter shows how to accept a form, keep a session and sign people in with GitHub.
+Follow a form from submission to a signed session, then connect a GitHub login. The [action](/docs/api/web/action) and [auth](/docs/api/web/auth) references list the types and functions used here.
 
 ## Accept a form
 

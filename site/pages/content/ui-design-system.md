@@ -13,30 +13,34 @@ Every theme provides matched light and dark OKLCH palettes with semantic surface
 - `botanical` — soft sage and mineral surfaces with deep forest accent
 - `gallery` — high-key museum white with ultramarine accent
 
-Switch themes, color mode, and density (`compact`, `default`, `comfortable`) with `data-theme`, `data-mode`, and `data-density` on your root element.
+Set the palette with `data-shimu-theme`, the light or dark mode with `data-theme` and density with `data-shimu-density`. In the [live gallery](/ui), choose Botanical and try both modes.
 
-## Layered CSS with zero runtime overhead
+```html
+<section data-shimu-theme="botanical" data-theme="dark" data-shimu-density="comfortable">
+  <h2>Observation log</h2>
+</section>
+```
 
-`shimu.ui.themes.BundleCSS` assembles the stylesheet directly into caller-owned memory using the canonical `@layer` cascade:
+The section inherits tokens from the theme CSS. The density choices are `compact`, `default` and `comfortable`.
+
+## Compose the stylesheet
+
+Use [themes](/docs/api/ui/themes) for a complete bundle or assemble the layers you use. In this helper the caller supplies the output buffer. Check the returned size before sending the stylesheet.
 
 ```kuda
 import (
     shimu.ui.tokens
     shimu.ui.themes
     shimu.ui.primitives
-    shimu.ui.forms
-    shimu.ui.layout
-    shimu.ui.workbench
 )
 
-var css: [163840]u8
-var n: usize = 0
-n = tokens.LayerOrderCSS(css[..], n)
-n = tokens.ResetCSS(css[..], n)
-n = tokens.TokensCSS(css[..], n)
-n = themes.ThemeCSS(css[..], n)
-n = primitives.PrimitivesCSS(css[..], n)
-n = workbench.WorkbenchCSS(css[..], n)
+func ButtonStyles(mut css: []mut u8) -> usize {
+    var n = tokens.LayerOrderCSS(css, 0)
+    n = tokens.ResetCSS(css, n)
+    n = tokens.TokensCSS(css, n)
+    n = themes.ThemeCSS(css, n)
+    return primitives.PrimitivesCSS(css, n)
+}
 ```
 
 Components that need no interaction (`button`, `badge`, `card`, `alert`, `stat-card`, `table`, `breadcrumb`, and more) ship zero JavaScript. Interactive controls (`dialog`, `sheet`, `popover`, `combobox`, `input-otp`, `split-pane`, `command-palette`) attach progressive enhancement through `ui/browser/ui.js`.
@@ -50,6 +54,7 @@ shimu ui add button
 shimu ui add dialog
 shimu ui add form
 shimu ui diff button
+shimu ui theme botanical --mode dark --density comfortable
 ```
 
-Explore the full catalog interactively at [/ui](/ui).
+In Nightwatch, the button uses `app/ui/primitives.kdm` and `app/ui/tokens.kd`. The dialog adds `app/ui/overlays.kdm` and installs `public/_shimu/ui.js`. The theme command writes `app/ui/theme.css`. Review those files and use `shimu ui diff button` to compare your copy with the [registry](/docs/api/ui/registry).

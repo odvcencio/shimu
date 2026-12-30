@@ -1,0 +1,392 @@
+// Build the reference with the same compiler that builds the site. Catalogs
+// contain only declarations returned by kuda doc, never a scan of function text.
+pkg shimu.web.apiref.generate
+
+import (
+    std.fs as files
+    std.json
+    std.text
+)
+
+// Guide adds an authored one-line explanation to the generated counts.
+struct Guide {
+    slug: str,
+    purpose: str,
+}
+
+struct Input {
+    slug: str,
+    path: str,
+}
+
+var paths: [1048576]u8
+
+var sources: [2048]Input
+
+var sourceCount: usize
+
+var doc: [1048576]u8
+
+var catalog: [16777216]u8
+
+var body: [8388608]u8
+
+var toc: [262144]u8
+
+var index: [4194304]u8
+
+var escaped: [524288]u8
+
+var ids: [8192]usize
+
+var symbolCount: usize
+
+func before(a: str, b: str) -> bool {
+    for i in 0..math.min(a.len, b.len) {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+func add(slug: str, path: str) -> bool {
+    guard sourceCount < sources.len && slug.len > 0 && path.len > 0 else {
+        return false
+    }
+    var i = sourceCount
+    while i > 0 && before(slug, sources[i - 1].slug) {
+        sources[i] = sources[i - 1]
+        i -= 1
+    }
+    sources[i] = Input.{ slug: slug, path: path }
+    sourceCount += 1
+    return true
+}
+
+// Match native.libs, including the always-loaded libraries that have no alias.
+func kudaSources(list: []u8) -> bool {
+    var pos: usize
+    while pos < list.len {
+        let n = text.FindByte(list[pos..], 10) ?? list.len - pos
+        let line = text.TrimAscii(list[pos..pos + n])
+        pos += n + 1
+        let eq = text.FindByte(line, 61) ?? line.len
+        let key = line[..eq].as_str()
+        if eq < line.len && (key.starts_with("std.") || key.starts_with("x.")) {
+            if !add(key, line[eq + 1..].as_str()) {
+                return false
+            }
+        } else if key == "stdlib/text.kd" || key == "stdlib/crypto.kd" || key == "stdlib/sort.kd" || key == "x/turboquant.kd" {
+            let slug = match key {
+                "stdlib/text.kd" => "std.text",
+                "stdlib/crypto.kd" => "std.crypto",
+                "stdlib/sort.kd" => "std.sort",
+                _ => "x.turboquant",
+            }
+            if !add(slug, key) {
+                return false
+            }
+        }
+    }
+    return sourceCount > 0
+}
+
+func shimuSources(list: []u8) -> bool {
+    var pos: usize
+    while pos < list.len {
+        let n = text.FindByte(list[pos..], 0) ?? list.len - pos
+        let path = list[pos..pos + n]
+        pos += n + 1
+        let slash = text.FindLastByte(path, 47) ?? 0
+        if slash == 0 || path.as_str().ends_with("_test.kd") || text.Find(path, b"/testdata/").is_some() {
+            continue
+        }
+        let first = text.FindByte(path, 47) ?? slash
+        let top = path[..first].as_str()
+        if top == "site" || top == "cmd" || top == "scripts" || top == "bench" || top == "examples" || top.starts_with(".") {
+            continue
+        }
+        if !add(path[..slash].as_str(), path.as_str()) {
+            return false
+        }
+    }
+    return sourceCount > 0
+}
+
+func readSources(kuda: bool) -> bool uses /fs:ro, /proc:exec {
+    sourceCount = 0
+    if kuda {
+        let n = files.ReadFileAll("../kudac/standalone/native.libs", paths[..]) ?? 0
+        return kudaSources(paths[..n])
+    }
+    var size: usize
+    let args = ["-C", "..", "ls-files", "-z", "--", "*.kd"]
+    let run = proc.run("/usr/bin/git", args[..], b"", paths[..], &mut size, 30000)
+    return run.err == 0 && run.val == 0 && size < paths.len && shimuSources(paths[..size])
+}
+
+func html(out: &mut text.StringBuilder, src: []u8) -> bool {
+    let safe = text.EscapeHtml(src, escaped[..])
+    guard safe.is_some() else {
+        return false
+    }
+    return out.Append(safe.val.as_str())
+}
+
+func stringField(row: []u8, key: []u8, mut dst: []mut u8) -> ?[]u8 {
+    let span = json.Field(row, key) ?? json.JsonSpan.{ start: 0, end: 0 }
+    guard span.end > span.start else {
+        return none
+    }
+    return match json.UnescapeString(row[span.start..span.end], dst) {
+        Result.Ok(value) => some(value),
+        _ => none,
+    }
+}
+
+func indexText(out: &mut text.StringBuilder, s: []u8) -> bool {
+    for ch in s {
+        if !out.AppendByte(if ch < 32 {
+            32u8
+        } else {
+            ch
+        }) {
+            return false
+        }
+    }
+    return true
+}
+
+// The first declaration owns the plain anchor. Overloaded receivers get
+// numbered anchors in compiler order, including across source files.
+func anchor(idx: &mut text.StringBuilder, name: []u8) -> ?[]u8 {
+    guard symbolCount < ids.len else {
+        return none
+    }
+    var suffix: usize = 1
+    let old = idx.Bytes()
+    for i in 0..symbolCount {
+        let start = ids[i]
+        let end = start + name.len
+        if end < old.len && (old[end] == 9 || old[end] == 45) && old[start..end] == name {
+            suffix += 1
+        }
+    }
+    let start = idx.Len()
+    ids[symbolCount] = start
+    symbolCount += 1
+    if !idx.Append(name.as_str()) {
+        return none
+    }
+    if suffix > 1 && !(idx.Append("-") && idx.AppendU64(suffix as u64)) {
+        return none
+    }
+    let end = idx.Len()
+    if !idx.AppendByte(9) {
+        return none
+    }
+    return some(idx.Bytes()[start..end])
+}
+
+func attributes(row: []u8, out: &mut text.StringBuilder) -> bool {
+    let span = json.Field(row, b"attrs") ?? json.JsonSpan.{ start: 0, end: 0 }
+    if span.end == 0 {
+        return true
+    }
+    var it = json.NewArrIter(row[span.start..span.end]) ?? json.ArrIter.{  }
+    var buf: [8192]u8
+    while it.pos < it.data.len {
+        let attr = it.Next() ?? b""
+        let value = json.UnescapeString(attr, buf[..]) ?? b""
+        if value.len == 0 || !html(out, value) || !out.AppendByte(10) {
+            return false
+        }
+    }
+    return it.data.len > 0
+}
+
+// Drop source-file divider comments without removing the following prose.
+func commentText(raw: []u8) -> []u8 {
+    var note = text.TrimAscii(raw)
+    while note.len > 0 && (note.as_str().starts_with("──") || note.as_str().starts_with("===") || note.as_str().starts_with("---")) {
+        let eol = text.FindByte(note, 10) ?? note.len
+        note = text.TrimAscii(note[eol..])
+    }
+    return note
+}
+
+func declaration(row: []u8, nav: &mut text.StringBuilder, idx: &mut text.StringBuilder, out: &mut text.StringBuilder) -> bool {
+    var nameBuf: [1024]u8
+    var signatureBuf: [32768]u8
+    var docsBuf: [65536]u8
+    let name = stringField(row, b"name", nameBuf[..]) ?? b""
+    let sig = stringField(row, b"signature", signatureBuf[..]) ?? b""
+    let comment = stringField(row, b"doc", docsBuf[..])
+    if name.len == 0 || sig.len == 0 || !comment.is_some() {
+        return false
+    }
+    let note = commentText(comment.val)
+    let id = anchor(idx, name) ?? b""
+    guard nav.Append("<li><a href=\"#") && html(nav, id) && nav.Append("\">") && html(nav, name) && nav.Append("</a></li>") else {
+        return false
+    }
+    guard id.len > 0 && indexText(idx, sig) && idx.Append(" ") && indexText(idx, note) && idx.AppendByte(10) else {
+        return false
+    }
+    guard out.Append("<h3 id=\"") && html(out, id) && out.Append("\">") && html(out, name) && out.Append("</h3><pre><code>") && attributes(row, out) && html(out, sig) && out.Append("</code></pre>") else {
+        return false
+    }
+    if note.len > 0 {
+        if !(out.Append("<p>") && html(out, note) && out.Append("</p>")) {
+            return false
+        }
+    }
+    return true
+}
+
+func renderFile(file: Input, lib: str, jsonDoc: []u8, nav: &mut text.StringBuilder, idx: &mut text.StringBuilder, out: &mut text.StringBuilder) -> bool {
+    let items = json.Field(jsonDoc, b"items") ?? json.JsonSpan.{ start: 0, end: 0 }
+    guard items.end > items.start else {
+        return false
+    }
+    var it = json.NewArrIter(jsonDoc[items.start..items.end]) ?? json.ArrIter.{  }
+    let path = file.path.bytes()
+    var wrote = false
+    while it.pos < it.data.len {
+        let row = it.Next() ?? b""
+        if row.len == 0 {
+            return false
+        }
+        if !wrote {
+            let start = text.FindLastByte(path, 47) ?? 0
+            let title = path[start + 1..]
+            guard nav.Append("<li><a href=\"#file-") && html(nav, path) && nav.Append("\">") && html(nav, title) && nav.Append("</a><ul>") else {
+                return false
+            }
+            guard out.Append("<h2 id=\"file-") && html(out, path) && out.Append("\">") && html(out, title) && out.Append("</h2><a class=\"api-source\" href=\"https://github.com/odvcencio/") && out.Append(lib) && out.Append("/blob/main/") && html(out, path) && out.Append("\">View source</a>") else {
+                return false
+            }
+            wrote = true
+        }
+        if !declaration(row, nav, idx, out) {
+            return false
+        }
+    }
+    return it.data.len > 0 && (!wrote || nav.Append("</ul></li>"))
+}
+
+func document(compiler: str, lib: str, file: Input, nav: &mut text.StringBuilder, idx: &mut text.StringBuilder, out: &mut text.StringBuilder) -> bool uses /proc:exec {
+    var pathBuf: [4096]u8
+    let path = format(pathBuf[..], "../{}", file.path) ?? ""
+    let args = [compiler, "doc", "--json", path]
+    var size: usize
+    let run = proc.run("/usr/bin/env", args[..], b"", doc[..], &mut size, 30000)
+    if run.err != 0 || run.val != 0 || size == 0 || size >= doc.len {
+        return false
+    }
+    return renderFile(file, lib, doc[..size], nav, idx, out)
+}
+
+func section(bin: str, lib: str, first: usize, end: usize, guides: []Guide, dst: &mut text.StringBuilder) -> bool uses /proc:exec, /io/stdout:wo {
+    var idx = text.NewStringBuilder(index[..])
+    var nav = text.NewStringBuilder(toc[..])
+    var content = text.NewStringBuilder(body[..])
+    symbolCount = 0
+    guard nav.Append("<nav class=\"mdpp-toc\" aria-label=\"Table of contents\"><ul>") else {
+        return false
+    }
+    for i in first..end {
+        if !document(bin, lib, sources[i], &mut nav, &mut idx, &mut content) {
+            println("Cannot document {}", sources[i].path)
+            return false
+        }
+    }
+    if symbolCount == 0 {
+        return true
+    }
+    let slug = sources[first].slug
+    var buf: [512]u8
+    let declarations = if symbolCount == 1 {
+        "declaration"
+    } else {
+        "declarations"
+    }
+    let fileLabel = if end - first == 1 {
+        "file"
+    } else {
+        "files"
+    }
+    var purpose = ""
+    for g in guides {
+        if g.slug == slug {
+            purpose = g.purpose
+            break
+        }
+    }
+    let separator = if purpose.len > 0 {
+        " · "
+    } else {
+        ""
+    }
+    let summary = format(buf[..], "{}{}{} {} in {} source {}", purpose, separator, symbolCount, declarations, end - first, fileLabel) ?? ""
+    if summary == "" {
+        return false
+    }
+    guard nav.Append("</ul></nav>") && dst.Append(slug) && dst.AppendByte(0) && dst.Append(summary) && dst.AppendByte(0) && dst.Append(idx.String()) && dst.AppendByte(0) && dst.Append(nav.String()) && dst.Append("<pre><code>import ") else {
+        return false
+    }
+    if lib == "shimu" {
+        guard dst.Append("\"github.com/odvcencio/shimu/") && html(dst, slug.bytes()) && dst.Append("\"") else {
+            return false
+        }
+    } else if !html(dst, slug.bytes()) {
+        return false
+    }
+    return dst.Append("</code></pre>") && dst.Append(content.String()) && dst.AppendByte(0)
+}
+
+// Build runs inside the repository's site directory. Only publish a complete
+// artifact, so a failed compiler invocation cannot leave a partial catalog.
+func Build(bin: str, lib: str, guides: []Guide) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo {
+    if lib != "kuda" && lib != "shimu" {
+        return false
+    }
+    guard readSources(lib == "kuda") else {
+        return false
+    }
+    var dst = text.NewStringBuilder(catalog[..])
+    if !dst.Append("KAPI1\n") {
+        return false
+    }
+    var first: usize
+    var count: usize
+    var symbols: usize
+    while first < sourceCount {
+        var end = first + 1
+        while end < sourceCount && sources[first].slug == sources[end].slug {
+            end += 1
+        }
+        if !section(bin, lib, first, end, guides, &mut dst) {
+            return false
+        }
+        if symbolCount > 0 {
+            count += 1
+            symbols += symbolCount
+        }
+        first = end
+    }
+    guard count > 0 && fs.mkdir_all("dist").err == 0 else {
+        return false
+    }
+    var name: [128]u8
+    let pid = os.pid()
+    let tmp = format(name[..], "dist/reference-{pid}.tmp") ?? ""
+    let w = fs.write_file(tmp, dst.Bytes())
+    if w.err != 0 || w.val != dst.Len() || fs.rename(tmp, "dist/api.catalog").err != 0 {
+        fs.unlink(tmp)
+        return false
+    }
+    println("Documented {count} packages and {symbols} declarations.")
+    return true
+}
