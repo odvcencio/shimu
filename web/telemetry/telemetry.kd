@@ -686,3 +686,275 @@ func (mut self: &mut StructuredLog) Finish() -> usize {
     }
     return self.w.pos
 }
+
+const MAX_SPANS: usize = 32
+const MAX_SPAN_NAME: usize = 48
+
+// SpanRecord stores one bounded zero-alloc distributed tracing span.
+struct SpanRecord {
+    trace_id: [16]u8,
+    span_id: [8]u8,
+    parent_id: [8]u8,
+    has_parent: bool,
+    name: [48]u8,
+    name_len: usize,
+    start_ns: u64,
+    end_ns: u64,
+    status_ok: bool,
+}
+
+// SpanRing is a fixed-capacity zero-allocation ring buffer for trace spans.
+struct SpanRing {
+    spans: [32]SpanRecord,
+    head: usize,
+    count: usize,
+    evicted: u64,
+}
+
+@budget(stack = 1KiB)
+func (mut self: &mut SpanRing) Init() {
+    self.head = 0
+    self.count = 0
+    self.evicted = 0u64
+    for i in 0..MAX_SPANS {
+        self.spans[i].name_len = 0
+        self.spans[i].start_ns = 0u64
+        self.spans[i].end_ns = 0u64
+        self.spans[i].has_parent = false
+        self.spans[i].status_ok = true
+    }
+}
+
+func (self: &SpanRing) Count() -> usize {
+    return self.count
+}
+
+func (self: &SpanRing) Evicted() -> u64 {
+    return self.evicted
+}
+
+// Record appends a span to the ring buffer, overwriting the oldest entry when full.
+@budget(stack = 1KiB)
+func (mut self: &mut SpanRing) Record(tc: &TraceContext, span_id: [8]u8, name: []u8, start_ns: u64, end_ns: u64, status_ok: bool) -> bool {
+    guard tc.IsValid() && !allZero(span_id[..]) && name.len > 0 && name.len <= MAX_SPAN_NAME && end_ns >= start_ns else {
+        return false
+    }
+    var idx: usize = 0
+    if self.count < MAX_SPANS {
+        idx = (self.head + self.count) % MAX_SPANS
+        self.count = self.count + 1
+    } else {
+        idx = self.head
+        self.head = (self.head + 1) % MAX_SPANS
+        if self.evicted < U64_MAX {
+            self.evicted = self.evicted + 1u64
+        }
+    }
+    for i in 0..16 {
+        self.spans[idx].trace_id[i] = tc.trace_id[i]
+    }
+    for i in 0..8 {
+        self.spans[idx].span_id[i] = span_id[i]
+        self.spans[idx].parent_id[i] = tc.parent_id[i]
+    }
+    self.spans[idx].has_parent = !allZero(tc.parent_id[..])
+    copyName(self.spans[idx].name[..], name)
+    self.spans[idx].name_len = name.len
+    self.spans[idx].start_ns = start_ns
+    self.spans[idx].end_ns = end_ns
+    self.spans[idx].status_ok = status_ok
+    return true
+}
+
+func (self: &SpanRing) Get(offset: usize) -> ?SpanRecord {
+    guard offset < self.count else {
+        return none
+    }
+    let idx = (self.head + offset) % MAX_SPANS
+    return some(self.spans[idx])
+}
+
+// WriteOTLPTracesJSON encodes buffered spans as an OTLP/JSON ExportTraceServiceRequest payload.
+@budget(stack = 4KiB)
+func (self: &SpanRing) WriteOTLPTracesJSON(mut out: []mut u8, serviceName: []u8) -> usize {
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"resourceSpans")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"resource")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"attributes")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"key")
+    json.StrVal(&mut w, out, b"service.name")
+    json.Key(&mut w, out, b"value")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"stringValue")
+    json.StrVal(&mut w, out, serviceName)
+    json.ObjEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    json.Key(&mut w, out, b"scopeSpans")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"spans")
+    json.ArrBegin(&mut w, out)
+    var tid: [32]u8
+    var sid: [16]u8
+    var pid: [16]u8
+    for i in 0..self.count {
+        let idx = (self.head + i) % MAX_SPANS
+        let sp = &self.spans[idx]
+        let _ = encodeLowerHex(sp.trace_id[..], tid[..])
+        let _ = encodeLowerHex(sp.span_id[..], sid[..])
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"traceId")
+        json.StrVal(&mut w, out, tid[..])
+        json.Key(&mut w, out, b"spanId")
+        json.StrVal(&mut w, out, sid[..])
+        if sp.has_parent {
+            let _ = encodeLowerHex(sp.parent_id[..], pid[..])
+            json.Key(&mut w, out, b"parentSpanId")
+            json.StrVal(&mut w, out, pid[..])
+        }
+        json.Key(&mut w, out, b"name")
+        json.StrVal(&mut w, out, sp.name[0..sp.name_len])
+        json.Key(&mut w, out, b"startTimeUnixNano")
+        json.U64Val(&mut w, out, sp.start_ns)
+        json.Key(&mut w, out, b"endTimeUnixNano")
+        json.U64Val(&mut w, out, sp.end_ns)
+        json.Key(&mut w, out, b"status")
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"code")
+        json.U64Val(&mut w, out, if sp.status_ok { 1u64 } else { 2u64 })
+        json.ObjEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+    }
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    guard !w.overflow else {
+        return text.Bad()
+    }
+    return w.pos
+}
+
+// WriteOTLPMetricsJSON encodes counters, gauges, and histograms as an
+// OTLP/JSON ExportMetricsServiceRequest payload.
+@budget(stack = 4KiB)
+func (self: &Registry) WriteOTLPMetricsJSON(mut out: []mut u8, serviceName: []u8, timeUnixNano: u64) -> usize {
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"resourceMetrics")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"resource")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"attributes")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"key")
+    json.StrVal(&mut w, out, b"service.name")
+    json.Key(&mut w, out, b"value")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"stringValue")
+    json.StrVal(&mut w, out, serviceName)
+    json.ObjEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    json.Key(&mut w, out, b"scopeMetrics")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"metrics")
+    json.ArrBegin(&mut w, out)
+    for i in 0..self.counter_count {
+        let name = self.counters[i].name[0..self.counters[i].name_len]
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"name")
+        json.StrVal(&mut w, out, name)
+        json.Key(&mut w, out, b"sum")
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"isMonotonic")
+        json.BoolVal(&mut w, out, true)
+        json.Key(&mut w, out, b"dataPoints")
+        json.ArrBegin(&mut w, out)
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"timeUnixNano")
+        json.U64Val(&mut w, out, timeUnixNano)
+        json.Key(&mut w, out, b"asInt")
+        json.U64Val(&mut w, out, self.counters[i].value)
+        json.ObjEnd(&mut w, out)
+        json.ArrEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+    }
+    for i in 0..self.gauge_count {
+        let name = self.gauges[i].name[0..self.gauges[i].name_len]
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"name")
+        json.StrVal(&mut w, out, name)
+        json.Key(&mut w, out, b"gauge")
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"dataPoints")
+        json.ArrBegin(&mut w, out)
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"timeUnixNano")
+        json.U64Val(&mut w, out, timeUnixNano)
+        json.Key(&mut w, out, b"asInt")
+        json.I64Val(&mut w, out, self.gauges[i].value)
+        json.ObjEnd(&mut w, out)
+        json.ArrEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+    }
+    for i in 0..self.histogram_count {
+        let name = self.histograms[i].name[0..self.histograms[i].name_len]
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"name")
+        json.StrVal(&mut w, out, name)
+        json.Key(&mut w, out, b"histogram")
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"dataPoints")
+        json.ArrBegin(&mut w, out)
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"timeUnixNano")
+        json.U64Val(&mut w, out, timeUnixNano)
+        json.Key(&mut w, out, b"count")
+        json.U64Val(&mut w, out, self.histograms[i].count)
+        json.Key(&mut w, out, b"sum")
+        json.U64Val(&mut w, out, self.histograms[i].sum)
+        json.Key(&mut w, out, b"bucketCounts")
+        json.ArrBegin(&mut w, out)
+        for j in 0..HIST_BUCKETS {
+            json.U64Val(&mut w, out, self.histograms[i].buckets[j])
+        }
+        json.ArrEnd(&mut w, out)
+        json.Key(&mut w, out, b"explicitBounds")
+        json.ArrBegin(&mut w, out)
+        for j in 0..HIST_BUCKETS {
+            json.U64Val(&mut w, out, self.histograms[i].bounds[j])
+        }
+        json.ArrEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+        json.ArrEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+        json.ObjEnd(&mut w, out)
+    }
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    guard !w.overflow else {
+        return text.Bad()
+    }
+    return w.pos
+}

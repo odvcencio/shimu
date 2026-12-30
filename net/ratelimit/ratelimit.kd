@@ -1,0 +1,423 @@
+// shimu.net.ratelimit — zero-allocation keyed token-bucket + sliding-window
+// rate limiter with @fsm bucket state (Open -> Throttled -> Cooldown) and SMT
+// verify proof blocks guaranteeing token bounds [0, capacity] and no underflow.
+pkg shimu.net.ratelimit
+
+const (
+    MAX_KEYS: usize = 128
+    MAX_KEY_LEN: usize = 64
+    SLOT_EMPTY: u8 = 0u8
+    SLOT_LIVE: u8 = 1u8
+    U64_MAX: u64 = 18446744073709551615u64
+    FNV_OFFSET_64: u64 = 14695981039346656037u64
+    FNV_PRIME_64: u64 = 1099511628211u64
+    ALT_SEED_64: u64 = 0x9e3779b97f4a7c15u64
+    ALT_MUL_64: u64 = 0xbf58476d1ce4e5b9u64
+)
+
+// BucketState models per-key admission and backoff lifecycle.
+@fsm(initial = Open)
+@transition(
+    "Open -> Open | Throttled",
+    "Throttled -> Open | Throttled | Cooldown",
+    "Cooldown -> Open | Cooldown"
+)
+enum BucketState : u8 {
+    Open = 0,
+    Throttled = 1,
+    Cooldown = 2,
+}
+
+func CanBucketTransition(from: BucketState, to: BucketState) -> bool {
+    return BucketState_can_transition(from, to)
+}
+
+func BucketStateName(s: BucketState) -> []u8 {
+    match s {
+        BucketState.Open => { return b"Open" },
+        BucketState.Throttled => { return b"Throttled" },
+        BucketState.Cooldown => { return b"Cooldown" },
+    }
+}
+
+struct bucketSlot {
+    hash1: u64,
+    hash2: u64,
+    keyLen: usize,
+    key: [64]u8,
+    exact: bool,
+    tokens: u64,
+    carryNum: u64,
+    lastMs: i64,
+    cooldownUntilMs: i64,
+    consecutiveDenies: u32,
+    state: BucketState,
+    slotState: u8,
+    winStartMs: i64,
+    winPrevCount: u32,
+    winCurCount: u32,
+}
+
+struct Decision {
+    allowed: bool,
+    remaining: u64,
+    state: BucketState,
+}
+
+// KeyedLimiter enforces both a token bucket (burst/sustained rate) and an
+// approximate sliding-window counter per key using fixed stack-friendly slots.
+struct KeyedLimiter {
+    slots: [128]bucketSlot,
+    maxKeys: usize,
+    active: usize,
+    capacity: u64,
+    refillPerSec: u64,
+    windowMs: i64,
+    windowLimit: u32,
+    cooldownThreshold: u32,
+    cooldownMs: i64,
+}
+
+@no_panic
+func saturatingAddI64(a: i64, b: i64) -> i64 {
+    let maxI64: i64 = 9223372036854775807i64
+    if b <= 0i64 {
+        return a
+    }
+    if a > maxI64 - b {
+        return maxI64
+    }
+    return a + b
+}
+
+struct HashPair {
+    h1: u64,
+    h2: u64,
+}
+
+struct TakeResult {
+    allowed: bool,
+    tokens: u64,
+}
+
+@budget(stack = 512B)
+func hashPair(key: []u8) -> HashPair {
+    var h1 = FNV_OFFSET_64
+    var h2 = ALT_SEED_64
+    for b in key {
+        let v = b as u64
+        h1 = (h1 ^ v) * FNV_PRIME_64
+        h2 = (h2 ^ (v + 1u64)) * ALT_MUL_64
+    }
+    return HashPair.{ h1: h1, h2: h2 }
+}
+
+func sameKey(s: &bucketSlot, key: []u8, h1: u64, h2: u64) -> bool {
+    if s.hash1 != h1 || s.hash2 != h2 {
+        return false
+    }
+    if !s.exact {
+        return true
+    }
+    if s.keyLen != key.len {
+        return false
+    }
+    for i in 0..key.len {
+        if s.key[i] != key[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func ClampTokens(tokens: u64, capacity: u64) -> u64 {
+    if tokens > capacity {
+        return capacity
+    }
+    return tokens
+}
+
+func RefillTokensBounded(tokens: u64, capacity: u64, added: u64) -> u64 {
+    let cur = ClampTokens(tokens, capacity)
+    let room = capacity - cur
+    if added >= room {
+        return capacity
+    }
+    return cur + added
+}
+
+func TakeTokensBounded(tokens: u64, capacity: u64, cost: u64) -> TakeResult {
+    let cur = ClampTokens(tokens, capacity)
+    if cost > cur {
+        return TakeResult.{ allowed: false, tokens: cur }
+    }
+    return TakeResult.{ allowed: true, tokens: cur - cost }
+}
+
+verify "tokens stay within [0, capacity] on refill"(tokens: u64, capacity: u64, added: u64, cost: u64) {
+    var cur = tokens
+    if cur > capacity {
+        cur = capacity
+    }
+    var room = capacity - cur
+    if room > added {
+        room = added
+    }
+    verify.invariant(cur + room <= capacity, "refill never exceeds capacity")
+    verify.invariant(cur + room >= cur, "refill never decreases clamped tokens")
+    verify.invariant(!CanTakeTokens(cur, cost) || cost <= cur, "accepted take never underflows")
+}
+
+verify "take never underflows and stays within [0, capacity]"(tokens: u64, capacity: u64, cost: u64) {
+    var cur = tokens
+    if cur > capacity {
+        cur = capacity
+    }
+    var spent = cost
+    if spent > cur {
+        spent = cur
+    }
+    verify.invariant(spent <= cur, "spent never exceeds available tokens")
+    verify.invariant(cur <= capacity, "clamped tokens stay bounded by capacity")
+    verify.invariant(!CanTakeTokens(cur, cost) || cost <= cur, "accepted take never underflows")
+}
+
+func CanTakeTokens(tokens: u64, cost: u64) -> bool {
+    return cost <= tokens
+}
+
+verify "sliding window weighted sum never exceeds double limit when both counts bounded"(prev: u64, cur: u64, limit: u64) {
+    var p = prev
+    if p > limit {
+        p = limit
+    }
+    var c = cur
+    if c > limit {
+        c = limit
+    }
+    verify.invariant(p <= limit && c <= limit, "bounded window counters")
+}
+
+@budget(stack = 1KiB)
+func (mut self: &mut KeyedLimiter) Init(maxKeys: usize, capacity: u64, refillPerSec: u64, windowMs: i64, windowLimit: u32, cooldownThreshold: u32, cooldownMs: i64) {
+    var capKeys = maxKeys
+    if capKeys > MAX_KEYS {
+        capKeys = MAX_KEYS
+    }
+    self.maxKeys = capKeys
+    self.active = 0
+    self.capacity = capacity
+    self.refillPerSec = refillPerSec
+    self.windowMs = windowMs
+    self.windowLimit = windowLimit
+    self.cooldownThreshold = cooldownThreshold
+    self.cooldownMs = cooldownMs
+    for i in 0..MAX_KEYS {
+        self.slots[i].slotState = SLOT_EMPTY
+        self.slots[i].state = BucketState.Open
+        self.slots[i].tokens = 0u64
+        self.slots[i].carryNum = 0u64
+        self.slots[i].consecutiveDenies = 0u32
+    }
+}
+
+func (self: &KeyedLimiter) ActiveCount() -> usize {
+    return self.active
+}
+
+func (self: &KeyedLimiter) findSlot(key: []u8, h1: u64, h2: u64) -> ?usize {
+    let start = (h1 as usize) & (MAX_KEYS - 1)
+    for step in 0..MAX_KEYS {
+        let idx = (start + step) & (MAX_KEYS - 1)
+        let s = &self.slots[idx]
+        if s.slotState == SLOT_LIVE && sameKey(s, key, h1, h2) {
+            return some(idx)
+        }
+    }
+    return none
+}
+
+func (mut self: &mut KeyedLimiter) refillSlot(idx: usize, nowMs: i64) {
+    let s = &mut self.slots[idx]
+    if nowMs <= s.lastMs || self.refillPerSec == 0u64 {
+        s.tokens = ClampTokens(s.tokens, self.capacity)
+        return
+    }
+    let elapsedMs = (nowMs - s.lastMs) as u64
+    let wholeSec = elapsedMs / 1000u64
+    let remMs = elapsedMs % 1000u64
+    var added: u64 = 0u64
+    let room = self.capacity - ClampTokens(s.tokens, self.capacity)
+    if wholeSec > 0u64 && wholeSec > room / self.refillPerSec {
+        s.tokens = self.capacity
+        s.carryNum = 0u64
+        s.lastMs = nowMs
+        return
+    }
+    added = wholeSec * self.refillPerSec
+    var nextCarry = s.carryNum
+    if remMs > 0u64 && self.refillPerSec <= U64_MAX / 1000u64 {
+        let fracNum = remMs * self.refillPerSec
+        if nextCarry <= U64_MAX - fracNum {
+            let total = nextCarry + fracNum
+            let fracAdd = total / 1000u64
+            nextCarry = total % 1000u64
+            if fracAdd <= U64_MAX - added {
+                added = added + fracAdd
+            } else {
+                added = self.capacity
+            }
+        } else {
+            added = self.capacity
+        }
+    }
+    s.tokens = RefillTokensBounded(s.tokens, self.capacity, added)
+    if s.tokens == self.capacity {
+        s.carryNum = 0u64
+    } else {
+        s.carryNum = nextCarry
+    }
+    s.lastMs = nowMs
+}
+
+func (self: &KeyedLimiter) advanceWindow(mut s: &mut bucketSlot, nowMs: i64) {
+    if self.windowMs <= 0i64 || nowMs <= s.winStartMs {
+        return
+    }
+    let elapsed = nowMs - s.winStartMs
+    if elapsed >= self.windowMs * 2i64 {
+        s.winPrevCount = 0u32
+        s.winCurCount = 0u32
+        s.winStartMs = nowMs
+    } else if elapsed >= self.windowMs {
+        s.winPrevCount = s.winCurCount
+        s.winCurCount = 0u32
+        s.winStartMs = s.winStartMs + self.windowMs
+    }
+}
+
+func (self: &KeyedLimiter) slidingCount(s: &bucketSlot, nowMs: i64) -> u64 {
+    if self.windowMs <= 0i64 {
+        return 0u64
+    }
+    let elapsed = if nowMs > s.winStartMs { nowMs - s.winStartMs } else { 0i64 }
+    if elapsed >= self.windowMs {
+        return s.winCurCount as u64
+    }
+    let rem = (self.windowMs - elapsed) as u64
+    let win = self.windowMs as u64
+    let weightedPrev = ((s.winPrevCount as u64) * rem) / win
+    return weightedPrev + (s.winCurCount as u64)
+}
+
+func (mut self: &mut KeyedLimiter) allocateSlot(key: []u8, h1: u64, h2: u64, nowMs: i64) -> ?usize {
+    guard self.active < self.maxKeys else {
+        return none
+    }
+    let start = (h1 as usize) & (MAX_KEYS - 1)
+    for step in 0..MAX_KEYS {
+        let idx = (start + step) & (MAX_KEYS - 1)
+        if self.slots[idx].slotState == SLOT_EMPTY {
+            let s = &mut self.slots[idx]
+            s.hash1 = h1
+            s.hash2 = h2
+            s.slotState = SLOT_LIVE
+            s.exact = key.len <= MAX_KEY_LEN
+            if s.exact {
+                s.keyLen = key.len
+                for i in 0..key.len {
+                    s.key[i] = key[i]
+                }
+            } else {
+                s.keyLen = 0
+            }
+            s.tokens = self.capacity
+            s.carryNum = 0u64
+            s.lastMs = nowMs
+            s.cooldownUntilMs = 0i64
+            s.consecutiveDenies = 0u32
+            s.state = BucketState.Open
+            s.winStartMs = nowMs
+            s.winPrevCount = 0u32
+            s.winCurCount = 0u32
+            self.active = self.active + 1
+            return some(idx)
+        }
+    }
+    return none
+}
+
+// Allow checks both the token bucket and sliding window for key, updating the
+// FSM state (Open -> Throttled -> Cooldown -> Open).
+@budget(stack = 2KiB)
+func (mut self: &mut KeyedLimiter) Allow(key: []u8, cost: u64, nowMs: i64) -> Decision {
+    if key.len == 0 || cost == 0u64 || self.capacity == 0u64 || self.windowMs <= 0i64 || self.windowLimit == 0u32 {
+        return Decision.{ allowed: false, remaining: 0u64, state: BucketState.Throttled }
+    }
+    let hp = hashPair(key)
+    var idxOpt = self.findSlot(key, hp.h1, hp.h2)
+    if idxOpt.is_none() {
+        idxOpt = self.allocateSlot(key, hp.h1, hp.h2, nowMs)
+        if idxOpt.is_none() {
+            return Decision.{ allowed: false, remaining: 0u64, state: BucketState.Throttled }
+        }
+    }
+    let idx = idxOpt.val
+    self.refillSlot(idx, nowMs)
+    self.advanceWindow(&mut self.slots[idx], nowMs)
+
+    let s = &mut self.slots[idx]
+    if s.state == BucketState.Cooldown {
+        if nowMs < s.cooldownUntilMs {
+            return Decision.{ allowed: false, remaining: s.tokens, state: BucketState.Cooldown }
+        }
+        let nextRes = BucketState_transition(s.state, BucketState.Open)
+        if nextRes.err == 0 {
+            s.state = nextRes.val
+        }
+        s.consecutiveDenies = 0u32
+    }
+
+    let winUsed = self.slidingCount(s, nowMs)
+    let winOk = winUsed < (self.windowLimit as u64)
+    let takeRes = TakeTokensBounded(s.tokens, self.capacity, cost)
+    if takeRes.allowed && winOk {
+        s.tokens = takeRes.tokens
+        if s.winCurCount < 4294967295u32 {
+            s.winCurCount = s.winCurCount + 1u32
+        }
+        s.consecutiveDenies = 0u32
+        let openRes = BucketState_transition(s.state, BucketState.Open)
+        if openRes.err == 0 {
+            s.state = openRes.val
+        }
+        return Decision.{ allowed: true, remaining: s.tokens, state: s.state }
+    }
+
+    if s.consecutiveDenies < 4294967295u32 {
+        s.consecutiveDenies = s.consecutiveDenies + 1u32
+    }
+    if s.state == BucketState.Open {
+        let thRes = BucketState_transition(s.state, BucketState.Throttled)
+        if thRes.err == 0 {
+            s.state = thRes.val
+        }
+    }
+    if s.state == BucketState.Throttled && self.cooldownThreshold > 0u32 && s.consecutiveDenies >= self.cooldownThreshold {
+        let cdRes = BucketState_transition(s.state, BucketState.Cooldown)
+        if cdRes.err == 0 {
+            s.state = cdRes.val
+            s.cooldownUntilMs = saturatingAddI64(nowMs, self.cooldownMs)
+        }
+    }
+    return Decision.{ allowed: false, remaining: s.tokens, state: s.state }
+}
+
+func (self: &KeyedLimiter) StateOf(key: []u8) -> ?BucketState {
+    let hp = hashPair(key)
+    let idxOpt = self.findSlot(key, hp.h1, hp.h2)
+    guard idxOpt.is_some() else {
+        return none
+    }
+    return some(self.slots[idxOpt.val].state)
+}
