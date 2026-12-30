@@ -1,10 +1,29 @@
-# Engine & Asset Pipeline
+# Stages, simulation & assets
 
-Shimu includes zero-allocation pure-Kuda packages for both runtime 3D simulation (`scene3d/*`, `sim/*`, `field`) and offline asset conditioning (`assetpipe/*`), driven from the CLI via `shimu assets build`.
+Shimu renders interactive 3D and simulation surfaces through declarative `.kdm` **`@stage` / `<Stage>`** elements backed by composable, zero-allocation pure-Kuda packages (`scene3d/*`, `sim/*`, `field`, and `assetpipe/*`) and the offline `shimu assets build` pipeline.
+
+## Declarative `<Stage>` in `.kdm`
+
+Embed a progressive WebGPU stage directly inside a `.kdm` component:
+
+```kdm
+<Stage name="ocean" shader="shaders/ocean.sel" sim="sim/fluid" assets="dist/assets/manifest.json" width="960" height="540" label="Ocean wave simulation" />
+```
+
+During compilation, `shimu` validates the stage identifier and safe relative paths, registers the stage in generated `pages/stage_gen.kd` (`StageCount()`, `StageName(i)`, `StageShader(i)`, `StageSim(i)`, `StageAssets(i)`, `StageHostModule()` pointing to `/_shimu/client/scene_host.mjs`), and rewrites the element into progressive HTML5 with full escaping:
+
+```html
+<figure class="shimu-stage" data-shimu-stage="ocean" data-shimu-shader="shaders/ocean.sel" data-shimu-sim="sim/fluid" data-shimu-assets="dist/assets/manifest.json">
+  <canvas width="960" height="540" aria-label="Ocean wave simulation"></canvas>
+  <noscript>Interactive stage requires WebGPU.</noscript>
+</figure>
+```
+
+Pages that do not declare a `<Stage>` or `@stage` emit zero stage runtime code.
 
 ## `shimu assets build`
 
-Build deterministic, content-addressed game and web assets with zero heap allocation:
+Build deterministic, content-addressed assets with zero heap allocation:
 
 ```sh
 shimu assets build [--in <dir>] [--out <dir>] [--format bc1|bc7|etc2] [--simplify <ratio>] [--check]
@@ -21,7 +40,7 @@ shimu assets build [--in <dir>] [--out <dir>] [--format bc1|bc7|etc2] [--simplif
 
 Every run emits a deterministic `manifest.json` summarizing digests, artifact sizes, triangle counts, navmesh polygons, impostor grid dimensions, and `world.kwld` validation status.
 
-## Wave 4 Engine Packages
+## Composable simulation & scene packages
 
 | Package | Purpose |
 | --- | --- |
@@ -34,11 +53,9 @@ Every run emits a deterministic `manifest.json` summarizing digests, artifact si
 
 ## `examples/ocean_world`
 
-Run the end-to-end showcase combining all six Wave 4 subsystems and software-rasterizing a preview PNG via `web/imagepipe`:
+Run the end-to-end showcase combining all six simulation and scene packages with a software-rasterized preview via `web/imagepipe`:
 
 ```sh
 kuda run examples/ocean_world
 kuda test examples/ocean_world
 ```
-
-The live pure-Kuda SSR route `/engine` (`site/pages/engine_demo.kd`) renders deterministic ocean, terrain, fluid, GPU culling, and DAG telemetry as inline SVGs with zero client-side script tags.
