@@ -1,19 +1,34 @@
 # Changelog
 
-## Unreleased
+## v0.8.1 (2026-12-30)
+
+### Fixed
+- Added `input/sender/kuda.toml` so the Windows-only `shimu.input.sender` helper is governed by its own subpackage capability allowlist (`["/window:rw", "/net:rw", "/clock:ro"]`), preventing `/window:rw` from leaking into the root `shimu` package and breaking headless server consumers (`kudanetes`, `eusocia`) with `KD4202`.
+
+## v0.8.0 (2026-12-30)
+
+Kuda `0.21.0` and `deltadb@v0.8.0` alignment release. Zero `.go`, `.sh`, or `Makefile` files.
 
 ### Added
 - The [Shimu site](site/README.md) now searches guides and public declarations together. Open `/docs/search?q=SetNumber` for the matching guide and a direct link to the symbol. The new `web/apiref` package reads a catalog generated with `kuda doc --json`.
 - The [Shimu site](site/README.md) builds an interactive WebGPU rosette from Shimu primitives, a Kuda camera and three Selena passes. Open `/selena.html` or follow the link from the galaxy.
 - `client/islands.kd` opts into the Kuda island runtime. Each root owns a separate WebAssembly instance and publishes one KDB packet per event. `shimu build` installs the browser modules.
 
+### Changed
+- Upgraded `deltadb` dependency from `v0.6.0` to `v0.8.0` across `kuda.toml`, `site/kuda.toml`, `examples/flagship_ops/kuda.toml`, and `cmd/shimu/install.kd`.
+- Migrated graduated Kuda `0.21.0` incubator imports (`x.web`, `x.scene3d`, `x.mdpp`, `x.font`, `x.textlayout`, and slash-style `"x/web"`) to `std.*` (`std.web`, `std.scene3d`, `std.mdpp`, `std.textlayout`). `x.browser` remains the browser JS emitter import.
+- Updated `.github/workflows/ci.yml` stage-0 Kuda bootstrap URL to `v0.21.0`.
+
 ### Fixed
 - The galaxy and KDB demos build from their package directories with native Kuda. The KDB encoder exports `kdb_hash` under the name the browser uses.
-- `shimu new` writes `shimu@v0.7.0` into a new app's `kuda.toml`. It wrote `v0.6.1`, and apps from the `api`, `game` and `fullstack` templates do not pass `kuda check` against that tag.
-- `shimu version` prints `0.7.0`. It printed `0.6.1`.
+- `shimu new` writes `shimu@v0.8.0` into a new app's `kuda.toml`.
+- `shimu version` prints `0.8.0`.
 - The `web/audio` test accepts any starting memory size. The current Kuda compiler starts the playback module with 4 memory pages, and the test demanded 1.
 - `examples/loopback` expects `[0:0:0:0:0:0:0:1]` for the IPv6 loopback peer, which is the form `net.peer_addr` returns.
-- `site/kuda.toml` has the package `name` that `kuda check` requires, and depends on `shimu@v0.7.0`.
+- `site/kuda.toml` has the package `name` that `kuda check` requires, and depends on `shimu@v0.8.0`.
+
+### Verification
+- `kuda run scripts/ci.kd -- --test` on `kuda v0.21.0` + `deltadb@v0.8.0`: **173/173** test suites passed (`0 failures, 0 KD7018, 0 KD3002`).
 
 ### Upgrade note for v0.7.0
 - `style.Sheet` moved from `shimu.web.style` to `shimu.examples.facet.style` in v0.7.0, and `shimu.web.style` now holds `Layers`. A program that calls `style.Sheet` through `shimu.web.style` does not build against v0.7.0. Import `shimu.examples.facet.style` instead.

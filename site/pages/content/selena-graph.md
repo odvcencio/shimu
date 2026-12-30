@@ -80,6 +80,49 @@ Try `0.22` instead of `0.09`. Regenerate the assets and compile to a second file
 
 The orbit starts at byte 112. A 4 by 4 matrix takes 64 bytes and each of the three normal-matrix columns occupies 16 bytes including padding. The motion function updates the existing 176-byte view so the material values survive every frame.
 
+## Pose a wing in a transparent scene
+
+On the [homepage](/), pause the flying pig and select **Flight**. Drag the **Wing lift** slider. Each feather moves with its quill while the camera stays put. Try **Aurora** or **Rose** and drag Shimu to see the colors change with the light. Select **Reset** to return to the natural finish. You can also [open the player by itself](/flight.html) to orbit and zoom.
+
+In `site/scene/flight/feathers.kd`, Kuda shapes ten long flight feathers and four overlapping rows of shorter feathers on each wing. Each feather is a series of elliptical sections swept along a curved shaft. The vertex shader turns the wing about the shoulder. Each vertex carries two UV coordinates. Their whole parts identify the material and the joint. The fractional parts describe where the vertex sits across the vane and along the shaft. The fragment shader uses these coordinates to place fine barbs on both sides of the feather.
+
+Tap the pig or focus its canvas and press **W** to wink. The wink runs independently of the eight-second flight loop, so you can try it while paused. The motion module shares a 176-byte view with the GPU. `Animate` fills the first 128 bytes with the camera matrices, wing beat, feather lag, vertical motion and blink. It also writes the focal length at byte 140. `Control` writes the following settings on demand.
+
+| Channel | Value | Byte offset |
+| --- | --- | --- |
+| 0 | Halo off or on, 0 or 1 | 128 |
+| 1 | Wing lift from 0 to 1 | 132 |
+| 2 | Natural, Aurora or Rose, numbered 0 to 2 | 136 |
+| 3 | Light position, x and y from −1 to 1 | 144 and 148 |
+| 4 | Eyelid closure from 0 to 1 | 152 |
+| 5 | Cartoon or Studio, 0 or 1 | 156 |
+| 6 | Studio light bounces, 0 to 3 in whole steps | 160 |
+
+To change the cadence, open `site/scene/flight/motion.kd` and replace `let beat = phase * 8.0` with `let beat = phase * 12.0`. The loop lasts eight seconds, so twelve beats produce 1.5 beats per second. Build from `site/` with a fresh output name.
+
+```sh
+kuda run scene/flight -- dist/flight-assets
+kuda build --target=webgpu --assets dist/flight-assets --motion scene/flight/motion.kd -o dist/flight.html scene/flight/graph.sel
+```
+
+The homepage requests `/flight.html?paused&embed&transparent&size=768&v=3` on narrow screens. At 821 CSS pixels and wider it starts with a 1280-pixel render target to resolve individual strands in close-up. The graph clears the background to transparent black. The browser composites the pig over the orbit ribbon. Shimu waits for a completed frame and the player's transparency flag before hiding the illustration.
+
+## See light scatter and bounce
+
+Expand the piglet, pause the motion and choose **Studio**. Drag **Key light** to either end to lower the lamp and rake light across the cheek. Compare the glow of the ear with the shadow below the wing. Switch to **Cartoon** for the pearl finish and star eyes. The camera, pose and lighting stay in place.
+
+Kuda measures the depth and curvature of the skin while building the mesh. The Selena material uses curvature to approximate how light spreads through the skin at four distances. It attenuates transmitted light according to how much tissue the light crosses. The groom follows the surface in short arcs. Each strand carries a tangent and a distance along its length for the fiber shader.
+
+In **Studio**, switch **Bounces** from 0 to 3. Watch the underside of the jaw and the folds between the feathers. Zero shows the base material and its contact shadows. One adds the first reflection. Two and three add light that has already reflected from other surfaces. The later steps are subtle because each interaction absorbs some energy.
+
+The five passes in `site/scene/flight/graph.sel` run in the same frame.
+
+1. The mesh pass writes linear light, depth, surface normals and a compact diffuse tint. The tint uses four bits each for red and green and three for blue. These eleven bits fit exactly in the last half-float channel.
+2. Three passes reuse `bounce.sel`. Each reads only the previous order of light. Each pixel samples eight directions at three distances, rejects patches that face away and checks whether closer geometry hides the farther samples. The receiver’s diffuse tint colors the result. The three 640 × 640 textures take 9.375 MiB together.
+3. The final pass uses depth to keep light from spilling across silhouettes as it enlarges the textures. It adds the selected reflections before tone mapping. Cartoon keeps its original pearl highlights and skips the Studio gathers.
+
+The screen-space calculation follows the current pose and camera. It misses surfaces hidden behind the visible layer or outside the frame. The piglet uses a separate Studio mesh for its eyelids, muzzle, ears and legs. It shares the wings, tail and halo with Cartoon.
+
 ## Pick the right example
 
 Use the [galaxy](/scene3d) to see Kuda calculate star positions in WebAssembly. Use the rosette to see compute generate a draw directly on the GPU. The [3D guide](/docs/scene3d-webgpu) shows how to write one instance by hand.

@@ -1,0 +1,489 @@
+// Articulation lives on the GPU. A coat, a gilded quill and its vane
+// follow the same local rotation even while the camera is paused.
+fn roll(a: vec3, angle: float) -> vec3 {
+    let c = cos(angle)
+    let s = sin(angle)
+    return vec3(a.x, a.y * c + a.z * s, a.z * c - a.y * s)
+}
+
+fn swing(a: vec3, angle: float) -> vec3 {
+    let c = cos(angle)
+    let s = sin(angle)
+    return vec3(a.x * c - a.y * s, a.x * s + a.y * c, a.z)
+}
+
+// Interpolate a jittered lattice instead of sampling periodic lines.
+// Stretching the lattice in the coat's growth direction gives short wisps.
+fn mote(p: vec2) -> float {
+    let h = fract(vec3(p.x, p.y, p.x) * vec3(0.1031, 0.1030, 0.0973))
+    let g = h + vec3(dot(h, h.yzx + vec3(33.33)))
+    return fract((g.x + g.y) * g.z)
+}
+
+fn wisps(p: vec2) -> float {
+    let cell = floor(p)
+    let f = fract(p)
+    let t = f * f * (vec2(3.0) - 2.0 * f)
+    let u = mix(mote(cell), mote(cell + vec2(1.0, 0.0)), t.x)
+    let w = mix(mote(cell + vec2(0.0, 1.0)), mote(cell + vec2(1.0, 1.0)), t.x)
+    return 2.0 * mix(u, w, t.y) - 1.0
+}
+
+fn turn(a: vec3, angle: float) -> vec3 {
+    let c = cos(angle)
+    let s = sin(angle)
+    return vec3(a.x * c + a.z * s, a.y, a.z * c - a.x * s)
+}
+
+// Average the clamped cosine around a ring on a locally spherical
+// patch. At an azimuth phi the cosine is a + b*cos(phi). Integrating
+// only its lit arc avoids adding light to a flat, unlit surface.
+fn litRing(c: float, angle: vec3) -> vec3 {
+    let theta = min(angle, vec3(1.52))
+    let a = c * cos(theta)
+    let b = sqrt(max(0.0, 1.0 - c * c)) * sin(theta)
+    let arc = acos(clamp(-a / max(b, vec3(0.000001)), vec3(-1.0), vec3(1.0)))
+    let edge = sqrt(max(vec3(0.0), b * b - a * a))
+    return (a * arc + edge) * 0.31830989
+}
+
+// Four equal-mass strata of the normalized Burley diffusion profile.
+// Midpoint radii solve 1 - (exp(-r/d) + 3*exp(-r/(3d)))/4 = (i+0.5)/4.
+// Red travels farther through the tissue than green and blue.
+fn diffuseSkin(c: float, curvature: float) -> vec3 {
+    let spread = curvature * vec3(0.034, 0.014, 0.007)
+    let inner = litRing(c, 0.2731 * spread) + litRing(c, 1.0162 * spread)
+    let outer = litRing(c, 2.2893 * spread) + litRing(c, 5.4025 * spread)
+    return (inner + outer) * 0.25
+}
+
+// Shift the diffuse part of the GGX response to the convolved irradiance.
+// At normal incidence the dielectric diffuse factor is (1 - .04)/pi.
+// Transmitted rays travel a longer path when the light skims the tissue.
+fn skinTransport(c: float, curvature: float, thickness: float) -> vec3 {
+    let diffusion = diffuseSkin(c, curvature) - vec3(max(0.0, c))
+    let path = thickness / max(0.28, -c)
+    let transmission = max(0.0, -c) * volumeTransmittance(vec3(16.0, 42.0, 69.0), path)
+    return 0.30557749 * (diffusion + transmission)
+}
+
+// Keep the cartoon's light bands in reflection space so they follow the
+// same orbit and pointer light as the studio materials.
+fn enamel(n: vec3, v: vec3, key: vec3, tint: vec3, gloss: float) -> vec3 {
+    let ray = reflect(-v, n)
+    let nl = dot(n, key)
+    let shade = mix(vec3(0.228, 0.114, 0.407), vec3(0.83, 0.64, 0.82), smoothstep(-0.58, 0.2, nl))
+    let light = mix(shade, vec3(1.59, 1.34, 1.23), smoothstep(0.2, 1.0, nl))
+    let band = 1.0 - smoothstep(0.033, 0.134, abs(ray.y - 0.38 * ray.x + 0.39))
+    let box = 1.0 - smoothstep(0.09, 0.24, abs(ray.x + 0.91))
+    let spot = pow(max(0.0, dot(ray, key)), 23.0)
+    let stripe = vec3(0.377, 0.214, 0.257) * band + vec3(0.25, 0.31, 0.52) * box
+    let edge = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.7)
+    return tint * light + gloss * (stripe + vec3(1.47, 1.21, 0.96) * spot) + vec3(1.31, 0.77, 0.423) * edge
+}
+
+// Float16 stores every integer through 2048 exactly. The fourth component
+// fits a 4:4:3 diffuse tint beside the three view-space normal components.
+fn diffuseRecord(n: vec3, tint: vec3) -> vec4 {
+    let code = floor(clamp(tint, vec3(0.0), vec3(1.0)) * vec3(15.0, 15.0, 7.0) + vec3(0.5))
+    return vec4(normalize(n), code.x * 128.0 + code.y * 8.0 + code.z)
+}
+
+material Pearl {
+    param cycle: vec4 = vec4(0.0, 0.0, 0.0, 0.0)
+    param trim: vec4 = vec4(1.0, 0.65, 0.0, 0.0)
+    param lamp: vec4 = vec4(0.0, 0.0, 0.0, 0.0)
+    param transport: vec4 = vec4(3.0, 0.0, 0.0, 0.0)
+    varying normal: vec3
+    varying eye: vec3
+    varying model: vec3
+    varying tags: vec2
+    varying texcoord: vec2
+    varying rest: vec3
+    varying strand: vec4
+    output rgba: vec4
+    output medium: vec4
+
+    vertex(geo) -> vec4 {
+        // The two surfaces have different topology. Clip the unused
+        // sculpture as complete triangles, leaving the shared wing rig,
+        // tail and halo at their original articulation.
+        let group = floor(geo.uv.x / 16.0)
+        let id = floor(geo.uv.x) - 16.0 * group
+        let cartoon = lamp.w < 0.5
+        let joint = floor(geo.uv.y)
+        var p = geo.position
+        var n = geo.normal
+        var tangent = vec3(0.0)
+        var progress = 0.0
+        if id == 8.0 {
+            // The groom stores tangent XY and the Z hemisphere alongside
+            // the sample index. Unpack before the rasterizer interpolates.
+            let packed = fract(geo.uv) * 4.0
+            let index = floor(4.0 * packed.y)
+            let code = packed.y - index * 0.25
+            let signBit = step(0.116, code)
+            let xy = 2.0 * vec2(packed.x, 10.0 * (code - 0.125 * signBit)) - vec2(1.0)
+            tangent = vec3(xy, (2.0 * signBit - 1.0) * sqrt(max(0.0, 1.0 - dot(xy, xy))))
+            progress = dot(vec3(0.25, 0.35, 0.40), step(vec3(0.5, 1.5, 2.5), vec3(index)))
+        }
+        let side = 2.0 * step(0.0, p.z) - 1.0
+        if joint == 1.0 || joint == 2.0 {
+            let shoulder = vec3(0.0, 0.065, 0.4 * side)
+            let flex = cycle.y * smoothstep(0.16, 0.96, p.x)
+            let angle = side * (cycle.x + flex + (trim.y - 0.65) * 1.03)
+            p = shoulder + roll(p - shoulder, angle)
+            n = roll(n, angle)
+        }
+        if joint == 3.0 || joint == 4.0 || joint == 0.0 {
+            let direction = 2.0 * step(0.2, p.x) - 1.0
+            let hip = vec3(0.20 + 0.468 * direction, -0.231, 0.276 * side)
+            let weight = smoothstep(0.4, 0.70, -p.y) * smoothstep(0.18, 0.4, abs(p.x - 0.2))
+            let kick = (cycle.x - cycle.y) * side * direction * 0.32 * weight
+            p = hip + swing(p - hip, kick)
+            n = swing(n, kick)
+            tangent = swing(tangent, kick)
+        }
+        if joint == 5.0 {
+            p = p * trim.x
+        }
+        if joint == 6.0 {
+            let base = vec3(0.94, -0.02, 0.0)
+            p = base + swing(p - base, cycle.x * 0.34)
+            n = swing(n, cycle.x * 0.34)
+        }
+        // Sweep the lashes down over the fixed cornea. Natural blinks
+        // affect both eyes, but a tap only closes the near lid.
+        if joint == 7.0 && id == 4.0 {
+            let axis = vec3(-0.594, 0.15, 0.791 * side)
+            let blink = max(cycle.w, lamp.z * step(0.0, side))
+            p = p - axis * mix(0.021, 0.008, lamp.w) * blink
+            n = mix(n, axis, blink * 0.54)
+        }
+        if joint == 7.0 && (id == 2.0 || id == 1.0) {
+            let origin = mix(vec3(-0.958, 0.186, 0.368 * side), vec3(-0.923, 0.169, 0.324 * side), lamp.w)
+            let offset = p - origin
+            let axis = vec3(-0.594, 0.15, 0.791 * side)
+            let up = vec3(0.09, 0.988, -0.12 * side)
+            let blink = max(cycle.w, lamp.z * step(0.0, side))
+            let height = dot(offset, up)
+            let depth = dot(offset, axis)
+            let closed = mix(-0.294 * height, mix(0.41, -0.30, step(0.0, height)) * height, lamp.w)
+            let y = mix(height, closed, blink)
+            let z = sqrt(max(0.0, depth * depth + height * height - y * y))
+            p = p + up * (y - height) + axis * (z - depth - mix(0.021, 0.008, lamp.w) * blink)
+        }
+        if joint == 8.0 {
+            let root = vec3(-0.75, 0.424, 0.277 * side)
+            let flick = cycle.y * 0.52
+            p = root + swing(p - root, flick)
+            n = swing(n, flick)
+        }
+        // Follow the key light with the head. Fade out across the neck
+        // so the seam stays closed and the forelegs keep their stroke.
+        if joint == 0.0 || joint == 7.0 || joint == 8.0 {
+            let pivot = vec3(-0.415, 0.02, 0.0)
+            let weight = smoothstep(0.18, 0.71, -p.x) * smoothstep(-0.51, -0.20, p.y)
+            let turnAngle = weight * lamp.x * 0.115
+            let tilt = weight * (0.197 * cycle.z - 0.084 * lamp.y)
+            p = pivot + turn(swing(p - pivot, tilt), turnAngle)
+            n = turn(swing(n, tilt), turnAngle)
+            tangent = turn(swing(tangent, tilt), turnAngle)
+        }
+        if cartoon && (joint == 0.0 || joint == 7.0 || joint == 8.0) {
+            // Round the cartoon head and shorten its snout. All facial
+            // pieces move together. The halo must stay circular even
+            // where it crosses the same space as the snout.
+            let head = smoothstep(0.19, 0.65, -p.x) * smoothstep(-0.45, -0.20, p.y)
+            let muzzle = smoothstep(1.05, 1.49, -p.x)
+            p = p + (p - vec3(-0.70, 0.09, 0.0)) * vec3(0.033, 0.14, 0.10) * head
+            p = p + vec3(0.125, 0.0, 0.0) * muzzle
+        }
+        model = p
+        let point = p + vec3(0.0, cycle.z, 0.0)
+        let clip = mvp * vec4(point, 1.0)
+        let offset = normalMatrix * point
+        normal = normalMatrix * n
+        eye = vec3(-offset.xy, clip.w)
+        tags = vec2(id, joint)
+        texcoord = fract(geo.uv) * 4.0
+        rest = geo.position
+        strand = vec4(normalMatrix * tangent, progress)
+        if (cartoon && group == 2.0) || (!cartoon && group == 1.0) {
+            return vec4(0.0, 0.0, -1.0, 1.0)
+        }
+        return clip
+    }
+
+    surface(geo) -> Fragment {
+        var n = normalize(geo.normal)
+        let v = normalize(geo.eye)
+        let p = geo.model
+        let id = floor(geo.tags.x + 0.5)
+        let joint = floor(geo.tags.y + 0.5)
+        // Measure before material branches, with a complete pixel quad.
+        let footprint = fwidth(geo.texcoord)
+        let key = normalize(vec3(-0.47 + lamp.x * 0.89, 0.75 + lamp.y * 0.71, 0.57))
+        let fill = normalize(vec3(0.83, 0.16, 0.6))
+        let q = vec3(geo.rest.xy, abs(geo.rest.z))
+        let facing = clamp(dot(n, v), 0.0, 1.0)
+        let fresnel = pow(1.0 - facing, 2.8)
+        let mint = step(0.5, trim.z) - step(1.5, trim.z)
+        let rose = step(1.5, trim.z)
+        let natural = 1.0 - mint - rose
+        let blink = max(cycle.w, lamp.z * step(0.0, geo.rest.z))
+        let lid = q - mix(vec3(-0.958, 0.186, 0.368), vec3(-0.923, 0.169, 0.324), lamp.w)
+        let eyeX = dot(lid, vec3(0.8, 0.0, 0.6)) / mix(0.112, 0.078, lamp.w)
+        let eyeY = dot(lid, vec3(0.09, 0.988, -0.12))
+        let curve = sqrt(max(0.0, 1.0 - eyeX * eyeX))
+        let upper = curve * mix(0.088 - 0.114 * blink, 0.056 - 0.073 * blink, lamp.w)
+        let lower = curve * mix(-0.087 + 0.061 * blink, -0.046 + 0.029 * blink, lamp.w)
+        let crease = abs(eyeY - upper)
+        let cartoon = lamp.w < 0.5
+        if (id == 4.0 && crease < mix(0.005, 0.003, lamp.w)) || (joint == 7.0 && id == 2.0) {
+            if cartoon {
+                return Fragment(vec4(0.065, 0.009, 0.042, 1.0), vec4(0.0))
+            }
+            let lash = mix(vec3(0.038, 0.012, 0.008), vec3(0.24, 0.084, 0.056), blink)
+            return Fragment(vec4(lash, 1.0), diffuseRecord(n, lash))
+        }
+        if id == 4.0 && eyeY < upper && eyeY > lower {
+            if cartoon {
+                // The four-point star stays fixed to the eye under orbit.
+                // The lamp can move it slightly within the pupil.
+                let uv = vec2(eyeX, eyeY * 11.36) - lamp.xy * 0.11
+                let beam = abs(uv) * vec2(1.14, 0.98)
+                let star = 1.0 - smoothstep(0.72, 0.86, beam.x + beam.y + 6.0 * beam.x * beam.y)
+                let border = smoothstep(0.74, 0.96, length(uv)) * (1.0 - blink)
+                let pupil = mix(vec3(0.064, 0.007, 0.042), vec3(0.34, 0.044, 0.104), border)
+                let glint = 1.0 - smoothstep(0.086, 0.15, length(uv - vec2(-0.42, 0.46)))
+                return Fragment(vec4(pupil + vec3(3.72, 1.96, 0.29) * star + vec3(2.0) * glint, 1.0), vec4(0.0))
+            }
+            // A moist cornea above a dark pupil. The reflected softbox
+            // moves with the view, while the iris stays fixed to the eye.
+            let gaze = normalize(lid)
+            let target = normalize(vec3(-0.75 + 0.105 * lamp.x, 0.119 + 0.107 * lamp.y, 0.65))
+            let iris = length(gaze - target)
+            let ray = reflect(-v, n)
+            let angle = atan2(gaze.y - target.y, gaze.x - target.x + 0.000001)
+            let fibres = 0.5 + 0.5 * sin(angle * 43.0 + 2.9 * sin(angle * 13.0) + iris * 4.0)
+            let irisMask = smoothstep(0.41, 0.47, iris) * (1.0 - smoothstep(0.69, 0.82, iris))
+            let brown = mix(vec3(0.065, 0.018, 0.009), vec3(0.146, 0.052, 0.027), fibres)
+            let diffuse = mix(vec3(0.006, 0.002, 0.003), brown, irisMask)
+            let catchlight = smoothstep(0.939, 0.985, dot(key, ray))
+            let dotlight = smoothstep(0.982, 0.997, dot(normalize(vec3(0.15, 0.26, 0.94)), ray))
+            let sky = vec3(0.068, 0.112, 0.187) * smoothstep(0.02, 0.82, ray.y)
+            let margin = 1.0 - smoothstep(0.001, 0.009, eyeY - lower)
+            let tear = margin * vec3(0.22, 0.16, 0.12) * (0.5 + 0.5 * ray.y)
+            let cornea = diffuse + sky + vec3(4.7, 4.5, 4.4) * catchlight + vec3(0.72, 0.88, 1.09) * dotlight + vec3(0.09, 0.036, 0.02) * fresnel + tear
+            return Fragment(vec4(cornea, 1.0), diffuseRecord(n, diffuse))
+        }
+        let cheek = length((q - mix(vec3(-0.963, 0.015, 0.429), vec3(-0.908, -0.016, 0.388), lamp.w)) * vec3(4.2, 7.8, 6.0))
+        let flush = 1.0 - smoothstep(0.1, 1.0, cheek)
+        let pad = smoothstep(mix(1.255, 1.297, lamp.w), mix(1.375, 1.387, lamp.w), -q.x)
+        let pink = vec3(0.928, 0.563, 0.447)
+        let tint = mix(mix(pink, vec3(0.145, 0.702, 0.757), mint), vec3(0.91, 0.336, 0.313), rose)
+        var albedo = mix(tint, vec3(0.86, 0.224, 0.215), 0.65 * flush + 0.84 * pad)
+        var rough = 0.63 - 0.22 * pad - 0.29 * (1.0 - natural)
+        var metal = (1.0 - natural) * 0.22
+        var sheen = 0.025 + 0.76 * (1.0 - natural)
+        var soft = 1.0
+        // The nostril fades into shadow along the sculpted cavity.
+        let oldHole = length((q.yz - vec2(0.097 + 0.35 * (q.x + 1.47), 0.099)) * vec2(14.7059, 21.7391))
+        let bore = length((q.yz - vec2(0.035 + 0.14 * (q.x + 1.47), 0.087 + 0.13 * q.y)) * vec2(16.949, 22.727))
+        let hole = mix(oldHole, bore, lamp.w)
+        let depth = smoothstep(-1.470, -1.414, q.x)
+        let cavity = (1.0 - smoothstep(0.85, 1.12, hole)) * depth * pad
+        if cartoon {
+            let pearl = mix(mix(vec3(0.94, 0.752, 0.872), vec3(0.237, 0.93, 1.0), mint), vec3(1.0, 0.434, 0.566), rose)
+            let coral = vec3(1.02, 0.244, 0.357)
+            let gold = vec3(2.76, 1.38, 0.21)
+            let plum = vec3(0.25, 0.036, 0.19)
+            var paint = mix(pearl, coral, max(0.60 * flush, pad))
+            var polish = 0.79
+            if joint == 8.0 {
+                let cup = smoothstep(0.66, 0.83, geo.texcoord.x)
+                paint = mix(pearl, coral, cup)
+                polish = 0.58
+            }
+            if id == 1.0 {
+                paint = coral
+            }
+            if id == 2.0 {
+                return Fragment(vec4(0.138, 0.019, 0.049, 1.0), vec4(0.0))
+            }
+            if id == 3.0 {
+                paint = gold
+                polish = 2.1
+            }
+            if id == 7.0 {
+                paint = plum
+                polish = 0.56
+            }
+            if joint == 1.0 || joint == 2.0 {
+                let width = abs(geo.texcoord.x - 0.5) * 2.0
+                let tip = smoothstep(0.31, 0.98, geo.texcoord.y)
+                let edge = smoothstep(0.84, 0.97, width + 0.038 * tip)
+                paint = mix(mix(pearl, vec3(1.31, 1.10, 1.31), tip), gold, edge)
+                polish = 0.68
+            }
+            let finish = enamel(n, v, key, paint, polish)
+            return Fragment(vec4(mix(finish, vec3(0.102, 0.013, 0.064), cavity), 1.0), vec4(0.0))
+        }
+        // The surface net stores normal thickness and a finite difference
+        // of the field on a disk of radius 0.06. Convert the latter back
+        // to 1/r using the sagitta approximation 2*bend/(0.06*0.06).
+        var thickness = 0.40
+        var curvature = 0.0
+        if id == 0.0 && joint == 0.0 {
+            thickness = geo.texcoord.x
+            curvature = 17.77778 * abs(geo.texcoord.y - 0.5)
+        }
+        if id == 8.0 {
+            // A subpixel fiber shares the light from the skin beneath it.
+            // Use the mean cheek radius since its UV stores the tangent.
+            curvature = 2.25
+        }
+        if joint == 8.0 {
+            let tissue = geo.texcoord
+            let cup = smoothstep(0.721, 0.946, tissue.x) * (1.0 - smoothstep(0.66, 0.91, tissue.y))
+            let vessels = wisps(tissue * vec2(34.0, 7.0) + vec2(0.66 * wisps(tissue * 12.0)))
+            let veins = smoothstep(0.58, 0.73, vessels)
+            let red = mix(vec3(0.429, 0.091, 0.078), vec3(0.973, 0.352, 0.295), tissue.y)
+            let concha = (1.0 - smoothstep(0.11, 0.44, tissue.y)) * cup
+            albedo = mix(tint, red * (1.0 - 0.19 * veins - 0.42 * concha), cup)
+            rough = 0.426
+            // Opposite points on each ear section share the lateral
+            // coordinate. Their separation follows its tapered ellipse.
+            let theta = tissue.y * 3.141593
+            let radius = 0.028 * sin(theta) * (1.0 + 0.52 * cos(theta))
+            thickness = max(0.005, 2.0 * radius * abs(2.0 * tissue.x - 1.0))
+            curvature = mix(8.4, 3.2, cup)
+        }
+        if id == 1.0 {
+            albedo = mix(tint, vec3(1.0, 0.317, 0.25), 0.52)
+            if joint == 7.0 {
+                rough = 0.54
+                albedo = mix(vec3(0.097, 0.026, 0.015), vec3(0.37, 0.156, 0.116), blink)
+            }
+        }
+        if id == 2.0 {
+            albedo = mix(vec3(0.028, 0.008, 0.012), vec3(0.41, 0.135, 0.104), 1.0 - step(0.5, joint))
+            soft = 0.0
+            sheen = 0.0
+        }
+        if id == 3.0 {
+            albedo = vec3(1.0, 0.53, 0.19)
+            metal = 0.91
+            rough = 0.24
+            sheen = 0.24
+            soft = 0.0
+        }
+        if id == 7.0 {
+            let horn = wisps(vec2(q.y * 96.0, 23.0 * (q.x + q.z)))
+            albedo = mix(vec3(0.222, 0.089, 0.069), vec3(0.643, 0.415, 0.33), smoothstep(-1.002, -0.887, q.y)) * (1.0 + 0.104 * horn)
+            rough = 0.365 + 0.028 * horn
+            soft = 0.0
+        }
+        // Each vane carries its own transverse u and root-to-tip w.
+        // The barbs fan outward from a tapering, slightly bowed shaft.
+        if joint == 1.0 || joint == 2.0 {
+            let span = geo.texcoord.y
+            let along = smoothstep(0.03, 0.98, span)
+            let rib = geo.texcoord.x - 0.5 - 0.038 * sin(span * 3.141593)
+            let width = abs(rib) * 2.0
+            let rachis = 1.0 - smoothstep(0.012, 0.078, width + 0.022 * along)
+            let density = mix(76.0, 131.0, step(1.5, joint))
+            let sweep = span - 0.14 * width * (1.0 - 0.55 * along) - 0.026 * width * width
+            let fibre = density * sweep + 0.87 * sin(26.0 * span + 4.1 * rib)
+            let phaseWidth = density * (footprint.y + 0.3 * footprint.x)
+            let detail = 1.0 - smoothstep(0.78, 2.86, phaseWidth)
+            let glint = 0.5 + 0.5 * detail * sin(fibre + 0.52 * sin(fibre * 0.63))
+            let fringe = smoothstep(0.56, 1.0, width)
+            let split = fringe * mix(0.22, smoothstep(0.56, 0.98, sin(fibre * 0.41 + 5.0 * width)), detail)
+            let featherTint = mix(mix(vec3(0.99, 0.88, 0.73), vec3(0.52, 0.96, 0.97), step(0.5, trim.z)), vec3(1.0, 0.64, 0.59), step(1.5, trim.z))
+            let barb = mix(vec3(0.40, 0.33, 0.43), featherTint, 0.25 + 0.75 * smoothstep(0.10, 0.86, span))
+            let shaft = vec3(1.0, 0.83, 0.58)
+            albedo = mix(barb * (0.83 + 0.17 * glint - 0.24 * split - 0.12 * fringe), shaft, rachis * (1.0 - 0.7 * along))
+            metal = 0.012 + 0.18 * rachis
+            rough = 0.57 - 0.16 * glint - 0.13 * rachis
+            sheen = 0.064 + 0.07 * fringe + 0.27 * step(0.5, trim.z)
+        }
+        let wings = step(0.5, joint) * (1.0 - step(2.5, joint))
+        let skin = soft * (1.0 - wings)
+        // A shallow crease follows the lid. Add a darker fold where
+        // the wet pad turns inward at the lip of each nostril.
+        let socket = 1.0 - smoothstep(0.078, 0.154, length(lid * vec3(0.96, 1.06, 1.0)))
+        let rimFold = 1.0 - smoothstep(0.51, 1.48, hole)
+        albedo = albedo * (vec3(1.0) - vec3(0.12, 0.28, 0.29) * socket - vec3(0.134, 0.22, 0.19) * pad * rimFold)
+        // Broad growth whorls follow the cheek and shoulder. A second
+        // scale breaks up the sheen on both the nose and the vanes.
+        let flow = vec2(q.x + 0.19 * q.z, q.y + 0.24 * q.z + 0.19 * q.x * q.x)
+        let part = wisps(flow * 13.0)
+        let grain = wisps(vec2(flow.x * 41.0, 144.0 * flow.y + 1.3 * part))
+        let pore = wisps((q.xy + q.z * vec2(0.29, 1.72)) * 115.0)
+        let warmth = 0.056 * grain + 0.014 * pore + 0.019 * part
+        albedo = albedo * (1.0 + warmth * skin)
+        let bumps = 0.017 * skin + 0.048 * pad + 0.023 * wings
+        n = normalize(n + vec3(grain, pore, grain * pore) * bumps)
+        let ray = reflect(-v, n)
+        let panel = smoothstep(0.71, 0.93, dot(ray, key))
+        let wet = smoothstep(0.79, 0.975, dot(ray, key)) * pad * (1.0 - rimFold)
+        let sky = mix(vec3(0.15, 0.054, 0.047), vec3(0.091, 0.128, 0.27), smoothstep(-0.44, 0.32, ray.y))
+        let studio = sky + vec3(2.54, 2.01, 1.63) * panel + vec3(1.97, 1.83, 2.11) * smoothstep(0.88, 0.97, ray.x)
+        let film = thinFilm(facing, 299.0 + 33.0 * q.y + 46.0 * trim.z, 1.43)
+        let reflected = studio * (mix(vec3(0.015), albedo, metal) + film * 0.48 * sheen)
+        let direct = pbrDirect(n, v, key, albedo, metal, rough)
+        let bounce = pbrDirect(n, v, fill, albedo, metal, rough)
+        let keyDot = dot(key, n)
+        let rimLight = normalize(vec3(0.27, 0.68, -0.65))
+        let backDot = dot(n, rimLight)
+        let back = max(0.0, backDot)
+        let through = wings * back * albedo * vec3(1.384, 0.552, 0.464)
+        let fuzz = (0.34 + 0.51 * skin + 0.37 * wings + 0.08 * grain) * fresnel
+        let rim = vec3(1.13, 0.65, 0.43) * fuzz + film * (0.15 + fresnel) * sheen
+        let ground = mix(vec3(0.121, 0.087, 0.137), vec3(0.357, 0.337, 0.394), 0.5 + 0.5 * n.y)
+        let keyColor = vec3(3.6, 3.22, 2.94)
+        let fillColor = vec3(0.68, 0.751, 1.16)
+        let diffuse = direct * keyColor + bounce * fillColor
+        var scatter = vec3(0.0)
+        if skin > 0.5 {
+            let keySkin = skinTransport(keyDot, curvature, thickness) * keyColor
+            let fillSkin = skinTransport(dot(n, fill), curvature, thickness) * fillColor
+            let backSkin = skinTransport(backDot, curvature, thickness) + vec3(back * 0.30557749)
+            scatter = (1.0 - metal) * albedo * (keySkin + fillSkin + backSkin * vec3(2.55, 2.05, 1.85))
+        }
+        let neck = smoothstep(0.284, 0.591, length(q - vec3(-0.326, 0.0, 0.0)))
+        let root = length(vec3(q.x - 0.045, q.y - 0.04, q.z - 0.5))
+        let contact = (0.64 + 0.36 * neck) * (0.62 + 0.38 * smoothstep(0.02, 0.31, root)) * (1.0 - 0.27 * socket)
+        let fold = 0.89 + 0.11 * smoothstep(0.43, 0.82, q.y)
+        let velvet = wings * (0.37 * fold + 0.93 * back + 0.22 * smoothstep(0.0, 0.57, keyDot))
+        let featherLight = vec3(1.0, 0.957, 0.912) * velvet * albedo
+        let glimmer = vec3(0.51, 0.36, 0.25) * wet
+        let finish = (albedo * ground + diffuse + scatter + reflected + featherLight) * contact + rim + through + glimmer
+        if id == 8.0 {
+            // Each bristle contributes Selena's four fiber paths to the
+            // light from the underlying tissue. The root is buried and
+            // the tip catches more transmitted light at grazing angles.
+            let t = normalize(geo.strand.xyz)
+            let tip = geo.strand.w
+            let optics = vec4(1.55, 0.44, 0.49, 0.035)
+            let absorption = mix(vec3(0.13, 0.29, 0.43), vec3(0.046, 0.096, 0.172), tip)
+            let reflection = fiberScatter(t, v, key, absorption, optics, 0.0)
+            let transmission = fiberScatter(t, v, rimLight, absorption, optics, 0.0)
+            let vis = smoothstep(-0.31, 0.19, keyDot)
+            let rimVis = smoothstep(-0.27, 0.19, backDot)
+            let glint = keyColor * vis * reflection + vec3(2.55, 2.05, 1.85) * rimVis * transmission
+            let weight = (0.16 + 0.42 * fresnel) * smoothstep(0.03, 0.78, tip)
+            let gloss = min(glint, vec3(0.22) + 0.54 * finish) * weight
+            return Fragment(vec4(finish * (0.92 + 0.11 * tip) + gloss, 1.0), diffuseRecord(n, albedo * (1.0 - metal)))
+        }
+        let arc = q.x + 1.215
+        let margin = abs(q.y + 0.152 - 0.86 * arc * arc)
+        let lip = smoothstep(0.915, 1.028, -q.x) * (1.0 - smoothstep(1.302, 1.38, -q.x))
+        let seam = lip * (1.0 - smoothstep(0.0018, 0.011, margin))
+        let shade = max(0.86 * seam, cavity)
+        let shadow = vec3(0.055, 0.008, 0.014)
+        return Fragment(vec4(mix(finish, shadow, shade), 1.0), diffuseRecord(n, mix(albedo * (1.0 - metal), shadow, shade)))
+    }
+}
