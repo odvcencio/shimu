@@ -603,7 +603,10 @@ test("reactive template scaffolds, tests, builds, splits, and serves live reacti
   assert.match(checkOut, /taskboard: reactive=true static=1 server=4 island=1 optimistic=1 edges=7/)
 
   // Build emits real bin/reactive_server, bin/island.js, and all 7 .split_out artifacts.
+  // Run twice to verify repeat builds replace existing artifacts cleanly.
+  run(dir, "build")
   run(dir, "deploy", "check")
+  assert.throws(() => execFileSync(kuda, ["run", ".", "--", "--build", "."], { cwd: dir, env, stdio: "pipe", encoding: "utf8", timeout: 30000 }))
   assert.ok(existsSync(join(dir, "bin/reactive_server")))
   assert.ok(existsSync(join(dir, "bin/island.js")))
   const splitOut = join(dir, ".split_out")
@@ -625,18 +628,19 @@ test("reactive template scaffolds, tests, builds, splits, and serves live reacti
   assert.equal(manifest.counts.server, 4)
   assert.equal(manifest.counts.island, 1)
   assert.equal(manifest.counts.optimistic, 1)
-  assert.match(readFileSync(join(dir, "Dockerfile"), "utf8"), /bin\/reactive_server/)
+  assert.match(readFileSync(join(dir, "Dockerfile"), "utf8"), /COPY --chown=65532:65532 bin\/reactive_server/)
 
-  // Serve the compiled reactive server over loopback HTTP.
+  // Verify the launcher (./bin/app --serve 0) binds an ephemeral port cleanly (no duplicate argv[0]).
   const editorToken = "test-editor-token-0123456789"
-  const srv = spawn(join(dir, "bin/reactive_server"), ["--port", "0"], {
+  const srv = spawn("./bin/app", ["--serve", "0"], {
     cwd: dir,
-    env: { ...env, SHIMU_ISLAND_JS: join(dir, "bin/island.js"), SHIMU_EDITOR_TOKEN: editorToken },
+    env: { ...env, SHIMU_EDITOR_TOKEN: editorToken },
+    detached: true,
   })
   try {
     const port = await Promise.race([
-      once(srv.stdout, "data").then(([data]) => /127\.0\.0\.1:(\d+)/.exec(data.toString())[1]),
-      once(srv, "exit").then(([code]) => { throw new Error("Reactive server exited " + code) }),
+      once(srv.stdout, "data").then(([data]) => /Listening on port (\d+)/.exec(data.toString())[1]),
+      once(srv, "exit").then(([code]) => { throw new Error("Reactive launcher exited " + code) }),
     ])
     const base = "http://127.0.0.1:" + port
     const home = await fetch(base + "/")
@@ -679,15 +683,19 @@ test("reactive template scaffolds, tests, builds, splits, and serves live reacti
     assert.equal(mut.state.nodes.parity, "odd")
     assert.ok(mut.kdb_b64.length > 0)
   } finally {
-    if (srv.exitCode == null) {
+    if (srv.exitCode == null && !srv.signalCode) {
       const exit = once(srv, "exit")
-      srv.kill()
+      process.kill(-srv.pid, "SIGTERM")
       await exit
     }
   }
 
+  // Valid pages/app.kdm + sibling *_test.kd runs the sibling test instead of skipping it.
+  writeFileSync(join(dir, "pages/helper_test.kd"), "pkg pages\ntest \"sibling pages test runs\" { assert(true) }\n")
+  const mixedOut = run(dir, "test")
+  assert.match(mixedOut, /PASS sibling pages test runs/)
+
   // Dangling reactive dep in a mixed .kd/.kdm pages/ dir MUST fail shimu check & shimu test.
-  writeFileSync(join(dir, "pages/helper.kd"), "pkg pages\nfunc ok() -> bool { return true }\n")
   writeFileSync(join(dir, "pages/app.kdm"), "package pages\nstream component Bad() {\n  <main><h1>Bad</h1></main>\n  @query tasks_total { initial: \"2\" }\n  @action bump invalidates(missing_node) role(editor) { update: \"missing_node\" }\n}\n")
   assert.throws(() => run(dir, "check"))
   assert.throws(() => run(dir, "test"))
