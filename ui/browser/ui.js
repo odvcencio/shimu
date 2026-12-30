@@ -1,3 +1,4 @@
+// Compiled from ui/browser/ui.kd. Rebuild with kuda run cmd/browser.
 export {kd_FuzzyMatch as fuzzyMatch};
 export {kd_NextTheme as nextTheme};
 export {kd_InitShimuUI as initShimuUI};
