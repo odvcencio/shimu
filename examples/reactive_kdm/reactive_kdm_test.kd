@@ -1,0 +1,503 @@
+pkg main
+
+import (
+    std.text
+    shimu.web.kdb
+    shimu.web.split
+)
+
+func rkJoin(mut out: []mut u8, base: []u8, rel: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    return text.Put(out, n, rel)
+}
+
+func rkReadFile(path: str, mut out: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    var total: usize = 0
+    while (total as u64) < sz && total < out.len {
+        let n = fs.pread(fd, total as u64, out[total..out.len])?
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    return total
+}
+
+func rkFindKuda(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
+    let env_bin = os.env("KUDA_BIN") ?? ""
+    if env_bin.len > 0 {
+        let p = str.as_bytes(env_bin)
+        let f = fs.open_ro(p.as_str())
+        if f.err == 0 {
+            fs.close(f.val)
+            return text.Put(out, 0, p)
+        }
+    }
+    let path_env = str.as_bytes(os.env("PATH") ?? "")
+    var start: usize = 0
+    while start < path_env.len {
+        var end = start
+        while end < path_env.len && path_env[end] != 58u8 {
+            end += 1
+        }
+        if end > start {
+            let n = rkJoin(out, path_env[start..end], b"kuda")
+            if n <= out.len {
+                let f = fs.open_ro(out[0..n].as_str())
+                if f.err == 0 {
+                    fs.close(f.val)
+                    return n
+                }
+            }
+        }
+        start = end + 1
+    }
+    return 0
+}
+
+func rkCleanup(dir: []u8) uses /fs:rw {
+    var p: [512]u8
+    for idx in 0..split.SPLIT_ARTIFACT_COUNT {
+        let rel = split.SplitArtifactRelPath(idx)
+        let n = rkJoin(p[..], dir, rel)
+        if n <= p.len {
+            let _ = fs.unlink_checked(p[0..n].as_str())
+        }
+    }
+    var n = rkJoin(p[..], dir, b"browser")
+    if n <= p.len {
+        let _ = fs.rmdir(p[0..n].as_str())
+    }
+    n = rkJoin(p[..], dir, b"island.js")
+    if n <= p.len {
+        let _ = fs.unlink_checked(p[0..n].as_str())
+    }
+    n = rkJoin(p[..], dir, b"server_bin")
+    if n <= p.len {
+        let _ = fs.unlink_checked(p[0..n].as_str())
+    }
+    n = rkJoin(p[..], dir, b"kuda.toml")
+    if n <= p.len {
+        let _ = fs.unlink_checked(p[0..n].as_str())
+    }
+    let _ = fs.rmdir(dir.as_str())
+}
+
+func rkWriteAll(fd: i32, data: []u8) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < data.len {
+        let w = net.write_timeout(fd, data[sent..data.len], 3000)
+        if w.err != 0 || w.val == 0 {
+            return false
+        }
+        sent += w.val
+    }
+    return true
+}
+
+func rkParseStatus(raw: []u8) -> usize {
+    if raw.len < 12 || !text.Equal(raw[0..9], b"HTTP/1.1 ") {
+        return 0
+    }
+    var code: usize = 0
+    for i in 9..12 {
+        if raw[i] < 48u8 || raw[i] > 57u8 {
+            return 0
+        }
+        code = code * 10 + ((raw[i] - 48u8) as usize)
+    }
+    return code
+}
+
+func rkHttpReq(port: u16, req_raw: []u8, mut resp_buf: []mut u8) -> (usize, usize, usize) uses /net:rw {
+    var addr: [32]u8
+    var alen = text.Put(addr[..], 0, b"127.0.0.1:")
+    var nb: [16]u8
+    alen = text.Put(addr[..], alen, text.FormatU64(port as u64, nb[..]) ?? b"0")
+    let cfd_res = net.dial_timeout(addr[0..alen].as_str(), 2000)
+    guard cfd_res.err == 0 else {
+        return (0, 0, 0)
+    }
+    let cfd = cfd_res.val
+    defer net.close(cfd)
+    guard rkWriteAll(cfd, req_raw) else {
+        return (0, 0, 0)
+    }
+    var got: usize = 0
+    while got < resp_buf.len {
+        let rd = net.read_timeout(cfd, resp_buf[got..resp_buf.len], 3000)
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        got += rd.val
+    }
+    let hpos = text.Find(resp_buf[0..got], b"\r\n\r\n")
+    guard hpos.is_some() else {
+        return (0, 0, 0)
+    }
+    let status = rkParseStatus(resp_buf[0..got])
+    return (status, hpos.val + 4, got)
+}
+
+func rkExtractBetween(hay: []u8, prefix: []u8, suffix: []u8, mut out: []mut u8) -> usize {
+    let sp = text.Find(hay, prefix)
+    guard sp.is_some() else {
+        return 0
+    }
+    let start = sp.val + prefix.len
+    let ep = text.Find(hay[start..hay.len], suffix)
+    guard ep.is_some() else {
+        return 0
+    }
+    let v = hay[start..start + ep.val]
+    guard v.len <= out.len else {
+        return 0
+    }
+    return text.Put(out, 0, v)
+}
+
+func rkParseU16(s: []u8) -> u16 {
+    var acc: u32 = 0u32
+    for b in s {
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        acc = acc * 10u32 + ((b - 48u8) as u32)
+    }
+    return acc as u16
+}
+
+func rkReadLine(fd: i32, mut out: []mut u8) -> usize uses /fs:ro {
+    var n: usize = 0
+    var b: [1]u8
+    while n < out.len {
+        let rd = fs.read_fd(fd, b[..])
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        if b[0] == 10u8 {
+            return n
+        }
+        out[n] = b[0]
+        n += 1
+    }
+    return n
+}
+
+func rkCountSubstr(hay: []u8, needle: []u8) -> usize {
+    var count: usize = 0
+    var pos: usize = 0
+    while pos + needle.len <= hay.len {
+        let f = text.Find(hay[pos..hay.len], needle)
+        guard f.is_some() else {
+            break
+        }
+        count += 1
+        pos = pos + f.val + needle.len
+    }
+    return count
+}
+
+test "reactive app.kdm splits, compiles, enforces server-side RBAC+escaping+batch KDB1+SSE replay, and reconciles optimistic client" uses /env:ro, /fs:rw, /proc:exec, /net:rw, /io/stdout:wo {
+    var src_buf: [8192]u8
+    let srd = rkReadFile("examples/reactive_kdm/pages/app.kdm", src_buf[..])
+    assert(srd.err == 0 && srd.val > 0)
+    let src = src_buf[0..srd.val]
+
+    var dir_buf: [128]u8
+    var dlen = text.Put(dir_buf[..], 0, b"/tmp/shimu-reactive-e2e-")
+    var pid_buf: [24]u8
+    dlen = text.Put(dir_buf[..], dlen, text.FormatU64(os.pid() as u64, pid_buf[..]) ?? b"1")
+    let out_dir = dir_buf[0..dlen]
+    rkCleanup(out_dir)
+    defer rkCleanup(out_dir)
+
+    var plan: split.SplitPlan
+    assert(split.SplitSource(b"examples/reactive_kdm/pages/app.kdm", src, &mut plan))
+    assert(plan.safe && plan.is_reactive && plan.optimistic_count == 1)
+
+    var pbuf: [512]u8
+    let bdir_len = rkJoin(pbuf[..], out_dir, b"browser")
+    assert(fs.mkdir_all(pbuf[0..bdir_len].as_str()).err == 0)
+    var art_buf: [32768]u8
+    for idx in 0..split.SPLIT_ARTIFACT_COUNT {
+        let rel = split.SplitArtifactRelPath(idx)
+        let n = split.EmitSplitArtifact(&plan, src, idx, art_buf[..])
+        assert(n.err == 0 && n.val > 0)
+        let plen = rkJoin(pbuf[..], out_dir, rel)
+        assert(fs.write_file(pbuf[0..plen].as_str(), art_buf[0..n.val]).err == 0)
+    }
+
+    let cwd = os.env("PWD") ?? "."
+    var toml_buf: [1024]u8
+    var tl = text.Put(toml_buf[..], 0, b"[package]\nname = \"reactive_gen_e2e\"\nmodule = \"local/reactive_gen_e2e\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nshimu = \"github.com/odvcencio/shimu@v0.8.1\"\n\n[replace]\n\"github.com/odvcencio/shimu\" = \"")
+    tl = text.Put(toml_buf[..], tl, str.as_bytes(cwd))
+    tl = text.Put(toml_buf[..], tl, b"\"\n\n[targets]\nenabled = [\"bin\"]\n\n[capabilities]\nallow = [\"/env:ro\", \"/fs:ro\", \"/net:rw\", \"/clock:ro\", \"/rand:ro\", \"/io/stdout:wo\"]\n")
+    let toml_len = rkJoin(pbuf[..], out_dir, b"kuda.toml")
+    assert(fs.write_file(pbuf[0..toml_len].as_str(), toml_buf[0..tl]).err == 0)
+
+    var kuda_buf: [4096]u8
+    let kn = rkFindKuda(kuda_buf[..])
+    assert(kn > 0)
+    let kuda_bin = kuda_buf[0..kn].as_str()
+    var cmd_out: [8192]u8
+    var cmd_written: usize = 0
+
+    // 1. Compile browser/island_gen.kd -> compact island.js
+    var island_kd: [512]u8
+    let ikd_len = rkJoin(island_kd[..], out_dir, b"browser/island_gen.kd")
+    var island_js: [512]u8
+    let ijs_len = rkJoin(island_js[..], out_dir, b"island.js")
+    var b_args: [6]str = ["build", "--target=browser", "--compact", "-o", island_js[0..ijs_len].as_str(), island_kd[0..ikd_len].as_str()]
+    let br = proc.run(kuda_bin, b_args[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(br.err == 0 && br.val == 0)
+    var js_sz_buf: [16384]u8
+    let js_rd = rkReadFile(island_js[0..ijs_len].as_str(), js_sz_buf[..])
+    assert(js_rd.err == 0 && js_rd.val > 0)
+
+    // 2. Compile generated server package (static_gen + graph_gen + server_gen)
+    var srv_bin: [512]u8
+    let sbin_len = rkJoin(srv_bin[..], out_dir, b"server_bin")
+    var s_args: [4]str = ["build", "-o", srv_bin[0..sbin_len].as_str(), out_dir.as_str()]
+    let sr = proc.run(kuda_bin, s_args[..], b"", cmd_out[..], &mut cmd_written, 60000)
+    assert(sr.err == 0 && sr.val == 0)
+
+    // 3. Launch generated server on ephemeral port 0 with server-side auth tokens & island.js path.
+    var env_island_buf: [560]u8
+    let eil = text.Put(env_island_buf[..], 0, b"SHIMU_ISLAND_JS=")
+    let eil2 = text.Put(env_island_buf[..], eil, island_js[0..ijs_len])
+    var srv_env: [3]str = [
+        "SHIMU_EDITOR_TOKEN=secret-editor-token-0123456789",
+        "SHIMU_VIEWER_TOKEN=secret-viewer-token-0123456789",
+        env_island_buf[0..eil2].as_str(),
+    ]
+    var run_args: [3]str = [srv_bin[0..sbin_len].as_str(), "--port", "0"]
+    var stdin_w: i32 = -1
+    var stdout_r: i32 = -1
+    let started = proc.start_pipes(srv_bin[0..sbin_len].as_str(), run_args[..], srv_env[..], "", &mut stdin_w, &mut stdout_r)
+    assert(started.err == 0)
+    let child_pid = started.val
+    defer {
+        var wait_code: i32 = 0
+        let _ = proc.kill(child_pid, 9)
+        let _ = proc.wait_nb(child_pid, &mut wait_code)
+        if stdin_w >= 0 { fs.close(stdin_w) }
+        if stdout_r >= 0 { fs.close(stdout_r) }
+    }
+
+    var ready_line: [256]u8
+    let rlen = rkReadLine(stdout_r, ready_line[..])
+    assert(rlen > 0)
+    let ppos = text.Find(ready_line[0..rlen], b"127.0.0.1:")
+    assert(ppos.is_some())
+    let port = rkParseU16(ready_line[ppos.val + 10..rlen])
+    assert(port > 0u16)
+
+    var resp: [32768]u8
+
+    // 4. GET /island.js serves exact compiled compact JS bundle.
+    let (st_js, bs_js, te_js) = rkHttpReq(port, b"GET /island.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st_js == 200 && (te_js - bs_js) == js_rd.val)
+    assert(text.Equal(resp[bs_js..te_js], js_sz_buf[0..js_rd.val]))
+
+    // 5. GET / serves initial HTML + bootstrap module script + initial query/derived values.
+    let (st1, bs1, te1) = rkHttpReq(port, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st1 == 200)
+    let body1 = resp[bs1..te1]
+    assert(text.Find(body1, b"<span data-kdb=\"tasks_total\">2</span>").is_some())
+    assert(text.Find(body1, b"<span data-kdb=\"open_count\">2</span>").is_some())
+    assert(text.Find(body1, b"<span data-kdb=\"parity\">even</span>").is_some())
+    assert(text.Find(body1, b"from'/island.js'").is_some())
+    assert(text.Find(body1, b"connectLive('/api/live')").is_some())
+
+    // 6. Mint SEPARATE authenticated viewer and editor sessions via POST /api/session.
+    //    Also assert no duplicate CRLF terminates headers before Content-Type/Content-Length!
+    let (st_vs, bs_vs, te_vs) = rkHttpReq(port, b"POST /api/session HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-viewer-token-0123456789\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st_vs == 200)
+    assert(text.Find(resp[0..bs_vs], b"\r\n\r\n\r\n").is_none())
+    assert(text.Find(resp[0..bs_vs], b"Content-Type: application/json").is_some())
+    assert(text.Find(resp[0..bs_vs], b"Content-Length: ").is_some())
+    assert(text.Find(resp[bs_vs..te_vs], b"\"role\":\"viewer\"").is_some())
+    var v_cookie: [256]u8
+    let v_clen = rkExtractBetween(resp[0..bs_vs], b"Set-Cookie: ", b";", v_cookie[..])
+    var v_csrf: [128]u8
+    let v_tlen = rkExtractBetween(resp[bs_vs..te_vs], b"\"csrf\":\"", b"\"", v_csrf[..])
+    assert(v_clen > 0 && v_tlen > 0)
+
+    let (st_es, bs_es, te_es) = rkHttpReq(port, b"POST /api/session HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-editor-token-0123456789\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st_es == 200)
+    assert(text.Find(resp[0..bs_es], b"Content-Type: application/json").is_some())
+    assert(text.Find(resp[bs_es..te_es], b"\"role\":\"editor\"").is_some())
+    var e_cookie: [256]u8
+    let e_clen = rkExtractBetween(resp[0..bs_es], b"Set-Cookie: ", b";", e_cookie[..])
+    var e_csrf: [128]u8
+    let e_tlen = rkExtractBetween(resp[bs_es..te_es], b"\"csrf\":\"", b"\"", e_csrf[..])
+    assert(e_clen > 0 && e_tlen > 0)
+
+    // 7. Viewer session attempting privilege escalation via spoofed X-Shimu-Role: editor MUST get 403!
+    var req_buf: [2048]u8
+    var rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, v_cookie[0..v_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, v_csrf[0..v_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-Shimu-Role: editor\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"value\":\"9\"}")
+    let (st_sp, _, _) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_sp == 403)
+
+    // 8. Editor session with missing CSRF -> 403.
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"value\":\"9\"}")
+    let (st_nc, _, _) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_nc == 403)
+
+    // 9. Unsupported Content-Type (415), malformed JSON (400), missing field (400) -> NO mutation!
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, e_csrf[0..e_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\n123")
+    let (st_415, _, _) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_415 == 415)
+
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, e_csrf[0..e_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{bad")
+    let (st_400a, _, _) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_400a == 400)
+
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, e_csrf[0..e_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    let (st_400b, _, _) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_400b == 400)
+
+    // Duplicate JSON key (including escaped spelling) must fail closed with 400.
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, e_csrf[0..e_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"value\":\"1\",\"value\":\"999\"}")
+    let (st_400dup, _, _) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_400dup == 400)
+
+    // Mixed op + value must fail closed with 400.
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, e_csrf[0..e_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: application/json\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"op\":\"inc\",\"value\":\"9\"}")
+    let (st_400mix, _, _) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_400mix == 400)
+
+    // State MUST still be initial "2" / "2" / "even".
+    let (st_chk, bs_chk, te_chk) = rkHttpReq(port, b"GET /api/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st_chk == 200)
+    assert(text.Find(resp[bs_chk..te_chk], b"\"tasks_total\":\"2\"").is_some())
+    assert(text.Find(resp[bs_chk..te_chk], b"\"parity\":\"even\"").is_some())
+
+    // 10. Two authorized editor mutations: {"value":"5","txId":"tx42"} then explicit {"op":"inc"} -> "6".
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, e_csrf[0..e_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"value\":\"5\",\"txId\":\"tx42\"}")
+    let (st_m1, bs_m1, te_m1) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_m1 == 200)
+    assert(text.Find(resp[bs_m1..te_m1], b"\"txId\":\"tx42\"").is_some())
+    assert(text.Find(resp[bs_m1..te_m1], b"\"tasks_total\":\"5\"").is_some())
+    assert(text.Find(resp[bs_m1..te_m1], b"\"parity\":\"odd\"").is_some())
+    var kdb_a: [1024]u8
+    let kdb_a_len = rkExtractBetween(resp[bs_m1..te_m1], b"\"kdb_b64\":\"", b"\"", kdb_a[..])
+    assert(kdb_a_len > 0)
+
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, e_csrf[0..e_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"op\":\"inc\"}")
+    let (st_m2, bs_m2, te_m2) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_m2 == 200)
+    assert(text.Find(resp[bs_m2..te_m2], b"\"tasks_total\":\"6\"").is_some())
+    assert(text.Find(resp[bs_m2..te_m2], b"\"parity\":\"even\"").is_some())
+    var kdb_b: [1024]u8
+    let kdb_b_len = rkExtractBetween(resp[bs_m2..te_m2], b"\"kdb_b64\":\"", b"\"", kdb_b[..])
+    assert(kdb_b_len > 0)
+
+    // 11. GET /api/live with Last-Event-ID: 1 replays BOTH mutations (2 SSE events!).
+    let (st_rep, bs_rep, te_rep) = rkHttpReq(port, b"GET /api/live HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st_rep == 200)
+    assert(rkCountSubstr(resp[bs_rep..te_rep], b"event: kdb") == 2)
+
+    // 12. GET /api/live full snapshot (Last-Event-ID: 0) decoded by kdb.Reader + base64 saved for Node SSE test.
+    let (st_sse0, bs_sse0, te_sse0) = rkHttpReq(port, b"GET /api/live HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st_sse0 == 200)
+    var sse_b64: [1024]u8
+    let sse_b64_len = rkExtractBetween(resp[bs_sse0..te_sse0], b"data: ", b"\n", sse_b64[..])
+    assert(sse_b64_len > 0)
+
+    let (st_bin, bs_bin, te_bin) = rkHttpReq(port, b"GET /api/live HTTP/1.1\r\nHost: localhost\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st_bin == 200)
+    let frame = resp[bs_bin..te_bin]
+    var reader: kdb.Reader
+    assert(reader.ParseHeader(frame))
+    assert(reader.has_revision && reader.revision == 3u32 && reader.op_count == 3u16)
+    var saw_tasks = false
+    var saw_open = false
+    var saw_parity = false
+    for _ in 0..3 {
+        let op = reader.NextOp()
+        assert(op.is_some())
+        let it = op.val
+        assert(it.op == kdb.KDB_TEXT)
+        if it.target_id == kdb.HashID(b"tasks_total") && text.Equal(it.Val(frame), b"6") { saw_tasks = true }
+        if it.target_id == kdb.HashID(b"open_count") && text.Equal(it.Val(frame), b"6") { saw_open = true }
+        if it.target_id == kdb.HashID(b"parity") && text.Equal(it.Val(frame), b"even") { saw_parity = true }
+    }
+    assert(saw_tasks && saw_open && saw_parity)
+
+    // 13. Run Node client E2E test with REAL server delta frames A, B, and SSE snapshot!
+    let node_bin = os.env("NODE_BIN") ?? ""
+    var n_err: i32 = 0
+    var n_val: i32 = 0
+    if node_bin.len > 0 {
+        var nargs: [5]str = ["examples/reactive_kdm/client_test.mjs", island_js[0..ijs_len].as_str(), kdb_a[0..kdb_a_len].as_str(), kdb_b[0..kdb_b_len].as_str(), sse_b64[0..sse_b64_len].as_str()]
+        let nr = proc.run(node_bin, nargs[..], b"", cmd_out[..], &mut cmd_written, 30000)
+        n_err = nr.err
+        n_val = nr.val
+    } else {
+        var nargs: [6]str = ["node", "examples/reactive_kdm/client_test.mjs", island_js[0..ijs_len].as_str(), kdb_a[0..kdb_a_len].as_str(), kdb_b[0..kdb_b_len].as_str(), sse_b64[0..sse_b64_len].as_str()]
+        let nr = proc.run("/usr/bin/env", nargs[..], b"", cmd_out[..], &mut cmd_written, 30000)
+        n_err = nr.err
+        n_val = nr.val
+    }
+    assert(n_err == 0 && n_val == 0)
+    assert(text.Find(cmd_out[0..cmd_written], b"REACTIVE_CLIENT_OK").is_some())
+
+    // 14. Verify HTML & JSON-script contextual escaping on XSS payload.
+    rl = text.Put(req_buf[..], 0, b"POST /api/action/create_task HTTP/1.1\r\nHost: localhost\r\nCookie: ")
+    rl = text.Put(req_buf[..], rl, e_cookie[0..e_clen])
+    rl = text.Put(req_buf[..], rl, b"\r\nX-CSRF-Token: ")
+    rl = text.Put(req_buf[..], rl, e_csrf[0..e_tlen])
+    rl = text.Put(req_buf[..], rl, b"\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"value\":\"<script>&\\\"'x\"}")
+    let (st_xss, _, _) = rkHttpReq(port, req_buf[0..rl], resp[..])
+    assert(st_xss == 200)
+    let (st_h2, bs_h2, te_h2) = rkHttpReq(port, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp[..])
+    assert(st_h2 == 200)
+    let body2 = resp[bs_h2..te_h2]
+    assert(text.Find(body2, b"<script>&").is_none())
+    assert(text.Find(body2, b"&lt;script&gt;&amp;&quot;&#39;x").is_some())
+    assert(text.Find(body2, b"\\u003cscript\\u003e\\u0026").is_some())
+
+    println("E2E_OK island_js={}B kdb_frame={}B", js_rd.val, frame.len)
+}

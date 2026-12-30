@@ -104,6 +104,51 @@ enum SplitBlockKind : u8 {
     Live = 5,
     Wasm = 6,
     Stage = 7,
+    Optimistic = 8,
+}
+
+enum SplitEdgeKind : u8 {
+    Reads = 0,
+    Invalidates = 1,
+    Subscribes = 2,
+    OptimisticFor = 3,
+}
+
+enum DeriveOp : u8 {
+    None = 0,
+    Copy = 1,
+    ConcatPipe = 2,
+    SumI64 = 3,
+    CountParents = 4,
+    Mod2 = 5,
+    NonEmpty = 6,
+    Upper = 7,
+    ClampPos = 8,
+    Const = 9,
+}
+
+const SPLIT_MAX_DEP_EDGES: usize = 64
+
+const SPLIT_MAX_ROLE_LEN: usize = 32
+
+const SPLIT_GRAPH_MAX_NODES: usize = 32
+
+const SPLIT_GRAPH_MAX_EDGES: usize = 64
+
+const SPLIT_GRAPH_MAX_PARENTS: usize = 8
+
+const SPLIT_MAX_REACTIVE_STATIC_BYTES: usize = 12288
+
+const ERR_SPLIT_DANGLING_REF: i32 = 2
+
+struct SplitDepEdge {
+    kind: SplitEdgeKind,
+    from_block: usize,
+    to_block: usize,
+    root_query_block: usize,
+    target_name: [48]u8,
+    target_name_len: usize,
+    resolved: bool,
 }
 
 struct SplitUniform {
@@ -141,6 +186,22 @@ struct SplitBlock {
     uniform_count: usize,
     caps: placement.CapFlags,
     dirs: placement.DirFlags,
+    has_reads: bool,
+    has_invalidates: bool,
+    has_subscribes: bool,
+    has_role: bool,
+    has_explicit_opt_target: bool,
+    has_optimistic_target: bool,
+    derive_op: DeriveOp,
+    role: [32]u8,
+    role_len: usize,
+    optimistic_target: [48]u8,
+    optimistic_target_len: usize,
+    dangling_invalidation: bool,
+    dangling_optimistic: bool,
+    dangling_read: bool,
+    dangling_ref: [48]u8,
+    dangling_ref_len: usize,
     cap_escape: bool,
     leaked_server_symbol: bool,
     leaked_symbol: [48]u8,
@@ -160,13 +221,23 @@ struct SplitPlan {
     server_sym_count: usize,
     uniforms: [16]SplitUniform,
     uniform_count: usize,
+    dep_edges: [64]SplitDepEdge,
+    dep_edge_count: usize,
     placement_manifest: placement.PlacementManifest,
     placement_report: placement.PlacementReport,
     static_count: usize,
     server_count: usize,
     island_count: usize,
+    optimistic_count: usize,
     wasm_count: usize,
     stage_count: usize,
+    is_reactive: bool,
+    has_dangling_invalidation: bool,
+    has_dangling_optimistic: bool,
+    has_dangling_read: bool,
+    has_ambiguous_invalidation: bool,
+    has_graph_cycle: bool,
+    has_graph_overflow: bool,
     truncated: bool,
     syntax_error: bool,
     has_cap_escape: bool,
@@ -212,6 +283,18 @@ func StaticTierZeroBudget(is_static: bool, js_bytes: u64, wasm_bytes: u64) -> bo
     return !is_static || (js_bytes == 0u64 && wasm_bytes == 0u64)
 }
 
+func ReactiveSplitSafe(has_dangling_invalidation: bool, has_dangling_optimistic: bool, has_dangling_read: bool) -> bool {
+    return !has_dangling_invalidation && !has_dangling_optimistic && !has_dangling_read
+}
+
+func OptimisticBindingSafe(has_action_binding: bool, cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_secret: bool, leaked_server_sym: bool, truncated: bool) -> bool {
+    return has_action_binding && CanEmitClientArtifact(cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated)
+}
+
+func InvalidationTargetValid(target_exists: bool, target_is_query_or_derive: bool) -> bool {
+    return target_exists && target_is_query_or_derive
+}
+
 func BlockKindName(kind: SplitBlockKind) -> []u8 {
     return match kind {
         SplitBlockKind.Static => b"static",
@@ -222,11 +305,21 @@ func BlockKindName(kind: SplitBlockKind) -> []u8 {
         SplitBlockKind.Live => b"live",
         SplitBlockKind.Wasm => b"wasm",
         SplitBlockKind.Stage => b"stage",
+        SplitBlockKind.Optimistic => b"optimistic",
+    }
+}
+
+func EdgeKindName(kind: SplitEdgeKind) -> []u8 {
+    return match kind {
+        SplitEdgeKind.Reads => b"reads",
+        SplitEdgeKind.Invalidates => b"invalidates",
+        SplitEdgeKind.Subscribes => b"subscribes",
+        SplitEdgeKind.OptimisticFor => b"optimistic_for",
     }
 }
 
 func isClientBlockKind(kind: SplitBlockKind) -> bool {
-    return kind == SplitBlockKind.Island || kind == SplitBlockKind.Live || kind == SplitBlockKind.Wasm || kind == SplitBlockKind.Stage
+    return kind == SplitBlockKind.Island || kind == SplitBlockKind.Live || kind == SplitBlockKind.Optimistic || kind == SplitBlockKind.Wasm || kind == SplitBlockKind.Stage
 }
 
 func isServerBlockKind(kind: SplitBlockKind) -> bool {
@@ -241,6 +334,7 @@ func expectedTierForKind(kind: SplitBlockKind) -> placement.ExecutionTier {
         SplitBlockKind.Derive => placement.ExecutionTier.ServerNative,
         SplitBlockKind.Island => placement.ExecutionTier.BrowserCompactJS,
         SplitBlockKind.Live => placement.ExecutionTier.BrowserCompactJS,
+        SplitBlockKind.Optimistic => placement.ExecutionTier.BrowserCompactJS,
         SplitBlockKind.Wasm => placement.ExecutionTier.BrowserWasm32,
         SplitBlockKind.Stage => placement.ExecutionTier.GpuSelena,
     }
@@ -254,6 +348,7 @@ func sourceKindForBlock(kind: SplitBlockKind) -> placement.SourceKind {
         SplitBlockKind.Derive => placement.SourceKind.Server,
         SplitBlockKind.Island => placement.SourceKind.Browser,
         SplitBlockKind.Live => placement.SourceKind.Browser,
+        SplitBlockKind.Optimistic => placement.SourceKind.Browser,
         SplitBlockKind.Wasm => placement.SourceKind.Client,
         SplitBlockKind.Stage => placement.SourceKind.Shader,
     }
@@ -598,6 +693,9 @@ func matchDirectiveAt(src: []u8, pos: usize) -> DirParseMatch {
     if startsWith(rest, b"@live") && (rest.len == 5 || !isIdent(rest[5])) {
         return DirParseMatch.{ matched: true, kind: SplitBlockKind.Live, after_dir: pos + 5 }
     }
+    if startsWith(rest, b"@optimistic") && (rest.len == 11 || !isIdent(rest[11])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Optimistic, after_dir: pos + 11 }
+    }
     if startsWith(rest, b"@wasm") && (rest.len == 5 || !isIdent(rest[5])) {
         return DirParseMatch.{ matched: true, kind: SplitBlockKind.Wasm, after_dir: pos + 5 }
     }
@@ -668,6 +766,19 @@ func InitSplitBlock(b: &mut SplitBlock) {
     b.dirs.has_sel_shader = false
     b.dirs.has_dom_glue = false
     b.dirs.has_wasm_compute = false
+    b.has_reads = false
+    b.has_invalidates = false
+    b.has_subscribes = false
+    b.has_role = false
+    b.has_explicit_opt_target = false
+    b.has_optimistic_target = false
+    b.derive_op = DeriveOp.None
+    b.role_len = 0
+    b.optimistic_target_len = 0
+    b.dangling_invalidation = false
+    b.dangling_optimistic = false
+    b.dangling_read = false
+    b.dangling_ref_len = 0
     b.cap_escape = false
     b.leaked_server_symbol = false
     b.leaked_symbol_len = 0
@@ -680,13 +791,22 @@ func InitSplitPlan(plan: &mut SplitPlan, source_path: []u8) {
     plan.block_count = 0
     plan.server_sym_count = 0
     plan.uniform_count = 0
+    plan.dep_edge_count = 0
     placement.InitManifest(&mut plan.placement_manifest)
     placement.InitReport(&mut plan.placement_report, true)
     plan.static_count = 0
     plan.server_count = 0
     plan.island_count = 0
+    plan.optimistic_count = 0
     plan.wasm_count = 0
     plan.stage_count = 0
+    plan.is_reactive = false
+    plan.has_dangling_invalidation = false
+    plan.has_dangling_optimistic = false
+    plan.has_dangling_read = false
+    plan.has_ambiguous_invalidation = false
+    plan.has_graph_cycle = false
+    plan.has_graph_overflow = false
     plan.truncated = false
     plan.syntax_error = false
     plan.has_cap_escape = false
@@ -883,28 +1003,457 @@ func supplementaryServerCapCheck(block_src: []u8, caps: &mut placement.CapFlags)
     }
 }
 
-func checkClientLeakedServerSym(plan: &SplitPlan, block_src: []u8, out_sym: &mut [48]u8, out_len: &mut usize) -> (bool, bool) {
+// scanLineForServerSym checks a single code line (outside comments) for any
+// declared server symbol identifier token.
+func scanIdentForServerSym(plan: &SplitPlan, ident: []u8, out_sym: &mut [48]u8, out_len: &mut usize) -> (bool, bool) {
+    if ident.len < 2 {
+        return (false, true)
+    }
+    for si in 0..plan.server_sym_count {
+        let sym = plan.server_syms[si].name[0..plan.server_syms[si].name_len]
+        if sym.len == ident.len && text.Equal(sym, ident) {
+            let ok = clampCopy(out_sym[..], sym, out_len)
+            return (true, ok)
+        }
+    }
+    return (false, true)
+}
+
+func isAllowedMetadataKey(key: []u8) -> bool {
+    return text.Equal(key, b"target") || text.Equal(key, b"preview") || text.Equal(key, b"rollback")
+}
+
+// checkClientLeakedServerSym uses a stateful lexical scanner handling line
+// comments, block comments, escaped characters, and multiline strings with no
+// fixed-line truncation fallback. Quote exemptions apply ONLY to parsed
+// quoted string values of approved declarative metadata keys (`target`,
+// `preview`, `rollback`) inside non-function `@optimistic` / `@live` blocks;
+// any other quoted token (e.g. `extra: "LoadVault"`) is scanned strictly.
+func checkClientLeakedServerSym(plan: &SplitPlan, block_src: []u8, kind: SplitBlockKind, has_func: bool, out_sym: &mut [48]u8, out_len: &mut usize) -> (bool, bool) {
     *out_len = 0
     if plan.server_sym_count == 0 {
         return (false, true)
     }
-    var pos: usize = 0
-    while pos < block_src.len {
-        let end = findByteFrom(block_src, pos, BYTE_LF)
-        let line = stripLineComment(block_src[pos..end])
-        pos = end + 1
-        if line.len == 0 {
+    if (kind == SplitBlockKind.Optimistic || kind == SplitBlockKind.Live) && !has_func {
+        var pos: usize = 0
+        while pos < block_src.len {
+            let end = findByteFrom(block_src, pos, BYTE_LF)
+            let raw = block_src[pos..end]
+            pos = if end < block_src.len { end + 1 } else { block_src.len }
+            let (key, val, ok, skip) = parseIslandStateLine(raw)
+            if skip {
+                continue
+            }
+            if ok && isAllowedMetadataKey(key) && val.len >= 2 && (val[0] == BYTE_QUOTE || val[0] == BYTE_SQUOTE) {
+                continue
+            }
+            // Scan raw identifiers directly across the entire line (including inside
+            // quotes AND not treating `//` inside quotes as a line comment) so
+            // non-approved metadata lines cannot smuggle server symbol names.
+            var li: usize = 0
+            var lquote: u8 = 0u8
+            while li < raw.len {
+                let c = raw[li]
+                if lquote != 0u8 {
+                    if c == BYTE_BACKSLASH && li + 1 < raw.len {
+                        li += 2
+                        continue
+                    }
+                    if c == lquote {
+                        lquote = 0u8
+                        li += 1
+                        continue
+                    }
+                } else {
+                    if c == BYTE_SLASH && li + 1 < raw.len && raw[li + 1] == BYTE_SLASH {
+                        break
+                    }
+                    if c == BYTE_QUOTE || c == BYTE_SQUOTE {
+                        lquote = c
+                        li += 1
+                        continue
+                    }
+                }
+                if isIdentStart(c) {
+                    let st = li
+                    li += 1
+                    while li < raw.len && isIdent(raw[li]) {
+                        li += 1
+                    }
+                    let (lk, lok) = scanIdentForServerSym(plan, raw[st..li], out_sym, out_len)
+                    if lk || !lok {
+                        return (lk, lok)
+                    }
+                    continue
+                }
+                li += 1
+            }
+        }
+        return (false, true)
+    }
+    return scanLexicalForServerSym(plan, block_src, out_sym, out_len)
+}
+
+func scanLexicalForServerSym(plan: &SplitPlan, block_src: []u8, out_sym: &mut [48]u8, out_len: &mut usize) -> (bool, bool) {
+    var i: usize = 0
+    var in_line_comment = false
+    var in_block_comment = false
+    var quote: u8 = 0u8
+    while i < block_src.len {
+        let c = block_src[i]
+        if in_line_comment {
+            if c == BYTE_LF {
+                in_line_comment = false
+            }
+            i += 1
             continue
         }
-        for si in 0..plan.server_sym_count {
-            let sym = plan.server_syms[si].name[0..plan.server_syms[si].name_len]
-            if sym.len >= 2 && hasToken(line, sym) {
-                let ok = clampCopy(out_sym[..], sym, out_len)
-                return (true, ok)
+        if in_block_comment {
+            if c == 42u8 && i + 1 < block_src.len && block_src[i + 1] == BYTE_SLASH {
+                in_block_comment = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if quote != 0u8 {
+            if c == BYTE_BACKSLASH && i + 1 < block_src.len {
+                i += 2
+                continue
+            }
+            if c == quote {
+                quote = 0u8
+                i += 1
+                continue
+            }
+            // Do NOT skip quoted identifiers in general client blocks so
+            // quoted server-symbol tokens cannot bypass the leak scanner.
+            if isIdentStart(c) {
+                let start = i
+                i += 1
+                while i < block_src.len && isIdent(block_src[i]) {
+                    i += 1
+                }
+                let (lk, lok) = scanIdentForServerSym(plan, block_src[start..i], out_sym, out_len)
+                if lk || !lok {
+                    return (lk, lok)
+                }
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == BYTE_SLASH && i + 1 < block_src.len && block_src[i + 1] == BYTE_SLASH {
+            in_line_comment = true
+            i += 2
+            continue
+        }
+        if c == BYTE_SLASH && i + 1 < block_src.len && block_src[i + 1] == 42u8 {
+            in_block_comment = true
+            i += 2
+            continue
+        }
+        if c == BYTE_QUOTE || c == BYTE_SQUOTE {
+            quote = c
+            i += 1
+            continue
+        }
+        if isIdentStart(c) {
+            let start = i
+            i += 1
+            while i < block_src.len && isIdent(block_src[i]) {
+                i += 1
+            }
+            let (lk, lok) = scanIdentForServerSym(plan, block_src[start..i], out_sym, out_len)
+            if lk || !lok {
+                return (lk, lok)
+            }
+            continue
+        }
+        i += 1
+    }
+    return (false, true)
+}
+
+func addDepEdge(plan: &mut SplitPlan, kind: SplitEdgeKind, from_block: usize, target: []u8) -> bool {
+    if target.len == 0 {
+        return false
+    }
+    // Reject duplicates instead of silently ignoring them.
+    for i in 0..plan.dep_edge_count {
+        let e = &plan.dep_edges[i]
+        if e.kind == kind && e.from_block == from_block && text.Equal(e.target_name[0..e.target_name_len], target) {
+            return false
+        }
+    }
+    guard plan.dep_edge_count < SPLIT_MAX_DEP_EDGES else {
+        plan.truncated = true
+        return false
+    }
+    let idx = plan.dep_edge_count
+    plan.dep_edges[idx].kind = kind
+    plan.dep_edges[idx].from_block = from_block
+    plan.dep_edges[idx].to_block = 0
+    plan.dep_edges[idx].root_query_block = 0
+    plan.dep_edges[idx].resolved = false
+    guard clampCopy(plan.dep_edges[idx].target_name[..], target, &mut plan.dep_edges[idx].target_name_len) else {
+        plan.truncated = true
+        return false
+    }
+    plan.dep_edge_count += 1
+    return true
+}
+
+// parseIdentListClause parses non-empty, duplicate-free, comma-separated
+// identifiers inside `(...)` starting at `open_paren`. Rejects empty lists,
+// leading/trailing/repeated commas, duplicates, and unbalanced parens.
+func parseIdentListClause(plan: &mut SplitPlan, header: []u8, open_paren: usize, block_idx: usize, kind: SplitEdgeKind) -> (usize, bool) {
+    let close = findByteFrom(header, open_paren + 1, BYTE_RPAREN)
+    guard close < header.len else {
+        return (header.len, false)
+    }
+    let inner = text.TrimAscii(header[open_paren + 1..close])
+    guard inner.len > 0 else {
+        return (close + 1, false)
+    }
+    var pos: usize = 0
+    var count: usize = 0
+    while pos < inner.len {
+        pos = skipWs(inner, pos)
+        guard pos < inner.len && isIdentStart(inner[pos]) else {
+            return (close + 1, false)
+        }
+        var name_buf: [48]u8
+        var nlen: usize = 0
+        let (after, ok) = extractIdent(inner, pos, name_buf[..], &mut nlen)
+        if !ok {
+            plan.truncated = true
+            return (close + 1, true)
+        }
+        guard nlen > 0 else {
+            return (close + 1, false)
+        }
+        if !addDepEdge(plan, kind, block_idx, name_buf[0..nlen]) {
+            if !plan.truncated {
+                return (close + 1, false)
+            }
+            return (close + 1, true)
+        }
+        count += 1
+        pos = skipWs(inner, after)
+        if pos < inner.len {
+            guard inner[pos] == BYTE_COMMA else {
+                return (close + 1, false)
+            }
+            pos += 1
+            pos = skipWs(inner, pos)
+            // Reject trailing comma or repeated comma.
+            guard pos < inner.len && inner[pos] != BYTE_COMMA else {
+                return (close + 1, false)
             }
         }
     }
-    return (false, true)
+    return (close + 1, count > 0)
+}
+
+func parseSingleArgClause(header: []u8, open_paren: usize, mut out: []mut u8, out_len: &mut usize) -> (usize, bool, bool) {
+    *out_len = 0
+    let close = findByteFrom(header, open_paren + 1, BYTE_RPAREN)
+    guard close < header.len else {
+        return (header.len, false, true)
+    }
+    var inner = text.TrimAscii(header[open_paren + 1..close])
+    guard inner.len > 0 else {
+        return (close + 1, false, true)
+    }
+    if inner[0] == BYTE_QUOTE || inner[0] == BYTE_SQUOTE {
+        let q = inner[0]
+        guard inner.len >= 3 && inner[inner.len - 1] == q else {
+            return (close + 1, false, true)
+        }
+        inner = inner[1..inner.len - 1]
+    } else {
+        for ch in inner {
+            if ch == BYTE_QUOTE || ch == BYTE_SQUOTE {
+                return (close + 1, false, true)
+            }
+        }
+    }
+    // Reject empty values, commas, extra arguments, whitespace, and stray quotes.
+    guard inner.len > 0 && isIdentStart(inner[0]) else {
+        return (close + 1, false, true)
+    }
+    for ch in inner {
+        guard isIdent(ch) || ch == 45u8 else {
+            return (close + 1, false, true)
+        }
+    }
+    let ok = clampCopy(out, inner, out_len)
+    return (close + 1, true, ok)
+}
+
+// parseReactiveHeaderClauses extracts declarative reactive clauses from a
+// directive header and enforces strict ownership, non-emptiness, no duplicates,
+// and NO unconsumed tokens (rejects bare `role` without `(...)`, etc.).
+func parseReactiveHeaderClauses(plan: &mut SplitPlan, block_idx: usize, header: []u8) {
+    let bkind = plan.blocks[block_idx].kind
+    if plan.blocks[block_idx].has_func_decl && (startsWith(header, b"func ") || startsWith(header, b"@export(")) {
+        return
+    }
+    // Skip leading block symbol identifier (if present).
+    var pos: usize = skipWs(header, 0)
+    if pos < header.len && isIdentStart(header[pos]) {
+        while pos < header.len && isIdent(header[pos]) {
+            pos += 1
+        }
+    }
+    while pos < header.len {
+        pos = skipWs(header, pos)
+        if pos >= header.len {
+            break
+        }
+        let rest = header[pos..header.len]
+        if startsWith(rest, b"invalidates") && (pos + 11 >= header.len || !isIdent(header[pos + 11])) {
+            let lp = skipHorizWs(header, pos + 11)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"invalidates clause requires '(...)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Action && !plan.blocks[block_idx].has_invalidates else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"invalidates(...) allowed once on @action only")
+                return
+            }
+            let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Invalidates)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed invalidates(...) clause")
+                return
+            }
+            plan.blocks[block_idx].has_invalidates = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"reads") && (pos + 5 >= header.len || !isIdent(header[pos + 5])) {
+            let lp = skipHorizWs(header, pos + 5)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"reads clause requires '(...)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Derive && !plan.blocks[block_idx].has_reads else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"reads(...) allowed once on @derive only")
+                return
+            }
+            let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Reads)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed reads(...) clause")
+                return
+            }
+            plan.blocks[block_idx].has_reads = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"subscribes") && (pos + 10 >= header.len || !isIdent(header[pos + 10])) {
+            let lp = skipHorizWs(header, pos + 10)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"subscribes clause requires '(...)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Live && !plan.blocks[block_idx].has_subscribes else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"subscribes(...) allowed once on @live only")
+                return
+            }
+            let (next, ok) = parseIdentListClause(plan, header, lp, block_idx, SplitEdgeKind.Subscribes)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed subscribes(...) clause")
+                return
+            }
+            plan.blocks[block_idx].has_subscribes = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"role") && (pos + 4 >= header.len || !isIdent(header[pos + 4])) {
+            let lp = skipHorizWs(header, pos + 4)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"role clause requires '(role_name)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Action && !plan.blocks[block_idx].has_role else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"role(...) allowed once on @action only")
+                return
+            }
+            let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].role[..], &mut plan.blocks[block_idx].role_len)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty role(...) clause")
+                return
+            }
+            if !copy_ok {
+                plan.truncated = true
+            }
+            plan.blocks[block_idx].has_role = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"for") && (pos + 3 >= header.len || !isIdent(header[pos + 3])) {
+            let lp = skipHorizWs(header, pos + 3)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"for clause requires '(action_name)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Optimistic && !plan.blocks[block_idx].has_explicit_opt_target else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"for(...) allowed once on @optimistic only")
+                return
+            }
+            let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].optimistic_target[..], &mut plan.blocks[block_idx].optimistic_target_len)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty for(...) clause on @optimistic")
+                return
+            }
+            if !copy_ok {
+                plan.truncated = true
+            }
+            plan.blocks[block_idx].has_explicit_opt_target = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"action") && (pos + 6 >= header.len || !isIdent(header[pos + 6])) {
+            let lp = skipHorizWs(header, pos + 6)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"action clause requires '(action_name)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Optimistic && !plan.blocks[block_idx].has_explicit_opt_target else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"action(...) allowed once on @optimistic only")
+                return
+            }
+            let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].optimistic_target[..], &mut plan.blocks[block_idx].optimistic_target_len)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty action(...) clause on @optimistic")
+                return
+            }
+            if !copy_ok {
+                plan.truncated = true
+            }
+            plan.blocks[block_idx].has_explicit_opt_target = true
+            pos = next
+            continue
+        }
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"unexpected token in directive header")
+        return
+    }
 }
 
 func buildSyntheticPath(kind: SplitBlockKind, idx: usize, mut out: []mut u8) -> usize {
@@ -915,6 +1464,7 @@ func buildSyntheticPath(kind: SplitBlockKind, idx: usize, mut out: []mut u8) -> 
         SplitBlockKind.Derive => b"server/derive_",
         SplitBlockKind.Island => b"browser/island_",
         SplitBlockKind.Live => b"browser/live_",
+        SplitBlockKind.Optimistic => b"browser/optimistic_",
         SplitBlockKind.Wasm => b"client/wasm_",
         SplitBlockKind.Stage => b"shaders/stage_",
     }
@@ -1197,6 +1747,16 @@ func parseBlocks(src: []u8, plan: &mut SplitPlan) {
                     plan.truncated = true
                 }
             }
+            // Parse declarative reactive header clauses (reads/invalidates/subscribes/role/for/action).
+            parseReactiveHeaderClauses(plan, idx, header)
+            if plan.syntax_error {
+                return
+            }
+            if dm.kind == SplitBlockKind.Optimistic && plan.blocks[idx].optimistic_target_len == 0 && plan.blocks[idx].symbol_len > 0 {
+                if !clampCopy(plan.blocks[idx].optimistic_target[..], plan.blocks[idx].symbol[0..plan.blocks[idx].symbol_len], &mut plan.blocks[idx].optimistic_target_len) {
+                    plan.truncated = true
+                }
+            }
             // Track counts and stage uniforms.
             if dm.kind == SplitBlockKind.Static {
                 plan.static_count += 1
@@ -1204,11 +1764,19 @@ func parseBlocks(src: []u8, plan: &mut SplitPlan) {
                 plan.server_count += 1
             } else if dm.kind == SplitBlockKind.Island || dm.kind == SplitBlockKind.Live {
                 plan.island_count += 1
+            } else if dm.kind == SplitBlockKind.Optimistic {
+                plan.optimistic_count += 1
             } else if dm.kind == SplitBlockKind.Wasm {
                 plan.wasm_count += 1
             } else if dm.kind == SplitBlockKind.Stage {
                 plan.stage_count += 1
                 parseStageUniforms(plan, idx, src[brace_pos + 1..close_pos])
+            }
+            // Only activate the new reactive runtime when the source explicitly
+            // opts into reactive clauses or `@optimistic`, preserving legacy
+            // emission for standalone `@derive func ...` and `@live { ... }`.
+            if dm.kind == SplitBlockKind.Optimistic || plan.blocks[idx].has_reads || plan.blocks[idx].has_invalidates || plan.blocks[idx].has_subscribes {
+                plan.is_reactive = true
             }
             plan.block_count += 1
             pos = close_pos + 1
@@ -1837,10 +2405,56 @@ func validateShorthandBlocks(plan: &mut SplitPlan, src: []u8) {
             continue
         }
         let body = src[b.body_start..b.body_end]
-        if b.kind == SplitBlockKind.Island || b.kind == SplitBlockKind.Live {
+        if b.kind == SplitBlockKind.Island {
             if !validateIslandShorthand(body) {
                 plan.syntax_error = true
                 setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported shorthand @island/@live body; expected key: value or func")
+                return
+            }
+        } else if b.kind == SplitBlockKind.Live {
+            // Allow empty body on @live when declarative subscribes(...) is present.
+            if !b.has_subscribes && !validateIslandShorthand(body) {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported shorthand @island/@live body; expected key: value or func")
+                return
+            }
+            if b.has_subscribes && text.TrimAscii(body).len > 0 && !validateIslandShorthand(body) {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported shorthand @live body; expected key: value or func")
+                return
+            }
+        } else if b.kind == SplitBlockKind.Optimistic {
+            if !validateIslandShorthand(body) {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported shorthand @optimistic body; expected target/preview/rollback key: value")
+                return
+            }
+            var tgt_buf: [48]u8
+            var tgt_len: usize = 0
+            if !extractBodyKV(body, b"target", tgt_buf[..], &mut tgt_len) || tgt_len == 0 {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"@optimistic requires non-empty target: \"<query_or_derive>\"")
+                return
+            }
+            let (_, tgt_ok) = findQueryOrDeriveBlock(plan, tgt_buf[0..tgt_len])
+            if !tgt_ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"@optimistic target does not match any declared @query/@derive")
+                return
+            }
+        } else if b.kind == SplitBlockKind.Derive && plan.is_reactive {
+            let dop = parseDeriveOpStrict(body)
+            if dop == DeriveOp.None {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unknown @derive operation; expected copy|sum|clamp_pos|mod2|nonempty|upper|concat_pipe|count|const")
+                return
+            }
+            plan.blocks[i].derive_op = dop
+        } else if b.kind == SplitBlockKind.Action && plan.is_reactive {
+            let act_body = text.TrimAscii(body)
+            if act_body.len > 0 && !validateIslandShorthand(body) {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported reactive @action body; expected update/op key: value or func")
                 return
             }
         } else if b.kind == SplitBlockKind.Wasm {
@@ -1850,6 +2464,345 @@ func validateShorthandBlocks(plan: &mut SplitPlan, src: []u8) {
                 setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported shorthand @wasm body; expected arithmetic/literal expr or func")
                 return
             }
+        }
+    }
+    // Reject unsupported executable function bodies on @optimistic (after cap/leak
+    // checks) and on reactive @derive (where explicit derive ops are required).
+    for i in 0..plan.block_count {
+        if plan.blocks[i].kind == SplitBlockKind.Optimistic && plan.blocks[i].has_func_decl {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"executable func body not supported on @optimistic; use target/preview/rollback")
+            return
+        }
+        if plan.is_reactive && plan.blocks[i].kind == SplitBlockKind.Derive && plan.blocks[i].has_func_decl {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"executable func body not supported on reactive @derive; use explicit derive op")
+            return
+        }
+    }
+}
+
+func parseDeriveOpStrict(body: []u8) -> DeriveOp {
+    var op_buf: [32]u8
+    var op_len: usize = 0
+    var candidate = text.TrimAscii(body)
+    if extractBodyKV(body, b"op", op_buf[..], &mut op_len) && op_len > 0 {
+        candidate = text.TrimAscii(op_buf[0..op_len])
+    } else if extractBodyKV(body, b"compute", op_buf[..], &mut op_len) && op_len > 0 {
+        candidate = text.TrimAscii(op_buf[0..op_len])
+    }
+    if text.Equal(candidate, b"copy") {
+        return DeriveOp.Copy
+    }
+    if text.Equal(candidate, b"concat_pipe") {
+        return DeriveOp.ConcatPipe
+    }
+    if text.Equal(candidate, b"sum") {
+        return DeriveOp.SumI64
+    }
+    if text.Equal(candidate, b"count") {
+        return DeriveOp.CountParents
+    }
+    if text.Equal(candidate, b"mod2") {
+        return DeriveOp.Mod2
+    }
+    if text.Equal(candidate, b"nonempty") {
+        return DeriveOp.NonEmpty
+    }
+    if text.Equal(candidate, b"upper") {
+        return DeriveOp.Upper
+    }
+    if text.Equal(candidate, b"clamp_pos") {
+        return DeriveOp.ClampPos
+    }
+    if text.Equal(candidate, b"const") {
+        return DeriveOp.Const
+    }
+    return DeriveOp.None
+}
+
+func deriveOpConst(op: DeriveOp) -> []u8 {
+    return match op {
+        DeriveOp.Copy => b"graph.DERIVE_COPY",
+        DeriveOp.ConcatPipe => b"graph.DERIVE_CONCAT_PIPE",
+        DeriveOp.SumI64 => b"graph.DERIVE_SUM_I64",
+        DeriveOp.CountParents => b"graph.DERIVE_COUNT_PARENTS",
+        DeriveOp.Mod2 => b"graph.DERIVE_MOD2",
+        DeriveOp.NonEmpty => b"graph.DERIVE_NONEMPTY",
+        DeriveOp.Upper => b"graph.DERIVE_UPPER",
+        DeriveOp.ClampPos => b"graph.DERIVE_CLAMP_POS",
+        DeriveOp.Const => b"graph.DERIVE_CONST",
+        _ => b"graph.DERIVE_COPY",
+    }
+}
+
+func findBlockBySymbol(plan: &SplitPlan, sym: []u8, filter_kind: i32) -> (usize, bool) {
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if filter_kind >= 0 && (b.kind as i32) != filter_kind {
+            continue
+        }
+        if text.Equal(b.symbol[0..b.symbol_len], sym) {
+            return (i, true)
+        }
+    }
+    return (0, false)
+}
+
+func findQueryOrDeriveBlock(plan: &SplitPlan, sym: []u8) -> (usize, bool) {
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if (b.kind == SplitBlockKind.Query || b.kind == SplitBlockKind.Derive) && text.Equal(b.symbol[0..b.symbol_len], sym) {
+            return (i, true)
+        }
+    }
+    return (0, false)
+}
+
+// resolveRootQueryForTarget walks backwards transitively through Reads edges.
+// Returns (root_query_idx, root_count) where root_count == 1 means unambiguous.
+func resolveRootQueryForTarget(plan: &SplitPlan, start_idx: usize) -> (usize, usize) {
+    guard start_idx < plan.block_count else {
+        return (0, 0)
+    }
+    if plan.blocks[start_idx].kind == SplitBlockKind.Query {
+        return (start_idx, 1)
+    }
+    var visited: [32]bool
+    var stack: [32]usize
+    var sp: usize = 0
+    for i in 0..32 {
+        visited[i] = false
+    }
+    stack[0] = start_idx
+    sp = 1
+    visited[start_idx] = true
+    var found_root: usize = 0
+    var root_count: usize = 0
+    while sp > 0 {
+        sp -= 1
+        let cur = stack[sp]
+        for ei in 0..plan.dep_edge_count {
+            let e = &plan.dep_edges[ei]
+            if e.kind == SplitEdgeKind.Reads && e.resolved && e.from_block == cur {
+                let p = e.to_block
+                if p < plan.block_count && !visited[p] {
+                    visited[p] = true
+                    if plan.blocks[p].kind == SplitBlockKind.Query {
+                        found_root = p
+                        root_count += 1
+                    } else if plan.blocks[p].kind == SplitBlockKind.Derive && sp < 32 {
+                        stack[sp] = p
+                        sp += 1
+                    }
+                }
+            }
+        }
+    }
+    return (found_root, root_count)
+}
+
+// validateReactiveGraphBounds checks expanded shimu.web.graph capacity
+// (<= 32 nodes, <= 64 edges, <= 8 parents per derive) and runs Kahn's
+// algorithm to reject cycles statically at split time.
+func validateReactiveGraphBounds(plan: &mut SplitPlan, src: []u8) {
+    if !plan.is_reactive {
+        return
+    }
+    var static_bytes: usize = 0
+    var q_count: usize = 0
+    var d_count: usize = 0
+    var sub_edges: usize = 0
+    var reads_edges: usize = 0
+    var parent_count: [32]usize
+    for i in 0..32 {
+        parent_count[i] = 0
+    }
+    for i in 0..plan.block_count {
+        let k = plan.blocks[i].kind
+        if k == SplitBlockKind.Static {
+            static_bytes += plan.blocks[i].body_end - plan.blocks[i].body_start
+        } else if k == SplitBlockKind.Query {
+            if plan.blocks[i].symbol_len > 44 {
+                plan.has_graph_overflow = true
+                setPlanError(plan, ERR_SPLIT_NOSPC, b"@query symbol exceeds 44B limit (src_ prefix consumes 4B of 48B node limit)")
+                return
+            }
+            q_count += 1
+        } else if k == SplitBlockKind.Derive {
+            d_count += 1
+        }
+    }
+    if static_bytes > SPLIT_MAX_REACTIVE_STATIC_BYTES {
+        plan.has_graph_overflow = true
+        setPlanError(plan, ERR_SPLIT_NOSPC, b"static markup exceeds reactive HTML buffer budget")
+        return
+    }
+    for ei in 0..plan.dep_edge_count {
+        let e = &plan.dep_edges[ei]
+        if e.kind == SplitEdgeKind.Reads && e.resolved {
+            reads_edges += 1
+            if e.from_block < 32 {
+                parent_count[e.from_block] += 1
+                if parent_count[e.from_block] > SPLIT_GRAPH_MAX_PARENTS {
+                    plan.has_graph_overflow = true
+                    setPlanError(plan, ERR_SPLIT_NOSPC, b"@derive exceeds shimu.web.graph MAX_PARENTS (8)")
+                    return
+                }
+            }
+        } else if e.kind == SplitEdgeKind.Subscribes && e.resolved {
+            sub_edges += 1
+        }
+    }
+    let sink_count = if sub_edges > 0 { sub_edges } else { q_count + d_count }
+    let total_nodes = q_count * 2 + d_count + sink_count
+    let total_edges = q_count + reads_edges + sink_count
+    if total_nodes > SPLIT_GRAPH_MAX_NODES || total_edges > SPLIT_GRAPH_MAX_EDGES {
+        plan.has_graph_overflow = true
+        setPlanError(plan, ERR_SPLIT_NOSPC, b"expanded reactive graph exceeds shimu.web.graph MAX_NODES/MAX_EDGES")
+        return
+    }
+    // Kahn cycle check over Query + Derive blocks along Reads edges (parent -> child).
+    var in_deg: [32]usize
+    var is_qd: [32]bool
+    var qd_total: usize = 0
+    for i in 0..plan.block_count {
+        in_deg[i] = 0
+        is_qd[i] = plan.blocks[i].kind == SplitBlockKind.Query || plan.blocks[i].kind == SplitBlockKind.Derive
+        if is_qd[i] {
+            qd_total += 1
+        }
+    }
+    for ei in 0..plan.dep_edge_count {
+        let e = &plan.dep_edges[ei]
+        if e.kind == SplitEdgeKind.Reads && e.resolved && e.from_block < plan.block_count {
+            in_deg[e.from_block] += 1
+        }
+    }
+    var queue: [32]usize
+    var head: usize = 0
+    var tail: usize = 0
+    for i in 0..plan.block_count {
+        if is_qd[i] && in_deg[i] == 0 {
+            queue[tail] = i
+            tail += 1
+        }
+    }
+    var visited: usize = 0
+    while head < tail {
+        let u = queue[head]
+        head += 1
+        visited += 1
+        for ei in 0..plan.dep_edge_count {
+            let e = &plan.dep_edges[ei]
+            if e.kind == SplitEdgeKind.Reads && e.resolved && e.to_block == u {
+                let child = e.from_block
+                if child < plan.block_count && in_deg[child] > 0 {
+                    in_deg[child] -= 1
+                    if in_deg[child] == 0 {
+                        queue[tail] = child
+                        tail += 1
+                    }
+                }
+            }
+        }
+    }
+    if visited != qd_total {
+        plan.has_graph_cycle = true
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"cycle detected in @derive reads() dependency graph")
+    }
+    let _ = src.len
+}
+
+// resolveReactiveBindings resolves every declarative dependency edge and
+// @optimistic -> @action binding, failing closed on any dangling or ambiguous target.
+func resolveReactiveBindings(plan: &mut SplitPlan) {
+    // Pass 1: resolve Reads & Subscribes edges first so transitive chains exist.
+    for ei in 0..plan.dep_edge_count {
+        let kind = plan.dep_edges[ei].kind
+        if kind != SplitEdgeKind.Reads && kind != SplitEdgeKind.Subscribes {
+            continue
+        }
+        let from_idx = plan.dep_edges[ei].from_block
+        var tbuf: [48]u8
+        var tlen: usize = 0
+        if !clampCopy(tbuf[..], plan.dep_edges[ei].target_name[0..plan.dep_edges[ei].target_name_len], &mut tlen) {
+            plan.truncated = true
+            continue
+        }
+        let target = tbuf[0..tlen]
+        let (to_idx, exists) = findQueryOrDeriveBlock(plan, target)
+        if exists {
+            plan.dep_edges[ei].to_block = to_idx
+            plan.dep_edges[ei].resolved = true
+        } else {
+            plan.dep_edges[ei].resolved = false
+            plan.blocks[from_idx].dangling_read = true
+            let _ = clampCopy(plan.blocks[from_idx].dangling_ref[..], target, &mut plan.blocks[from_idx].dangling_ref_len)
+            plan.has_dangling_read = true
+        }
+    }
+    // Pass 2: resolve Invalidates edges transitively to an unambiguous root @query.
+    for ei in 0..plan.dep_edge_count {
+        if plan.dep_edges[ei].kind != SplitEdgeKind.Invalidates {
+            continue
+        }
+        let from_idx = plan.dep_edges[ei].from_block
+        var tbuf: [48]u8
+        var tlen: usize = 0
+        if !clampCopy(tbuf[..], plan.dep_edges[ei].target_name[0..plan.dep_edges[ei].target_name_len], &mut tlen) {
+            plan.truncated = true
+            continue
+        }
+        let target = tbuf[0..tlen]
+        let (any_idx, any_exists) = findBlockBySymbol(plan, target, -1)
+        let is_qd = any_exists && (plan.blocks[any_idx].kind == SplitBlockKind.Query || plan.blocks[any_idx].kind == SplitBlockKind.Derive)
+        if InvalidationTargetValid(any_exists, is_qd) {
+            let (root_q, root_count) = resolveRootQueryForTarget(plan, any_idx)
+            if root_count == 1 {
+                plan.dep_edges[ei].to_block = any_idx
+                plan.dep_edges[ei].root_query_block = root_q
+                plan.dep_edges[ei].resolved = true
+            } else {
+                plan.dep_edges[ei].resolved = false
+                plan.has_ambiguous_invalidation = true
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"@action invalidates() target has zero or ambiguous upstream @query roots")
+            }
+        } else {
+            plan.dep_edges[ei].resolved = false
+            plan.blocks[from_idx].dangling_invalidation = true
+            let _ = clampCopy(plan.blocks[from_idx].dangling_ref[..], target, &mut plan.blocks[from_idx].dangling_ref_len)
+            plan.has_dangling_invalidation = true
+        }
+    }
+    // Pass 3: bind @optimistic blocks to declared @action blocks.
+    for i in 0..plan.block_count {
+        if plan.blocks[i].kind != SplitBlockKind.Optimistic {
+            continue
+        }
+        var abuf: [48]u8
+        var alen: usize = 0
+        if !clampCopy(abuf[..], plan.blocks[i].optimistic_target[0..plan.blocks[i].optimistic_target_len], &mut alen) {
+            plan.truncated = true
+            continue
+        }
+        let action_name = abuf[0..alen]
+        let (to_idx, exists) = findBlockBySymbol(plan, action_name, SplitBlockKind.Action as i32)
+        if exists {
+            plan.blocks[i].has_optimistic_target = true
+            let edge_before = plan.dep_edge_count
+            let _ = addDepEdge(plan, SplitEdgeKind.OptimisticFor, i, action_name)
+            if plan.dep_edge_count > edge_before {
+                plan.dep_edges[edge_before].to_block = to_idx
+                plan.dep_edges[edge_before].resolved = true
+            }
+        } else {
+            plan.blocks[i].has_optimistic_target = false
+            plan.blocks[i].dangling_optimistic = true
+            let _ = clampCopy(plan.blocks[i].dangling_ref[..], action_name, &mut plan.blocks[i].dangling_ref_len)
+            plan.has_dangling_optimistic = true
         }
     }
 }
@@ -1873,6 +2826,9 @@ func auditSplitPlan(plan: &mut SplitPlan, src: []u8) {
             entry.explicit_browser = true
         } else if plan.blocks[i].kind == SplitBlockKind.Live {
             entry.dirs.has_live = true
+            entry.explicit_browser = true
+        } else if plan.blocks[i].kind == SplitBlockKind.Optimistic {
+            entry.dirs.has_island = true
             entry.explicit_browser = true
         } else if plan.blocks[i].kind == SplitBlockKind.Wasm {
             entry.dirs.has_wasm_compute = true
@@ -1900,9 +2856,20 @@ func auditSplitPlan(plan: &mut SplitPlan, src: []u8) {
             plan.truncated = true
         }
         if isClientBlockKind(plan.blocks[i].kind) {
+            let bkind = plan.blocks[i].kind
+            let bhas_func = plan.blocks[i].has_func_decl
+            let leak_src = if (bkind == SplitBlockKind.Optimistic || bkind == SplitBlockKind.Live) && !bhas_func {
+                src[plan.blocks[i].body_start..plan.blocks[i].body_end]
+            } else if (bkind == SplitBlockKind.Optimistic || bkind == SplitBlockKind.Live) && plan.blocks[i].func_start < plan.blocks[i].body_start {
+                src[plan.blocks[i].func_start..plan.blocks[i].full_end]
+            } else if bkind == SplitBlockKind.Optimistic || bkind == SplitBlockKind.Live {
+                src[plan.blocks[i].body_start..plan.blocks[i].body_end]
+            } else {
+                bsrc
+            }
             var leak_buf: [48]u8
             var llen: usize = 0
-            let (leaked, leak_ok) = checkClientLeakedServerSym(plan, bsrc, &mut leak_buf, &mut llen)
+            let (leaked, leak_ok) = checkClientLeakedServerSym(plan, leak_src, bkind, bhas_func, &mut leak_buf, &mut llen)
             if !leak_ok {
                 plan.truncated = true
             }
@@ -1946,14 +2913,27 @@ func auditSplitPlan(plan: &mut SplitPlan, src: []u8) {
         }
     }
     if !plan.has_cap_escape && !plan.has_leaked_symbol && !plan.truncated && !plan.syntax_error {
+        resolveReactiveBindings(plan)
+    }
+    if !plan.has_cap_escape && !plan.has_leaked_symbol && !plan.truncated && !plan.syntax_error && !plan.has_dangling_invalidation && !plan.has_dangling_optimistic && !plan.has_dangling_read && !plan.has_ambiguous_invalidation {
         validateShorthandBlocks(plan, src)
     }
-    plan.safe = SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, audit_ok)
+    if !plan.has_cap_escape && !plan.has_leaked_symbol && !plan.truncated && !plan.syntax_error && !plan.has_dangling_invalidation && !plan.has_dangling_optimistic && !plan.has_dangling_read && !plan.has_ambiguous_invalidation {
+        validateReactiveGraphBounds(plan, src)
+    }
+    let reactive_ok = ReactiveSplitSafe(plan.has_dangling_invalidation, plan.has_dangling_optimistic, plan.has_dangling_read) && !plan.has_ambiguous_invalidation && !plan.has_graph_cycle && !plan.has_graph_overflow
+    plan.safe = SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, audit_ok) && reactive_ok
     if !plan.safe {
         if plan.has_cap_escape {
             setPlanError(plan, ERR_SPLIT_CAP_ESCAPE, b"cross-tier capability escape into client/wasm/GPU block")
         } else if plan.has_leaked_symbol {
             setPlanError(plan, ERR_SPLIT_SYMBOL_LEAK, b"server symbol leaked into client/wasm/GPU block")
+        } else if plan.has_dangling_invalidation {
+            setPlanError(plan, ERR_SPLIT_DANGLING_REF, b"dangling @action invalidates() target (no matching @query/@derive)")
+        } else if plan.has_dangling_optimistic {
+            setPlanError(plan, ERR_SPLIT_DANGLING_REF, b"dangling @optimistic target (no matching @action)")
+        } else if plan.has_dangling_read {
+            setPlanError(plan, ERR_SPLIT_DANGLING_REF, b"dangling reads()/subscribes() target (no matching @query/@derive)")
         } else if plan.truncated {
             setPlanError(plan, ERR_SPLIT_TRUNCATED, b"split plan truncated (path or identifier overflow); fail closed")
         } else if plan.syntax_error {
@@ -2131,18 +3111,87 @@ func emitCapsJsonArray(mut out: []mut u8, pos: usize, c: &placement.CapFlags) ->
 }
 
 // ---------------------------------------------------------------------------
-// Per-tier source emitters (real, compilable Kuda artifacts)
+// Reactive shorthand metadata extractors
 // ---------------------------------------------------------------------------
-// EmitStaticGen emits `static_gen.kd` (`BuildTime` tier — 0 B JS / 0 B Wasm).
-func EmitStaticGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
-    guard StaticTierZeroBudget(true, 0u64, 0u64) else {
-        fail ERR_SPLIT_CAP_ESCAPE
+func unquoteValue(val: []u8, mut out: []mut u8, out_len: &mut usize) -> bool {
+    var v = text.TrimAscii(val)
+    if v.len >= 2 && ((v[0] == BYTE_QUOTE && v[v.len - 1] == BYTE_QUOTE) || (v[0] == BYTE_SQUOTE && v[v.len - 1] == BYTE_SQUOTE)) {
+        v = v[1..v.len - 1]
     }
-    var n = text.Put(out, 0, b"// Generated by shimu.web.split (BuildTime tier — 0 B JS, 0 B Wasm).\npkg staticgen\n\n")
-    n = emitUsizeConst(out, n, b"SPLIT_STATIC_BLOCK_COUNT", plan.static_count)
-    n = emitU64Const(out, n, b"SPLIT_STATIC_JS_BYTES", 0u64)
-    n = emitU64Const(out, n, b"SPLIT_STATIC_WASM_BYTES", 0u64)
-    n = text.Put(out, n, b"\nconst SPLIT_STATIC_HTML: []u8 = b\"")
+    return clampCopy(out, v, out_len)
+}
+
+func extractBodyKV(body: []u8, want_key: []u8, mut out: []mut u8, out_len: &mut usize) -> bool {
+    *out_len = 0
+    var pos: usize = 0
+    while pos < body.len {
+        let end = findByteFrom(body, pos, BYTE_LF)
+        let (key, val, ok, skip) = parseIslandStateLine(body[pos..end])
+        pos = end + 1
+        if !ok || skip {
+            continue
+        }
+        if text.Equal(key, want_key) {
+            return unquoteValue(val, out, out_len)
+        }
+    }
+    return false
+}
+
+func inferDeriveComputeConst(body: []u8) -> []u8 {
+    var op_buf: [32]u8
+    var op_len: usize = 0
+    var candidate = text.TrimAscii(body)
+    if extractBodyKV(body, b"op", op_buf[..], &mut op_len) && op_len > 0 {
+        candidate = op_buf[0..op_len]
+    } else if extractBodyKV(body, b"compute", op_buf[..], &mut op_len) && op_len > 0 {
+        candidate = op_buf[0..op_len]
+    }
+    if text.Find(candidate, b"sum").is_some() {
+        return b"graph.DERIVE_SUM_I64"
+    }
+    if text.Find(candidate, b"clamp_pos").is_some() {
+        return b"graph.DERIVE_CLAMP_POS"
+    }
+    if text.Find(candidate, b"mod2").is_some() {
+        return b"graph.DERIVE_MOD2"
+    }
+    if text.Find(candidate, b"nonempty").is_some() {
+        return b"graph.DERIVE_NONEMPTY"
+    }
+    if text.Find(candidate, b"upper").is_some() {
+        return b"graph.DERIVE_UPPER"
+    }
+    if text.Find(candidate, b"concat_pipe").is_some() {
+        return b"graph.DERIVE_CONCAT_PIPE"
+    }
+    if text.Find(candidate, b"count").is_some() {
+        return b"graph.DERIVE_COUNT_PARENTS"
+    }
+    if text.Find(candidate, b"const").is_some() {
+        return b"graph.DERIVE_CONST"
+    }
+    return b"graph.DERIVE_COPY"
+}
+
+func findBlockUpstreamQuery(plan: &SplitPlan, block_idx: usize) -> usize {
+    if block_idx < plan.block_count && plan.blocks[block_idx].kind == SplitBlockKind.Query {
+        return block_idx
+    }
+    for ei in 0..plan.dep_edge_count {
+        let e = &plan.dep_edges[ei]
+        if e.kind == SplitEdgeKind.Reads && e.resolved && e.from_block == block_idx {
+            let ti = e.to_block
+            if ti < plan.block_count && plan.blocks[ti].kind == SplitBlockKind.Query {
+                return ti
+            }
+        }
+    }
+    return plan.block_count
+}
+
+func emitStaticHtmlBytes(mut out: []mut u8, pos: usize, plan: &SplitPlan, src: []u8) -> usize {
+    var n = text.Put(out, pos, b"const SPLIT_STATIC_HTML: []u8 = b\"")
     var first = true
     for i in 0..plan.block_count {
         let b = &plan.blocks[i]
@@ -2172,16 +3221,386 @@ func EmitStaticGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             }
         }
     }
-    n = text.Put(out, n, b"\"\n\nfunc StaticHTML() -> []u8 {\n    return SPLIT_STATIC_HTML\n}\n\nfunc StaticBlockCount() -> usize {\n    return SPLIT_STATIC_BLOCK_COUNT\n}\n\nfunc StaticJsBytes() -> u64 {\n    return SPLIT_STATIC_JS_BYTES\n}\n\nfunc StaticWasmBytes() -> u64 {\n    return SPLIT_STATIC_WASM_BYTES\n}\n")
+    return text.Put(out, n, b"\"\n")
+}
+
+// ---------------------------------------------------------------------------
+// Per-tier source emitters (real, compilable Kuda artifacts)
+// ---------------------------------------------------------------------------
+// EmitStaticGen emits `static_gen.kd` (`BuildTime` tier — 0 B JS / 0 B Wasm).
+func EmitStaticGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
+    guard StaticTierZeroBudget(true, 0u64, 0u64) else {
+        fail ERR_SPLIT_CAP_ESCAPE
+    }
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (BuildTime tier — 0 B JS, 0 B Wasm).\n")
+    if plan.is_reactive {
+        n = text.Put(out, n, b"pkg main\n\n")
+    } else {
+        n = text.Put(out, n, b"pkg staticgen\n\n")
+    }
+    n = emitUsizeConst(out, n, b"SPLIT_STATIC_BLOCK_COUNT", plan.static_count)
+    n = emitU64Const(out, n, b"SPLIT_STATIC_JS_BYTES", 0u64)
+    n = emitU64Const(out, n, b"SPLIT_STATIC_WASM_BYTES", 0u64)
+    n = text.Byte(out, n, BYTE_LF)
+    n = emitStaticHtmlBytes(out, n, plan, src)
+    n = text.Put(out, n, b"\nfunc StaticHTML() -> []u8 {\n    return SPLIT_STATIC_HTML\n}\n\nfunc StaticBlockCount() -> usize {\n    return SPLIT_STATIC_BLOCK_COUNT\n}\n\nfunc StaticJsBytes() -> u64 {\n    return SPLIT_STATIC_JS_BYTES\n}\n\nfunc StaticWasmBytes() -> u64 {\n    return SPLIT_STATIC_WASM_BYTES\n}\n")
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
     }
     return n
 }
 
-// EmitServerGen emits `server_gen.kd` (`ServerNative` tier — capability-checked RPC).
+// EmitGraphGen emits `graph_gen.kd` wiring every `@query`, `@derive`, `@action`,
+// and `@live` node into `shimu.web.graph.Graph` + `ScopedHub` + atomic batch
+// propagation (`PropagateBatchCommitted`) + revision-aware KDB1/SSE replay ring.
+func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
+    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) && ReactiveSplitSafe(plan.has_dangling_invalidation, plan.has_dangling_optimistic, plan.has_dangling_read) && !plan.has_ambiguous_invalidation && !plan.has_graph_cycle && !plan.has_graph_overflow else {
+        fail if plan.error_code != 0 {
+            plan.error_code
+        } else {
+            ERR_SPLIT_DANGLING_REF
+        }
+    }
+    var query_count: usize = 0
+    var derive_count: usize = 0
+    var action_count: usize = 0
+    var live_count: usize = 0
+    for i in 0..plan.block_count {
+        let k = plan.blocks[i].kind
+        if k == SplitBlockKind.Query {
+            query_count += 1
+        } else if k == SplitBlockKind.Derive {
+            derive_count += 1
+        } else if k == SplitBlockKind.Action {
+            action_count += 1
+        } else if k == SplitBlockKind.Live {
+            live_count += 1
+        }
+    }
+    if !plan.is_reactive {
+        var n = text.Put(out, 0, b"// Generated by shimu.web.split (non-reactive manifest).\npkg graphgen\n\n")
+        n = emitUsizeConst(out, n, b"SPLIT_GRAPH_QUERY_COUNT", query_count)
+        n = emitUsizeConst(out, n, b"SPLIT_GRAPH_DERIVE_COUNT", derive_count)
+        n = emitUsizeConst(out, n, b"SPLIT_GRAPH_ACTION_COUNT", action_count)
+        n = emitUsizeConst(out, n, b"SPLIT_GRAPH_LIVE_COUNT", live_count)
+        n = emitUsizeConst(out, n, b"SPLIT_GRAPH_EDGE_COUNT", plan.dep_edge_count)
+        n = text.Put(out, n, b"\nfunc GraphIsReactive() -> bool {\n    return false\n}\n")
+        guard n <= out.len else {
+            fail ERR_SPLIT_NOSPC
+        }
+        return n
+    }
+
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (zero-glue shimu.web.graph + KDB1 batch engine).\npkg main\n\nimport (\n    std.text\n    shimu.web.graph\n    shimu.web.kdb\n    shimu.web.live\n)\n\n")
+    n = emitUsizeConst(out, n, b"SPLIT_GRAPH_QUERY_COUNT", query_count)
+    n = emitUsizeConst(out, n, b"SPLIT_GRAPH_DERIVE_COUNT", derive_count)
+    n = emitUsizeConst(out, n, b"SPLIT_GRAPH_ACTION_COUNT", action_count)
+    n = emitUsizeConst(out, n, b"SPLIT_GRAPH_LIVE_COUNT", live_count)
+    n = emitUsizeConst(out, n, b"SPLIT_GRAPH_EDGE_COUNT", plan.dep_edge_count)
+    n = text.Put(out, n, b"const FRAME_HISTORY_CAP: usize = 16\nconst ACTION_MODE_SET: u8 = 1u8\nconst ACTION_MODE_INC: u8 = 2u8\n\n")
+
+    var ai: usize = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind == SplitBlockKind.Action {
+            n = text.Put(out, n, b"const ACTION_")
+            n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
+            n = text.Put(out, n, b": u32 = ")
+            n = putU64(out, n, ai as u64)
+            n = text.Put(out, n, b"u32\n")
+            ai += 1
+        }
+    }
+
+    n = text.Put(out, n, b"\nstruct FrameHistEntry {\n    rev: u64,\n    len: usize,\n    data: [1024]u8,\n}\n\nstruct ReactiveState {\n    g: graph.Graph,\n    hub: graph.ScopedHub,\n    hist: [16]FrameHistEntry,\n    hist_count: usize,\n    hist_head: usize,\n    last_kdb: [1024]u8,\n    last_kdb_len: usize,\n    tick_ms: u64,\n}\n\n")
+
+    n = text.Put(out, n, b"func graphParseI64(s: []u8) -> (i64, bool) {\n    guard s.len > 0 else { return (0i64, false) }\n    var i: usize = 0\n    var neg = false\n    if s[0] == 45u8 { neg = true; i = 1 }\n    guard i < s.len else { return (0i64, false) }\n    var acc: i64 = 0i64\n    while i < s.len {\n        let c = s[i]\n        guard c >= 48u8 && c <= 57u8 else { return (0i64, false) }\n        guard acc <= 922337203685477580i64 else { return (0i64, false) }\n        acc = acc * 10i64 + ((c - 48u8) as i64)\n        i += 1\n    }\n    return if neg { (0i64 - acc, true) } else { (acc, true) }\n}\n\n")
+
+    n = text.Put(out, n, b"func resolveActionVal(cur: []u8, mode: u8, payload: []u8, mut out: []mut u8) -> ([]u8, bool) {\n    if mode == ACTION_MODE_SET {\n        guard payload.len > 0 && payload.len <= out.len && payload.len <= graph.MAX_VAL_LEN else { return (b\"\", false) }\n        let p = text.Put(out, 0, payload)\n        return (out[0..p], true)\n    }\n    if mode == ACTION_MODE_INC {\n        let (v, ok) = graphParseI64(cur)\n        guard ok && v < 0x7fffffffffffffffi64 else { return (b\"\", false) }\n        let nl = text.FmtI64(v + 1i64, out)\n        guard nl <= out.len else { return (b\"\", false) }\n        return (out[0..nl], true)\n    }\n    return (b\"\", false)\n}\n\n")
+
+    n = text.Put(out, n, b"func recordLastFrame(st: &mut ReactiveState, rev: u64) {\n    let flen = st.g.last_frame_len\n    guard flen > 0 && flen <= st.last_kdb.len && flen <= st.g.last_frame.len else { return }\n    for i in 0..flen { st.last_kdb[i] = st.g.last_frame[i] }\n    st.last_kdb_len = flen\n    let slot = st.hist_head\n    st.hist[slot].rev = rev\n    st.hist[slot].len = flen\n    for i in 0..flen { st.hist[slot].data[i] = st.g.last_frame[i] }\n    st.hist_head = (st.hist_head + 1) % FRAME_HISTORY_CAP\n    if st.hist_count < FRAME_HISTORY_CAP { st.hist_count += 1 }\n}\n\n")
+
+    n = text.Put(out, n, b"func findHistFrame(st: &ReactiveState, rev: u64) -> ?usize {\n    for i in 0..st.hist_count {\n        if st.hist[i].rev == rev && st.hist[i].len > 0 { return some(i) }\n    }\n    return none\n}\n\n")
+
+    n = text.Put(out, n, b"func GraphIsReactive() -> bool { return true }\nfunc GraphRevision(st: &ReactiveState) -> u64 { return st.g.revision }\nfunc CurrentKdbFrame(st: &ReactiveState) -> []u8 { return st.last_kdb[0..st.last_kdb_len] }\nfunc GraphNodeValue(st: &ReactiveState, name: []u8) -> []u8 {\n    let id = st.g.FindNode(name)\n    guard id.is_some() else { return b\"\" }\n    return st.g.NodeValue(id.val)\n}\n\n")
+
+    n = text.Put(out, n, b"func ActionIdByName(name: []u8) -> i32 {\n")
+    ai = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind == SplitBlockKind.Action {
+            n = text.Put(out, n, b"    if text.Equal(name, ")
+            n = putKudaBytesLit(out, n, b.symbol[0..b.symbol_len])
+            n = text.Put(out, n, b") { return ")
+            n = putU64(out, n, ai as u64)
+            n = text.Put(out, n, b" }\n")
+            ai += 1
+        }
+    }
+    n = text.Put(out, n, b"    return -1\n}\n\nfunc ActionRequiredRole(action_id: u32) -> []u8 {\n")
+    ai = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind == SplitBlockKind.Action {
+            if b.role_len > 0 {
+                n = text.Put(out, n, b"    if action_id == ")
+                n = putU64(out, n, ai as u64)
+                n = text.Put(out, n, b"u32 { return ")
+                n = putKudaBytesLit(out, n, b.role[0..b.role_len])
+                n = text.Put(out, n, b" }\n")
+            }
+            ai += 1
+        }
+    }
+    n = text.Put(out, n, b"    return b\"\"\n}\n\n")
+
+    // Emit BuildSnapshotKdbFrame encoding every @query/@derive node at current rev.
+    n = text.Put(out, n, b"func BuildSnapshotKdbFrame(st: &ReactiveState, mut out: []mut u8) -> usize {\n    var w: kdb.Writer\n    guard w.Init(out) && w.SetRevision((st.g.revision & 0xffffffffu64) as u32) else { return 0 }\n")
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Query && b.kind != SplitBlockKind.Derive {
+            continue
+        }
+        let sym = b.symbol[0..b.symbol_len]
+        n = text.Put(out, n, b"    guard w.Text(kdb.HashID(")
+        n = putKudaBytesLit(out, n, sym)
+        n = text.Put(out, n, b"), GraphNodeValue(st, ")
+        n = putKudaBytesLit(out, n, sym)
+        n = text.Put(out, n, b")) else { return 0 }\n")
+    }
+    n = text.Put(out, n, b"    return w.Finish()\n}\n\n")
+
+    // Emit EncodeSseEvent and EncodeSseReplay sized for worst-case max snapshot
+    // (<= 4608 B raw KDB1 -> <= 6144 B base64).
+    n = text.Put(out, n, b"func encodeSseOne(mut out: []mut u8, pos: usize, rev: u64, frame: []u8) -> usize {\n    var b64: [6200]u8\n    let enc = text.EncodeBase64(frame, b64[..])\n    guard enc.is_some() else { return text.Bad() }\n    var nb: [24]u8\n    let rs = text.FormatU64(rev, nb[..]) ?? b\"0\"\n    var p = text.Put(out, pos, b\"retry: 250\\nevent: kdb\\nid: \")\n    p = text.Put(out, p, rs)\n    p = text.Put(out, p, b\"\\ndata: \")\n    p = text.Put(out, p, enc.val)\n    p = text.Put(out, p, b\"\\n\\n\")\n    return if p <= out.len { p } else { text.Bad() }\n}\n\n")
+    n = text.Put(out, n, b"func EncodeSseReplay(st: &ReactiveState, since_rev: u64, mut out: []mut u8) -> usize {\n    let cur = st.g.revision\n    if since_rev > 0u64 && since_rev == cur {\n        return 0\n    }\n    if since_rev > 0u64 && cur > since_rev && (cur - since_rev) <= (FRAME_HISTORY_CAP as u64) {\n        var p: usize = 0\n        var all_found = true\n        var r = since_rev + 1u64\n        while r <= cur {\n            let idx = findHistFrame(st, r)\n            if idx.is_none() {\n                all_found = false\n                break\n            }\n            let hi = idx.val\n            p = encodeSseOne(out, p, r, st.hist[hi].data[0..st.hist[hi].len])\n            if p == text.Bad() {\n                all_found = false\n                break\n            }\n            r += 1u64\n        }\n        if all_found && p > 0 { return p }\n    }\n    var snap: [4608]u8\n    let sn = BuildSnapshotKdbFrame(st, snap[..])\n    guard sn > 0 else { return text.Bad() }\n    return encodeSseOne(out, 0, cur, snap[0..sn])\n}\n\n")
+
+    // Emit InitReactiveState using single atomic PropagateBatchCommitted for initial seeds.
+    n = text.Put(out, n, b"func InitReactiveState(st: &mut ReactiveState) -> bool {\n    st.g.Init()\n    st.hub.Init()\n    st.hist_count = 0\n    st.hist_head = 0\n    st.last_kdb_len = 0\n    st.tick_ms = 1u64\n")
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Query {
+            continue
+        }
+        let sym = b.symbol[0..b.symbol_len]
+        var sname: [64]u8
+        var sn = text.Put(sname[..], 0, b"src_")
+        sn = text.Put(sname[..], sn, sym)
+        n = text.Put(out, n, b"    let src_")
+        n = putSafeIdent(out, n, sym)
+        n = text.Put(out, n, b" = st.g.AddSourceKey(")
+        n = putKudaBytesLit(out, n, sname[0..sn])
+        n = text.Put(out, n, b", ")
+        n = putKudaBytesLit(out, n, sym)
+        n = text.Put(out, n, b", false)\n    guard src_")
+        n = putSafeIdent(out, n, sym)
+        n = text.Put(out, n, b".is_some() else { return false }\n    let n_")
+        n = putSafeIdent(out, n, sym)
+        n = text.Put(out, n, b" = st.g.AddQueryNode(")
+        n = putKudaBytesLit(out, n, sym)
+        n = text.Put(out, n, b", src_")
+        n = putSafeIdent(out, n, sym)
+        n = text.Put(out, n, b".val, ")
+        n = putKudaBytesLit(out, n, sym)
+        n = text.Put(out, n, b", 60000u64)\n    guard n_")
+        n = putSafeIdent(out, n, sym)
+        n = text.Put(out, n, b".is_some() else { return false }\n")
+    }
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Derive {
+            continue
+        }
+        let sym = b.symbol[0..b.symbol_len]
+        let cid = deriveOpConst(b.derive_op)
+        n = text.Put(out, n, b"    let n_")
+        n = putSafeIdent(out, n, sym)
+        n = text.Put(out, n, b" = st.g.AddDerivedNode(")
+        n = putKudaBytesLit(out, n, sym)
+        n = text.Put(out, n, b", ")
+        n = text.Put(out, n, cid)
+        n = text.Put(out, n, b")\n    guard n_")
+        n = putSafeIdent(out, n, sym)
+        n = text.Put(out, n, b".is_some() else { return false }\n")
+    }
+    for ei in 0..plan.dep_edge_count {
+        let e = &plan.dep_edges[ei]
+        if e.kind == SplitEdgeKind.Reads && e.resolved {
+            let from_sym = plan.blocks[e.from_block].symbol[0..plan.blocks[e.from_block].symbol_len]
+            let to_sym = plan.blocks[e.to_block].symbol[0..plan.blocks[e.to_block].symbol_len]
+            n = text.Put(out, n, b"    guard st.g.AddEdge(n_")
+            n = putSafeIdent(out, n, to_sym)
+            n = text.Put(out, n, b".val, n_")
+            n = putSafeIdent(out, n, from_sym)
+            n = text.Put(out, n, b".val) else { return false }\n")
+        }
+    }
+    var sink_idx: usize = 0
+    for ei in 0..plan.dep_edge_count {
+        let e = &plan.dep_edges[ei]
+        if e.kind == SplitEdgeKind.Subscribes && e.resolved {
+            let to_sym = plan.blocks[e.to_block].symbol[0..plan.blocks[e.to_block].symbol_len]
+            n = text.Put(out, n, b"    let sink_")
+            n = putU64(out, n, sink_idx as u64)
+            n = text.Put(out, n, b" = st.g.AddViewSink(b\"sink_")
+            n = putU64(out, n, sink_idx as u64)
+            n = text.Put(out, n, b"\", ")
+            n = putKudaBytesLit(out, n, to_sym)
+            n = text.Put(out, n, b", kdb.KDB_TEXT, b\"\", b\"\", b\"\")\n    guard sink_")
+            n = putU64(out, n, sink_idx as u64)
+            n = text.Put(out, n, b".is_some() && st.g.AddEdge(n_")
+            n = putSafeIdent(out, n, to_sym)
+            n = text.Put(out, n, b".val, sink_")
+            n = putU64(out, n, sink_idx as u64)
+            n = text.Put(out, n, b".val) else { return false }\n")
+            sink_idx += 1
+        }
+    }
+    if sink_idx == 0 {
+        for i in 0..plan.block_count {
+            let b = &plan.blocks[i]
+            if b.kind != SplitBlockKind.Query && b.kind != SplitBlockKind.Derive {
+                continue
+            }
+            let sym = b.symbol[0..b.symbol_len]
+            n = text.Put(out, n, b"    let sink_")
+            n = putU64(out, n, sink_idx as u64)
+            n = text.Put(out, n, b" = st.g.AddViewSink(b\"sink_")
+            n = putU64(out, n, sink_idx as u64)
+            n = text.Put(out, n, b"\", ")
+            n = putKudaBytesLit(out, n, sym)
+            n = text.Put(out, n, b", kdb.KDB_TEXT, b\"\", b\"\", b\"\")\n    guard sink_")
+            n = putU64(out, n, sink_idx as u64)
+            n = text.Put(out, n, b".is_some() && st.g.AddEdge(n_")
+            n = putSafeIdent(out, n, sym)
+            n = text.Put(out, n, b".val, sink_")
+            n = putU64(out, n, sink_idx as u64)
+            n = text.Put(out, n, b".val) else { return false }\n")
+            sink_idx += 1
+        }
+    }
+    n = text.Put(out, n, b"    guard st.g.Compile() else { return false }\n    let _ = st.hub.Subscribe(b\"*\", b\"*\", live.MATCH_PREFIX, b\"\", b\"\", -1)\n")
+    if query_count > 0 {
+        n = text.Put(out, n, b"    var init_ops: [")
+        n = putU64(out, n, query_count as u64)
+        n = text.Put(out, n, b"]graph.Mutation\n")
+        var qi: usize = 0
+        for i in 0..plan.block_count {
+            let b = &plan.blocks[i]
+            if b.kind != SplitBlockKind.Query {
+                continue
+            }
+            let sym = b.symbol[0..b.symbol_len]
+            var init_buf: [64]u8
+            var init_len: usize = 0
+            let body = src[b.body_start..b.body_end]
+            if !extractBodyKV(body, b"initial", init_buf[..], &mut init_len) {
+                if !extractBodyKV(body, b"seed", init_buf[..], &mut init_len) {
+                    let _ = extractBodyKV(body, b"value", init_buf[..], &mut init_len)
+                }
+            }
+            n = text.Put(out, n, b"    init_ops[")
+            n = putU64(out, n, qi as u64)
+            n = text.Put(out, n, b"] = graph.NewKvSet(")
+            n = putKudaBytesLit(out, n, sym)
+            n = text.Put(out, n, b", ")
+            if init_len > 0 {
+                n = putKudaBytesLit(out, n, init_buf[0..init_len])
+            } else {
+                n = putKudaBytesLit(out, n, b"0")
+            }
+            n = text.Put(out, n, b")\n")
+            qi += 1
+        }
+        n = text.Put(out, n, b"    let init_res = graph.PropagateBatchCommitted(&mut st.g, &mut st.hub, init_ops[..], st.tick_ms)\n    guard !init_res.overflow else { return false }\n    st.tick_ms += 1u64\n    if init_res.frame_bytes > 0 && st.g.last_frame_len <= st.last_kdb.len {\n        recordLastFrame(st, init_res.revision)\n    }\n")
+    }
+    n = text.Put(out, n, b"    return true\n}\n\n")
+
+    // Emit ApplyAction returning !usize (error code on invalid input or graph overflow).
+    n = text.Put(out, n, b"func ApplyAction(st: &mut ReactiveState, action_id: u32, mode: u8, payload: []u8, mut out_kdb: []mut u8) -> !usize {\n    var vbuf: [128]u8\n")
+    ai = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Action {
+            continue
+        }
+        var inv_count: usize = 0
+        for ei in 0..plan.dep_edge_count {
+            let e = &plan.dep_edges[ei]
+            if e.kind == SplitEdgeKind.Invalidates && e.resolved && e.from_block == i {
+                inv_count += 1
+            }
+        }
+        n = text.Put(out, n, b"    if action_id == ")
+        n = putU64(out, n, ai as u64)
+        n = text.Put(out, n, b"u32 {\n")
+        if inv_count == 0 {
+            n = text.Put(out, n, b"        return 0\n    }\n")
+        } else {
+            n = text.Put(out, n, b"        var ops: [")
+            n = putU64(out, n, inv_count as u64)
+            n = text.Put(out, n, b"]graph.Mutation\n")
+            var oi: usize = 0
+            for ei in 0..plan.dep_edge_count {
+                let e = &plan.dep_edges[ei]
+                if e.kind == SplitEdgeKind.Invalidates && e.resolved && e.from_block == i {
+                    let qidx = e.root_query_block
+                    let qsym = plan.blocks[qidx].symbol[0..plan.blocks[qidx].symbol_len]
+                    n = text.Put(out, n, b"        let (nv_")
+                    n = putU64(out, n, oi as u64)
+                    n = text.Put(out, n, b", ok_")
+                    n = putU64(out, n, oi as u64)
+                    n = text.Put(out, n, b") = resolveActionVal(GraphNodeValue(st, ")
+                    n = putKudaBytesLit(out, n, qsym)
+                    n = text.Put(out, n, b"), mode, payload, vbuf[..])\n        guard ok_")
+                    n = putU64(out, n, oi as u64)
+                    n = text.Put(out, n, b" else { fail 22 }\n        ops[")
+                    n = putU64(out, n, oi as u64)
+                    n = text.Put(out, n, b"] = graph.NewKvSet(")
+                    n = putKudaBytesLit(out, n, qsym)
+                    n = text.Put(out, n, b", nv_")
+                    n = putU64(out, n, oi as u64)
+                    n = text.Put(out, n, b")\n")
+                    oi += 1
+                }
+            }
+            n = text.Put(out, n, b"        let res = graph.PropagateBatchCommitted(&mut st.g, &mut st.hub, ops[..], st.tick_ms)\n        guard !res.overflow else { fail 28 }\n        st.tick_ms += 1u64\n        if res.frame_bytes == 0 || st.g.last_frame_len == 0 { return 0 }\n        guard st.g.last_frame_len <= st.last_kdb.len && st.g.last_frame_len <= out_kdb.len else { fail 28 }\n        recordLastFrame(st, res.revision)\n        for bi in 0..st.g.last_frame_len { out_kdb[bi] = st.last_kdb[bi] }\n        return st.g.last_frame_len\n    }\n")
+        }
+        ai += 1
+    }
+    n = text.Put(out, n, b"    fail 2\n}\n\n")
+
+    // Emit full RFC 8259 + </script>-safe JSON string escaping and RenderSnapshotJSON.
+    n = text.Put(out, n, b"func putHexLower(v: u8) -> u8 { return if v < 10u8 { 48u8 + v } else { 87u8 + v } }\n\nfunc putJsonScriptEsc(mut out: []mut u8, pos: usize, s: []u8) -> usize {\n    guard pos != text.Bad() && pos <= out.len else { return text.Bad() }\n    var n = text.Byte(out, pos, 34u8)\n    for ch in s {\n        if ch == 34u8 { n = text.Put(out, n, b\"\\\\\\\"\") }\n        else if ch == 92u8 { n = text.Put(out, n, b\"\\\\\\\\\") }\n        else if ch == 8u8 { n = text.Put(out, n, b\"\\\\b\") }\n        else if ch == 12u8 { n = text.Put(out, n, b\"\\\\f\") }\n        else if ch == 10u8 { n = text.Put(out, n, b\"\\\\n\") }\n        else if ch == 13u8 { n = text.Put(out, n, b\"\\\\r\") }\n        else if ch == 9u8 { n = text.Put(out, n, b\"\\\\t\") }\n        else if ch == 60u8 { n = text.Put(out, n, b\"\\\\u003c\") }\n        else if ch == 62u8 { n = text.Put(out, n, b\"\\\\u003e\") }\n        else if ch == 38u8 { n = text.Put(out, n, b\"\\\\u0026\") }\n        else if ch < 32u8 {\n            n = text.Put(out, n, b\"\\\\u00\")\n            n = text.Byte(out, n, putHexLower(ch >> 4u8))\n            n = text.Byte(out, n, putHexLower(ch & 15u8))\n        } else {\n            n = text.Byte(out, n, ch)\n        }\n        if n == text.Bad() || n > out.len { return text.Bad() }\n    }\n    n = text.Byte(out, n, 34u8)\n    return if n <= out.len { n } else { text.Bad() }\n}\n\n")
+    n = text.Put(out, n, b"func RenderSnapshotJSON(st: &ReactiveState, mut out: []mut u8) -> usize {\n    var n = text.Put(out, 0, b\"{\\\"revision\\\":\")\n    var nb: [24]u8\n    n = text.Put(out, n, text.FormatU64(st.g.revision, nb[..]) ?? b\"0\")\n    n = text.Put(out, n, b\",\\\"nodes\\\":{\")\n")
+    var first_node = true
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Query && b.kind != SplitBlockKind.Derive {
+            continue
+        }
+        let sym = b.symbol[0..b.symbol_len]
+        if !first_node {
+            n = text.Put(out, n, b"    n = text.Byte(out, n, 44u8)\n")
+        }
+        first_node = false
+        n = text.Put(out, n, b"    n = putJsonScriptEsc(out, n, ")
+        n = putKudaBytesLit(out, n, sym)
+        n = text.Put(out, n, b")\n    n = text.Byte(out, n, 58u8)\n    n = putJsonScriptEsc(out, n, GraphNodeValue(st, ")
+        n = putKudaBytesLit(out, n, sym)
+        n = text.Put(out, n, b"))\n    if n == text.Bad() || n > out.len { return text.Bad() }\n")
+    }
+    n = text.Put(out, n, b"    n = text.Put(out, n, b\"}}\")\n    return if n <= out.len { n } else { text.Bad() }\n}\n")
+    guard n <= out.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    return n
+}
+
+// EmitServerGen emits `server_gen.kd` (`ServerNative` tier — capability-checked RPC
+// or zero-glue reactive HTTP server when `plan.is_reactive`).
 func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
-    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) && ReactiveSplitSafe(plan.has_dangling_invalidation, plan.has_dangling_optimistic, plan.has_dangling_read) else {
         fail if plan.error_code != 0 {
             plan.error_code
         } else {
@@ -2207,7 +3626,15 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             cap_db_secret = cap_db_secret || b.caps.cap_db_secret
         }
     }
-    var n = text.Put(out, 0, b"// Generated by shimu.web.split (ServerNative tier — capability-checked RPC).\npkg servergen\n\nimport std.text\n\n")
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (ServerNative tier — capability-checked RPC).\n")
+    if plan.is_reactive {
+        n = text.Put(out, n, b"pkg main\n\nimport (\n    std.http\n    std.json\n    std.text\n    shimu.net.server as kserver\n    shimu.web.action\n    shimu.web.auth\n    shimu.web.stream\n)\n\n")
+    } else {
+        n = text.Put(out, n, b"pkg servergen\n\n")
+        if plan.server_count > 0 {
+            n = text.Put(out, n, b"import std.text\n\n")
+        }
+    }
     n = emitUsizeConst(out, n, b"SPLIT_SERVER_BLOCK_COUNT", plan.server_count)
     n = emitBoolConst(out, n, b"SERVER_CAP_FS", cap_fs)
     n = emitBoolConst(out, n, b"SERVER_CAP_ENV", cap_env)
@@ -2248,13 +3675,28 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             n = text.Put(out, n, code)
             n = text.Byte(out, n, BYTE_LF)
         } else {
-            // Preserve declarative SQL / non-func block spec faithfully as bytes.
             n = text.Put(out, n, b"const SPEC_")
             n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
             n = text.Put(out, n, b": []u8 = ")
             n = putKudaBytesLit(out, n, text.TrimAscii(src[b.body_start..b.body_end]))
             n = text.Byte(out, n, BYTE_LF)
         }
+    }
+    if plan.is_reactive {
+        n = text.Put(out, n, b"\n// Zero-glue HTTP server wired to static_gen.kd + graph_gen.kd.\n// RBAC resolves roles strictly from server-side authenticated session principals\n// bound to HMAC-signed session cookies (never from client-supplied role headers).\nconst MAX_SESSIONS: usize = 64\nconst MAX_ACTION_BODY: usize = 256\nstruct SessionPrincipal {\n    active: bool,\n    id: [16]u8,\n    roles: [64]u8,\n    roles_len: usize,\n}\nvar gReactive: ReactiveState\nvar gKeyBuf: [64]u8\nvar gKeys: auth.Keys\nvar gSessions: [64]SessionPrincipal\nvar gSessCursor: usize\nvar gIslandBuf: [32768]u8\nvar gIslandLen: usize\n\nfunc nowSec() -> i64 uses /clock:ro { return clock.mono_ns() / 1000000000i64 }\n\nfunc BindSessionPrincipal(sid: []u8, roles: []u8) -> bool {\n    guard sid.len == 16 && roles.len > 0 && roles.len <= 64 else { return false }\n    let slot = gSessCursor\n    gSessCursor = (gSessCursor + 1) % MAX_SESSIONS\n    gSessions[slot].active = true\n    for i in 0..16 { gSessions[slot].id[i] = sid[i] }\n    let rl = text.Put(gSessions[slot].roles[..], 0, roles)\n    gSessions[slot].roles_len = rl\n    return rl == roles.len\n}\n\nfunc LookupSessionRoles(sid: []u8) -> []u8 {\n    guard sid.len == 16 else { return b\"\" }\n    for i in 0..MAX_SESSIONS {\n        if gSessions[i].active && text.Equal(gSessions[i].id[..], sid) {\n            return gSessions[i].roles[0..gSessions[i].roles_len]\n        }\n    }\n    return b\"\"\n}\n\nfunc loadIslandAsset(path: str) uses /fs:ro {\n    gIslandLen = 0\n    let fd = fs.open_ro(path)\n    guard fd.err == 0 else { return }\n    defer fs.close(fd.val)\n    let sz = fs.fsize(fd.val)\n    guard sz.err == 0 && sz.val > 0u64 && (sz.val as usize) <= gIslandBuf.len else { return }\n    var total: usize = 0\n    let need = sz.val as usize\n    while total < need {\n        let rd = fs.pread(fd.val, total as u64, gIslandBuf[total..need])\n        if rd.err != 0 || rd.val == 0 { return }\n        total += rd.val\n    }\n    gIslandLen = total\n}\n\nfunc InitServer(secret: str) -> bool uses /rand:ro {\n    let ko = auth.FromSecretOrRandom(secret, gKeyBuf[..], false)\n    guard ko.is_some() else { return false }\n    gKeys = ko.val\n    for i in 0..MAX_SESSIONS { gSessions[i].active = false; gSessions[i].roles_len = 0 }\n    gSessCursor = 0\n    return InitReactiveState(&mut gReactive)\n}\n\nfunc parseServerPort(raw: []u8) -> (u16, bool) {\n    guard raw.len > 0 else { return (8080u16, true) }\n    var acc: u32 = 0u32\n    for b in raw {\n        guard b >= 48u8 && b <= 57u8 else { return (0u16, false) }\n        acc = acc * 10u32 + ((b - 48u8) as u32)\n        guard acc <= 65535u32 else { return (0u16, false) }\n    }\n    return (acc as u16, true)\n}\n\nfunc parseU64Ascii(raw: []u8) -> (u64, bool) {\n    let s = text.TrimAscii(raw)\n    guard s.len > 0 else { return (0u64, false) }\n    var acc: u64 = 0u64\n    for b in s {\n        guard b >= 48u8 && b <= 57u8 else { return (0u64, false) }\n        let d = (b - 48u8) as u64\n        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else { return (0u64, false) }\n        acc = acc * 10u64 + d\n    }\n    return (acc, true)\n}\n\nfunc parseSinceRev(req: &http.Request) -> u64 {\n    let lei = req.Header(b\"Last-Event-ID\")\n    if lei.len > 0 {\n        let (v, ok) = parseU64Ascii(lei)\n        if ok { return v }\n    }\n    let q = text.Find(req.target, b\"since=\")\n    if q.is_some() {\n        let rest = req.target[q.val + 6..req.target.len]\n        var end: usize = 0\n        while end < rest.len && rest[end] >= 48u8 && rest[end] <= 57u8 { end += 1 }\n        if end > 0 {\n            let (v, ok) = parseU64Ascii(rest[0..end])\n            if ok { return v }\n        }\n    }\n    return 0u64\n}\n\nfunc parseActionJsonStrict(body: []u8, mut op_out: []mut u8, op_len: &mut usize, mut val_out: []mut u8, val_len: &mut usize, mut tx_out: []mut u8, tx_len: &mut usize) -> bool {\n    *op_len = 0\n    *val_len = 0\n    *tx_len = 0\n    guard text.ValidUTF8(body) else { return false }\n    var p = json.SkipWs(body, 0)\n    guard p < body.len && body[p] == 123u8 else { return false }\n    p = json.SkipWs(body, p + 1)\n    guard p < body.len && body[p] != 125u8 else { return false }\n    var seen_op = false\n    var seen_val = false\n    var seen_tx = false\n    var kbuf: [64]u8\n    while p < body.len {\n        let ks = json.ReadString(body, p)\n        guard ks.err == 0 else { return false }\n        let ku = json.UnescapeString(body[ks.val.start..ks.val.end], kbuf[..])\n        guard ku.err == 0 else { return false }\n        let key = ku.val\n        p = json.SkipWs(body, ks.val.end)\n        guard p < body.len && body[p] == 58u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n        guard p < body.len && body[p] == 34u8 else { return false }\n        let vs = json.ReadString(body, p)\n        guard vs.err == 0 else { return false }\n        p = json.SkipWs(body, vs.val.end)\n        if text.Equal(key, b\"op\") {\n            guard !seen_op else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], op_out)\n            guard vu.err == 0 && vu.val.len > 0 else { return false }\n            *op_len = vu.val.len\n            seen_op = true\n        } else if text.Equal(key, b\"value\") {\n            guard !seen_val else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], val_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 120 else { return false }\n            *val_len = vu.val.len\n            seen_val = true\n        } else if text.Equal(key, b\"txId\") {\n            guard !seen_tx else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], tx_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 32 else { return false }\n            *tx_len = vu.val.len\n            seen_tx = true\n        } else {\n            return false\n        }\n        if p < body.len && body[p] == 125u8 {\n            guard json.SkipWs(body, p + 1) == body.len else { return false }\n            return (seen_op || seen_val) && !(seen_op && seen_val)\n        }\n        guard p < body.len && body[p] == 44u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n    }\n    return false\n}\n\nfunc HandleHttpRequest(req: &http.Request) -> usize uses /env:ro, /net:rw, /clock:ro, /rand:ro {\n    let now = nowSec()\n    let is_get = req.method == http.Method.Get\n    let is_post = req.method == http.Method.Post\n    if is_get && text.Equal(req.path, b\"/island.js\") {\n        if gIslandLen == 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"island_not_loaded\\\"}\")\n            return 404\n        }\n        http.SendBytes(req.fd, 200, b\"text/javascript; charset=utf-8\", b\"Cache-Control: no-store\\r\\n\", gIslandBuf[0..gIslandLen])\n        return 200\n    }\n    if is_post && text.Equal(req.path, b\"/api/session\") {\n        let auth_hdr = req.Header(b\"Authorization\")\n        guard auth_hdr.len > 7 && text.Equal(auth_hdr[0..7], b\"Bearer \") else {\n            http.SendJSON(req.fd, 401, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"missing_token\\\"}\")\n            return 401\n        }\n        let presented = auth_hdr[7..auth_hdr.len]\n        let ed_tok = str.as_bytes(os.env(\"SHIMU_EDITOR_TOKEN\") ?? \"\")\n        let vw_tok = str.as_bytes(os.env(\"SHIMU_VIEWER_TOKEN\") ?? \"\")\n        var role: []u8 = b\"\"\n        if ed_tok.len > 0 && auth.SecretEqual(presented, ed_tok) {\n            role = b\"editor\"\n        } else if vw_tok.len > 0 && auth.SecretEqual(presented, vw_tok) {\n            role = b\"viewer\"\n        } else {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_token\\\"}\")\n            return 403\n        }\n        var sid: [16]u8\n        guard os.random(sid[..]).err == 0 && BindSessionPrincipal(sid[..], role) else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"session_error\\\"}\")\n            return 500\n        }\n        var cookie_buf: [256]u8\n        let cn = gKeys.SetSession(cookie_buf[..], 0, sid[..], now)\n        var csrf_buf: [128]u8\n        let cl = if cn > 12 && cn <= cookie_buf.len { gKeys.RenewCsrf(cookie_buf[12..cn], now, csrf_buf[..]) } else { 0 }\n        guard cn > 0 && cn <= cookie_buf.len && cl > 0 else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"cookie_error\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        hn = text.Put(hdrs[..], hn, cookie_buf[0..cn])\n        var body: [256]u8\n        var bn = text.Put(body[..], 0, b\"{\\\"ok\\\":true,\\\"role\\\":\\\"\")\n        bn = text.Put(body[..], bn, role)\n        bn = text.Put(body[..], bn, b\"\\\",\\\"csrf\\\":\\\"\")\n        bn = text.Put(body[..], bn, csrf_buf[0..cl])\n        bn = text.Put(body[..], bn, b\"\\\"}\")\n        guard hn <= hdrs.len && bn <= body.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, hdrs[0..hn], body[0..bn])\n        return 200\n    }\n    if is_get && (text.Equal(req.path, b\"/\") || text.Equal(req.path, b\"/index.html\")) {\n        var csrf_buf: [128]u8\n        var cookie_buf: [256]u8\n        let sc = gKeys.EnsureCsrf(req.Cookies(), now, csrf_buf[..], cookie_buf[..])\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var html_buf: [16384]u8\n        var p = text.Put(html_buf[..], 0, b\"<!doctype html><html><head><meta charset=\\\"utf-8\\\">\")\n        if sc.ok {\n            p = text.Put(html_buf[..], p, b\"<meta name=\\\"csrf-token\\\" content=\\\"\")\n            p = stream.EscapeSlotText(html_buf[..], p, csrf_buf[0..sc.csrfLen])\n            p = text.Put(html_buf[..], p, b\"\\\">\")\n        }\n        p = text.Put(html_buf[..], p, b\"</head><body>\")\n        p = text.Put(html_buf[..], p, StaticHTML())\n        p = text.Put(html_buf[..], p, b\"<section id=\\\"shimu-reactive\\\">\")\n")
+        for i in 0..plan.block_count {
+            let b = &plan.blocks[i]
+            if b.kind != SplitBlockKind.Query && b.kind != SplitBlockKind.Derive {
+                continue
+            }
+            let sym = b.symbol[0..b.symbol_len]
+            n = text.Put(out, n, b"        p = text.Put(html_buf[..], p, b\"<span data-kdb=\\\"\")\n        p = stream.EscapeSlotText(html_buf[..], p, ")
+            n = putKudaBytesLit(out, n, sym)
+            n = text.Put(out, n, b")\n        p = text.Put(html_buf[..], p, b\"\\\">\")\n        p = stream.EscapeSlotText(html_buf[..], p, GraphNodeValue(&gReactive, ")
+            n = putKudaBytesLit(out, n, sym)
+            n = text.Put(out, n, b"))\n        p = text.Put(html_buf[..], p, b\"</span>\")\n        if p == text.Bad() || p > html_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"html_overflow\\\"}\")\n            return 500\n        }\n")
+        }
+        n = text.Put(out, n, b"        p = text.Put(html_buf[..], p, b\"</section><script type=\\\"application/json\\\" id=\\\"shimu-state\\\">\")\n        p = text.Put(html_buf[..], p, snap_buf[0..sn])\n        p = text.Put(html_buf[..], p, b\"</script><script type=\\\"module\\\">import{createReactiveClient}from'/island.js';const m=document.querySelector('meta[name=csrf-token]');const c=createReactiveClient({root:document,csrf:m?m.content:''});window.__shimuClient=c;c.connectLive('/api/live');</script></body></html>\")\n        if p == text.Bad() || p > html_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"html_overflow\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        if sc.cookieLen > 0 {\n            hn = text.Put(hdrs[..], hn, cookie_buf[0..sc.cookieLen])\n        }\n        guard hn <= hdrs.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"header_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/html; charset=utf-8\", hdrs[0..hn], html_buf[0..p])\n        return 200\n    }\n    if is_get && text.Equal(req.path, b\"/api/state\") {\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", snap_buf[0..sn])\n        return 200\n    }\n    if is_get && text.Equal(req.path, b\"/api/live\") {\n        let accept = req.Header(b\"Accept\")\n        let wants_bin = text.Find(accept, b\"application/octet-stream\").is_some() || text.Find(req.target, b\"format=kdb\").is_some()\n        if wants_bin {\n            var snap_kdb: [4608]u8\n            let kf_len = BuildSnapshotKdbFrame(&gReactive, snap_kdb[..])\n            if kf_len == 0 {\n                http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"kdb_overflow\\\"}\")\n                return 500\n            }\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], snap_kdb[0..kf_len])\n            return 200\n        }\n        let since_rev = parseSinceRev(req)\n        var sse_buf: [16384]u8\n        let slen = EncodeSseReplay(&gReactive, since_rev, sse_buf[..])\n        if slen == text.Bad() || slen > sse_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"sse_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/event-stream\", b\"Cache-Control: no-cache\\r\\n\", sse_buf[0..slen])\n        return 200\n    }\n    if is_post && req.path.len > 12 && text.Equal(req.path[0..12], b\"/api/action/\") {\n        let act_name = req.path[12..req.path.len]\n        let act_id = ActionIdByName(act_name)\n        if act_id < 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unknown_action\\\"}\")\n            return 404\n        }\n        var tok_buf: [128]u8\n        let tok = auth.CsrfToken(req, tok_buf[..])\n        if !gKeys.Guard(req.Cookies(), tok, now) {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"csrf_invalid\\\"}\")\n            return 403\n        }\n        let req_role = ActionRequiredRole(act_id as u32)\n        if req_role.len > 0 {\n            var sid: [16]u8\n            if !gKeys.Session(req.Cookies(), now, sid[..]) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n            let trusted_roles = LookupSessionRoles(sid[..])\n            if !auth.RequireRole(trusted_roles, req_role) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n        }\n        let enc = action.Encoding(req.Header(b\"Content-Type\"))\n        if enc == 0 {\n            http.SendJSON(req.fd, 415, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unsupported_content_type\\\"}\")\n            return 415\n        }\n        if req.body.len == 0 || req.body.len > MAX_ACTION_BODY {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_body\\\"}\")\n            return 400\n        }\n        var op_buf: [16]u8\n        var op_len: usize = 0\n        var val_buf: [128]u8\n        var vl: usize = 0\n        var tx_buf: [32]u8\n        var tx_len: usize = 0\n        var parsed_ok = false\n        if enc == 2 {\n            parsed_ok = parseActionJsonStrict(req.body, op_buf[..], &mut op_len, val_buf[..], &mut vl, tx_buf[..], &mut tx_len)\n        } else {\n            let fo = action.Field(req.body, enc, b\"op\", op_buf[..])\n            let fv = action.Field(req.body, enc, b\"value\", val_buf[..])\n            let ft = action.Field(req.body, enc, b\"txId\", tx_buf[..])\n            if fo != text.Bad() && fo > 0 && fo <= op_buf.len && fv == text.Bad() {\n                op_len = fo\n                parsed_ok = true\n            } else if fv != text.Bad() && fv > 0 && fv <= 120 && fo == text.Bad() {\n                vl = fv\n                parsed_ok = true\n            }\n            if ft != text.Bad() && ft > 0 && ft <= tx_buf.len {\n                tx_len = ft\n            }\n        }\n        if tx_len == 0 {\n            let tx_hdr = req.Header(b\"X-Shimu-Tx\")\n            if tx_hdr.len > 0 && tx_hdr.len <= tx_buf.len {\n                tx_len = text.Put(tx_buf[..], 0, tx_hdr)\n            }\n        }\n        var mode: u8 = 0u8\n        var val: []u8 = b\"\"\n        if parsed_ok && op_len > 0 {\n            if text.Equal(op_buf[0..op_len], b\"inc\") {\n                mode = ACTION_MODE_INC\n            } else {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_op\\\"}\")\n                return 400\n            }\n        } else if parsed_ok && vl > 0 && vl <= 120 {\n            mode = ACTION_MODE_SET\n            val = val_buf[0..vl]\n        } else {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n            return 400\n        }\n        var kdb_buf: [1024]u8\n        var snap_pre: [8192]u8\n        if RenderSnapshotJSON(&gReactive, snap_pre[..]) == text.Bad() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_capacity\\\"}\")\n            return 500\n        }\n        // Worst-case escaped snapshot for this plan fits in snap_buf/resp before commit.\n        let est_worst = (SPLIT_GRAPH_QUERY_COUNT + SPLIT_GRAPH_DERIVE_COUNT) * 800 + 64\n        if est_worst > 8192 {\n            http.SendJSON(req.fd, 413, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_budget_exceeded\\\"}\")\n            return 413\n        }\n        let kres = ApplyAction(&mut gReactive, act_id as u32, mode, val, kdb_buf[..])\n        if kres.err != 0 {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"apply_failed\\\"}\")\n            return 500\n        }\n        let klen = kres.val\n        let accept = req.Header(b\"Accept\")\n        if text.Find(accept, b\"application/octet-stream\").is_some() {\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], kdb_buf[0..klen])\n            return 200\n        }\n        var b64_buf: [1400]u8\n        let b64 = if klen > 0 { text.EncodeBase64(kdb_buf[0..klen], b64_buf[..]) } else { some(b\"\") }\n        if b64.is_none() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"encode_failed\\\"}\")\n            return 500\n        }\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var resp: [12288]u8\n        var nb: [24]u8\n        var p = text.Put(resp[..], 0, b\"{\\\"ok\\\":true,\\\"revision\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n        if tx_len > 0 {\n            p = text.Put(resp[..], p, b\",\\\"txId\\\":\")\n            p = putJsonScriptEsc(resp[..], p, tx_buf[0..tx_len])\n        }\n        p = text.Put(resp[..], p, b\",\\\"kdb_bytes\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(klen as u64, nb[..]) ?? b\"0\")\n        p = text.Put(resp[..], p, b\",\\\"kdb_b64\\\":\\\"\")\n        p = text.Put(resp[..], p, b64.val)\n        p = text.Put(resp[..], p, b\"\\\",\\\"state\\\":\")\n        p = text.Put(resp[..], p, snap_buf[0..sn])\n        p = text.Put(resp[..], p, b\"}\")\n        if p == text.Bad() || p > resp.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"resp_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", resp[0..p])\n        return 200\n    }\n    http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"not_found\\\"}\")\n    return 404\n}\n\nfunc main() -> i32 uses /env:ro, /fs:ro, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {\n    let (port, pok) = parseServerPort(str.as_bytes(os.env(\"PORT\") ?? \"\"))\n    var use_port: u16 = if pok { port } else { 8080u16 }\n    if os.argc() >= 3 && text.Equal(str.as_bytes(os.argv(1)), b\"--port\") {\n        let (ap, aok) = parseServerPort(str.as_bytes(os.argv(2)))\n        guard aok else {\n            println(\"BAD_PORT\")\n            return 2\n        }\n        use_port = ap\n    }\n    let secret = os.env(\"SHIMU_SECRET\") ?? \"\"\n    guard InitServer(secret) else {\n        println(\"INIT_FAIL\")\n        return 1\n    }\n    let island_path = os.env(\"SHIMU_ISLAND_JS\") ?? \"island.js\"\n    loadIslandAsset(island_path)\n    var bind_buf: [32]u8\n    var blen = text.Put(bind_buf[..], 0, b\"127.0.0.1:\")\n    var nb: [16]u8\n    blen = text.Put(bind_buf[..], blen, text.FormatU64(use_port as u64, nb[..]) ?? b\"0\")\n    let ln_res = http.Bind(bind_buf[0..blen].as_str())\n    guard ln_res.err == 0 else {\n        println(\"BIND_FAIL err={}\", ln_res.err)\n        return 1\n    }\n    let ln = ln_res.val\n    defer ln.Close()\n    let actual_port = ln.LocalPort()\n    let lp = if actual_port.err == 0 { actual_port.val } else { use_port }\n    println(\"READY http://127.0.0.1:{}\", lp)\n    var req_buf: [16384]u8\n    while true {\n        let fd_res = ln.AcceptClient(1000)\n        if fd_res.err != 0 { continue }\n        let fd = fd_res.val\n        let req_opt = kserver.Receive(fd, req_buf[..], 5000)\n        if req_opt.is_some() {\n            let req = req_opt.val\n            let _ = HandleHttpRequest(&req)\n        }\n        net.close(fd)\n    }\n    return 0\n}\n")
     }
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
@@ -2263,16 +3705,17 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
 }
 
 // EmitIslandGen emits `browser/island_gen.kd` (`BrowserCompactJS` tier).
-// Fails closed if ANY island/live block carries server-only caps or leaked symbols.
+// Fails closed if ANY island/live/optimistic block carries server-only caps,
+// leaked symbols, or dangling @optimistic -> @action bindings.
 func EmitIslandGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
-    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) && ReactiveSplitSafe(plan.has_dangling_invalidation, plan.has_dangling_optimistic, plan.has_dangling_read) else {
         fail if plan.error_code != 0 {
             plan.error_code
         } else {
             ERR_SPLIT_CAP_ESCAPE
         }
     }
-    var uses_browser = false
+    var uses_browser = plan.is_reactive || plan.optimistic_count > 0
     for i in 0..plan.block_count {
         let b = &plan.blocks[i]
         if b.kind == SplitBlockKind.Island || b.kind == SplitBlockKind.Live {
@@ -2283,6 +3726,12 @@ func EmitIslandGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             if !b.has_func_decl || text.Find(src[b.full_start..b.full_end], b"browser.").is_some() {
                 uses_browser = true
             }
+        } else if b.kind == SplitBlockKind.Optimistic {
+            let allowed = OptimisticBindingSafe(b.has_optimistic_target, b.caps.cap_fs, b.caps.cap_env, b.caps.cap_proc, b.caps.cap_db_write, b.caps.cap_db_secret, b.leaked_server_symbol, plan.truncated)
+            guard MayWriteClientFiles(plan.safe, allowed) else {
+                fail ERR_SPLIT_CAP_ESCAPE
+            }
+            uses_browser = true
         }
     }
     var n = text.Put(out, 0, b"// shimu:browser out=island.js compact\npkg islandgen\n\n")
@@ -2295,6 +3744,10 @@ func EmitIslandGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     for i in 0..plan.block_count {
         let b = &plan.blocks[i]
         if b.kind != SplitBlockKind.Island && b.kind != SplitBlockKind.Live {
+            continue
+        }
+        let body = src[b.body_start..b.body_end]
+        if b.kind == SplitBlockKind.Live && b.has_subscribes && text.TrimAscii(body).len == 0 {
             continue
         }
         n = text.Put(out, n, b"\n// ")
@@ -2311,7 +3764,6 @@ func EmitIslandGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             n = text.Put(out, n, code)
             n = text.Byte(out, n, BYTE_LF)
         } else {
-            let body = src[b.body_start..b.body_end]
             guard validateIslandShorthand(body) else {
                 fail ERR_SPLIT_SYNTAX
             }
@@ -2342,6 +3794,38 @@ func EmitIslandGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             n = text.Put(out, n, b"\", root: root, state: state, get: getFn, set: setFn }\n}\n")
         }
     }
+    if plan.is_reactive || plan.optimistic_count > 0 {
+        n = text.Put(out, n, b"\n// Zero-glue KDB1 (validated 2-pass, opcodes 1-10) + @optimistic tx runtime\n@export(\"hashId\")\nfunc HashId(s: browser.Value) -> f64 {\n    let enc = browser.New(browser.Global().TextEncoder)\n    var h: f64 = 2166136261\n    for c in (if s.charAt { enc.encode(s) } else { s }) {\n        h = browser.U32(browser.Global().Math.imul(h ^ c, 16777619))\n    }\n    return h\n}\n\nfunc peekKdbRev(u: browser.Value) -> f64 {\n    if !u || u.length < 8 {\n        return -2\n    }\n    let v = browser.New(browser.Global().DataView, u.buffer, u.byteOffset, u.byteLength)\n    if v.getUint32(0, true) != 826426443 {\n        return -2\n    }\n    let f = v.getUint16(4, true)\n    if (f & 255) != 1 {\n        return -2\n    }\n    if ((f >> 8) & 16) != 0 {\n        if u.length < 12 {\n            return -2\n        }\n        return v.getUint32(8, true)\n    }\n    return -1\n}\n\n@export(\"applyKdb\")\nfunc ApplyKdb(b: browser.Value, root: browser.Value, opts: browser.Value) -> browser.Value {\n    if !b {\n        return browser.Object.{ applied: 0, rev: -1, ok: false, error: \"empty_frame\" }\n    }\n    let u = browser.New(browser.Global().Uint8Array, b.buffer ?? b, b.byteOffset, b.byteLength)\n    let v = browser.New(browser.Global().DataView, u.buffer, u.byteOffset, u.byteLength)\n    let dec = browser.New(browser.Global().TextDecoder)\n    let g = |i: f64| v.getUint32(i, true)\n    let h = |i: f64| v.getUint16(i, true)\n    let L = u.length\n    if L < 8 || g(0) != 826426443 {\n        return browser.Object.{ applied: 0, rev: -1, ok: false, error: \"bad_magic\" }\n    }\n    let f = h(4)\n    let hasRev = ((f >> 8) & 16) != 0\n    let start: f64 = if hasRev { 12 } else { 8 }\n    if ((f & 255) != 1) || start > L {\n        return browser.Object.{ applied: 0, rev: -1, ok: false, error: \"bad_header\" }\n    }\n    let rev = if hasRev { g(8) } else { -1 }\n    let count = h(6)\n    // Pass 1: validate EVERY op header, opcode, length, and trailing bytes before DOM mutation.\n    var vp = start\n    var vi = count\n    let ops = browser.Array()\n    let numRe = browser.New(browser.Global().RegExp, \"^\\\\d+$\")\n    let badPropRe = browser.New(browser.Global().RegExp, \"^(__proto__|constructor|prototype)$\")\n    while vi > 0 {\n        vi -= 1\n        if vp + 12 > L {\n            return browser.Object.{ applied: 0, rev: rev, ok: false, error: \"truncated_op\" }\n        }\n        let id = g(vp)\n        let vl = g(vp + 4)\n        let kl = h(vp + 8)\n        let op = u[vp + 10]\n        let fl = u[vp + 11]\n        vp += 12\n        if op < 1 || op > 10 || vp + kl + vl > L {\n            return browser.Object.{ applied: 0, rev: rev, ok: false, error: \"invalid_op\" }\n        }\n        let k = dec.decode(u.subarray(vp, vp + kl))\n        vp += kl\n        let w = dec.decode(u.subarray(vp, vp + vl))\n        vp += vl\n        ops.push(browser.Object.{ id: id, op: op, fl: fl, k: k, w: w })\n    }\n    if vp != L {\n        return browser.Object.{ applied: 0, rev: rev, ok: false, error: \"trailing_bytes\" }\n    }\n    // Pass 2: apply validated operations.\n    let map = browser.New(browser.Global().Map)\n    let doc = root ?? browser.Global().document\n    if doc && doc.querySelectorAll {\n        for el in doc.querySelectorAll(\"[data-kdb]\") {\n            let dk = el.dataset.kdb\n            map.set(if numRe.test(dk) { browser.U32(dk) } else { HashId(dk) }, el)\n        }\n    }\n    let touched = browser.Array()\n    var applied: f64 = 0\n    for item in ops {\n        let el = map.get(item.id)\n        if !el { continue }\n        let op = item.op\n        if op == 1 {\n            el.textContent = item.w\n        } else if op == 2 {\n            if (item.fl & 1) && !item.w { el.removeAttribute(item.k) } else { el.setAttribute(item.k, item.w) }\n        } else if op == 3 {\n            if !badPropRe.test(item.k) { el[item.k] = if item.w == \"true\" { true } else if item.w == \"false\" { false } else { item.w } }\n        } else if op == 4 {\n            el.classList[if item.w == \"0\" || item.w == \"-\" { \"remove\" } else if item.w == \"toggle\" { \"toggle\" } else { \"add\" }](item.k)\n        } else if op == 5 {\n            if item.w { el.style.setProperty(item.k, item.w) } else { el.style.removeProperty(item.k) }\n        } else if op == 6 {\n            if opts && opts.sanitize { el.innerHTML = opts.sanitize(item.w) } else { el.textContent = item.w }\n        } else if op == 7 {\n            el.remove()\n        } else if op == 8 {\n            el.append(item.w)\n        } else if op == 9 {\n            if el.dispatchEvent { el.dispatchEvent(browser.New(browser.Global().CustomEvent, \"kdb:signal\", browser.Object.{ detail: item })) }\n        } else {\n            let lines = if item.w { item.w.split(\"\\n\") } else { browser.Array() }\n            let kids = lines.map(|x: str| {\n                let c = browser.Global().document.createElement(item.k || \"li\")\n                c.textContent = x\n                return c\n            })\n            el.replaceChildren.apply(el, kids)\n        }\n        touched.push(item.id)\n        applied += 1\n    }\n    return browser.Object.{ applied: applied, rev: rev, ok: true, touched: touched }\n}\n\n")
+        n = text.Put(out, n, b"func findKdbNode(root: browser.Value, target: browser.Value) -> browser.Value {\n    if !root || !root.querySelectorAll { return 0 }\n    let want = HashId(target)\n    for el in root.querySelectorAll(\"[data-kdb]\") {\n        if HashId(el.dataset.kdb) == want { return el }\n    }\n    return 0\n}\n\nfunc decodeB64(b64: browser.Value) -> browser.Value {\n    return browser.Try(|_t: browser.Value| {\n        let bin = browser.Global().atob(b64)\n        let bytes = browser.New(browser.Global().Uint8Array, bin.length)\n        var i: f64 = 0\n        while i < bin.length {\n            bytes[i] = bin.charCodeAt(i)\n            i += 1\n        }\n        return bytes\n    }, |_e: browser.Value| { return 0 })\n}\n\n@export(\"createReactiveClient\")\nfunc CreateReactiveClient(opts: browser.Value) -> browser.Value {\n    let cfg = opts ?? browser.Object.{}\n    let root = cfg.root ?? browser.Global().document\n    let rules = browser.New(browser.Global().Map)\n")
+        for i in 0..plan.block_count {
+            let b = &plan.blocks[i]
+            if b.kind != SplitBlockKind.Optimistic {
+                continue
+            }
+            let body = src[b.body_start..b.body_end]
+            var tgt_buf: [64]u8
+            var tgt_len: usize = 0
+            let _ = extractBodyKV(body, b"target", tgt_buf[..], &mut tgt_len)
+            var prv_buf: [64]u8
+            var prv_len: usize = 0
+            let _ = extractBodyKV(body, b"preview", prv_buf[..], &mut prv_len)
+            var rbk_buf: [64]u8
+            var rbk_len: usize = 0
+            let _ = extractBodyKV(body, b"rollback", rbk_buf[..], &mut rbk_len)
+            n = text.Put(out, n, b"    rules.set(")
+            n = putJsonStr(out, n, b.optimistic_target[0..b.optimistic_target_len])
+            n = text.Put(out, n, b", browser.Object.{ action: ")
+            n = putJsonStr(out, n, b.optimistic_target[0..b.optimistic_target_len])
+            n = text.Put(out, n, b", target: ")
+            n = putJsonStr(out, n, tgt_buf[0..tgt_len])
+            n = text.Put(out, n, b", preview: ")
+            n = putJsonStr(out, n, prv_buf[0..prv_len])
+            n = text.Put(out, n, b", rollback: ")
+            n = putJsonStr(out, n, rbk_buf[0..rbk_len])
+            n = text.Put(out, n, b" })\n")
+        }
+        n = text.Put(out, n, b"    var lastRev: f64 = -1\n    var txSeq: f64 = 0\n    var rolledBack = false\n    var lastStatus: f64 = 0\n    var lastError = \"\"\n    let activeTx = browser.New(browser.Global().Map)\n    let applyOptimistic = |actionName: browser.Value, val: browser.Value| {\n        let rule = rules.get(actionName)\n        if !rule || !rule.target { return 0 }\n        let el = findKdbNode(root, rule.target)\n        if !el { return 0 }\n        let existing = activeTx.get(rule.target)\n        let baseText = if existing { existing.baseText } else { el.textContent }\n        txSeq += 1\n        let tok = browser.Object.{ id: txSeq, action: actionName, target: rule.target, targetId: HashId(rule.target), baseText: baseText, rollbackCfg: rule.rollback, baseRev: lastRev, active: true }\n        activeTx.set(rule.target, tok)\n        el.textContent = if val && val != \"\" { val } else { rule.preview }\n        return tok\n    }\n    let settleTx = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if cur && cur.id == tok.id { activeTx.delete(tok.target) }\n        return true\n    }\n    let doRollback = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if !cur || cur.id != tok.id { return false }\n        activeTx.delete(tok.target)\n        let el = findKdbNode(root, tok.target)\n        if el {\n            el.textContent = if tok.rollbackCfg && tok.rollbackCfg != \"\" && tok.rollbackCfg != \"previous\" { tok.rollbackCfg } else { tok.baseText }\n        }\n        rolledBack = true\n        return true\n    }\n    let applySnapshot = |snap: browser.Value| {\n        if !snap || !snap.nodes || snap.revision < 0 { return false }\n        if lastRev >= 0 && snap.revision < lastRev { return false }\n        let keys = browser.Global().Object.keys(snap.nodes)\n        for k in keys {\n            let el = findKdbNode(root, k)\n            if el { el.textContent = snap.nodes[k] }\n        }\n        if snap.revision > lastRev { lastRev = snap.revision }\n        for entry in activeTx.values() {\n            if snap.revision >= entry.baseRev { settleTx(entry) }\n        }\n        rolledBack = false\n        return true\n    }\n    let resyncSnapshot = |_x: browser.Value| {\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        if !fetchFn { return 0 }\n        return fetchFn(baseUrl + \"/api/state\", browser.Object.{ method: \"GET\" }).then(|r: browser.Value| {\n            if !r || !r.ok { return browser.Object.{ ok: false, error: \"resync_failed\" } }\n            return r.json().then(|snap: browser.Value| {\n                let applied = applySnapshot(snap)\n                return browser.Object.{ ok: applied, resynced: applied, rev: lastRev }\n            }, |_e: browser.Value| { return browser.Object.{ ok: false, error: \"resync_bad_json\" } })\n        }, |_e: browser.Value| { return browser.Object.{ ok: false, error: \"resync_net\" } })\n    }\n    let reconcileKdbWith = |bytes: browser.Value, ownerTxId: browser.Value| {\n        if !bytes { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_b64\" } }\n        let u = browser.New(browser.Global().Uint8Array, bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength)\n        let rev = peekKdbRev(u)\n        if rev < -1 { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_kdb\" } }\n        if rev >= 0 && lastRev >= 0 && rev <= lastRev {\n            return browser.Object.{ ok: true, applied: 0, rev: rev, stale: true }\n        }\n        if rev >= 0 && lastRev >= 0 && rev > lastRev + 1 {\n            let _ = resyncSnapshot(0)\n            return browser.Object.{ ok: true, applied: 0, rev: rev, gap: true, resyncing: true }\n        }\n        let res = ApplyKdb(u, root, cfg)\n        if !res.ok { return res }\n        if rev >= 0 { lastRev = rev }\n        // Only settle the matching txId when called from an action response; on\n        // SSE frames (ownerTxId == \"\"), never clear a tx owned by a different id\n        // unless this frame strictly advances beyond that tx's base revision.\n        if ownerTxId && ownerTxId != \"\" {\n            for entry in activeTx.values() {\n                if (\"\" + entry.id) == ownerTxId {\n                    settleTx(entry)\n                }\n            }\n        } else if res.touched {\n            for tid in res.touched {\n                for entry in activeTx.values() {\n                    if entry.targetId == tid && rev > entry.baseRev {\n                        settleTx(entry)\n                    }\n                }\n            }\n        }\n        rolledBack = false\n        return res\n    }\n    let reconcileKdb = |bytes: browser.Value| {\n        return reconcileKdbWith(bytes, \"\")\n    }\n    let submitAction = |actionName: browser.Value, value: browser.Value, extra: browser.Value| {\n        let tok = applyOptimistic(actionName, value)\n        let txIdStr = if tok { \"\" + tok.id } else { \"\" }\n        let csrf = cfg.csrf ?? \"\"\n        let hdrs = browser.Object.{}\n        hdrs[\"Content-Type\"] = \"application/json\"\n        if csrf { hdrs[\"X-CSRF-Token\"] = csrf }\n        if txIdStr != \"\" { hdrs[\"X-Shimu-Tx\"] = txIdStr }\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        let bodyObj = if extra && extra.op { browser.Object.{ op: extra.op } } else { browser.Object.{ value: value } }\n        if txIdStr != \"\" { bodyObj.txId = txIdStr }\n        let onNetErr = |_e: browser.Value| {\n            lastStatus = 0\n            lastError = \"network_error\"\n            let didRb = doRollback(tok)\n            return browser.Object.{ ok: false, status: 0, rolledBack: didRb }\n        }\n        return fetchFn(baseUrl + \"/api/action/\" + actionName, browser.Object.{ method: \"POST\", headers: hdrs, body: browser.Global().JSON.stringify(bodyObj) }).then(|res: browser.Value| {\n            lastStatus = res.status\n            if !res.ok {\n                lastError = \"http_error\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            }\n            return res.json().then(|data: browser.Value| {\n                if !data || !data.ok {\n                    lastError = \"bad_response\"\n                    let didRb = doRollback(tok)\n                    return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n                }\n                // Strict exact txId match: missing txId NEVER clears any optimistic tx.\n                let hasEcho = data.txId && data.txId != \"\"\n                let txMatch = tok && hasEcho && data.txId == txIdStr\n                if data.kdb_b64 && data.kdb_b64 != \"\" {\n                    let raw = decodeB64(data.kdb_b64)\n                    let rec = reconcileKdbWith(raw, if hasEcho { data.txId } else { \"\" })\n                    if !rec.ok {\n                        lastError = \"reconcile_failed\"\n                        let didRb = if txMatch { doRollback(tok) } else { false }\n                        return browser.Object.{ ok: false, status: res.status, error: rec.error, rolledBack: didRb }\n                    }\n                } else {\n                    if data.revision >= 0 {\n                        if lastRev >= 0 && data.revision > lastRev + 1 {\n                            let _ = resyncSnapshot(0)\n                        } else if lastRev < 0 || data.revision == lastRev + 1 {\n                            lastRev = data.revision\n                        }\n                    }\n                    if txMatch { settleTx(tok) }\n                }\n                if txMatch { settleTx(tok) }\n                lastError = \"\"\n                return browser.Object.{ ok: true, status: res.status, rev: lastRev, txId: if hasEcho { data.txId } else { \"\" }, rolledBack: false }\n            }, |_je: browser.Value| {\n                lastError = \"bad_json\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            })\n        }, onNetErr)\n    }\n    let connectLive = |url: browser.Value| {\n        let es = browser.New(browser.Global().EventSource, url ?? \"/api/live\")\n        es.addEventListener(\"kdb\", |ev: browser.Value| {\n            if ev && ev.data {\n                let raw = decodeB64(ev.data)\n                reconcileKdb(raw)\n            }\n        })\n        return es\n    }\n    let getState = |_x: browser.Value| {\n        return browser.Object.{ rev: lastRev, pending: activeTx.size, rolledBack: rolledBack, lastStatus: lastStatus, lastError: lastError }\n    }\n    return browser.Object.{ optimistic: applyOptimistic, rollback: doRollback, reconcileKdb: reconcileKdb, resyncSnapshot: resyncSnapshot, submitAction: submitAction, connectLive: connectLive, state: getState, rules: rules }\n}\n")
+    }
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
     }
@@ -2367,7 +3851,12 @@ func EmitWasmGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             }
         }
     }
-    var n = text.Put(out, 0, b"// Generated by shimu.web.split (BrowserWasm32 tier — 0 imports, freestanding).\npkg wasmgen\n\n")
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (BrowserWasm32 tier — 0 imports, freestanding).\n")
+    if plan.is_reactive {
+        n = text.Put(out, n, b"pkg main\n\n")
+    } else {
+        n = text.Put(out, n, b"pkg wasmgen\n\n")
+    }
     n = emitUsizeConst(out, n, b"SPLIT_WASM_BLOCK_COUNT", plan.wasm_count)
     n = emitU64Const(out, n, b"SPLIT_WASM_JS_BYTES", 0u64)
     var has_dispatch = false
@@ -2431,7 +3920,15 @@ func EmitStageManifestGen(plan: &SplitPlan, mut out: []mut u8) -> !usize {
             }
         }
     }
-    var n = text.Put(out, 0, b"// Generated by shimu.web.split (GpuSelena tier — uniform & shader manifest).\npkg stagemanifest\n\nimport std.text\n\n")
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (GpuSelena tier — uniform & shader manifest).\n")
+    if plan.is_reactive {
+        n = text.Put(out, n, b"pkg main\n\n")
+    } else {
+        n = text.Put(out, n, b"pkg stagemanifest\n\n")
+    }
+    if plan.stage_count > 0 {
+        n = text.Put(out, n, b"import std.text\n\n")
+    }
     n = emitUsizeConst(out, n, b"SPLIT_STAGE_COUNT", plan.stage_count)
     n = emitUsizeConst(out, n, b"SPLIT_UNIFORM_COUNT", plan.uniform_count)
     n = emitU64Const(out, n, b"SPLIT_STAGE_JS_BYTES", 0u64)
@@ -2559,6 +4056,14 @@ func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
     n = putBoolLit(out, n, plan.truncated)
     n = text.Put(out, n, b",\"syntax_error\":")
     n = putBoolLit(out, n, plan.syntax_error)
+    n = text.Put(out, n, b",\"is_reactive\":")
+    n = putBoolLit(out, n, plan.is_reactive)
+    n = text.Put(out, n, b",\"has_dangling_invalidation\":")
+    n = putBoolLit(out, n, plan.has_dangling_invalidation)
+    n = text.Put(out, n, b",\"has_dangling_optimistic\":")
+    n = putBoolLit(out, n, plan.has_dangling_optimistic)
+    n = text.Put(out, n, b",\"has_dangling_read\":")
+    n = putBoolLit(out, n, plan.has_dangling_read)
     n = text.Put(out, n, b",\"error_code\":")
     n = putU64(out, n, (if plan.error_code < 0 {
         0
@@ -2573,12 +4078,16 @@ func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
     n = putU64(out, n, plan.server_count as u64)
     n = text.Put(out, n, b",\"island\":")
     n = putU64(out, n, plan.island_count as u64)
+    n = text.Put(out, n, b",\"optimistic\":")
+    n = putU64(out, n, plan.optimistic_count as u64)
     n = text.Put(out, n, b",\"wasm\":")
     n = putU64(out, n, plan.wasm_count as u64)
     n = text.Put(out, n, b",\"stage\":")
     n = putU64(out, n, plan.stage_count as u64)
     n = text.Put(out, n, b",\"uniforms\":")
     n = putU64(out, n, plan.uniform_count as u64)
+    n = text.Put(out, n, b",\"edges\":")
+    n = putU64(out, n, plan.dep_edge_count as u64)
     n = text.Put(out, n, b"},\"js_bytes\":")
     n = putU64(out, n, plan.total_js_bytes)
     n = text.Put(out, n, b",\"wasm_bytes\":")
@@ -2609,9 +4118,34 @@ func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
             n = text.Put(out, n, b",\"uniforms\":")
             n = putU64(out, n, b.uniform_count as u64)
         }
+        if b.kind == SplitBlockKind.Action && b.role_len > 0 {
+            n = text.Put(out, n, b",\"role\":")
+            n = putJsonStr(out, n, b.role[0..b.role_len])
+        }
+        if b.kind == SplitBlockKind.Optimistic {
+            n = text.Put(out, n, b",\"action\":")
+            n = putJsonStr(out, n, b.optimistic_target[0..b.optimistic_target_len])
+        }
         n = text.Byte(out, n, 125u8)
     }
-    n = text.Put(out, n, b"],\"artifacts\":[\"static_gen.kd\",\"server_gen.kd\",\"browser/island_gen.kd\",\"wasm_gen.kd\",\"stage_manifest_gen.kd\",\"split_manifest.json\"]}")
+    n = text.Put(out, n, b"],\"edges\":[")
+    for ei in 0..plan.dep_edge_count {
+        if ei > 0 {
+            n = text.Byte(out, n, BYTE_COMMA)
+        }
+        let e = &plan.dep_edges[ei]
+        let from_b = &plan.blocks[e.from_block]
+        n = text.Put(out, n, b"{\"kind\":")
+        n = putJsonStr(out, n, EdgeKindName(e.kind))
+        n = text.Put(out, n, b",\"from\":")
+        n = putJsonStr(out, n, from_b.symbol[0..from_b.symbol_len])
+        n = text.Put(out, n, b",\"to\":")
+        n = putJsonStr(out, n, e.target_name[0..e.target_name_len])
+        n = text.Put(out, n, b",\"resolved\":")
+        n = putBoolLit(out, n, e.resolved)
+        n = text.Byte(out, n, 125u8)
+    }
+    n = text.Put(out, n, b"],\"artifacts\":[\"static_gen.kd\",\"server_gen.kd\",\"browser/island_gen.kd\",\"wasm_gen.kd\",\"stage_manifest_gen.kd\",\"split_manifest.json\",\"graph_gen.kd\"]}")
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
     }
@@ -2622,7 +4156,7 @@ func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
 // Pure artifact manifest & indexed emitter (zero capabilities; callers such as
 // `cmd/shimu` own `/fs:rw` disk writes, matching `shimu.web.placement`).
 // ---------------------------------------------------------------------------
-const SPLIT_ARTIFACT_COUNT: usize = 6
+const SPLIT_ARTIFACT_COUNT: usize = 7
 
 func SplitArtifactRelPath(idx: usize) -> []u8 {
     return match idx {
@@ -2632,14 +4166,15 @@ func SplitArtifactRelPath(idx: usize) -> []u8 {
         3 => b"wasm_gen.kd",
         4 => b"stage_manifest_gen.kd",
         5 => b"split_manifest.json",
+        6 => b"graph_gen.kd",
         _ => b"",
     }
 }
 
-// EmitSplitArtifact enforces SplitPlanSafe + per-tier capability gates and
-// writes artifact `idx` (0..6) into `out`. Fails closed on any violation.
+// EmitSplitArtifact enforces SplitPlanSafe + ReactiveSplitSafe + per-tier capability
+// gates and writes artifact `idx` (0..7) into `out`. Fails closed on any violation.
 func EmitSplitArtifact(plan: &SplitPlan, src: []u8, idx: usize, mut out: []mut u8) -> !usize {
-    guard plan.safe && SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+    guard plan.safe && SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) && ReactiveSplitSafe(plan.has_dangling_invalidation, plan.has_dangling_optimistic, plan.has_dangling_read) else {
         fail if plan.error_code != 0 {
             plan.error_code
         } else {
@@ -2664,6 +4199,9 @@ func EmitSplitArtifact(plan: &SplitPlan, src: []u8, idx: usize, mut out: []mut u
     if idx == 5 {
         return FormatSplitManifestJSON(plan, out)?
     }
+    if idx == 6 {
+        return EmitGraphGen(plan, src, out)?
+    }
     fail ERR_SPLIT_SYNTAX
 }
 
@@ -2676,7 +4214,9 @@ func joinPath(mut out: []mut u8, base: []u8, name: []u8) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// SMT formal verification blocks (non-tautological, wired into emit & audit)
+// SMT formal verification blocks (gate-predicate soundness over boolean flags;
+// parser, lexical scanner, resolver, and emitter behavior are covered by unit
+// and E2E tests in web/split/split_test.kd and examples/reactive_kdm/).
 // ---------------------------------------------------------------------------
 verify "CanEmitClientArtifact never returns true with server-only capabilities"(cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_secret: bool, leaked_server_sym: bool, truncated: bool) {
     verify.invariant(!(cap_fs || cap_env || cap_proc || cap_db_write || cap_secret) || !CanEmitClientArtifact(cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated), "any server-only capability blocks client artifact emission")
@@ -2698,4 +4238,21 @@ verify "MayWriteClientFiles and StaticTierZeroBudget fail closed"(cap_fs: bool, 
     verify.invariant(!(cap_fs || cap_env || cap_proc || cap_db_write || cap_secret || leaked_server_sym || truncated) || !MayWriteClientFiles(SplitPlanSafe(cap_fs, leaked_server_sym, truncated, syntax_error, placement_ok), CanEmitClientArtifact(cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated)), "combined emit gate never allows unsafe client file writes")
     verify.invariant(!StaticTierZeroBudget(true, js_bytes, wasm_bytes) || (js_bytes == 0u64 && wasm_bytes == 0u64), "Static tier enforces 0 B JS and 0 B Wasm")
     verify.invariant(StaticTierZeroBudget(true, 0u64, 0u64), "Static tier accepts 0 B JS and 0 B Wasm (witness)")
+}
+
+verify "ReactiveSplitSafe rejects dangling invalidations, reads, and optimistic targets"(has_dangling_invalidation: bool, has_dangling_optimistic: bool, has_dangling_read: bool, target_exists: bool, target_is_qd: bool) {
+    verify.invariant(!has_dangling_invalidation || !ReactiveSplitSafe(has_dangling_invalidation, has_dangling_optimistic, has_dangling_read), "dangling @action invalidation fails closed")
+    verify.invariant(!has_dangling_optimistic || !ReactiveSplitSafe(has_dangling_invalidation, has_dangling_optimistic, has_dangling_read), "dangling @optimistic target fails closed")
+    verify.invariant(!has_dangling_read || !ReactiveSplitSafe(has_dangling_invalidation, has_dangling_optimistic, has_dangling_read), "dangling reads/subscribes ref fails closed")
+    verify.invariant(target_exists || !InvalidationTargetValid(target_exists, target_is_qd), "missing invalidation target rejected")
+    verify.invariant(target_is_qd || !InvalidationTargetValid(target_exists, target_is_qd), "non-query/derive invalidation target rejected")
+    verify.invariant(ReactiveSplitSafe(false, false, false), "clean reactive split accepted (witness)")
+}
+
+verify "OptimisticBindingSafe enforces action binding and client-safe capabilities"(has_action_binding: bool, cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_secret: bool, leaked_server_sym: bool, truncated: bool) {
+    verify.invariant(has_action_binding || !OptimisticBindingSafe(has_action_binding, cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated), "unbound @optimistic block rejected")
+    verify.invariant(!(cap_fs || cap_env || cap_proc || cap_db_write || cap_secret) || !OptimisticBindingSafe(has_action_binding, cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated), "server-only cap in @optimistic rejected")
+    verify.invariant(!leaked_server_sym || !OptimisticBindingSafe(has_action_binding, cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated), "leaked server symbol in @optimistic rejected")
+    verify.invariant(!truncated || !OptimisticBindingSafe(has_action_binding, cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated), "truncated scan in @optimistic rejected")
+    verify.invariant(OptimisticBindingSafe(true, false, false, false, false, false, false, false), "clean bound @optimistic accepted (witness)")
 }
