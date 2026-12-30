@@ -1,6 +1,16 @@
 # 3D scenes and games
 
-A scene in Shimu has two halves. Kuda computes what is where, compiled to WebAssembly. A JavaScript module hands the numbers to WebGPU. You can see one running in the [galaxy](/scene3d).
+Open [Shimu's Selena demo](/selena.html) in a browser with WebGPU. Drag to turn the camera and scroll to zoom. Watch how the highlights move across the metal as you turn.
+
+## Draw eight instances with Selena
+
+Kuda compiles `scene3d/shaders/sample_graph.sel` into a WebGPU player. Shimu serves the result as one HTML file. The graph connects three passes.
+
+1. **Arrange.** A compute shader places eight copies of one mesh around a ring. It writes their positions and the draw arguments into GPU buffers.
+2. **Shade.** An indirect draw reads those arguments on the GPU. One draw call shades all eight instances into a floating-point image, preserving bright highlights.
+3. **Finish.** A post-processing shader samples neighboring pixels to add a glow around bright edges. AgX tone mapping brings the result into the display range.
+
+The [galaxy](/scene3d) shows a different way to supply instance data. Kuda runs in WebAssembly to calculate 640 star positions. A JavaScript module passes them to WebGPU.
 
 ## Move a cube
 
