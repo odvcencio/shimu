@@ -1,0 +1,540 @@
+// shimu.web.resumable — Zero-hydration resumable islands server serializer.
+//
+// Emits data-shimu-on="<event>:<handlerId>" and compact percent-encoded
+// data-shimu-state="<k=v&...>" attributes with allowlist validation, bounded
+// payload proofs, and zero eager hydration cost.
+pkg shimu.web.resumable
+
+import std.text
+
+const MAX_EVENT_LEN: usize = 24
+
+const MAX_HANDLER_ID_LEN: usize = 64
+
+const MAX_STATE_ENTRIES: usize = 8
+
+const MAX_STATE_KEY_LEN: usize = 24
+
+const MAX_STATE_VAL_LEN: usize = 64
+
+const MAX_STATE_PAYLOAD_LEN: usize = 256
+
+const MAX_ALLOWLIST: usize = 32
+
+func IsSafeEventByte(b: u8) -> bool {
+    return (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+func IsSafeHandlerByte(b: u8) -> bool {
+    // Allow [a-zA-Z0-9_./-]; strictly reject ':', quotes, '<', '>', '&', ';', '\\', '=', space.
+    return (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8 || b == 47u8 || b == 45u8
+}
+
+func IsSafeKeyByte(b: u8) -> bool {
+    return (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+func IsSafeTagByte(b: u8) -> bool {
+    return (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+func isUnreservedUriByte(b: u8) -> bool {
+    return (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+func IsValidStatePayloadLen(len: u64) -> bool {
+    return len <= 256u64
+}
+
+func IsValidHandlerLen(len: u64) -> bool {
+    return len > 0u64 && len <= 64u64
+}
+
+func IsValidEventLen(len: u64) -> bool {
+    return len > 0u64 && len <= 24u64
+}
+
+func CanAdmitHandler(count: u64, max_slots: u64) -> bool {
+    return max_slots > 0u64 && count < max_slots
+}
+
+func CanAdmitStateEntry(count: u64, max_entries: u64) -> bool {
+    return max_entries > 0u64 && count < max_entries
+}
+
+func CanEmitResumable(event_safe: bool, handler_safe: bool, in_allowlist: bool, state_len_ok: bool) -> bool {
+    return event_safe && handler_safe && in_allowlist && state_len_ok
+}
+
+func IsSafeEvent(s: []u8) -> bool {
+    guard IsValidEventLen(s.len as u64) else {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len {
+        guard IsSafeEventByte(s[i]) else {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func IsSafeHandlerId(s: []u8) -> bool {
+    guard IsValidHandlerLen(s.len as u64) else {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        guard IsSafeHandlerByte(b) else {
+            return false
+        }
+        // Reject path traversal sequences.
+        if b == 46u8 && i + 1 < s.len && s[i + 1] == 46u8 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func IsSafeStateKey(s: []u8) -> bool {
+    guard s.len > 0 && s.len <= MAX_STATE_KEY_LEN else {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len {
+        guard IsSafeKeyByte(s[i]) else {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func IsSafeTag(s: []u8) -> bool {
+    guard s.len > 0 && s.len <= 16 else {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len {
+        guard IsSafeTagByte(s[i]) else {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func putSafe(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    if pos == text.Bad() || pos + s.len > out.len {
+        return text.Bad()
+    }
+    var i: usize = 0
+    while i < s.len {
+        out[pos + i] = s[i]
+        i += 1
+    }
+    return pos + s.len
+}
+
+func byteSafe(mut out: []mut u8, pos: usize, b: u8) -> usize {
+    if pos == text.Bad() || pos >= out.len {
+        return text.Bad()
+    }
+    out[pos] = b
+    return pos + 1
+}
+
+func hexUpper(n: u8) -> u8 {
+    if n < 10u8 {
+        return 48u8 + n
+    }
+    return 55u8 + n
+}
+
+func fromHex(b: u8) -> ?u8 {
+    if b >= 48u8 && b <= 57u8 {
+        return some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return some(b - 87u8)
+    }
+    return none
+}
+
+func putPctEncoded(mut out: []mut u8, start: usize, src: []u8) -> usize {
+    var pos = start
+    var i: usize = 0
+    while i < src.len {
+        let b = src[i]
+        if isUnreservedUriByte(b) {
+            pos = byteSafe(out, pos, b)
+        } else {
+            pos = byteSafe(out, pos, 37u8)
+            pos = byteSafe(out, pos, hexUpper((b >> 4) & 0x0fu8))
+            pos = byteSafe(out, pos, hexUpper(b & 0x0fu8))
+        }
+        if pos == text.Bad() {
+            return text.Bad()
+        }
+        i += 1
+    }
+    return pos
+}
+
+func putHtmlEscaped(mut out: []mut u8, start: usize, src: []u8) -> usize {
+    var pos = start
+    var i: usize = 0
+    while i < src.len {
+        let b = src[i]
+        if b == 38u8 {
+            pos = putSafe(out, pos, b"&amp;")
+        } else if b == 60u8 {
+            pos = putSafe(out, pos, b"&lt;")
+        } else if b == 62u8 {
+            pos = putSafe(out, pos, b"&gt;")
+        } else if b == 34u8 {
+            pos = putSafe(out, pos, b"&quot;")
+        } else if b == 39u8 {
+            pos = putSafe(out, pos, b"&#39;")
+        } else {
+            pos = byteSafe(out, pos, b)
+        }
+        if pos == text.Bad() {
+            return text.Bad()
+        }
+        i += 1
+    }
+    return pos
+}
+
+struct HandlerEntry {
+    len: u16,
+    id: [64]u8,
+}
+
+// HandlerAllowlist bounds registered resumable handler IDs and prevents
+// arbitrary event handler injection from untrusted templates.
+struct HandlerAllowlist {
+    count: usize,
+    entries: [32]HandlerEntry,
+}
+
+func NewHandlerAllowlist() -> HandlerAllowlist {
+    var a: HandlerAllowlist
+    a.Init()
+    return a
+}
+
+func (mut a: &mut HandlerAllowlist) Init() {
+    a.count = 0
+    for i in 0..MAX_ALLOWLIST {
+        a.entries[i].len = 0u16
+    }
+}
+
+func (a: &HandlerAllowlist) Contains(handler_id: []u8) -> bool {
+    guard IsSafeHandlerId(handler_id) else {
+        return false
+    }
+    var i: usize = 0
+    while i < a.count {
+        let l = a.entries[i].len as usize
+        if text.Equal(a.entries[i].id[0..l], handler_id) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func (mut a: &mut HandlerAllowlist) Register(handler_id: []u8) -> bool {
+    guard IsSafeHandlerId(handler_id) else {
+        return false
+    }
+    if a.Contains(handler_id) {
+        return true
+    }
+    guard CanAdmitHandler(a.count as u64, MAX_ALLOWLIST as u64) else {
+        return false
+    }
+    let idx = a.count
+    var i: usize = 0
+    while i < handler_id.len {
+        a.entries[idx].id[i] = handler_id[i]
+        i += 1
+    }
+    a.entries[idx].len = handler_id.len as u16
+    a.count += 1
+    return true
+}
+
+struct StateEntry {
+    key_len: u16,
+    val_len: u16,
+    key: [24]u8,
+    val: [64]u8,
+}
+
+// SignalState holds up to 8 compact key/value signal entries serialized into
+// data-shimu-state="k1=v1&k2=v2" with strict percent-encoding.
+struct SignalState {
+    count: usize,
+    entries: [8]StateEntry,
+}
+
+func NewSignalState() -> SignalState {
+    var st: SignalState
+    st.Init()
+    return st
+}
+
+func (mut st: &mut SignalState) Init() {
+    st.count = 0
+    for i in 0..MAX_STATE_ENTRIES {
+        st.entries[i].key_len = 0u16
+        st.entries[i].val_len = 0u16
+    }
+}
+
+func (mut st: &mut SignalState) Set(key: []u8, val: []u8) -> bool {
+    guard IsSafeStateKey(key) && val.len <= MAX_STATE_VAL_LEN else {
+        return false
+    }
+    var i: usize = 0
+    while i < st.count {
+        let kl = st.entries[i].key_len as usize
+        if text.Equal(st.entries[i].key[0..kl], key) {
+            var j: usize = 0
+            while j < val.len {
+                st.entries[i].val[j] = val[j]
+                j += 1
+            }
+            st.entries[i].val_len = val.len as u16
+            return true
+        }
+        i += 1
+    }
+    guard CanAdmitStateEntry(st.count as u64, MAX_STATE_ENTRIES as u64) else {
+        return false
+    }
+    let idx = st.count
+    var k: usize = 0
+    while k < key.len {
+        st.entries[idx].key[k] = key[k]
+        k += 1
+    }
+    st.entries[idx].key_len = key.len as u16
+    var v: usize = 0
+    while v < val.len {
+        st.entries[idx].val[v] = val[v]
+        v += 1
+    }
+    st.entries[idx].val_len = val.len as u16
+    st.count += 1
+    return true
+}
+
+func (st: &SignalState) Get(key: []u8) -> ?[]u8 {
+    var i: usize = 0
+    while i < st.count {
+        let kl = st.entries[i].key_len as usize
+        if text.Equal(st.entries[i].key[0..kl], key) {
+            let vl = st.entries[i].val_len as usize
+            return some(st.entries[i].val[0..vl])
+        }
+        i += 1
+    }
+    return none
+}
+
+// EncodeState serializes signal entries into a bounded percent-encoded query
+// string (<= MAX_STATE_PAYLOAD_LEN bytes).
+func (st: &SignalState) EncodeState(mut out: []mut u8) -> usize {
+    var pos: usize = 0
+    var i: usize = 0
+    while i < st.count {
+        if i > 0 {
+            pos = byteSafe(out, pos, 38u8) // &
+        }
+        let kl = st.entries[i].key_len as usize
+        let vl = st.entries[i].val_len as usize
+        pos = putSafe(out, pos, st.entries[i].key[0..kl])
+        pos = byteSafe(out, pos, 61u8) // =
+        pos = putPctEncoded(out, pos, st.entries[i].val[0..vl])
+        if pos == text.Bad() || !IsValidStatePayloadLen(pos as u64) {
+            return text.Bad()
+        }
+        i += 1
+    }
+    return pos
+}
+
+func decodePctSegment(src: []u8, mut dst: []mut u8) -> usize {
+    var i: usize = 0
+    var n: usize = 0
+    while i < src.len {
+        let b = src[i]
+        if b == 37u8 {
+            if i + 2 >= src.len {
+                return text.Bad()
+            }
+            let hi = fromHex(src[i + 1])
+            let lo = fromHex(src[i + 2])
+            if hi.is_none() || lo.is_none() {
+                return text.Bad()
+            }
+            if n >= dst.len {
+                return text.Bad()
+            }
+            dst[n] = ((hi.val << 4) | lo.val) as u8
+            n += 1
+            i += 3
+        } else if isUnreservedUriByte(b) {
+            if n >= dst.len {
+                return text.Bad()
+            }
+            dst[n] = b
+            n += 1
+            i += 1
+        } else {
+            return text.Bad()
+        }
+    }
+    return n
+}
+
+// DecodeState parses a percent-encoded state payload back into SignalState,
+// rejecting oversized payloads, unencoded unsafe bytes, or bad %XX escapes.
+func DecodeState(encoded: []u8) -> ?SignalState {
+    guard IsValidStatePayloadLen(encoded.len as u64) else {
+        return none
+    }
+    var st = NewSignalState()
+    if encoded.len == 0 {
+        return some(st)
+    }
+    var pos: usize = 0
+    var val_buf: [64]u8
+    while pos < encoded.len {
+        var end = pos
+        while end < encoded.len && encoded[end] != 38u8 {
+            end += 1
+        }
+        let pair = encoded[pos..end]
+        var eq: usize = pair.len
+        var j: usize = 0
+        while j < pair.len {
+            if pair[j] == 61u8 {
+                eq = j
+                break
+            }
+            j += 1
+        }
+        guard eq > 0 && eq < pair.len else {
+            return none
+        }
+        let key = pair[0..eq]
+        guard IsSafeStateKey(key) else {
+            return none
+        }
+        let vlen = decodePctSegment(pair[eq + 1..pair.len], val_buf[..])
+        guard vlen != text.Bad() else {
+            return none
+        }
+        guard st.Set(key, val_buf[0..vlen]) else {
+            return none
+        }
+        pos = end + 1
+    }
+    return some(st)
+}
+
+// EmitResumableAttrs emits data-shimu-on="<event>:<handlerId>" and optional
+// data-shimu-state="<encoded>" attributes. Fails closed on unsafe identifiers,
+// handlers missing from allowlist, or state exceeding MAX_STATE_PAYLOAD_LEN.
+func EmitResumableAttrs(allowlist: &HandlerAllowlist, event_name: []u8, handler_id: []u8, state: &SignalState, mut out: []mut u8) -> usize {
+    var state_buf: [256]u8
+    let slen = state.EncodeState(state_buf[..])
+    let ev_ok = IsSafeEvent(event_name)
+    let hid_ok = IsSafeHandlerId(handler_id)
+    let allow_ok = allowlist.Contains(handler_id)
+    let st_ok = slen != text.Bad() && IsValidStatePayloadLen(slen as u64)
+    guard CanEmitResumable(ev_ok, hid_ok, allow_ok, st_ok) else {
+        return text.Bad()
+    }
+    var pos: usize = 0
+    pos = putSafe(out, pos, b"data-shimu-on=\"")
+    pos = putSafe(out, pos, event_name)
+    pos = byteSafe(out, pos, 58u8) // :
+    pos = putSafe(out, pos, handler_id)
+    pos = byteSafe(out, pos, 34u8) // "
+    if slen > 0 {
+        pos = putSafe(out, pos, b" data-shimu-state=\"")
+        pos = putSafe(out, pos, state_buf[0..slen])
+        pos = byteSafe(out, pos, 34u8)
+    }
+    return pos
+}
+
+// EmitResumableElement emits a complete HTML element carrying resumable attrs
+// and HTML-escaped inner text.
+func EmitResumableElement(allowlist: &HandlerAllowlist, tag: []u8, event_name: []u8, handler_id: []u8, state: &SignalState, inner_text: []u8, mut out: []mut u8) -> usize {
+    guard IsSafeTag(tag) else {
+        return text.Bad()
+    }
+    var pos: usize = 0
+    pos = byteSafe(out, pos, 60u8) // <
+    pos = putSafe(out, pos, tag)
+    pos = byteSafe(out, pos, 32u8)
+    guard pos != text.Bad() else {
+        return text.Bad()
+    }
+    var attr_buf: [400]u8
+    let an = EmitResumableAttrs(allowlist, event_name, handler_id, state, attr_buf[..])
+    guard an != text.Bad() else {
+        return text.Bad()
+    }
+    pos = putSafe(out, pos, attr_buf[0..an])
+    pos = byteSafe(out, pos, 62u8) // >
+    pos = putHtmlEscaped(out, pos, inner_text)
+    pos = putSafe(out, pos, b"</")
+    pos = putSafe(out, pos, tag)
+    pos = byteSafe(out, pos, 62u8)
+    return pos
+}
+
+verify "state payload length stays strictly bounded"(len: u64) {
+    verify.invariant(!IsValidStatePayloadLen(len) || len <= 256u64, "state payload <= 256 bytes")
+    verify.invariant(!IsValidStatePayloadLen(257u64), "oversized payload rejected")
+}
+
+verify "handler identifier bytes strictly reject injection characters"(b: u8) {
+    verify.invariant(!IsSafeHandlerByte(b) || (b != 34u8 && b != 39u8 && b != 60u8 && b != 62u8 && b != 58u8 && b != 38u8 && b != 59u8 && b != 92u8 && b != 32u8 && b != 0u8), "no quote, tag, colon, amp, semi, backslash, space, or nul in handlerId")
+}
+
+verify "event identifier bytes strictly reject injection characters"(b: u8) {
+    verify.invariant(!IsSafeEventByte(b) || (b != 34u8 && b != 39u8 && b != 60u8 && b != 62u8 && b != 58u8 && b != 32u8 && b != 0u8), "no quote, tag, colon, space, or nul in event name")
+}
+
+verify "handler and event identifier lengths stay strictly positive and bounded"(len: u64) {
+    verify.invariant(!IsValidHandlerLen(len) || (len > 0u64 && len <= 64u64), "handlerId length bounded")
+    verify.invariant(!IsValidEventLen(len) || (len > 0u64 && len <= 24u64), "event length bounded")
+}
+
+verify "allowlist and state capacities stay bounded"(count: u64, max_slots: u64) {
+    verify.invariant(!CanAdmitHandler(count, max_slots) || count < max_slots, "handler allowlist bounded")
+    verify.invariant(!CanAdmitStateEntry(count, max_slots) || count < max_slots, "state entries bounded")
+}
+
+verify "resumable attribute emission fails closed on any failed check"(ev_ok: bool, hid_ok: bool, allow_ok: bool, st_ok: bool) {
+    verify.invariant(ev_ok || !CanEmitResumable(ev_ok, hid_ok, allow_ok, st_ok), "unsafe event rejected")
+    verify.invariant(hid_ok || !CanEmitResumable(ev_ok, hid_ok, allow_ok, st_ok), "unsafe handler rejected")
+    verify.invariant(allow_ok || !CanEmitResumable(ev_ok, hid_ok, allow_ok, st_ok), "unlisted handler rejected")
+    verify.invariant(st_ok || !CanEmitResumable(ev_ok, hid_ok, allow_ok, st_ok), "oversized state rejected")
+}

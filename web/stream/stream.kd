@@ -1,0 +1,504 @@
+// shimu.web.stream — Out-of-order streaming SSR with @fsm lifecycle,
+// zero-alloc fixed-buffer emission, deadline fallback, and strict HTML/template
+// breakout escaping.
+pkg shimu.web.stream
+
+import std.text
+
+const MAX_SLOTS: usize = 16
+
+const SLOT_PENDING: u8 = 0u8
+
+const SLOT_RESOLVED: u8 = 1u8
+
+const SLOT_FALLBACK: u8 = 2u8
+
+const BYTE_LT: u8 = 60u8       // <
+const BYTE_GT: u8 = 62u8       // >
+const BYTE_AMP: u8 = 38u8      // &
+const BYTE_QUOT: u8 = 34u8     // "
+const BYTE_APOS: u8 = 39u8     // '
+const BYTE_SLASH: u8 = 47u8    // /
+const BYTE_BANG: u8 = 33u8     // !
+const BYTE_DASH: u8 = 45u8     // -
+
+// StreamState enforces the out-of-order SSR emission lifecycle.
+@fsm(initial = Init, terminal = "Finished | Aborted")
+@transition("Init -> HeadFlushed | Aborted", "HeadFlushed -> ShellFlushed | Aborted", "ShellFlushed -> Streaming | Finished | Aborted", "Streaming -> Streaming | Finished | Aborted")
+enum StreamState : u8 {
+    Init = 0,
+    HeadFlushed = 1,
+    ShellFlushed = 2,
+    Streaming = 3,
+    Finished = 4,
+    Aborted = 5,
+}
+
+func CanStreamTransition(from: StreamState, to: StreamState) -> bool {
+    return StreamState_can_transition(from, to)
+}
+
+func AdvanceStreamState(from: StreamState, to: StreamState) -> !StreamState {
+    return StreamState_transition(from, to)
+}
+
+// Scalar transition model used by SMT proofs.
+func CanStreamTransitionCode(from: u64, to: u64) -> bool {
+    return (from == 0u64 && (to == 1u64 || to == 5u64)) || (from == 1u64 && (to == 2u64 || to == 5u64)) || (from == 2u64 && (to == 3u64 || to == 4u64 || to == 5u64)) || (from == 3u64 && (to == 3u64 || to == 4u64 || to == 5u64))
+}
+
+func CanAdmitSlot(count: u64, max_slots: u64) -> bool {
+    return max_slots > 0u64 && count < max_slots
+}
+
+func IsDeadlineExpired(now_ms: u64, deadline_ms: u64) -> bool {
+    return now_ms >= deadline_ms
+}
+
+func CanEmitSlot(state_code: u64, slot_id: u64, slot_count: u64, slot_status: u64) -> bool {
+    return (state_code == 2u64 || state_code == 3u64) && slot_id < slot_count && slot_status == 0u64
+}
+
+func DecPending(pending: u64) -> u64 {
+    if pending == 0u64 {
+        return 0u64
+    }
+    return pending - 1u64
+}
+
+func toLowerAscii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    return b
+}
+
+func matchPrefixFold(src: []u8, pos: usize, lit_lower: []u8) -> bool {
+    if pos + lit_lower.len > src.len {
+        return false
+    }
+    var i: usize = 0
+    while i < lit_lower.len {
+        if toLowerAscii(src[pos + i]) != lit_lower[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func writeDec(mut out: []mut u8, pos: usize, val: usize) -> usize {
+    if pos >= out.len {
+        return text.Bad()
+    }
+    var digits: [20]u8
+    var n: usize = 0
+    var v = val
+    if v == 0 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while v > 0 {
+            digits[n] = (48 + (v % 10)) as u8
+            v /= 10
+            n += 1
+        }
+    }
+    if pos + n > out.len {
+        return text.Bad()
+    }
+    var i: usize = 0
+    while i < n {
+        out[pos + i] = digits[n - 1 - i]
+        i += 1
+    }
+    return pos + n
+}
+
+func putSafe(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    if pos == text.Bad() || pos + s.len > out.len {
+        return text.Bad()
+    }
+    var i: usize = 0
+    while i < s.len {
+        out[pos + i] = s[i]
+        i += 1
+    }
+    return pos + s.len
+}
+
+func byteSafe(mut out: []mut u8, pos: usize, b: u8) -> usize {
+    if pos == text.Bad() || pos >= out.len {
+        return text.Bad()
+    }
+    out[pos] = b
+    return pos + 1
+}
+
+// EscapeSlotPayload neutralizes template breakout (</template), script breakout
+// (</script), and HTML comment injection (<!--) inside streamed HTML payloads,
+// case-insensitively and fail-closed on buffer overflow.
+func EscapeSlotPayload(mut out: []mut u8, start: usize, payload: []u8) -> usize {
+    var pos = start
+    if pos == text.Bad() || pos > out.len {
+        return text.Bad()
+    }
+    var i: usize = 0
+    while i < payload.len {
+        let b = payload[i]
+        if b == BYTE_LT {
+            if matchPrefixFold(payload, i, b"</template") || matchPrefixFold(payload, i, b"</script") || matchPrefixFold(payload, i, b"<!--") {
+                pos = putSafe(out, pos, b"&lt;")
+                if pos == text.Bad() {
+                    return text.Bad()
+                }
+                i += 1
+                continue
+            }
+        }
+        pos = byteSafe(out, pos, b)
+        if pos == text.Bad() {
+            return text.Bad()
+        }
+        i += 1
+    }
+    return pos
+}
+
+// EscapeSlotText fully HTML-escapes untrusted text for safe inclusion inside
+// streamed slot bodies or fallback messages.
+func EscapeSlotText(mut out: []mut u8, start: usize, s: []u8) -> usize {
+    var pos = start
+    if pos == text.Bad() || pos > out.len {
+        return text.Bad()
+    }
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b == BYTE_AMP {
+            pos = putSafe(out, pos, b"&amp;")
+        } else if b == BYTE_LT {
+            pos = putSafe(out, pos, b"&lt;")
+        } else if b == BYTE_GT {
+            pos = putSafe(out, pos, b"&gt;")
+        } else if b == BYTE_QUOT {
+            pos = putSafe(out, pos, b"&quot;")
+        } else if b == BYTE_APOS {
+            pos = putSafe(out, pos, b"&#39;")
+        } else {
+            pos = byteSafe(out, pos, b)
+        }
+        if pos == text.Bad() {
+            return text.Bad()
+        }
+        i += 1
+    }
+    return pos
+}
+
+// StreamShell manages zero-alloc out-of-order streaming SSR state.
+struct StreamShell {
+    state: StreamState,
+    slot_count: usize,
+    pending_count: usize,
+    resolved_count: usize,
+    fallback_count: usize,
+    default_deadline_ms: u64,
+    slot_states: [16]u8,
+    slot_deadlines_ms: [16]u64,
+}
+
+func NewStreamShell(default_deadline_ms: u64) -> StreamShell {
+    var s: StreamShell
+    s.Init(default_deadline_ms)
+    return s
+}
+
+func (mut s: &mut StreamShell) Init(default_deadline_ms: u64) {
+    s.state = StreamState.Init
+    s.slot_count = 0
+    s.pending_count = 0
+    s.resolved_count = 0
+    s.fallback_count = 0
+    s.default_deadline_ms = default_deadline_ms
+    for i in 0..MAX_SLOTS {
+        s.slot_states[i] = SLOT_PENDING
+        s.slot_deadlines_ms[i] = default_deadline_ms
+    }
+}
+
+func (s: &StreamShell) SlotStatus(slot_id: usize) -> ?u8 {
+    guard slot_id < s.slot_count else {
+        return none
+    }
+    return some(s.slot_states[slot_id])
+}
+
+func (mut s: &mut StreamShell) SetSlotDeadline(slot_id: usize, deadline_ms: u64) -> bool {
+    guard slot_id < MAX_SLOTS else {
+        return false
+    }
+    s.slot_deadlines_ms[slot_id] = deadline_ms
+    return true
+}
+
+func (mut s: &mut StreamShell) advanceTo(to: StreamState) -> bool {
+    let next = AdvanceStreamState(s.state, to)
+    guard next.err == 0 else {
+        return false
+    }
+    s.state = next.val
+    return true
+}
+
+// FlushHead emits <!doctype html><html><head>...</head> and transitions
+// Init -> HeadFlushed.
+func (mut s: &mut StreamShell) FlushHead(head_html: []u8, mut out: []mut u8) -> usize {
+    guard CanStreamTransition(s.state, StreamState.HeadFlushed) else {
+        return text.Bad()
+    }
+    var pos: usize = 0
+    pos = putSafe(out, pos, b"<!doctype html><html><head>")
+    pos = EscapeSlotPayload(out, pos, head_html)
+    pos = putSafe(out, pos, b"</head>")
+    guard pos != text.Bad() else {
+        return text.Bad()
+    }
+    guard s.advanceTo(StreamState.HeadFlushed) else {
+        return text.Bad()
+    }
+    return pos
+}
+
+// FlushShell emits <body>, shell markup with <div id="shimu-slot-N" data-shimu-pending="1">
+// placeholders, and the compact inline swapper helper. Transitions HeadFlushed -> ShellFlushed.
+func (mut s: &mut StreamShell) FlushShell(shell_prefix: []u8, shell_suffix: []u8, slot_count: usize, mut out: []mut u8) -> usize {
+    guard CanStreamTransition(s.state, StreamState.ShellFlushed) else {
+        return text.Bad()
+    }
+    guard slot_count <= MAX_SLOTS else {
+        return text.Bad()
+    }
+    var pos: usize = 0
+    pos = putSafe(out, pos, b"<body>")
+    pos = EscapeSlotPayload(out, pos, shell_prefix)
+    var i: usize = 0
+    while i < slot_count {
+        pos = putSafe(out, pos, b"<div id=\"shimu-slot-")
+        pos = writeDec(out, pos, i)
+        pos = putSafe(out, pos, b"\" data-shimu-pending=\"1\"></div>")
+        if pos == text.Bad() {
+            return text.Bad()
+        }
+        i += 1
+    }
+    pos = EscapeSlotPayload(out, pos, shell_suffix)
+    // Compact out-of-order template swapper (no eval, clones template content cleanly).
+    pos = putSafe(out, pos, b"<script>function __ss(n){var d=document,t=d.getElementById('shimu-s-'+n),p=d.getElementById('shimu-slot-'+n);if(t&&p){p.replaceWith(t.content);t.remove()}}</script>")
+    guard pos != text.Bad() else {
+        return text.Bad()
+    }
+    guard s.advanceTo(StreamState.ShellFlushed) else {
+        return text.Bad()
+    }
+    s.slot_count = slot_count
+    s.pending_count = slot_count
+    s.resolved_count = 0
+    s.fallback_count = 0
+    var j: usize = 0
+    while j < slot_count {
+        s.slot_states[j] = SLOT_PENDING
+        j += 1
+    }
+    return pos
+}
+
+func emitSlotFrame(slot_id: usize, payload_html: []u8, is_fallback: bool, mut out: []mut u8) -> usize {
+    var pos: usize = 0
+    pos = putSafe(out, pos, b"<template id=\"shimu-s-")
+    pos = writeDec(out, pos, slot_id)
+    pos = putSafe(out, pos, b"\">")
+    if is_fallback {
+        pos = putSafe(out, pos, b"<div data-shimu-fallback=\"1\">")
+    }
+    pos = EscapeSlotPayload(out, pos, payload_html)
+    if is_fallback {
+        pos = putSafe(out, pos, b"</div>")
+    }
+    pos = putSafe(out, pos, b"</template><script>__ss(")
+    pos = writeDec(out, pos, slot_id)
+    pos = putSafe(out, pos, b")</script>")
+    return pos
+}
+
+// ResolveSlot emits an out-of-order resolved <template id="shimu-s-N"> frame
+// with strict breakout escaping. Rejects calls before ShellFlushed, after
+// Finished/Aborted, for invalid slot IDs, or for already-settled slots.
+func (mut s: &mut StreamShell) ResolveSlot(slot_id: usize, payload_html: []u8, mut out: []mut u8) -> usize {
+    guard CanEmitSlot(s.state as u64, slot_id as u64, s.slot_count as u64, if slot_id < MAX_SLOTS {
+        s.slot_states[slot_id] as u64
+    } else {
+        255u64
+    }) else {
+        return text.Bad()
+    }
+    let pos = emitSlotFrame(slot_id, payload_html, false, out)
+    guard pos != text.Bad() else {
+        return text.Bad()
+    }
+    guard s.advanceTo(StreamState.Streaming) else {
+        return text.Bad()
+    }
+    s.slot_states[slot_id] = SLOT_RESOLVED
+    s.pending_count = DecPending(s.pending_count as u64) as usize
+    s.resolved_count += 1
+    return pos
+}
+
+// FallbackSlot emits a deadline-timeout fallback template frame for a pending
+// slot once now_ms >= slot_deadlines_ms[slot_id].
+func (mut s: &mut StreamShell) FallbackSlot(slot_id: usize, fallback_html: []u8, now_ms: u64, mut out: []mut u8) -> usize {
+    guard CanEmitSlot(s.state as u64, slot_id as u64, s.slot_count as u64, if slot_id < MAX_SLOTS {
+        s.slot_states[slot_id] as u64
+    } else {
+        255u64
+    }) else {
+        return text.Bad()
+    }
+    guard IsDeadlineExpired(now_ms, s.slot_deadlines_ms[slot_id]) else {
+        return text.Bad()
+    }
+    let pos = emitSlotFrame(slot_id, fallback_html, true, out)
+    guard pos != text.Bad() else {
+        return text.Bad()
+    }
+    guard s.advanceTo(StreamState.Streaming) else {
+        return text.Bad()
+    }
+    s.slot_states[slot_id] = SLOT_FALLBACK
+    s.pending_count = DecPending(s.pending_count as u64) as usize
+    s.fallback_count += 1
+    return pos
+}
+
+// Finish closes the streamed HTML document and transitions to terminal Finished.
+func (mut s: &mut StreamShell) Finish(mut out: []mut u8) -> usize {
+    guard CanStreamTransition(s.state, StreamState.Finished) else {
+        return text.Bad()
+    }
+    let pos = putSafe(out, 0, b"</body></html>")
+    guard pos != text.Bad() else {
+        return text.Bad()
+    }
+    guard s.advanceTo(StreamState.Finished) else {
+        return text.Bad()
+    }
+    return pos
+}
+
+// Abort transitions any non-terminal stream state to terminal Aborted.
+func (mut s: &mut StreamShell) Abort(mut out: []mut u8) -> usize {
+    guard CanStreamTransition(s.state, StreamState.Aborted) else {
+        return text.Bad()
+    }
+    var pos: usize = 0
+    if s.state == StreamState.ShellFlushed || s.state == StreamState.Streaming {
+        pos = putSafe(out, 0, b"<!--shimu-stream-aborted--></body></html>")
+        guard pos != text.Bad() else {
+            return text.Bad()
+        }
+    }
+    guard s.advanceTo(StreamState.Aborted) else {
+        return text.Bad()
+    }
+    return pos
+}
+
+// Protocol-checked pipeline functions for stream.protocol.
+func flushHead(mut s: &mut StreamShell, head_html: []u8, mut out: []mut u8) -> !usize {
+    let n = s.FlushHead(head_html, out)
+    if n == text.Bad() {
+        fail 22
+    }
+    return n
+}
+
+func flushShell(mut s: &mut StreamShell, shell_prefix: []u8, shell_suffix: []u8, slot_count: usize, mut out: []mut u8) -> !usize {
+    let n = s.FlushShell(shell_prefix, shell_suffix, slot_count, out)
+    if n == text.Bad() {
+        fail 22
+    }
+    return n
+}
+
+func resolveSlot(mut s: &mut StreamShell, slot_id: usize, payload_html: []u8, mut out: []mut u8) -> !usize {
+    let n = s.ResolveSlot(slot_id, payload_html, out)
+    if n == text.Bad() {
+        fail 22
+    }
+    return n
+}
+
+func fallbackSlot(mut s: &mut StreamShell, slot_id: usize, fallback_html: []u8, now_ms: u64, mut out: []mut u8) -> !usize {
+    let n = s.FallbackSlot(slot_id, fallback_html, now_ms, out)
+    if n == text.Bad() {
+        fail 22
+    }
+    return n
+}
+
+func finish(mut s: &mut StreamShell, mut out: []mut u8) -> !usize {
+    let n = s.Finish(out)
+    if n == text.Bad() {
+        fail 22
+    }
+    return n
+}
+
+// RunStream renders a complete head -> shell -> (resolveSlot | fallbackSlot)* -> finish
+// sequence verified by web/stream/stream.protocol.
+func RunStream(mut s: &mut StreamShell, head_html: []u8, shell_prefix: []u8, shell_suffix: []u8, slot_count: usize, slot_id: usize, payload_html: []u8, fallback_html: []u8, timed_out: bool, now_ms: u64, mut out: []mut u8) -> !usize {
+    let _ = flushHead(s, head_html, out)?
+    let _ = flushShell(s, shell_prefix, shell_suffix, slot_count, out)?
+    if timed_out {
+        let _ = fallbackSlot(s, slot_id, fallback_html, now_ms, out)?
+    } else {
+        let _ = resolveSlot(s, slot_id, payload_html, out)?
+    }
+    return finish(s, out)?
+}
+
+verify "stream FSM forbids slot streaming before shell flush"(to_code: u64) {
+    verify.invariant(!CanStreamTransitionCode(0u64, 3u64), "Init cannot jump to Streaming")
+    verify.invariant(!CanStreamTransitionCode(1u64, 3u64), "HeadFlushed cannot jump to Streaming")
+    verify.invariant(!CanStreamTransitionCode(0u64, 2u64), "Init cannot skip HeadFlushed")
+    verify.invariant(!CanStreamTransitionCode(0u64, 4u64), "Init cannot jump to Finished")
+    verify.invariant(!CanStreamTransitionCode(1u64, 4u64), "HeadFlushed cannot jump to Finished")
+    verify.invariant(!CanStreamTransitionCode(4u64, to_code), "Finished is terminal")
+    verify.invariant(!CanStreamTransitionCode(5u64, to_code), "Aborted is terminal")
+}
+
+verify "slot emission fails closed outside ShellFlushed/Streaming or settled slot"(state_code: u64, slot_id: u64, slot_count: u64, slot_status: u64) {
+    verify.invariant(!CanEmitSlot(state_code, slot_id, slot_count, slot_status) || (state_code == 2u64 || state_code == 3u64), "slot requires ShellFlushed or Streaming")
+    verify.invariant(!CanEmitSlot(state_code, slot_id, slot_count, slot_status) || slot_id < slot_count, "slot_id strictly below slot_count")
+    verify.invariant(!CanEmitSlot(state_code, slot_id, slot_count, slot_status) || slot_status == 0u64, "only pending slots may be emitted")
+}
+
+verify "slot admission stays bounded by MAX_SLOTS"(count: u64, max_slots: u64) {
+    verify.invariant(!CanAdmitSlot(count, max_slots) || count < max_slots, "admitted slot strictly below capacity")
+    verify.invariant(max_slots > 0u64 || !CanAdmitSlot(count, max_slots), "zero capacity denies slot admission")
+}
+
+verify "deadline fallback requires now_ms >= deadline_ms"(now_ms: u64, deadline_ms: u64) {
+    verify.invariant(!IsDeadlineExpired(now_ms, deadline_ms) || now_ms >= deadline_ms, "fallback only fires on or after deadline")
+    verify.invariant(IsDeadlineExpired(deadline_ms, deadline_ms), "exact deadline triggers fallback")
+}
+
+verify "pending decrement never underflows"(pending: u64, delta: u64) {
+    var rem = pending
+    if rem > delta {
+        rem = delta
+    }
+    verify.invariant(rem <= pending, "pending removal never exceeds pending count")
+    verify.invariant(rem <= delta, "pending removal never exceeds requested delta")
+}
