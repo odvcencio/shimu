@@ -302,3 +302,216 @@ func ServeKeepAlive(fd: i32, mut buf: []mut u8, policy: &ConnectionPolicy, handl
     }
     return served
 }
+
+// FormatChunkedHeaders writes HTTP/1.1 Transfer-Encoding: chunked response
+// headers with baseline security headers and Connection: keep-alive|close.
+// Fails closed on invalid status, unsafe mime, CR/LF injection in extraHeaders,
+// or buffer overflow. Returns written byte count, or 0 on rejection.
+func FormatChunkedHeaders(status: usize, mime: []u8, extraHeaders: []u8, keep_alive: bool, mut out: []mut u8) -> usize {
+    guard status >= 100 && status <= 999 else {
+        return 0
+    }
+    guard isSafeMime(mime) && validateExtraHeaders(extraHeaders) else {
+        return 0
+    }
+    var pos: usize = 0
+    pos = appendBytes(out, pos, b"HTTP/1.1 ")
+    pos = appendUsize(out, pos, status)
+    pos = appendBytes(out, pos, b" ")
+    pos = appendBytes(out, pos, statusReason(status))
+    pos = appendBytes(out, pos, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n")
+    pos = appendBytes(out, pos, extraHeaders)
+    pos = appendBytes(out, pos, b"Content-Type: ")
+    pos = appendBytes(out, pos, mime)
+    pos = appendBytes(out, pos, b"\r\nTransfer-Encoding: chunked")
+    if keep_alive {
+        pos = appendBytes(out, pos, b"\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+        pos = appendBytes(out, pos, b"\r\nConnection: close\r\n\r\n")
+    }
+    guard pos <= out.len else {
+        return 0
+    }
+    return pos
+}
+
+func appendHex(mut dst: []mut u8, pos: usize, v: usize) -> usize {
+    var digits: [16]u8
+    var n: usize = 0
+    var cur = v
+    if cur == 0 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while cur > 0 {
+            let nib = (cur & 15) as u8
+            if nib < 10u8 {
+                digits[n] = 48u8 + nib
+            } else {
+                digits[n] = 87u8 + nib
+            }
+            cur = cur >> 4
+            n += 1
+        }
+    }
+    if pos > dst.len || n > dst.len - pos {
+        return dst.len + 1
+    }
+    for i in 0..n {
+        dst[pos + i] = digits[n - 1 - i]
+    }
+    return pos + n
+}
+
+// KeepAliveConn is a zero-alloc pull-iterator wrapper over one persistent
+// HTTP/1.1 TCP socket. It takes no function-value callbacks, so workers can
+// drive sequential Content-Length and chunked streaming responses directly
+// inside par {} blocks with zero KD2415.
+struct KeepAliveConn {
+    fd: i32,
+    policy: ConnectionPolicy,
+    served: usize,
+    closed: bool,
+}
+
+func NewKeepAliveConn(fd: i32, policy: ConnectionPolicy) -> KeepAliveConn {
+    return KeepAliveConn.{
+        fd: fd,
+        policy: policy,
+        served: 0,
+        closed: fd < 0,
+    }
+}
+
+func (c: &mut KeepAliveConn) Next(mut buf: []mut u8) -> ?http.Request uses /net:rw {
+    if c.closed {
+        return none
+    }
+    if c.policy.max_requests > 0 && c.served >= c.policy.max_requests {
+        c.closed = true
+        return none
+    }
+    let reqOpt = Receive(c.fd, buf, c.policy.idle_timeout_ms)
+    if reqOpt.is_none() {
+        c.closed = true
+        return none
+    }
+    return reqOpt
+}
+
+func (c: &KeepAliveConn) WillKeepAlive(req: &http.Request) -> bool {
+    if c.closed {
+        return false
+    }
+    return ShouldKeepAlive(req, c.served + 1, &c.policy)
+}
+
+func (c: &mut KeepAliveConn) SendBytes(req: &http.Request, status: usize, mime: []u8, extraHeaders: []u8, body: []u8) -> bool uses /net:rw {
+    guard !c.closed else {
+        return false
+    }
+    let keep = c.WillKeepAlive(req)
+    let ok = SendKeepAliveBytes(c.fd, status, mime, extraHeaders, body, keep)
+    if !ok {
+        c.closed = true
+        return false
+    }
+    c.served += 1
+    if !keep {
+        c.closed = true
+    }
+    return true
+}
+
+func (c: &mut KeepAliveConn) SendHTML(req: &http.Request, status: usize, extraHeaders: []u8, html: []u8) -> bool uses /net:rw {
+    return c.SendBytes(req, status, b"text/html; charset=utf-8", extraHeaders, html)
+}
+
+func (c: &mut KeepAliveConn) SendPlain(req: &http.Request, status: usize, extraHeaders: []u8, text: []u8) -> bool uses /net:rw {
+    return c.SendBytes(req, status, b"text/plain; charset=utf-8", extraHeaders, text)
+}
+
+// StartChunkedBytes writes HTTP/1.1 Transfer-Encoding: chunked response headers
+// for the given MIME type, failing closed on invalid headers/status/mime.
+func (c: &mut KeepAliveConn) StartChunkedBytes(req: &http.Request, status: usize, mime: []u8, extraHeaders: []u8) -> bool uses /net:rw {
+    guard !c.closed else {
+        return false
+    }
+    let keep = c.WillKeepAlive(req)
+    var buf: [2048]u8
+    let hdrLen = FormatChunkedHeaders(status, mime, extraHeaders, keep, buf[..])
+    guard hdrLen > 0 else {
+        return false
+    }
+    if !writeAllTimeout(c.fd, buf[0..hdrLen], KEEPALIVE_WRITE_TIMEOUT_MS) {
+        c.closed = true
+        return false
+    }
+    return true
+}
+
+func (c: &mut KeepAliveConn) StartChunkedHTML(req: &http.Request, status: usize, extraHeaders: []u8) -> bool uses /net:rw {
+    return c.StartChunkedBytes(req, status, b"text/html; charset=utf-8", extraHeaders)
+}
+
+// WriteChunk emits one HTTP/1.1 chunk (<hex>\r\n<data>\r\n). Empty slices
+// return true immediately without emitting the terminal 0-length chunk.
+func (c: &mut KeepAliveConn) WriteChunk(data: []u8) -> bool uses /net:rw {
+    guard !c.closed else {
+        return false
+    }
+    if data.len == 0 {
+        return true
+    }
+    var buf: [2048]u8
+    var pos: usize = 0
+    pos = appendHex(buf[..], pos, data.len)
+    pos = appendBytes(buf[..], pos, b"\r\n")
+    guard pos <= buf.len else {
+        c.closed = true
+        return false
+    }
+    // Coalesce chunk header + payload + CRLF into one stack write when it fits.
+    if data.len <= buf.len - pos - 2 {
+        pos = appendBytes(buf[..], pos, data)
+        pos = appendBytes(buf[..], pos, b"\r\n")
+        if pos <= buf.len {
+            if !writeAllTimeout(c.fd, buf[0..pos], KEEPALIVE_WRITE_TIMEOUT_MS) {
+                c.closed = true
+                return false
+            }
+            return true
+        }
+    }
+    if !writeAllTimeout(c.fd, buf[0..pos], KEEPALIVE_WRITE_TIMEOUT_MS) {
+        c.closed = true
+        return false
+    }
+    if !writeAllTimeout(c.fd, data, KEEPALIVE_WRITE_TIMEOUT_MS) {
+        c.closed = true
+        return false
+    }
+    if !writeAllTimeout(c.fd, b"\r\n", KEEPALIVE_WRITE_TIMEOUT_MS) {
+        c.closed = true
+        return false
+    }
+    return true
+}
+
+// EndChunked writes the terminal 0\r\n\r\n chunk and updates served/closed
+// according to WillKeepAlive(req).
+func (c: &mut KeepAliveConn) EndChunked(req: &http.Request) -> bool uses /net:rw {
+    guard !c.closed else {
+        return false
+    }
+    let keep = c.WillKeepAlive(req)
+    if !writeAllTimeout(c.fd, b"0\r\n\r\n", KEEPALIVE_WRITE_TIMEOUT_MS) {
+        c.closed = true
+        return false
+    }
+    c.served += 1
+    if !keep {
+        c.closed = true
+    }
+    return true
+}

@@ -1,0 +1,493 @@
+// shimu.web.pipeline — Unified zero-alloc production HTTP/1.1 request pipeline.
+//
+// Composes shimu.net.server.KeepAliveConn, shimu.web.stream.StreamShell,
+// shimu.web.resumable, shimu.web.prefetch, and shimu.web.kdb behind a single
+// @fsm-enforced lifecycle with formal protocol verification.
+pkg shimu.web.pipeline
+
+import (
+    std.http
+    std.text
+    shimu.net.server
+    shimu.web.kdb
+    shimu.web.prefetch
+    shimu.web.resumable
+    shimu.web.stream
+)
+
+const MAX_HEAD_BUF: usize = 4096
+
+const MAX_SHELL_BUF: usize = 4096
+
+const MAX_SLOT_BUF: usize = 4096
+
+const MAX_KDB_FRAME_LEN: usize = 1024
+
+const MAX_SSE_BUF: usize = 2048
+
+const MAX_HDR_BUF: usize = 1024
+
+// PipelineState enforces strict request/stream lifecycle ordering on one
+// persistent HTTP/1.1 connection. Closed is terminal.
+@fsm(initial = Idle, terminal = "Closed")
+@transition("Idle -> Accepted | Closed", "Accepted -> StreamingHead | StaticSent | LivePushed | Closed", "StreamingHead -> StreamingShell | Closed", "StreamingShell -> StreamingSlots | Completed | Closed", "StreamingSlots -> StreamingSlots | Completed | Closed", "Completed -> Accepted | Closed", "StaticSent -> Accepted | Closed", "LivePushed -> LivePushed | Completed | Accepted | Closed")
+enum PipelineState : u8 {
+    Idle = 0,
+    Accepted = 1,
+    StreamingHead = 2,
+    StreamingShell = 3,
+    StreamingSlots = 4,
+    Completed = 5,
+    StaticSent = 6,
+    LivePushed = 7,
+    Closed = 8,
+}
+
+func CanPipelineTransition(from: PipelineState, to: PipelineState) -> bool {
+    return PipelineState_can_transition(from, to)
+}
+
+func AdvancePipelineState(from: PipelineState, to: PipelineState) -> !PipelineState {
+    return PipelineState_transition(from, to)
+}
+
+// Scalar transition model verified directly by SMT.
+func CanPipelineTransitionCode(from: u64, to: u64) -> bool {
+    return (from == 0u64 && (to == 1u64 || to == 8u64)) || (from == 1u64 && (to == 2u64 || to == 6u64 || to == 7u64 || to == 8u64)) || (from == 2u64 && (to == 3u64 || to == 8u64)) || (from == 3u64 && (to == 4u64 || to == 5u64 || to == 8u64)) || (from == 4u64 && (to == 4u64 || to == 5u64 || to == 8u64)) || (from == 5u64 && (to == 1u64 || to == 8u64)) || (from == 6u64 && (to == 1u64 || to == 8u64)) || (from == 7u64 && (to == 7u64 || to == 5u64 || to == 1u64 || to == 8u64))
+}
+
+func CanWriteSlotCode(state_code: u64) -> bool {
+    return state_code == 3u64 || state_code == 4u64
+}
+
+func CanWriteHeadCode(state_code: u64) -> bool {
+    return state_code == 1u64
+}
+
+func CanWriteLiveCode(state_code: u64) -> bool {
+    return state_code == 7u64
+}
+
+func putSafe(mut out: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos == text.Bad() || pos > out.len || src.len > out.len - pos {
+        return text.Bad()
+    }
+    for i in 0..src.len {
+        out[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func writeDec(mut out: []mut u8, pos: usize, val: u64) -> usize {
+    if pos == text.Bad() || pos >= out.len {
+        return text.Bad()
+    }
+    var digits: [24]u8
+    var n: usize = 0
+    var cur = val
+    if cur == 0u64 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while cur > 0u64 {
+            digits[n] = (48u64 + (cur % 10u64)) as u8
+            cur = cur / 10u64
+            n += 1
+        }
+    }
+    if n > out.len - pos {
+        return text.Bad()
+    }
+    for i in 0..n {
+        out[pos + i] = digits[n - 1 - i]
+    }
+    return pos + n
+}
+
+// FormatKdbSSEEvent validates a KDB1 binary frame header, base64-encodes it,
+// and formats an SSE event frame into caller-owned memory (zero heap alloc).
+// Returns total written byte length, or text.Bad() on invalid frame or overflow.
+func FormatKdbSSEEvent(id: u64, kdb_frame: []u8, mut out: []mut u8) -> usize {
+    guard kdb_frame.len >= kdb.KDB_HEADER_SIZE && kdb_frame.len <= MAX_KDB_FRAME_LEN else {
+        return text.Bad()
+    }
+    var reader: kdb.Reader
+    guard reader.ParseHeader(kdb_frame) else {
+        return text.Bad()
+    }
+    var b64_buf: [1400]u8
+    let b64 = text.EncodeBase64(kdb_frame, b64_buf[..])
+    guard b64.is_some() else {
+        return text.Bad()
+    }
+    var pos: usize = 0
+    pos = putSafe(out, pos, b"id: ")
+    pos = writeDec(out, pos, id)
+    pos = putSafe(out, pos, b"\nevent: kdb\nretry: 1500\ndata: ")
+    pos = putSafe(out, pos, b64.val)
+    pos = putSafe(out, pos, b"\n\n")
+    return pos
+}
+
+// FormatPipelineHead composes StreamShell.FlushHead with compiler-proven
+// @view-transition CSS and <script type="speculationrules"> from web/prefetch
+// injected cleanly before </head>. EscapeSlotPayload still protects
+// head_extra_html while keeping the compiler-emitted <script> tag intact.
+func FormatPipelineHead(mut shell: &mut stream.StreamShell, head_extra_html: []u8, routes: []prefetch.RouteSpec, mut out: []mut u8) -> usize {
+    var raw_head: [2048]u8
+    let hn = shell.FlushHead(head_extra_html, raw_head[..])
+    guard hn != text.Bad() && hn >= 7 else {
+        return text.Bad()
+    }
+    var css_buf: [1024]u8
+    let css_n = prefetch.EmitRouteTransitionCSS(routes, css_buf[..])
+    guard css_n != text.Bad() else {
+        return text.Bad()
+    }
+    var spec_buf: [1536]u8
+    var spec_n: usize = 0
+    if routes.len > 0 {
+        spec_n = prefetch.EmitSpeculationRulesScript(routes, spec_buf[..])
+        guard spec_n != text.Bad() else {
+            return text.Bad()
+        }
+    }
+    var pos: usize = 0
+    // Copy everything up to the closing </head> emitted by StreamShell.FlushHead.
+    pos = putSafe(out, pos, raw_head[0..hn - 7])
+    pos = putSafe(out, pos, b"<style>")
+    pos = putSafe(out, pos, css_buf[0..css_n])
+    pos = putSafe(out, pos, b"</style>")
+    if spec_n > 0 {
+        pos = putSafe(out, pos, spec_buf[0..spec_n])
+    }
+    pos = putSafe(out, pos, b"</head>")
+    return pos
+}
+
+// PagePipeline coordinates chunked streaming SSR, static/JSON keep-alive
+// responses, resumable island attribute emission, speculative navigation head
+// injection, and live KDB1 SSE event framing using fixed stack buffers.
+struct PagePipeline {
+    state: PipelineState,
+    shell: stream.StreamShell,
+    allowlist: resumable.HandlerAllowlist,
+    sse_cursor: u64,
+}
+
+func NewPagePipeline(default_deadline_ms: u64) -> PagePipeline {
+    return PagePipeline.{
+        state: PipelineState.Idle,
+        shell: stream.NewStreamShell(default_deadline_ms),
+        allowlist: resumable.NewHandlerAllowlist(),
+        sse_cursor: 0u64,
+    }
+}
+
+func (mut p: &mut PagePipeline) advanceTo(to: PipelineState) -> bool {
+    let next = AdvancePipelineState(p.state, to)
+    guard next.err == 0 else {
+        return false
+    }
+    p.state = next.val
+    return true
+}
+
+func (mut p: &mut PagePipeline) RegisterHandler(handler_id: []u8) -> bool {
+    return p.allowlist.Register(handler_id)
+}
+
+func (mut p: &mut PagePipeline) SetSlotDeadline(slot_id: usize, deadline_ms: u64) -> bool {
+    return p.shell.SetSlotDeadline(slot_id, deadline_ms)
+}
+
+func (p: &PagePipeline) FormatResumableAttrs(event_name: []u8, handler_id: []u8, state: &resumable.SignalState, mut out: []mut u8) -> usize {
+    return resumable.EmitResumableAttrs(&p.allowlist, event_name, handler_id, state, out)
+}
+
+func (p: &PagePipeline) FormatResumableElement(tag: []u8, event_name: []u8, handler_id: []u8, state: &resumable.SignalState, inner_text: []u8, mut out: []mut u8) -> usize {
+    return resumable.EmitResumableElement(&p.allowlist, tag, event_name, handler_id, state, inner_text, out)
+}
+
+// Accept prepares the pipeline for a new HTTP/1.1 request on a persistent socket.
+func (mut p: &mut PagePipeline) Accept(req: &http.Request) -> bool {
+    guard req.raw.len > 0 else {
+        return false
+    }
+    guard CanPipelineTransition(p.state, PipelineState.Accepted) else {
+        return false
+    }
+    p.shell.Init(p.shell.default_deadline_ms)
+    return p.advanceTo(PipelineState.Accepted)
+}
+
+// FlushHead starts a chunked HTTP/1.1 HTML response and flushes <head> with
+// compiler-proven speculation rules and @view-transition CSS injected.
+func (mut p: &mut PagePipeline) FlushHead(conn: &mut server.KeepAliveConn, req: &http.Request, status: usize, extra_headers: []u8, head_extra_html: []u8, routes: []prefetch.RouteSpec) -> bool uses /net:rw {
+    guard CanWriteHeadCode(p.state as u64) && CanPipelineTransition(p.state, PipelineState.StreamingHead) else {
+        return false
+    }
+    var head_buf: [4096]u8
+    let hn = FormatPipelineHead(&mut p.shell, head_extra_html, routes, head_buf[..])
+    guard hn != text.Bad() else {
+        return false
+    }
+    guard conn.StartChunkedHTML(req, status, extra_headers) else {
+        if conn.closed {
+            let _ = p.advanceTo(PipelineState.Closed)
+        }
+        return false
+    }
+    guard conn.WriteChunk(head_buf[0..hn]) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    return p.advanceTo(PipelineState.StreamingHead)
+}
+
+// FlushShell emits <body>, above-the-fold shell markup (including any
+// resumable data-shimu-on attributes), pending slot placeholders, and the
+// inline out-of-order template swapper.
+func (mut p: &mut PagePipeline) FlushShell(conn: &mut server.KeepAliveConn, shell_prefix: []u8, shell_suffix: []u8, slot_count: usize) -> bool uses /net:rw {
+    guard CanPipelineTransition(p.state, PipelineState.StreamingShell) else {
+        return false
+    }
+    var buf: [4096]u8
+    let n = p.shell.FlushShell(shell_prefix, shell_suffix, slot_count, buf[..])
+    guard n != text.Bad() else {
+        return false
+    }
+    guard conn.WriteChunk(buf[0..n]) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    return p.advanceTo(PipelineState.StreamingShell)
+}
+
+// ResolveSlot streams one out-of-order resolved <template id="shimu-s-N"> chunk.
+func (mut p: &mut PagePipeline) ResolveSlot(conn: &mut server.KeepAliveConn, slot_id: usize, payload_html: []u8) -> bool uses /net:rw {
+    guard CanWriteSlotCode(p.state as u64) && CanPipelineTransition(p.state, PipelineState.StreamingSlots) else {
+        return false
+    }
+    var buf: [4096]u8
+    let n = p.shell.ResolveSlot(slot_id, payload_html, buf[..])
+    guard n != text.Bad() else {
+        return false
+    }
+    guard conn.WriteChunk(buf[0..n]) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    return p.advanceTo(PipelineState.StreamingSlots)
+}
+
+// FallbackSlot streams a deadline-timeout fallback template frame for a pending slot.
+func (mut p: &mut PagePipeline) FallbackSlot(conn: &mut server.KeepAliveConn, slot_id: usize, fallback_html: []u8, now_ms: u64) -> bool uses /net:rw {
+    guard CanWriteSlotCode(p.state as u64) && CanPipelineTransition(p.state, PipelineState.StreamingSlots) else {
+        return false
+    }
+    var buf: [4096]u8
+    let n = p.shell.FallbackSlot(slot_id, fallback_html, now_ms, buf[..])
+    guard n != text.Bad() else {
+        return false
+    }
+    guard conn.WriteChunk(buf[0..n]) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    return p.advanceTo(PipelineState.StreamingSlots)
+}
+
+// FinishStream writes </body></html> and the terminal 0\r\n\r\n chunk while
+// preserving persistent keep-alive when allowed by KeepAliveConn.
+func (mut p: &mut PagePipeline) FinishStream(conn: &mut server.KeepAliveConn, req: &http.Request) -> bool uses /net:rw {
+    guard CanPipelineTransition(p.state, PipelineState.Completed) else {
+        return false
+    }
+    var buf: [64]u8
+    let n = p.shell.Finish(buf[..])
+    guard n != text.Bad() else {
+        return false
+    }
+    guard conn.WriteChunk(buf[0..n]) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    guard conn.EndChunked(req) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    if conn.closed {
+        return p.advanceTo(PipelineState.Closed)
+    }
+    return p.advanceTo(PipelineState.Completed)
+}
+
+// SendStatic sends a Content-Length response on the persistent keep-alive socket.
+func (mut p: &mut PagePipeline) SendStatic(conn: &mut server.KeepAliveConn, req: &http.Request, status: usize, mime: []u8, extra_headers: []u8, body: []u8) -> bool uses /net:rw {
+    guard CanPipelineTransition(p.state, PipelineState.StaticSent) else {
+        return false
+    }
+    guard conn.SendBytes(req, status, mime, extra_headers, body) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    if conn.closed {
+        return p.advanceTo(PipelineState.Closed)
+    }
+    return p.advanceTo(PipelineState.StaticSent)
+}
+
+// SendJSON sends an application/json Content-Length response on the keep-alive socket.
+func (mut p: &mut PagePipeline) SendJSON(conn: &mut server.KeepAliveConn, req: &http.Request, status: usize, extra_headers: []u8, json: []u8) -> bool uses /net:rw {
+    return p.SendStatic(conn, req, status, b"application/json", extra_headers, json)
+}
+
+// StartSSE starts a chunked HTTP/1.1 text/event-stream response for live KDB1 pushes.
+func (mut p: &mut PagePipeline) StartSSE(conn: &mut server.KeepAliveConn, req: &http.Request, extra_headers: []u8) -> bool uses /net:rw {
+    guard p.state == PipelineState.Accepted && CanPipelineTransition(p.state, PipelineState.LivePushed) else {
+        return false
+    }
+    var hdr_buf: [1024]u8
+    var pos: usize = 0
+    pos = putSafe(hdr_buf[..], pos, b"Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\n")
+    pos = putSafe(hdr_buf[..], pos, extra_headers)
+    guard pos != text.Bad() else {
+        return false
+    }
+    guard conn.StartChunkedBytes(req, 200, b"text/event-stream; charset=utf-8", hdr_buf[0..pos]) else {
+        if conn.closed {
+            let _ = p.advanceTo(PipelineState.Closed)
+        }
+        return false
+    }
+    return p.advanceTo(PipelineState.LivePushed)
+}
+
+// WriteLiveKdbEvent validates, base64-encodes, and writes one KDB1 SSE event chunk.
+func (mut p: &mut PagePipeline) WriteLiveKdbEvent(conn: &mut server.KeepAliveConn, kdb_frame: []u8) -> bool uses /net:rw {
+    guard CanWriteLiveCode(p.state as u64) && CanPipelineTransition(p.state, PipelineState.LivePushed) else {
+        return false
+    }
+    let next_id = p.sse_cursor + 1u64
+    var sse_buf: [2048]u8
+    let n = FormatKdbSSEEvent(next_id, kdb_frame, sse_buf[..])
+    guard n != text.Bad() else {
+        return false
+    }
+    guard conn.WriteChunk(sse_buf[0..n]) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    p.sse_cursor = next_id
+    return p.advanceTo(PipelineState.LivePushed)
+}
+
+// FinishLive closes a chunked SSE stream while keeping the connection reusable when allowed.
+func (mut p: &mut PagePipeline) FinishLive(conn: &mut server.KeepAliveConn, req: &http.Request) -> bool uses /net:rw {
+    guard p.state == PipelineState.LivePushed && CanPipelineTransition(p.state, PipelineState.Completed) else {
+        return false
+    }
+    guard conn.EndChunked(req) else {
+        let _ = p.advanceTo(PipelineState.Closed)
+        return false
+    }
+    if conn.closed {
+        return p.advanceTo(PipelineState.Closed)
+    }
+    return p.advanceTo(PipelineState.Completed)
+}
+
+// Close transitions any non-terminal pipeline state to terminal Closed.
+func (mut p: &mut PagePipeline) Close(conn: &mut server.KeepAliveConn) -> bool {
+    conn.closed = true
+    if p.state == PipelineState.Closed {
+        return true
+    }
+    return p.advanceTo(PipelineState.Closed)
+}
+
+// Protocol-checked wrappers for web/pipeline/pipeline.protocol.
+func protoBegin(mut p: &mut PagePipeline, req: &http.Request) -> !bool {
+    if !p.Accept(req) {
+        fail 22
+    }
+    return true
+}
+
+func protoFlushHead(mut p: &mut PagePipeline, conn: &mut server.KeepAliveConn, req: &http.Request, status: usize, extra_headers: []u8, head_extra_html: []u8, routes: []prefetch.RouteSpec) -> !bool uses /net:rw {
+    if !p.FlushHead(conn, req, status, extra_headers, head_extra_html, routes) {
+        fail 22
+    }
+    return true
+}
+
+func protoFlushShell(mut p: &mut PagePipeline, conn: &mut server.KeepAliveConn, shell_prefix: []u8, shell_suffix: []u8, slot_count: usize) -> !bool uses /net:rw {
+    if !p.FlushShell(conn, shell_prefix, shell_suffix, slot_count) {
+        fail 22
+    }
+    return true
+}
+
+func protoResolveSlot(mut p: &mut PagePipeline, conn: &mut server.KeepAliveConn, slot_id: usize, payload_html: []u8) -> !bool uses /net:rw {
+    if !p.ResolveSlot(conn, slot_id, payload_html) {
+        fail 22
+    }
+    return true
+}
+
+func protoFallbackSlot(mut p: &mut PagePipeline, conn: &mut server.KeepAliveConn, slot_id: usize, fallback_html: []u8, now_ms: u64) -> !bool uses /net:rw {
+    if !p.FallbackSlot(conn, slot_id, fallback_html, now_ms) {
+        fail 22
+    }
+    return true
+}
+
+func protoFinishStream(mut p: &mut PagePipeline, conn: &mut server.KeepAliveConn, req: &http.Request) -> !bool uses /net:rw {
+    if !p.FinishStream(conn, req) {
+        fail 22
+    }
+    return true
+}
+
+func protoClose(mut p: &mut PagePipeline, conn: &mut server.KeepAliveConn) -> !bool {
+    if !p.Close(conn) {
+        fail 22
+    }
+    return true
+}
+
+// RunChunkedPipeline executes the full accept -> head -> shell -> (slot|fallback)* -> finish -> close
+// lifecycle verified by web/pipeline/pipeline.protocol.
+func RunChunkedPipeline(mut p: &mut PagePipeline, conn: &mut server.KeepAliveConn, req: &http.Request, status: usize, extra_headers: []u8, head_extra_html: []u8, routes: []prefetch.RouteSpec, shell_prefix: []u8, shell_suffix: []u8, slot_count: usize, slot_id: usize, payload_html: []u8, fallback_html: []u8, timed_out: bool, now_ms: u64) -> !bool uses /net:rw {
+    let _ = protoBegin(p, req)?
+    let _ = protoFlushHead(p, conn, req, status, extra_headers, head_extra_html, routes)?
+    let _ = protoFlushShell(p, conn, shell_prefix, shell_suffix, slot_count)?
+    if timed_out {
+        let _ = protoFallbackSlot(p, conn, slot_id, fallback_html, now_ms)?
+    } else {
+        let _ = protoResolveSlot(p, conn, slot_id, payload_html)?
+    }
+    let _ = protoFinishStream(p, conn, req)?
+    return protoClose(p, conn)?
+}
+
+verify "pipeline FSM forbids chunks or slots before head and shell"(to_code: u64) {
+    verify.invariant(!CanPipelineTransitionCode(0u64, 2u64), "Idle cannot skip Accepted to StreamingHead")
+    verify.invariant(!CanPipelineTransitionCode(0u64, 3u64), "Idle cannot skip to StreamingShell")
+    verify.invariant(!CanPipelineTransitionCode(0u64, 4u64), "Idle cannot skip to StreamingSlots")
+    verify.invariant(!CanPipelineTransitionCode(1u64, 3u64), "Accepted cannot skip head to StreamingShell")
+    verify.invariant(!CanPipelineTransitionCode(1u64, 4u64), "Accepted cannot skip head and shell to StreamingSlots")
+    verify.invariant(!CanPipelineTransitionCode(2u64, 4u64), "StreamingHead cannot skip shell to StreamingSlots")
+    verify.invariant(!CanPipelineTransitionCode(2u64, 5u64), "StreamingHead cannot finish before shell")
+    verify.invariant(!CanPipelineTransitionCode(8u64, to_code), "Closed is terminal")
+}
+
+verify "pipeline forbids slot or live writes outside active streaming states"(state_code: u64) {
+    verify.invariant(!CanWriteSlotCode(state_code) || (state_code == 3u64 || state_code == 4u64), "slot writes require StreamingShell or StreamingSlots")
+    verify.invariant(!CanWriteSlotCode(5u64), "no slot writes after Completed")
+    verify.invariant(!CanWriteSlotCode(6u64), "no slot writes after StaticSent")
+    verify.invariant(!CanWriteSlotCode(8u64), "no slot writes after Closed")
+    verify.invariant(!CanWriteHeadCode(5u64) && !CanWriteHeadCode(6u64) && !CanWriteHeadCode(8u64), "no head writes after finish or close")
+    verify.invariant(!CanWriteLiveCode(5u64) && !CanWriteLiveCode(6u64) && !CanWriteLiveCode(8u64), "no live SSE writes after finish or close")
+}

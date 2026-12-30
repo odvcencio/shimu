@@ -1,0 +1,364 @@
+pkg shimu.web.pipeline
+
+import (
+    std.http
+    std.text
+    shimu.net.server
+    shimu.web.kdb
+    shimu.web.prefetch
+    shimu.web.resumable
+    shimu.web.stream
+)
+
+func dialListener(l: &http.Listener) -> !i32 uses /net:rw {
+    var name: [32]u8
+    var b = text.NewStringBuilder(name[..])
+    b.Append("127.0.0.1:")
+    b.AppendU64(l.LocalPort()? as u64)
+    return net.dial(b.String())
+}
+
+func consumeBuffered(mut buf: []mut u8, buffered: &mut usize, used: usize) {
+    let rem = *buffered - used
+    for i in 0..rem {
+        buf[i] = buf[used + i]
+    }
+    *buffered = rem
+}
+
+func parseContentLength(hdrs: []u8) -> ?usize {
+    let needle = b"Content-Length: "
+    let idx = text.IndexOfSub(hdrs, needle)
+    guard idx >= 0 else {
+        return none
+    }
+    var pos = (idx as usize) + needle.len
+    var val: usize = 0
+    var seen = false
+    while pos < hdrs.len && hdrs[pos] >= 48u8 && hdrs[pos] <= 57u8 {
+        val = val * 10 + ((hdrs[pos] - 48u8) as usize)
+        pos += 1
+        seen = true
+    }
+    if !seen {
+        return none
+    }
+    return some(val)
+}
+
+func fromHexByte(b: u8) -> ?usize {
+    if b >= 48u8 && b <= 57u8 { return some((b - 48u8) as usize) }
+    if b >= 97u8 && b <= 102u8 { return some((b - 87u8) as usize) }
+    if b >= 65u8 && b <= 70u8 { return some((b - 55u8) as usize) }
+    return none
+}
+
+func readOneFramedResponse(peer: i32, mut buf: []mut u8, buffered: &mut usize) -> usize uses /net:rw {
+    var hdrEnd: i64 = -1
+    var totalNeeded: usize = 0
+    while true {
+        if *buffered > 0 && hdrEnd < 0 {
+            hdrEnd = text.IndexOfSub(buf[0..*buffered], b"\r\n\r\n")
+            if hdrEnd >= 0 {
+                let bodyStart = (hdrEnd as usize) + 4
+                let clOpt = parseContentLength(buf[0..hdrEnd as usize])
+                assert(clOpt.is_some())
+                totalNeeded = bodyStart + clOpt.val
+            }
+        }
+        if hdrEnd >= 0 && *buffered >= totalNeeded {
+            return totalNeeded
+        }
+        assert(*buffered < buf.len)
+        let rd = net.read_timeout(peer, buf[*buffered..buf.len], 2000)
+        assert(rd.err == 0 && rd.val > 0)
+        *buffered += rd.val
+    }
+    return 0
+}
+
+func readOneChunkedResponse(peer: i32, mut buf: []mut u8, buffered: &mut usize, mut bodyOut: []mut u8) -> usize uses /net:rw {
+    var hdrEnd: i64 = -1
+    var bodyLen: usize = 0
+    var pos: usize = 0
+    while true {
+        if hdrEnd < 0 && *buffered > 0 {
+            hdrEnd = text.IndexOfSub(buf[0..*buffered], b"\r\n\r\n")
+            if hdrEnd >= 0 {
+                pos = (hdrEnd as usize) + 4
+            }
+        }
+        if hdrEnd >= 0 {
+            while true {
+                let lineEndRel = text.IndexOfSub(buf[pos..*buffered], b"\r\n")
+                if lineEndRel < 0 {
+                    break
+                }
+                let lineLen = lineEndRel as usize
+                var chunkSize: usize = 0
+                assert(lineLen > 0)
+                for i in 0..lineLen {
+                    let h = fromHexByte(buf[pos + i])
+                    assert(h.is_some())
+                    chunkSize = (chunkSize << 4) | h.val
+                }
+                let dataStart = pos + lineLen + 2
+                if chunkSize == 0 {
+                    if *buffered >= dataStart + 2 {
+                        assert(buf[dataStart] == 13u8 && buf[dataStart + 1] == 10u8)
+                        consumeBuffered(buf, buffered, dataStart + 2)
+                        return bodyLen
+                    }
+                    break
+                }
+                if *buffered < dataStart + chunkSize + 2 {
+                    break
+                }
+                assert(bodyLen + chunkSize <= bodyOut.len)
+                for i in 0..chunkSize {
+                    bodyOut[bodyLen + i] = buf[dataStart + i]
+                }
+                bodyLen += chunkSize
+                assert(buf[dataStart + chunkSize] == 13u8 && buf[dataStart + chunkSize + 1] == 10u8)
+                pos = dataStart + chunkSize + 2
+            }
+        }
+        assert(*buffered < buf.len)
+        let rd = net.read_timeout(peer, buf[*buffered..buf.len], 2000)
+        assert(rd.err == 0 && rd.val > 0)
+        *buffered += rd.val
+    }
+    return 0
+}
+
+func makeKdbFrame(rev: u32, target: []u8, text_val: []u8, mut out: []mut u8) -> usize {
+    var w: kdb.Writer
+    assert(w.Init(out))
+    assert(w.SetRevision(rev))
+    assert(w.Text(kdb.HashID(target), text_val))
+    let n = w.Finish()
+    assert(n > 0)
+    return n
+}
+
+func buildTestRoutes() -> [5]prefetch.RouteSpec {
+    var routes: [5]prefetch.RouteSpec
+    routes[0] = prefetch.RouteSpec.{ path: b"/about", method: prefetch.HttpMethod.Get, is_static: true, is_cacheable: false, is_auth_private: false, is_action: false, transition_name: b"hero" }
+    routes[1] = prefetch.RouteSpec.{ path: b"/feed", method: prefetch.HttpMethod.Get, is_static: false, is_cacheable: false, is_auth_private: false, is_action: false, transition_name: b"" }
+    routes[2] = prefetch.RouteSpec.{ path: b"/account", method: prefetch.HttpMethod.Get, is_static: true, is_cacheable: true, is_auth_private: true, is_action: false, transition_name: b"" }
+    routes[3] = prefetch.RouteSpec.{ path: b"/mutate", method: prefetch.HttpMethod.Post, is_static: true, is_cacheable: true, is_auth_private: false, is_action: true, transition_name: b"" }
+    routes[4] = prefetch.RouteSpec.{ path: b"/logout", method: prefetch.HttpMethod.Get, is_static: true, is_cacheable: true, is_auth_private: false, is_action: true, transition_name: b"" }
+    return routes
+}
+
+func servePipelineWorker(fd: i32, policy: server.ConnectionPolicy) -> usize uses /net:rw {
+    var conn = server.NewKeepAliveConn(fd, policy)
+    var pipe = NewPagePipeline(500u64)
+    assert(pipe.RegisterHandler(b"cart/inc"))
+    let routes = buildTestRoutes()
+    var req_buf: [2048]u8
+    while true {
+        let reqOpt = conn.Next(req_buf[..])
+        guard reqOpt.is_some() else {
+            break
+        }
+        let req = reqOpt.val
+        guard pipe.Accept(&req) else {
+            break
+        }
+        if text.Equal(req.path, b"/page") {
+            var st = resumable.NewSignalState()
+            assert(st.Set(b"count", b"1"))
+            var btn_buf: [256]u8
+            let bn = pipe.FormatResumableElement(b"button", b"click", b"cart/inc", &st, b"Add +1", btn_buf[..])
+            assert(bn != text.Bad())
+            assert(pipe.SetSlotDeadline(1, 200u64))
+            assert(pipe.FlushHead(&mut conn, &req, 200, b"X-Pipe: ssr\r\n", b"<title>Shimu</title>", routes[..]))
+            assert(pipe.FlushShell(&mut conn, btn_buf[0..bn], b"</main>", 2))
+            // Resolve slot 1 via fallback? No: resolve slot 1 out-of-order first, then slot 0.
+            assert(pipe.ResolveSlot(&mut conn, 1, b"<aside>Slot1-First</aside>"))
+            // Before slot 0 deadline: fallback must be rejected without closing stream.
+            assert(!pipe.FallbackSlot(&mut conn, 0, b"Too early", 100u64))
+            assert(pipe.ResolveSlot(&mut conn, 0, b"<section>Slot0-Second</section>"))
+            assert(pipe.FinishStream(&mut conn, &req))
+        } else if text.Equal(req.path, b"/api/status") {
+            assert(pipe.SendJSON(&mut conn, &req, 200, b"X-Pipe: json\r\n", b"{\"ok\":true,\"reused\":1}"))
+        } else if text.Equal(req.path, b"/events") {
+            var frame_buf: [128]u8
+            let fn1 = makeKdbFrame(42u32, b"price", b"$99", frame_buf[..])
+            assert(pipe.StartSSE(&mut conn, &req, b""))
+            assert(pipe.WriteLiveKdbEvent(&mut conn, frame_buf[0..fn1]))
+            assert(pipe.FinishLive(&mut conn, &req))
+        } else {
+            assert(pipe.SendStatic(&mut conn, &req, 404, b"text/plain; charset=utf-8", b"", b"not found"))
+        }
+    }
+    let _ = pipe.Close(&mut conn)
+    return conn.served
+}
+
+test "PipelineState @fsm enforces strict lifecycle ordering and terminal Closed" {
+    assert(CanPipelineTransition(PipelineState.Idle, PipelineState.Accepted))
+    assert(CanPipelineTransition(PipelineState.Accepted, PipelineState.StreamingHead))
+    assert(CanPipelineTransition(PipelineState.StreamingHead, PipelineState.StreamingShell))
+    assert(CanPipelineTransition(PipelineState.StreamingShell, PipelineState.StreamingSlots))
+    assert(CanPipelineTransition(PipelineState.StreamingSlots, PipelineState.Completed))
+    assert(CanPipelineTransition(PipelineState.Completed, PipelineState.Accepted))
+    assert(CanPipelineTransition(PipelineState.Accepted, PipelineState.StaticSent))
+    assert(CanPipelineTransition(PipelineState.StaticSent, PipelineState.Accepted))
+    assert(CanPipelineTransition(PipelineState.Accepted, PipelineState.LivePushed))
+    assert(CanPipelineTransition(PipelineState.LivePushed, PipelineState.LivePushed))
+    assert(CanPipelineTransition(PipelineState.LivePushed, PipelineState.Completed))
+
+    // Forbidden transitions.
+    assert(!CanPipelineTransition(PipelineState.Idle, PipelineState.StreamingHead))
+    assert(!CanPipelineTransition(PipelineState.Accepted, PipelineState.StreamingShell))
+    assert(!CanPipelineTransition(PipelineState.Accepted, PipelineState.StreamingSlots))
+    assert(!CanPipelineTransition(PipelineState.StreamingHead, PipelineState.StreamingSlots))
+    assert(!CanPipelineTransition(PipelineState.StreamingHead, PipelineState.Completed))
+    assert(!CanPipelineTransition(PipelineState.Completed, PipelineState.StreamingSlots))
+    assert(!CanPipelineTransition(PipelineState.StaticSent, PipelineState.StreamingSlots))
+    assert(!CanPipelineTransition(PipelineState.Closed, PipelineState.Accepted))
+    assert(!CanPipelineTransition(PipelineState.Closed, PipelineState.StreamingHead))
+}
+
+test "FormatKdbSSEEvent validates KDB1 frames and emits base64 SSE framing" {
+    var frame_buf: [128]u8
+    let fn1 = makeKdbFrame(7u32, b"counter", b"42", frame_buf[..])
+    var sse_buf: [512]u8
+    let sn = FormatKdbSSEEvent(1u64, frame_buf[0..fn1], sse_buf[..])
+    assert(sn != text.Bad())
+    let sse = sse_buf[0..sn]
+    assert(text.IndexOfSub(sse, b"id: 1\n") == 0)
+    assert(text.Find(sse, b"event: kdb\n").is_some())
+    assert(text.Find(sse, b"retry: 1500\n").is_some())
+    assert(text.Find(sse, b"data: ").is_some())
+    assert(text.Find(sse, b"\n\n").is_some())
+
+    // Verify base64 payload matches std text.EncodeBase64.
+    var expected_b64: [256]u8
+    let b64 = text.EncodeBase64(frame_buf[0..fn1], expected_b64[..])
+    assert(b64.is_some())
+    assert(text.Find(sse, b64.val).is_some())
+
+    // Non-KDB1 payload rejected (fail closed).
+    assert(FormatKdbSSEEvent(2u64, b"NOT-A-KDB-FRAME", sse_buf[..]) == text.Bad())
+    assert(FormatKdbSSEEvent(2u64, b"KDB", sse_buf[..]) == text.Bad())
+}
+
+test "FormatPipelineHead injects speculationrules excluding private/mutating routes and view transitions" {
+    var shell = stream.NewStreamShell(500u64)
+    let routes = buildTestRoutes()
+    var head_buf: [4096]u8
+    let hn = FormatPipelineHead(&mut shell, b"<title>Test</title></script>", routes[..], head_buf[..])
+    assert(hn != text.Bad())
+    let head = head_buf[0..hn]
+    assert(text.Find(head, b"<!doctype html><html><head><title>Test</title>&lt;/script>").is_some())
+    assert(text.Find(head, b"@view-transition{navigation:auto;}").is_some())
+    assert(text.Find(head, b"[data-vt=\"hero\"]{view-transition-name:hero;}").is_some())
+    assert(text.Find(head, b"<script type=\"speculationrules\">").is_some())
+    assert(text.Find(head, b"\"/about\"").is_some())
+    assert(text.Find(head, b"\"/feed\"").is_some())
+    // Auth-private and mutating/action routes MUST be excluded.
+    assert(text.Find(head, b"/account").is_none())
+    assert(text.Find(head, b"/mutate").is_none())
+    assert(text.Find(head, b"/logout").is_none())
+    assert(text.Find(head, b"</head>").is_some())
+}
+
+test "multi-worker par pipeline streams OOO SSR, reuses keep-alive socket for JSON, and pushes KDB1 SSE" uses /net:rw {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+
+    let peer1 = dialListener(&l)?
+    defer net.close(peer1)
+    let fd1 = l.AcceptClient(1000) ?? -1
+    assert(fd1 >= 0)
+    defer net.close(fd1)
+
+    let peer2 = dialListener(&l)?
+    defer net.close(peer2)
+    let fd2 = l.AcceptClient(1000) ?? -1
+    assert(fd2 >= 0)
+    defer net.close(fd2)
+
+    let pol = server.ConnectionPolicy.{
+        max_requests: 8,
+        idle_timeout_ms: 2000,
+        allow_http10_keepalive: true,
+    }
+
+    var served1: usize = 0
+    var served2: usize = 0
+    var ok1 = false
+    var ok2 = false
+
+    par {
+        {
+            served1 = servePipelineWorker(fd1, pol)
+        }
+        {
+            served2 = servePipelineWorker(fd2, pol)
+        }
+        {
+            var cli_buf: [8192]u8
+            var body_buf: [4096]u8
+            var buffered: usize = 0
+
+            // Request 1: chunked streaming SSR with speculationrules, view transitions,
+            // resumable data-shimu-on attr, and out-of-order slot resolution.
+            let r1 = b"GET /page HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            let w1 = net.write_timeout(peer1, r1, 2000)
+            assert(w1.err == 0 && w1.val == r1.len)
+            let blen = readOneChunkedResponse(peer1, cli_buf[..], &mut buffered, body_buf[..])
+            let html = body_buf[0..blen]
+            assert(text.Find(html, b"<script type=\"speculationrules\">").is_some())
+            assert(text.Find(html, b"@view-transition{navigation:auto;}").is_some())
+            assert(text.Find(html, b"\"/about\"").is_some())
+            assert(text.Find(html, b"\"/feed\"").is_some())
+            assert(text.Find(html, b"/account").is_none())
+            assert(text.Find(html, b"/mutate").is_none())
+            assert(text.Find(html, b"/logout").is_none())
+            assert(text.Find(html, b"data-shimu-on=\"click:cart/inc\"").is_some())
+            assert(text.Find(html, b"data-shimu-state=\"count=1\"").is_some())
+            let s1_idx = text.IndexOfSub(html, b"<template id=\"shimu-s-1\"><aside>Slot1-First</aside></template>")
+            let s0_idx = text.IndexOfSub(html, b"<template id=\"shimu-s-0\"><section>Slot0-Second</section></template>")
+            assert(s1_idx >= 0 && s0_idx >= 0 && s1_idx < s0_idx)
+            assert(text.Find(html, b"</body></html>").is_some())
+
+            // Request 2: static JSON request reused on the SAME persistent keep-alive TCP socket.
+            let r2 = b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let w2 = net.write_timeout(peer1, r2, 2000)
+            assert(w2.err == 0 && w2.val == r2.len)
+            let n2 = readOneFramedResponse(peer1, cli_buf[..], &mut buffered)
+            assert(text.IndexOfSub(cli_buf[0..n2], b"Content-Type: application/json\r\n") >= 0)
+            assert(text.IndexOfSub(cli_buf[0..n2], b"X-Pipe: json\r\n") >= 0)
+            assert(text.IndexOfSub(cli_buf[0..n2], b"Connection: close\r\n\r\n{\"ok\":true,\"reused\":1}") >= 0)
+            consumeBuffered(cli_buf[..], &mut buffered, n2)
+            ok1 = true
+        }
+        {
+            var cli_buf: [4096]u8
+            var body_buf: [2048]u8
+            var buffered: usize = 0
+
+            // Worker 2: live KDB1 SSE event framing over chunked HTTP/1.1.
+            let r1 = b"GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let w1 = net.write_timeout(peer2, r1, 2000)
+            assert(w1.err == 0 && w1.val == r1.len)
+            let blen = readOneChunkedResponse(peer2, cli_buf[..], &mut buffered, body_buf[..])
+            let sse = body_buf[0..blen]
+            assert(text.Find(sse, b"id: 1\nevent: kdb\nretry: 1500\ndata: ").is_some())
+            var expected_frame: [128]u8
+            let fn1 = makeKdbFrame(42u32, b"price", b"$99", expected_frame[..])
+            var b64_buf: [256]u8
+            let b64 = text.EncodeBase64(expected_frame[0..fn1], b64_buf[..])
+            assert(b64.is_some())
+            assert(text.Find(sse, b64.val).is_some())
+            ok2 = true
+        }
+    }
+    assert(ok1 && ok2)
+    assert(served1 == 2)
+    assert(served2 == 1)
+}
