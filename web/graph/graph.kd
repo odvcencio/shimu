@@ -41,7 +41,7 @@ const MAX_VAL_LEN: usize = 128
 
 const MAX_FRAME_LEN: usize = 1024
 
-const MAX_SUB_FRAME_LEN: usize = 512
+const MAX_SUB_FRAME_LEN: usize = 1024
 
 const MAX_SCOPED_SUBS: usize = 16
 
@@ -320,11 +320,11 @@ func NewKvDel(key: []u8) -> Mutation {
     return m
 }
 
-func NewSqlExec(table: []u8, sql_and_val: []u8) -> Mutation {
+func NewSqlExec(table: []u8, sql: []u8) -> Mutation {
     var m: Mutation
     m.kind = MUT_SQL_EXEC
     m.key_len = copyBytes(m.key[..], table) as u16
-    m.val_len = copyBytes(m.val[..], sql_and_val) as u16
+    m.val_len = copyBytes(m.val[..], sql) as u16
     return m
 }
 
@@ -338,6 +338,7 @@ struct PropagateResult {
     frame_bytes: usize,
     subscribers_sent: usize,
     total_bytes_sent: usize,
+    overflow: bool,
 }
 
 struct SubScope {
@@ -347,11 +348,15 @@ struct SubScope {
     role_len: u16,
     live_slot: usize,
     fd: i32,
+    sub_gen: u64,
     active: bool,
+    needs_resync: bool,
+    has_dropped_rev: bool,
+    max_dropped_rev: u64,
     last_frame_len: usize,
     last_op_count: u16,
     last_rev: u32,
-    last_frame: [512]u8,
+    last_frame: [1024]u8,
 }
 
 // ScopedHub wraps shimu.web.live.Hub with strict tenant/role read-scope guards
@@ -360,17 +365,23 @@ struct ScopedHub {
     hub: live.Hub,
     subs: [16]SubScope,
     online: usize,
+    next_sub_gen: u64,
 }
 
 func (mut sh: &mut ScopedHub) Init() {
     sh.hub.Init()
     sh.online = 0
+    sh.next_sub_gen = 1u64
     for i in 0..MAX_SCOPED_SUBS {
         sh.subs[i].tenant_len = 0u16
         sh.subs[i].role_len = 0u16
         sh.subs[i].live_slot = live.MAX_SUBSCRIPTIONS
         sh.subs[i].fd = -1
+        sh.subs[i].sub_gen = 0u64
         sh.subs[i].active = false
+        sh.subs[i].needs_resync = false
+        sh.subs[i].has_dropped_rev = false
+        sh.subs[i].max_dropped_rev = 0u64
         sh.subs[i].last_frame_len = 0
         sh.subs[i].last_op_count = 0u16
         sh.subs[i].last_rev = 0u32
@@ -398,11 +409,23 @@ func (mut sh: &mut ScopedHub) Subscribe(key: []u8, target: []u8, match_kind: u8,
     guard live_slot.is_some() else {
         return none
     }
+    if sh.next_sub_gen == 0u64 {
+        sh.next_sub_gen = 1u64
+    }
+    let gen = sh.next_sub_gen
+    sh.next_sub_gen += 1u64
+    if sh.next_sub_gen == 0u64 {
+        sh.next_sub_gen = 1u64
+    }
     sh.subs[idx].tenant_len = copyBytes(sh.subs[idx].tenant[..], tenant) as u16
     sh.subs[idx].role_len = copyBytes(sh.subs[idx].role[..], role) as u16
     sh.subs[idx].live_slot = live_slot.val
     sh.subs[idx].fd = fd
+    sh.subs[idx].sub_gen = gen
     sh.subs[idx].active = true
+    sh.subs[idx].needs_resync = false
+    sh.subs[idx].has_dropped_rev = false
+    sh.subs[idx].max_dropped_rev = 0u64
     sh.subs[idx].last_frame_len = 0
     sh.subs[idx].last_op_count = 0u16
     sh.subs[idx].last_rev = 0u32
@@ -416,9 +439,23 @@ func (mut sh: &mut ScopedHub) Unsubscribe(idx: usize) -> bool {
     }
     let _ = sh.hub.Unsubscribe(sh.subs[idx].live_slot)
     sh.subs[idx].active = false
+    sh.subs[idx].needs_resync = false
+    sh.subs[idx].has_dropped_rev = false
+    sh.subs[idx].max_dropped_rev = 0u64
+    sh.subs[idx].sub_gen = 0u64
     sh.subs[idx].live_slot = live.MAX_SUBSCRIPTIONS
     sh.online = live.DecOnline(sh.online as u64) as usize
     return true
+}
+
+func (mut sh: &mut ScopedHub) RecordDroppedRev(idx: usize, rev: u64) {
+    guard idx < MAX_SCOPED_SUBS && sh.subs[idx].active else {
+        return
+    }
+    if !sh.subs[idx].has_dropped_rev || rev > sh.subs[idx].max_dropped_rev {
+        sh.subs[idx].max_dropped_rev = rev
+        sh.subs[idx].has_dropped_rev = true
+    }
 }
 
 func (sh: &ScopedHub) AllowsSink(idx: usize, sink_tenant: []u8, sink_role: []u8) -> bool {
@@ -443,6 +480,28 @@ func (sh: &ScopedHub) MatchesSink(idx: usize, sink_name: []u8, sink_target: []u8
     return sh.hub.Matches(slot, b"*")
 }
 
+func (sh: &ScopedHub) MatchesSinkKeys(idx: usize, sink_name: []u8, sink_target: []u8, op_mask: u64, ops: []Mutation) -> bool {
+    guard idx < MAX_SCOPED_SUBS && sh.subs[idx].active else {
+        return false
+    }
+    let slot = sh.subs[idx].live_slot
+    if sh.hub.Matches(slot, sink_name) || sh.hub.Matches(slot, sink_target) || sh.hub.Matches(slot, b"*") {
+        return true
+    }
+    var oi: usize = 0
+    while oi < ops.len && oi < 64 {
+        let bit = 1u64 << (oi as u64)
+        if (op_mask & bit) != 0u64 {
+            let k = ops[oi].key[0..ops[oi].key_len as usize]
+            if sh.hub.Matches(slot, k) {
+                return true
+            }
+        }
+        oi += 1
+    }
+    return false
+}
+
 func (sh: &ScopedHub) LastFrame(idx: usize) -> []u8 {
     guard idx < MAX_SCOPED_SUBS else {
         return b""
@@ -457,7 +516,9 @@ struct Graph {
     topo_order: [32]usize,
     topo_rank: [32]usize,
     dirty: [32]bool,
+    was_valid: [32]bool,
     source_hit: [32]bool,
+    node_op_mask: [32]u64,
     node_count: usize,
     edge_count: usize,
     topo_count: usize,
@@ -475,6 +536,7 @@ struct Graph {
     last_dirty_sinks: usize,
     last_op_count: u16,
     last_frame_len: usize,
+    last_overflow: bool,
     last_mut_key_len: u16,
     last_mut_key: [96]u8,
     last_frame: [1024]u8,
@@ -498,12 +560,15 @@ func (mut g: &mut Graph) Init() {
     g.last_dirty_sinks = 0
     g.last_op_count = 0u16
     g.last_frame_len = 0
+    g.last_overflow = false
     g.last_mut_key_len = 0u16
     for i in 0..MAX_NODES {
         g.topo_order[i] = 0
         g.topo_rank[i] = 0
         g.dirty[i] = false
+        g.was_valid[i] = false
         g.source_hit[i] = false
+        g.node_op_mask[i] = 0u64
         g.nodes[i].kind = NodeKind.SourceKey
         g.nodes[i].opcode = kdb.KDB_TEXT
         g.nodes[i].is_prefix = false
@@ -756,6 +821,16 @@ func (g: &Graph) NodeValue(id: usize) -> []u8 {
     return g.nodes[id].val[0..g.nodes[id].val_len as usize]
 }
 
+func (g: &Graph) isQueryUnexpired(id: usize, now_ms: u64) -> bool {
+    guard id < g.node_count && g.nodes[id].kind == NodeKind.QueryNode else {
+        return false
+    }
+    if g.nodes[id].ttl_ms == 0u64 {
+        return true
+    }
+    return now_ms < g.nodes[id].query_expires_ms
+}
+
 func (g: &Graph) IsQueryValid(id: usize, now_ms: u64) -> bool {
     guard id < g.node_count && g.nodes[id].kind == NodeKind.QueryNode else {
         return false
@@ -763,10 +838,131 @@ func (g: &Graph) IsQueryValid(id: usize, now_ms: u64) -> bool {
     if !g.nodes[id].query_valid {
         return false
     }
-    if g.nodes[id].ttl_ms == 0u64 {
-        return true
+    return g.isQueryUnexpired(id, now_ms)
+}
+
+func (g: &Graph) hasInvalidParent(id: usize, now_ms: u64) -> bool {
+    guard id < g.node_count && id < MAX_NODES else {
+        return false
     }
-    return now_ms < g.nodes[id].query_expires_ms
+    var stack: [32]usize
+    var visited: [32]bool
+    var sp: usize = 0
+    for i in 0..g.node_count {
+        visited[i] = false
+    }
+    stack[sp] = id
+    sp += 1
+    visited[id] = true
+    while sp > 0 {
+        sp -= 1
+        let cur = stack[sp]
+        for e in 0..g.edge_count {
+            if g.edges[e].to == cur {
+                let p = g.edges[e].from
+                if g.nodes[p].kind == NodeKind.QueryNode {
+                    if !g.IsQueryValid(p, now_ms) {
+                        return true
+                    }
+                } else if g.nodes[p].kind == NodeKind.DerivedNode {
+                    if !g.nodes[p].query_valid {
+                        return true
+                    }
+                    if p < MAX_NODES && !visited[p] && sp < MAX_NODES {
+                        visited[p] = true
+                        stack[sp] = p
+                        sp += 1
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+func (g: &Graph) hasInvalidDerivedChild(u: usize) -> bool {
+    for e in 0..g.edge_count {
+        if g.edges[e].from == u {
+            let v = g.edges[e].to
+            if g.nodes[v].kind == NodeKind.DerivedNode && !g.was_valid[v] {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func (mut g: &mut Graph) markInvalidDerivedChildrenDirty(u: usize) {
+    let umask = g.node_op_mask[u]
+    for e in 0..g.edge_count {
+        if g.edges[e].from == u {
+            let v = g.edges[e].to
+            if g.nodes[v].kind == NodeKind.DerivedNode && !g.was_valid[v] {
+                g.dirty[v] = true
+                g.node_op_mask[v] |= umask
+            }
+        }
+    }
+}
+
+func (mut g: &mut Graph) restoreShortCircuitedValidityInner(root: usize, now_ms: u64, restore_queries: bool) {
+    guard root < g.node_count && root < MAX_NODES else {
+        return
+    }
+    var from_root: [32]bool
+    for i in 0..g.node_count {
+        from_root[i] = false
+    }
+    from_root[root] = true
+    for ti in 0..g.topo_count {
+        let u = g.topo_order[ti]
+        if !from_root[u] {
+            continue
+        }
+        for e in 0..g.edge_count {
+            if g.edges[e].from == u {
+                let v = g.edges[e].to
+                let vkind = g.nodes[v].kind
+                if vkind == NodeKind.QueryNode {
+                    if !restore_queries {
+                        continue
+                    }
+                    if !g.was_valid[v] || !g.nodes[v].has_val || !g.isQueryUnexpired(v, now_ms) {
+                        continue
+                    }
+                    if !g.nodes[v].query_valid && !g.dirty[v] && !g.hasInvalidParent(v, now_ms) {
+                        g.nodes[v].query_valid = true
+                        g.node_op_mask[v] |= g.node_op_mask[u]
+                        from_root[v] = true
+                    }
+                    continue
+                }
+                if vkind != NodeKind.DerivedNode {
+                    continue
+                }
+                if !g.was_valid[v] {
+                    if !g.hasInvalidParent(v, now_ms) {
+                        g.dirty[v] = true
+                        g.node_op_mask[v] |= g.node_op_mask[u]
+                    }
+                    continue
+                }
+                if !g.nodes[v].query_valid && !g.dirty[v] && !g.hasInvalidParent(v, now_ms) {
+                    g.nodes[v].query_valid = true
+                    g.node_op_mask[v] |= g.node_op_mask[u]
+                    from_root[v] = true
+                }
+            }
+        }
+    }
+}
+
+func (mut g: &mut Graph) restoreShortCircuitedValidity(root: usize, now_ms: u64) {
+    g.restoreShortCircuitedValidityInner(root, now_ms, false)
+}
+
+func (mut g: &mut Graph) restoreShortCircuitedValidityForSource(root: usize, now_ms: u64) {
+    g.restoreShortCircuitedValidityInner(root, now_ms, true)
 }
 
 func (g: &Graph) sourceMatches(id: usize, m: &Mutation) -> bool {
@@ -790,27 +986,27 @@ func (g: &Graph) sourceMatches(id: usize, m: &Mutation) -> bool {
     return false
 }
 
-func (mut g: &mut Graph) storeNodeValue(id: usize, val: []u8) -> bool {
-    let len = val.len
-    var clamped = len
-    if clamped > MAX_VAL_LEN {
-        clamped = MAX_VAL_LEN
+func (mut g: &mut Graph) storeNodeValue(id: usize, val: []u8) -> bool ! deltadb.ClientErr {
+    guard id < g.node_count else {
+        fail deltadb.ClientErr.BadArgument
     }
-    let slice = val[0..clamped]
-    let h = Hash64(slice)
-    if g.nodes[id].has_val && g.nodes[id].val_hash == h && bytesEq(g.nodes[id].val[0..g.nodes[id].val_len as usize], slice) {
+    guard val.len <= MAX_VAL_LEN else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    let h = Hash64(val)
+    if g.nodes[id].has_val && g.nodes[id].val_hash == h && bytesEq(g.nodes[id].val[0..g.nodes[id].val_len as usize], val) {
         return false
     }
-    for i in 0..clamped {
-        g.nodes[id].val[i] = slice[i]
+    for i in 0..val.len {
+        g.nodes[id].val[i] = val[i]
     }
-    g.nodes[id].val_len = clamped as u16
+    g.nodes[id].val_len = val.len as u16
     g.nodes[id].val_hash = h
     g.nodes[id].has_val = true
     return true
 }
 
-func (mut g: &mut Graph) evalDerived(id: usize, mut out: []mut u8) -> usize {
+func (mut g: &mut Graph) evalDerived(id: usize, mut out: []mut u8) -> usize ! deltadb.ClientErr {
     let cid = g.nodes[id].compute_id
     var parent_ids: [8]usize
     var pcount: usize = 0
@@ -824,16 +1020,27 @@ func (mut g: &mut Graph) evalDerived(id: usize, mut out: []mut u8) -> usize {
         guard pcount > 0 else {
             return 0
         }
-        return copyBytes(out, g.NodeValue(parent_ids[0]))
+        let src = g.NodeValue(parent_ids[0])
+        guard src.len <= out.len else {
+            fail deltadb.ClientErr.ShortOutput
+        }
+        return copyBytes(out, src)
     }
     if cid == DERIVE_CONCAT_PIPE {
         var pos: usize = 0
         for i in 0..pcount {
-            if i > 0 && pos < out.len {
+            if i > 0 {
+                guard pos < out.len else {
+                    fail deltadb.ClientErr.ShortOutput
+                }
                 out[pos] = 124u8
                 pos += 1
             }
-            pos += copyBytes(out[pos..out.len], g.NodeValue(parent_ids[i]))
+            let pv = g.NodeValue(parent_ids[i])
+            guard pv.len <= out.len - pos else {
+                fail deltadb.ClientErr.ShortOutput
+            }
+            pos += copyBytes(out[pos..out.len], pv)
         }
         return pos
     }
@@ -878,11 +1085,10 @@ func (mut g: &mut Graph) evalDerived(id: usize, mut out: []mut u8) -> usize {
             return 0
         }
         let src = g.NodeValue(parent_ids[0])
-        var n = src.len
-        if n > out.len {
-            n = out.len
+        guard src.len <= out.len else {
+            fail deltadb.ClientErr.ShortOutput
         }
-        for i in 0..n {
+        for i in 0..src.len {
             let c = src[i]
             if c >= 97u8 && c <= 122u8 {
                 out[i] = c - 32u8
@@ -890,7 +1096,7 @@ func (mut g: &mut Graph) evalDerived(id: usize, mut out: []mut u8) -> usize {
                 out[i] = c
             }
         }
-        return n
+        return src.len
     }
     if cid == DERIVE_CLAMP_POS {
         guard pcount > 0 else {
@@ -908,13 +1114,20 @@ func (mut g: &mut Graph) evalDerived(id: usize, mut out: []mut u8) -> usize {
     guard pcount > 0 else {
         return 0
     }
-    return copyBytes(out, g.NodeValue(parent_ids[0]))
+    let src = g.NodeValue(parent_ids[0])
+    guard src.len <= out.len else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    return copyBytes(out, src)
 }
 
 func (mut g: &mut Graph) markChildrenDirty(u: usize) {
+    let umask = g.node_op_mask[u]
     for e in 0..g.edge_count {
         if g.edges[e].from == u {
-            g.dirty[g.edges[e].to] = true
+            let v = g.edges[e].to
+            g.dirty[v] = true
+            g.node_op_mask[v] |= umask
         }
     }
 }
@@ -950,6 +1163,7 @@ func persist(cfg: &deltadb.Config, mut g: &mut Graph, m: &Mutation) -> void ! (d
     g.last_dirty_sinks = 0
     g.last_op_count = 0u16
     g.last_frame_len = 0
+    g.last_overflow = false
     guard g.compiled && !g.has_cycle else {
         fail deltadb.ClientErr.BadSQL
     }
@@ -988,19 +1202,27 @@ func invalidate(mut g: &mut Graph, m: &Mutation) -> usize {
     g.last_dirty_sinks = 0
     g.last_op_count = 0u16
     g.last_frame_len = 0
+    g.last_overflow = false
     g.last_mut_key_len = copyBytes(g.last_mut_key[..], m.key[0..m.key_len as usize]) as u16
     for i in 0..g.node_count {
+        g.was_valid[i] = g.nodes[i].query_valid
         g.dirty[i] = false
         g.source_hit[i] = false
+        g.node_op_mask[i] = 0u64
     }
     // Seed reachable mask strictly from matched source nodes.
+    // Never mark SourceTable dirty on single-op MUT_SQL_EXEC because m.val
+    // carries raw SQL statement text, not materialized post-commit row values.
     var reachable: [32]bool
     for i in 0..g.node_count {
         reachable[i] = false
         if g.sourceMatches(i, m) {
             reachable[i] = true
             g.source_hit[i] = true
-            g.dirty[i] = true
+            if g.nodes[i].kind == NodeKind.SourceKey {
+                g.dirty[i] = true
+            }
+            g.node_op_mask[i] = 1u64
         }
     }
     // Propagate reachability in compiled topological order to invalidate ONLY reachable QueryNodes.
@@ -1015,6 +1237,8 @@ func invalidate(mut g: &mut Graph, m: &Mutation) -> usize {
                 g.nodes[u].query_valid = false
             }
             invalidated += 1
+        } else if g.nodes[u].kind == NodeKind.DerivedNode {
+            g.nodes[u].query_valid = false
         }
         for e in 0..g.edge_count {
             if g.edges[e].from == u {
@@ -1027,7 +1251,65 @@ func invalidate(mut g: &mut Graph, m: &Mutation) -> usize {
     return invalidated
 }
 
-func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64) -> usize {
+struct NodeValSnapshot {
+    saved: bool,
+    dirty: bool,
+    has_val: bool,
+    val_hash: u64,
+    val_len: u16,
+    query_valid: bool,
+    query_expires_ms: u64,
+    val: [128]u8,
+}
+
+func (g: &Graph) saveNodeSnapshot(i: usize, mut snaps: []mut NodeValSnapshot) {
+    guard i < g.node_count && i < MAX_NODES && i < snaps.len else {
+        return
+    }
+    if snaps[i].saved {
+        return
+    }
+    snaps[i].saved = true
+    snaps[i].dirty = g.dirty[i]
+    snaps[i].has_val = g.nodes[i].has_val
+    snaps[i].val_hash = g.nodes[i].val_hash
+    var vlen = g.nodes[i].val_len as usize
+    if vlen > MAX_VAL_LEN {
+        vlen = MAX_VAL_LEN
+    }
+    snaps[i].val_len = vlen as u16
+    snaps[i].query_valid = g.nodes[i].query_valid
+    snaps[i].query_expires_ms = g.nodes[i].query_expires_ms
+    for j in 0..vlen {
+        snaps[i].val[j] = g.nodes[i].val[j]
+    }
+}
+
+func (mut g: &mut Graph) restoreNodeSnapshots(snaps: []NodeValSnapshot) {
+    for i in 0..g.node_count {
+        if i >= MAX_NODES || i >= snaps.len {
+            continue
+        }
+        if !snaps[i].saved {
+            continue
+        }
+        g.dirty[i] = snaps[i].dirty
+        g.nodes[i].has_val = snaps[i].has_val
+        g.nodes[i].val_hash = snaps[i].val_hash
+        var vlen = snaps[i].val_len as usize
+        if vlen > MAX_VAL_LEN {
+            vlen = MAX_VAL_LEN
+        }
+        g.nodes[i].val_len = vlen as u16
+        g.nodes[i].query_valid = snaps[i].query_valid
+        g.nodes[i].query_expires_ms = snaps[i].query_expires_ms
+        for j in 0..vlen {
+            g.nodes[i].val[j] = snaps[i].val[j]
+        }
+    }
+}
+
+func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64, mut snaps: []mut NodeValSnapshot) -> usize {
     let _ = g.transitionTo(PropState.Recomputing)
     let mval = m.val[0..m.val_len as usize]
     var dirty_sinks: usize = 0
@@ -1042,17 +1324,34 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64) -> usize {
             continue
         }
         let kind = g.nodes[u].kind
-        if kind == NodeKind.SourceKey || kind == NodeKind.SourceTable {
+        if kind == NodeKind.SourceKey {
+            g.saveNodeSnapshot(u, snaps)
             g.nodes[u].eval_count += 1u64
             let next_val = if m.kind == MUT_KV_DEL { b"" } else { mval }
-            let changed = g.storeNodeValue(u, next_val)
-            if changed {
+            let stored = g.storeNodeValue(u, next_val)
+            if stored.err != 0 {
+                g.restoreNodeSnapshots(snaps)
+                g.last_overflow = true
+                g.last_recomputed = recomputed
+                g.last_short_circuited = short_circuited
+                g.last_dirty_sinks = 0
+                let _ = g.transitionTo(PropState.Idle)
+                return 0
+            }
+            if stored.val {
                 g.markChildrenDirty(u)
             } else {
                 short_circuited += 1
                 g.dirty[u] = false
+                g.restoreShortCircuitedValidityForSource(u, now_ms)
             }
+        } else if kind == NodeKind.SourceTable {
+            // Never copy SQL statement text into SourceTable nodes when no
+            // materialized post-commit value is supplied.
+            g.dirty[u] = false
         } else if kind == NodeKind.QueryNode {
+            let prev_valid = g.was_valid[u] && (g.nodes[u].ttl_ms == 0u64 || now_ms < g.nodes[u].query_expires_ms)
+            g.saveNodeSnapshot(u, snaps)
             g.nodes[u].eval_count += 1u64
             recomputed += 1
             var src_val: []u8 = b""
@@ -1062,27 +1361,72 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64) -> usize {
                     break
                 }
             }
-            let changed = g.storeNodeValue(u, src_val)
+            let stored = g.storeNodeValue(u, src_val)
+            if stored.err != 0 {
+                g.restoreNodeSnapshots(snaps)
+                g.nodes[u].query_valid = false
+                g.last_overflow = true
+                g.last_recomputed = recomputed
+                g.last_short_circuited = short_circuited
+                g.last_dirty_sinks = 0
+                let _ = g.transitionTo(PropState.Idle)
+                return 0
+            }
             g.nodes[u].query_valid = true
             g.nodes[u].query_expires_ms = satAddU64(now_ms, g.nodes[u].ttl_ms)
-            if changed {
+            if stored.val || !prev_valid {
                 g.markChildrenDirty(u)
+            } else if g.hasInvalidDerivedChild(u) {
+                g.markInvalidDerivedChildrenDirty(u)
+                g.restoreShortCircuitedValidity(u, now_ms)
             } else {
                 short_circuited += 1
                 g.dirty[u] = false
+                g.restoreShortCircuitedValidity(u, now_ms)
             }
         } else if kind == NodeKind.DerivedNode {
+            if g.hasInvalidParent(u, now_ms) {
+                g.nodes[u].query_valid = false
+                g.dirty[u] = false
+                continue
+            }
+            let prev_valid = g.was_valid[u]
+            g.saveNodeSnapshot(u, snaps)
             g.nodes[u].eval_count += 1u64
             recomputed += 1
-            let out_len = g.evalDerived(u, scratch[..])
-            let changed = g.storeNodeValue(u, scratch[0..out_len])
-            if changed {
+            let out_res = g.evalDerived(u, scratch[..])
+            if out_res.err != 0 {
+                g.restoreNodeSnapshots(snaps)
+                g.last_overflow = true
+                g.last_recomputed = recomputed
+                g.last_short_circuited = short_circuited
+                g.last_dirty_sinks = 0
+                let _ = g.transitionTo(PropState.Idle)
+                return 0
+            }
+            let stored = g.storeNodeValue(u, scratch[0..out_res.val])
+            if stored.err != 0 {
+                g.restoreNodeSnapshots(snaps)
+                g.last_overflow = true
+                g.last_recomputed = recomputed
+                g.last_short_circuited = short_circuited
+                g.last_dirty_sinks = 0
+                let _ = g.transitionTo(PropState.Idle)
+                return 0
+            }
+            g.nodes[u].query_valid = true
+            if stored.val || !prev_valid {
                 g.markChildrenDirty(u)
+            } else if g.hasInvalidDerivedChild(u) {
+                g.markInvalidDerivedChildrenDirty(u)
+                g.restoreShortCircuitedValidity(u, now_ms)
             } else {
                 short_circuited += 1
                 g.dirty[u] = false
+                g.restoreShortCircuitedValidity(u, now_ms)
             }
         } else if kind == NodeKind.ViewSink {
+            g.saveNodeSnapshot(u, snaps)
             var pval: []u8 = b""
             for e in 0..g.edge_count {
                 if g.edges[e].to == u {
@@ -1090,8 +1434,17 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64) -> usize {
                     break
                 }
             }
-            let changed = g.storeNodeValue(u, pval)
-            if changed {
+            let stored = g.storeNodeValue(u, pval)
+            if stored.err != 0 {
+                g.restoreNodeSnapshots(snaps)
+                g.last_overflow = true
+                g.last_recomputed = recomputed
+                g.last_short_circuited = short_circuited
+                g.last_dirty_sinks = 0
+                let _ = g.transitionTo(PropState.Idle)
+                return 0
+            }
+            if stored.val {
                 g.nodes[u].eval_count += 1u64
                 dirty_sinks += 1
             } else {
@@ -1112,7 +1465,7 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64) -> usize {
     return dirty_sinks
 }
 
-func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> PropagateResult {
+func broadcastKdbWithOps(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64, batch_ops: []Mutation) -> PropagateResult {
     let _ = g.transitionTo(PropState.Patching)
     let next_rev = NextRevision(g.revision)
     let rev32 = (next_rev & 0xffffffffu64) as u32
@@ -1122,7 +1475,8 @@ func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> Pr
     var w: kdb.Writer
     var frame_len: usize = 0
     var ops: u16 = 0u16
-    if w.Init(g.last_frame[..]) && w.SetRevision(rev32) {
+    var global_encode_ok = w.Init(g.last_frame[..]) && w.SetRevision(rev32)
+    if global_encode_ok {
         for ti in 0..g.topo_count {
             let u = g.topo_order[ti]
             if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
@@ -1132,12 +1486,22 @@ func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> Pr
                 let val = g.NodeValue(u)
                 if writeSinkOp(&mut w, &g.nodes[u], val) {
                     ops += 1u16
+                } else {
+                    global_encode_ok = false
+                    break
                 }
             }
         }
-        if ops > 0u16 {
+        if global_encode_ok && ops > 0u16 {
             frame_len = w.Finish()
         }
+    }
+    if !global_encode_ok || frame_len == 0 {
+        g.last_frame_len = 0
+        g.last_op_count = 0u16
+        g.last_overflow = true
+        let _ = g.transitionTo(PropState.Idle)
+        return PropagateResult.{ revision: g.revision, invalidated: g.last_invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: g.last_dirty_sinks, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: true }
     }
     g.last_frame_len = frame_len
     g.last_op_count = ops
@@ -1152,9 +1516,35 @@ func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> Pr
             if !hub.subs[s].active {
                 continue
             }
+            if hub.subs[s].needs_resync {
+                var missed = false
+                for ti in 0..g.topo_count {
+                    let u = g.topo_order[ti]
+                    if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
+                        let st = g.nodes[u].tenant[0..g.nodes[u].tenant_len as usize]
+                        let sr = g.nodes[u].role[0..g.nodes[u].role_len as usize]
+                        let sname = g.nodes[u].name[0..g.nodes[u].name_len as usize]
+                        let starget = g.nodes[u].target[0..g.nodes[u].target_len as usize]
+                        let matched = if batch_ops.len > 0 {
+                            hub.MatchesSinkKeys(s, sname, starget, g.node_op_mask[u], batch_ops)
+                        } else {
+                            hub.MatchesSink(s, sname, starget, src_key)
+                        }
+                        if hub.AllowsSink(s, st, sr) && matched {
+                            missed = true
+                            break
+                        }
+                    }
+                }
+                if missed {
+                    hub.RecordDroppedRev(s, next_rev)
+                }
+                continue
+            }
             var sw: kdb.Writer
             var s_ops: u16 = 0u16
-            if sw.Init(hub.subs[s].last_frame[..]) && sw.SetRevision(rev32) {
+            var sub_encode_ok = sw.Init(hub.subs[s].last_frame[..]) && sw.SetRevision(rev32)
+            if sub_encode_ok {
                 for ti in 0..g.topo_count {
                     let u = g.topo_order[ti]
                     if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
@@ -1165,31 +1555,49 @@ func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> Pr
                         let sr = g.nodes[u].role[0..g.nodes[u].role_len as usize]
                         let sname = g.nodes[u].name[0..g.nodes[u].name_len as usize]
                         let starget = g.nodes[u].target[0..g.nodes[u].target_len as usize]
-                        if hub.AllowsSink(s, st, sr) && hub.MatchesSink(s, sname, starget, src_key) {
+                        let matched = if batch_ops.len > 0 {
+                            hub.MatchesSinkKeys(s, sname, starget, g.node_op_mask[u], batch_ops)
+                        } else {
+                            hub.MatchesSink(s, sname, starget, src_key)
+                        }
+                        if hub.AllowsSink(s, st, sr) && matched {
                             if writeSinkOp(&mut sw, &g.nodes[u], g.NodeValue(u)) {
                                 s_ops += 1u16
+                            } else {
+                                sub_encode_ok = false
+                                break
                             }
                         }
                     }
                 }
             }
-            if s_ops > 0u16 {
+            if sub_encode_ok && s_ops > 0u16 {
                 let sn = sw.Finish()
                 if sn > 0 {
-                    hub.subs[s].last_frame_len = sn
-                    hub.subs[s].last_op_count = s_ops
-                    hub.subs[s].last_rev = rev32
-                    sent_subs += 1
-                    total_bytes += sn
-                    let lslot = hub.subs[s].live_slot
-                    if lslot < live.MAX_SUBSCRIPTIONS {
-                        let _ = hub.hub.MarkStreaming(lslot)
-                    }
+                    var delivered = true
                     if hub.subs[s].fd >= 0 {
                         let wn = live.EncodeWSPatch(ws_buf[..], hub.subs[s].last_frame[0..sn])
-                        if wn != text.Bad() {
-                            let _ = ws.Send(hub.subs[s].fd, ws_buf[0..wn])
+                        if wn == text.Bad() {
+                            delivered = false
+                        } else {
+                            if !ws.Send(hub.subs[s].fd, ws_buf[0..wn]) {
+                                delivered = false
+                            }
                         }
+                    }
+                    if delivered {
+                        hub.subs[s].last_frame_len = sn
+                        hub.subs[s].last_op_count = s_ops
+                        hub.subs[s].last_rev = rev32
+                        sent_subs += 1
+                        total_bytes += sn
+                        let lslot = hub.subs[s].live_slot
+                        if lslot < live.MAX_SUBSCRIPTIONS {
+                            let _ = hub.hub.MarkStreaming(lslot)
+                        }
+                    } else {
+                        hub.subs[s].last_frame_len = 0
+                        hub.subs[s].last_op_count = 0u16
                     }
                 } else {
                     hub.subs[s].last_frame_len = 0
@@ -1204,35 +1612,61 @@ func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> Pr
 
     g.total_broadcast_bytes += total_bytes
     let _ = g.transitionTo(PropState.Idle)
-    return PropagateResult.{ revision: g.revision, invalidated: g.last_invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: g.last_dirty_sinks, ops_encoded: ops, frame_bytes: frame_len, subscribers_sent: sent_subs, total_bytes_sent: total_bytes }
+    return PropagateResult.{ revision: g.revision, invalidated: g.last_invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: g.last_dirty_sinks, ops_encoded: ops, frame_bytes: frame_len, subscribers_sent: sent_subs, total_bytes_sent: total_bytes, overflow: g.last_overflow }
+}
+
+func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> PropagateResult {
+    var empty: [0]Mutation
+    return broadcastKdbWithOps(g, hub, now_ms, empty[..])
 }
 
 // PropagateCommitted runs invalidation, topological recompute, and KDB1 dispatch
 // for an already-committed mutation (used by deterministic in-memory tests).
+// For SQL SourceTable mutations (MUT_SQL_EXEC), it invalidates reachable
+// QueryNodes only and NEVER publishes SQL statement text as a cached value.
 func PropagateCommitted(mut g: &mut Graph, mut hub: &mut ScopedHub, m: &Mutation, now_ms: u64) -> PropagateResult {
+    g.last_overflow = false
     guard g.compiled && !g.has_cycle else {
-        return PropagateResult.{ revision: g.revision, invalidated: 0, recomputed: 0, short_circuited: 0, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0 }
+        return PropagateResult.{ revision: g.revision, invalidated: 0, recomputed: 0, short_circuited: 0, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: false }
     }
     let _ = g.transitionTo(PropState.Persisting)
     let invalidated = invalidate(g, m)
-    let dirty_sinks = recompute(g, m, now_ms)
-    if dirty_sinks == 0 {
-        return PropagateResult.{ revision: g.revision, invalidated: invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0 }
+    var snaps: [32]NodeValSnapshot
+    for i in 0..MAX_NODES {
+        snaps[i].saved = false
     }
-    return broadcastKdb(g, hub, now_ms)
+    let dirty_sinks = recompute(g, m, now_ms, snaps)
+    if dirty_sinks == 0 {
+        return PropagateResult.{ revision: g.revision, invalidated: invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: g.last_overflow }
+    }
+    let res = broadcastKdb(g, hub, now_ms)
+    if res.overflow {
+        g.restoreNodeSnapshots(snaps[..])
+    }
+    return res
 }
 
 // CommitAndPropagate persists a mutation to DeltaDB before invalidating only
 // reachable QueryNodes, topologically recomputing dirty DerivedNodes, and
 // broadcasting a single fused KDB1 frame filtered by tenant/role scope.
+// For SQL SourceTable mutations (MUT_SQL_EXEC), it invalidates reachable
+// QueryNodes only and NEVER publishes SQL statement text as a cached value.
 func CommitAndPropagate(cfg: &deltadb.Config, mut g: &mut Graph, mut hub: &mut ScopedHub, m: &Mutation, now_ms: u64) -> PropagateResult ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
     persist(cfg, g, m)?
     let invalidated = invalidate(g, m)
-    let dirty_sinks = recompute(g, m, now_ms)
-    if dirty_sinks == 0 {
-        return PropagateResult.{ revision: g.revision, invalidated: invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0 }
+    var snaps: [32]NodeValSnapshot
+    for i in 0..MAX_NODES {
+        snaps[i].saved = false
     }
-    return broadcastKdb(g, hub, now_ms)
+    let dirty_sinks = recompute(g, m, now_ms, snaps)
+    if dirty_sinks == 0 {
+        return PropagateResult.{ revision: g.revision, invalidated: invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: g.last_overflow }
+    }
+    let res = broadcastKdb(g, hub, now_ms)
+    if res.overflow {
+        g.restoreNodeSnapshots(snaps[..])
+    }
+    return res
 }
 
 verify "DAG node and edge capacities remain strictly bounded"(node_count: u64, edge_count: u64, max_nodes: u64, max_edges: u64) {

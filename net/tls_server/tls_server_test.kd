@@ -1,0 +1,1258 @@
+pkg shimu.net.tls_server
+
+import (
+    std.ec
+    std.text
+    std.tls
+    std.x509
+)
+
+var g_ca_priv: [32]u8
+var g_ca_der: [2048]u8
+var g_ca_der_len: usize
+var g_ca_pem: [4096]u8
+var g_ca_pem_len: usize
+
+var g_rogue_ca_priv: [32]u8
+var g_rogue_ca_der: [2048]u8
+var g_rogue_ca_der_len: usize
+
+var g_srv_priv: [32]u8
+var g_srv_pub65: [65]u8
+var g_srv_cert_der: [2048]u8
+var g_srv_cert_len: usize
+
+var g_cli_priv: [32]u8
+var g_cli_pub65: [65]u8
+var g_cli_cert_der: [2048]u8
+var g_cli_cert_len: usize
+
+var g_rogue_cli_priv: [32]u8
+var g_rogue_cli_pub65: [65]u8
+var g_rogue_cli_cert_der: [2048]u8
+var g_rogue_cli_cert_len: usize
+
+var g_srv_conn: tls.Conn
+var g_cli_conn: tls.Conn
+var g_port: i64
+var g_ready: i64
+var g_certs_ready: bool = false
+
+var g_h1_ok: i64
+var g_mtls_ok: i64
+var g_mtls_neg_rejected: i64
+var g_h2_srv_ok: i64
+var g_h2_cli_ok: i64
+
+func initCerts() uses /clock:ro {
+    if g_certs_ready {
+        return
+    }
+    for i in 0..32 {
+        g_ca_priv[i] = (i + 0x21) as u8
+        g_rogue_ca_priv[i] = (i + 0x51) as u8
+        g_srv_priv[i] = (i + 0x31) as u8
+        g_cli_priv[i] = (i + 0x41) as u8
+        g_rogue_cli_priv[i] = (i + 0x71) as u8
+    }
+    assert(ec.PublicKey(ec.Curve.P256, g_srv_priv[..], g_srv_pub65[..]))
+    assert(ec.PublicKey(ec.Curve.P256, g_cli_priv[..], g_cli_pub65[..]))
+    assert(ec.PublicKey(ec.Curve.P256, g_rogue_cli_priv[..], g_rogue_cli_pub65[..]))
+    let now = (clock.wall_ns() / 1000000000) as i64
+    let nb = now - 3600
+    let na = now + 86400 * 30
+    let ca_r = x509.MakeSelfSignedP256(g_ca_priv[..], b"shimu-test-ca", nb, na, g_ca_der[..])
+    assert(ca_r.err == 0)
+    g_ca_der_len = ca_r.val
+    let pem_r = x509.DerToPem(g_ca_der[0..g_ca_der_len], g_ca_pem[..])
+    assert(pem_r.err == 0)
+    g_ca_pem_len = pem_r.val
+    let rca_r = x509.MakeSelfSignedP256(g_rogue_ca_priv[..], b"rogue-ca", nb, na, g_rogue_ca_der[..])
+    assert(rca_r.err == 0)
+    g_rogue_ca_der_len = rca_r.val
+    let srv_r = x509.SignLeafCertP256(g_ca_priv[..], b"shimu-test-ca", b"localhost", b"localhost", g_srv_pub65[..], nb, na, true, false, g_srv_cert_der[..])
+    assert(srv_r.err == 0)
+    g_srv_cert_len = srv_r.val
+    let cli_r = x509.SignLeafCertP256(g_ca_priv[..], b"shimu-test-ca", b"edge-node-1", b"", g_cli_pub65[..], nb, na, false, true, g_cli_cert_der[..])
+    assert(cli_r.err == 0)
+    g_cli_cert_len = cli_r.val
+    let rcli_r = x509.SignLeafCertP256(g_rogue_ca_priv[..], b"rogue-ca", b"evil-node", b"", g_rogue_cli_pub65[..], nb, na, false, true, g_rogue_cli_cert_der[..])
+    assert(rcli_r.err == 0)
+    g_rogue_cli_cert_len = rcli_r.val
+    g_certs_ready = true
+}
+
+func formatLocalAddr(port: u16, mut out: []mut u8) -> str {
+    var n = copySlice(out, 0, b"127.0.0.1:")
+    n = appendU16Dec(out, n, port as usize)
+    return out[0..n].as_str()
+}
+
+test "HTTP/2 frame codec, static HPACK, and @fsm H2StreamState" {
+    var buf: [512]u8
+    // 1. Frame header round-trip + oversized rejection.
+    let hdr = H2FrameHeader.{ length: 42u32, stream_id: 7u32, frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM }
+    assert(EncodeH2FrameHeader(&hdr, buf[..]))
+    var dec: H2FrameHeader
+    assert(DecodeH2FrameHeader(buf[..], H2_DEFAULT_MAX_FRAME_SIZE, &mut dec))
+    assert(dec.length == 42u32 && dec.stream_id == 7u32 && dec.frame_type == H2_FRAME_HEADERS && dec.flags == (H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM))
+    let bad_hdr = H2FrameHeader.{ length: H2_DEFAULT_MAX_FRAME_SIZE + 1u32, stream_id: 1u32, frame_type: H2_FRAME_DATA, flags: 0u8 }
+    assert(EncodeH2FrameHeader(&bad_hdr, buf[..]))
+    assert(!DecodeH2FrameHeader(buf[..], H2_DEFAULT_MAX_FRAME_SIZE, &mut dec))
+
+    // 2. HPACK request/response round-trip including security headers.
+    let req_n = HpackEncodeRequestHeaders(b"POST", b"/api/items", b"https", buf[..])
+    assert(req_n > 0)
+    var hl: H2HeaderList
+    assert(HpackDecodeHeaders(buf[0..req_n], &mut hl))
+    assert(text.Equal(hl.Get(b":method"), b"POST"))
+    assert(text.Equal(hl.Get(b":path"), b"/api/items"))
+    assert(text.Equal(hl.Get(b":scheme"), b"https"))
+
+    let resp_n = HpackEncodeResponseHeaders(200u16, b"application/json", 128, buf[..])
+    assert(resp_n > 0)
+    assert(HpackDecodeHeaders(buf[0..resp_n], &mut hl))
+    assert(text.Equal(hl.Get(b":status"), b"200"))
+    assert(text.Equal(hl.Get(b"content-type"), b"application/json"))
+    assert(text.Equal(hl.Get(b"content-length"), b"128"))
+    assert(text.Equal(hl.Get(b"x-content-type-options"), b"nosniff"))
+    assert(text.Equal(hl.Get(b"x-frame-options"), b"DENY"))
+    assert(hl.Get(b"strict-transport-security").len > 0)
+
+    // 3. @fsm H2StreamState + monotonic stream IDs + DATA ordering invariants.
+    assert(CanH2Transition(H2StreamState.Idle, H2StreamState.Open))
+    assert(CanH2Transition(H2StreamState.Open, H2StreamState.HalfClosedRemote))
+    assert(CanH2Transition(H2StreamState.HalfClosedRemote, H2StreamState.Closed))
+    assert(!CanH2Transition(H2StreamState.Closed, H2StreamState.Open))
+    var c: H2Conn
+    c.Init()
+    // Reject DATA before HEADERS.
+    assert(!c.ReceiveData(1u32, b"early", true))
+    assert(c.last_error == H2_ERR_PROTOCOL_ERROR)
+    // Reject even or non-monotonic stream IDs.
+    assert(c.OpenStream(2u32, false).is_none())
+    let s1 = c.OpenStream(1u32, false)
+    assert(s1.is_some())
+    assert(c.OpenStream(1u32, false).is_none())
+    assert(c.OpenStream(3u32, true).is_some())
+    // Stream 3 is HalfClosedRemote; reject DATA after remote close.
+    assert(!c.ReceiveData(3u32, b"late", false))
+    assert(c.last_error == H2_ERR_STREAM_CLOSED)
+    // Stream 1 accepts DATA then closes cleanly.
+    assert(c.ReceiveData(1u32, b"ok", true))
+    assert(c.CloseStream(s1.val))
+    assert(!c.ReceiveData(1u32, b"after-close", false))
+}
+
+test "RFC 7541 HPACK static/dynamic table, Huffman Appendix C.4, and eviction" {
+    var dt: HpackDynTable
+    dt.Init()
+    var hl: H2HeaderList
+
+    // All 61 static table entries resolvable.
+    for idx in 1..62 {
+        let (n, _) = hpackStaticEntry(idx)
+        assert(n.len > 0)
+    }
+    let (s16n, s16v) = hpackStaticEntry(16)
+    assert(text.Equal(s16n, b"accept-encoding") && text.Equal(s16v, b"gzip, deflate"))
+    let (s61n, _) = hpackStaticEntry(61)
+    assert(text.Equal(s61n, b"www-authenticate"))
+
+    // RFC 7541 Appendix C.4.1 (Huffman + incremental indexing).
+    let c41: [17]u8 = [
+        0x82u8, 0x86u8, 0x84u8, 0x41u8, 0x8cu8, 0xf1u8, 0xe3u8, 0xc2u8,
+        0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8,
+    ]
+    assert(HpackDecodeHeadersWithTable(c41[..], &mut dt, &mut hl))
+    assert(text.Equal(hl.Get(b":method"), b"GET"))
+    assert(text.Equal(hl.Get(b":scheme"), b"http"))
+    assert(text.Equal(hl.Get(b":path"), b"/"))
+    assert(text.Equal(hl.Get(b":authority"), b"www.example.com"))
+    assert(dt.count == 1 && dt.size == 57)
+
+    // RFC 7541 Appendix C.4.2 (dynamic table reuse idx 62 + Huffman value).
+    let c42: [12]u8 = [
+        0x82u8, 0x86u8, 0x84u8, 0xbeu8, 0x58u8, 0x86u8, 0xa8u8, 0xebu8,
+        0x10u8, 0x64u8, 0x9cu8, 0xbfu8,
+    ]
+    assert(HpackDecodeHeadersWithTable(c42[..], &mut dt, &mut hl))
+    assert(text.Equal(hl.Get(b":authority"), b"www.example.com"))
+    assert(text.Equal(hl.Get(b"cache-control"), b"no-cache"))
+    assert(dt.count == 2 && dt.size == 110)
+
+    // RFC 7541 Appendix C.4.3 (dynamic table reuse idx 63 + Huffman name & value).
+    let c43: [24]u8 = [
+        0x82u8, 0x87u8, 0x85u8, 0xbfu8, 0x40u8, 0x88u8, 0x25u8, 0xa8u8,
+        0x49u8, 0xe9u8, 0x5bu8, 0xa9u8, 0x7du8, 0x7fu8, 0x89u8, 0x25u8,
+        0xa8u8, 0x49u8, 0xe9u8, 0x5bu8, 0xb8u8, 0xe8u8, 0xb4u8, 0xbfu8,
+    ]
+    assert(HpackDecodeHeadersWithTable(c43[..], &mut dt, &mut hl))
+    assert(text.Equal(hl.Get(b":scheme"), b"https"))
+    assert(text.Equal(hl.Get(b":path"), b"/index.html"))
+    assert(text.Equal(hl.Get(b":authority"), b"www.example.com"))
+    assert(text.Equal(hl.Get(b"custom-key"), b"custom-value"))
+    assert(dt.count == 3 && dt.size == 164)
+
+    // Dynamic table size update at start of block -> evicts oldest entry (57B).
+    let upd110: [3]u8 = [0x3fu8, 0x4fu8, 0x82u8]
+    assert(HpackDecodeHeadersWithTable(upd110[..], &mut dt, &mut hl))
+    assert(dt.max_size == 110 && dt.count == 2 && dt.size == 107)
+
+    // Size update after a header MUST be rejected (RFC 7541 §4.2).
+    let bad_upd_pos: [2]u8 = [0x82u8, 0x20u8]
+    assert(!HpackDecodeHeadersWithTable(bad_upd_pos[..], &mut dt, &mut hl))
+
+    // Size update > protocol_max_size (4096) MUST be rejected.
+    let bad_upd_big: [3]u8 = [0x3fu8, 0xe2u8, 0x1fu8]
+    assert(!HpackDecodeHeadersWithTable(bad_upd_big[..], &mut dt, &mut hl))
+
+    // Invalid Huffman padding (non-1 trailing bit) MUST be rejected.
+    var bad_huff: [8]u8
+    assert(hpackDecodeHuffman([0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xfeu8], bad_huff[..]) < 0)
+    // Wait: decoded length > dst.len rejected too.
+    var tiny_huff: [4]u8
+    assert(hpackDecodeHuffman([0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8], tiny_huff[..]) < 0)
+}
+
+test "RFC 7541 HPACK dynamic table 4096B byte-cap eviction without count desync" {
+    var dt: HpackDynTable
+    dt.Init()
+    assert(HPACK_DYN_MAX_ENTRIES == 128 && dt.max_size == 4096)
+
+    // 1. Insert 40 entries of 40 bytes each (name="kNNN", val="vNNN", overhead=32B -> 1,600 B <= 4,096 B).
+    //    Old 32-entry cap prematurely dropped entries 0..7; all 40 MUST remain indexed.
+    var nb: [4]u8
+    var vb: [4]u8
+    nb[0] = b"k"[0]
+    vb[0] = b"v"[0]
+    for i in 0..40 {
+        nb[1] = (48 + (i / 100)) as u8
+        nb[2] = (48 + ((i / 10) % 10)) as u8
+        nb[3] = (48 + (i % 10)) as u8
+        vb[1] = nb[1]
+        vb[2] = nb[2]
+        vb[3] = nb[3]
+        assert(dt.Add(nb[..], vb[..]))
+    }
+    assert(dt.count == 40 && dt.size == 1600)
+    // Oldest entry (i=0) is at index 61 + 40 = 101; newest (i=39) at index 62.
+    let (oname, oval) = dt.Lookup(101)
+    assert(text.Equal(oname, b"k000") && text.Equal(oval, b"v000"))
+    let (nname, nval) = dt.Lookup(62)
+    assert(text.Equal(nname, b"k039") && text.Equal(nval, b"v039"))
+
+    // 2. Continue up to 102 entries (102 * 40 = 4,080 B <= 4,096 B): still zero eviction.
+    for i in 40..102 {
+        nb[1] = (48 + (i / 100)) as u8
+        nb[2] = (48 + ((i / 10) % 10)) as u8
+        nb[3] = (48 + (i % 10)) as u8
+        vb[1] = nb[1]
+        vb[2] = nb[2]
+        vb[3] = nb[3]
+        assert(dt.Add(nb[..], vb[..]))
+    }
+    assert(dt.count == 102 && dt.size == 4080)
+    let (oname2, oval2) = dt.Lookup(61 + 102)
+    assert(text.Equal(oname2, b"k000") && text.Equal(oval2, b"v000"))
+
+    // 3. Entry 103 (4,120 B > 4,096 B) MUST evict strictly oldest (i=0) by byte cap.
+    nb[1] = b"1"[0]
+    nb[2] = b"0"[0]
+    nb[3] = b"2"[0]
+    vb[1] = b"1"[0]
+    vb[2] = b"0"[0]
+    vb[3] = b"2"[0]
+    assert(dt.Add(nb[..], vb[..]))
+    assert(dt.count == 102 && dt.size == 4080)
+    let (after_evict_n, after_evict_v) = dt.Lookup(61 + 102)
+    assert(text.Equal(after_evict_n, b"k001") && text.Equal(after_evict_v, b"v001"))
+
+    // 4. Churn past 4,096 raw arena bytes to exercise compaction without corrupting live entries.
+    for i in 103..700 {
+        nb[1] = (48 + ((i / 100) % 10)) as u8
+        nb[2] = (48 + ((i / 10) % 10)) as u8
+        nb[3] = (48 + (i % 10)) as u8
+        vb[1] = nb[1]
+        vb[2] = nb[2]
+        vb[3] = nb[3]
+        assert(dt.Add(nb[..], vb[..]))
+    }
+    assert(dt.count == 102 && dt.size == 4080)
+    let (oldest_n, oldest_v) = dt.Lookup(61 + 102)
+    assert(text.Equal(oldest_n, b"k598") && text.Equal(oldest_v, b"v598"))
+    let (newest_n, newest_v) = dt.Lookup(62)
+    assert(text.Equal(newest_n, b"k699") && text.Equal(newest_v, b"v699"))
+
+    // 5. Max theoretical entry count: 128 empty (32 B each) entries fit exactly in 4,096 B.
+    dt.Clear()
+    for _ in 0..128 {
+        assert(dt.Add(b"", b""))
+    }
+    assert(dt.count == 128 && dt.size == 4096)
+    assert(dt.Add(b"x", b""))
+    assert(dt.count == 127 && dt.size == 4065)
+    let (xn, xv) = dt.Lookup(62)
+    assert(text.Equal(xn, b"x") && xv.len == 0)
+}
+
+test "RFC 9113 HEADERS PADDED+PRIORITY, CONTINUATION assembly, and flow control" {
+    var c: H2Conn
+    c.Init()
+
+    // 1. PADDED + PRIORITY HEADERS stripped properly before HPACK decode.
+    var hp: [128]u8
+    let hn = HpackEncodeRequestHeaders(b"GET", b"/padded", b"https", hp[..])
+    assert(hn > 0)
+    var pay: [256]u8
+    pay[0] = 3u8 // pad length = 3
+    putU32BE(pay[..], 1, 0u32) // stream dependency = 0
+    pay[5] = 16u8 // weight
+    for i in 0..hn {
+        pay[6 + i] = hp[i]
+    }
+    pay[6 + hn] = 0u8
+    pay[6 + hn + 1] = 0u8
+    pay[6 + hn + 2] = 0u8
+    let h1 = H2FrameHeader.{ length: (6 + hn + 3) as u32, stream_id: 1u32, frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_PADDED | H2_FLAG_PRIORITY | H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM }
+    let o1 = advanceStream(&mut c, &h1, pay[0..6 + hn + 3])
+    assert(o1.ok && o1.should_reply && o1.reply_stream_id == 1u32)
+    assert(text.Equal(c.streams[o1.reply_slot].path[0..c.streams[o1.reply_slot].path_len], b"/padded"))
+
+    // 2. Self-dependency in PRIORITY rejected with PROTOCOL_ERROR.
+    pay[0] = 0u8
+    putU32BE(pay[..], 0, 3u32) // self-dep stream 3
+    pay[4] = 1u8
+    let h_self = H2FrameHeader.{ length: 5u32, stream_id: 3u32, frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_PRIORITY | H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM }
+    let o_self = advanceStream(&mut c, &h_self, pay[0..5])
+    assert(!o_self.ok && o_self.error_code == H2_ERR_PROTOCOL_ERROR)
+
+    // 3. HEADERS + CONTINUATION assembly succeeds cleanly.
+    var c2: H2Conn
+    c2.Init()
+    let split = hn / 2
+    let hf = H2FrameHeader.{ length: split as u32, stream_id: 1u32, frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_STREAM }
+    let of = advanceStream(&mut c2, &hf, hp[0..split])
+    assert(of.ok && !of.should_reply && c2.hdr_assembling)
+    let hc = H2FrameHeader.{ length: (hn - split) as u32, stream_id: 1u32, frame_type: H2_FRAME_CONTINUATION, flags: H2_FLAG_END_HEADERS }
+    let oc = advanceStream(&mut c2, &hc, hp[split..hn])
+    assert(oc.ok && oc.should_reply && !c2.hdr_assembling)
+    assert(text.Equal(c2.streams[oc.reply_slot].path[0..c2.streams[oc.reply_slot].path_len], b"/padded"))
+
+    // 4. Interleaved frame on another stream during CONTINUATION -> PROTOCOL_ERROR.
+    var c3: H2Conn
+    c3.Init()
+    let hf3 = H2FrameHeader.{ length: split as u32, stream_id: 1u32, frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_STREAM }
+    assert(advanceStream(&mut c3, &hf3, hp[0..split]).ok)
+    let bad_inter = H2FrameHeader.{ length: 8u32, stream_id: 0u32, frame_type: H2_FRAME_PING, flags: 0u8 }
+    let oi = advanceStream(&mut c3, &bad_inter, b"12345678")
+    assert(!oi.ok && oi.error_code == H2_ERR_PROTOCOL_ERROR)
+
+    // 5. Flow control SETTINGS_INITIAL_WINDOW_SIZE + WINDOW_UPDATE bounds.
+    var c4: H2Conn
+    c4.Init()
+    var spay: [6]u8
+    putU16BE(spay[..], 0, H2_SET_INITIAL_WINDOW_SIZE)
+    putU32BE(spay[..], 2, 100u32)
+    assert(c4.ApplyPeerSettings(spay[..]) == H2_ERR_NO_ERROR)
+    assert(c4.peer_initial_window == 100)
+    // Open stream 1 -> inherits send_window = 100.
+    let s1 = c4.OpenStream(1u32, false)
+    assert(s1.is_some() && c4.streams[s1.val].send_window == 100)
+    // Reject SETTINGS_INITIAL_WINDOW_SIZE > 2^31 - 1.
+    putU32BE(spay[..], 2, 0x80000000u32)
+    assert(c4.ApplyPeerSettings(spay[..]) == H2_ERR_FLOW_CONTROL_ERROR)
+    // Reject WINDOW_UPDATE increment 0.
+    assert(c4.ApplyWindowUpdate(0u32, 0u32) == H2_ERR_PROTOCOL_ERROR)
+    // Apply valid WINDOW_UPDATE on stream 1.
+    assert(c4.ApplyWindowUpdate(1u32, 50u32) == H2_ERR_NO_ERROR)
+    assert(c4.streams[s1.val].send_window == 150)
+    // Reject WINDOW_UPDATE overflow > 2^31 - 1.
+    assert(c4.ApplyWindowUpdate(1u32, 0x7fffffffu32) == H2_ERR_FLOW_CONTROL_ERROR)
+    assert(c4.ApplyWindowUpdate(0u32, 0x7fffffffu32) == H2_ERR_FLOW_CONTROL_ERROR)
+}
+
+var g_fc_srv_ok: i64
+var g_fc_cli_ok: i64
+
+func runH2FlowCtrlServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewTlsServerConfig(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    assert(ar.err == 0 && IsH2Negotiated(&g_srv_conn))
+    let hr = ServeTlsH2(&mut g_srv_conn, fd.val, 16, 200u16, b"text/plain", b"flow-ctrl-1")
+    assert(hr.err == 0 && hr.val.responses_sent == 1 && hr.val.goaway_received)
+    CloseTls(&mut g_srv_conn, fd.val)
+    atomic.store_i64(&mut g_fc_srv_ok, 1)
+}
+
+func runH2FlowCtrlClient() uses /net:rw, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"h2,http/1.1"))
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    assert(cr.err == 0 && text.Equal(tls.NegotiatedAlpn(&g_cli_conn), b"h2"))
+
+    var tx: [256]u8
+    var hp: [128]u8
+    assert(WriteTls(&mut g_cli_conn, fd.val, H2Preface()).err == 0)
+    // Reduced peer initial window size = 5 bytes!
+    let sn = EncodeH2Settings(16u32, 5u32, H2_DEFAULT_MAX_FRAME_SIZE, tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..sn]).err == 0)
+
+    // Send GET /abcdef; server returns application response "flow-ctrl-1" (11 bytes).
+    let hn = HpackEncodeRequestHeaders(b"GET", b"/abcdef", b"https", hp[..])
+    let fn_req = EncodeH2Frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 1u32, hp[0..hn], tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..fn_req]).err == 0)
+
+    var r: H2TlsReader
+    r.Init()
+    var hdr: H2FrameHeader
+    var pay: [1024]u8
+    var got_body: [64]u8
+    var got_len: usize = 0
+    var data_chunks: usize = 0
+    var saw_end = false
+    for _ in 0..16 {
+        if !readH2Frame(&mut r, &mut g_cli_conn, fd.val, &mut hdr, pay[..]) {
+            break
+        }
+        let plen = hdr.length as usize
+        if hdr.frame_type == H2_FRAME_SETTINGS && (hdr.flags & H2_FLAG_ACK) == 0u8 {
+            let ack_n = EncodeH2SettingsAck(tx[..])
+            assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..ack_n]).err == 0)
+        } else if hdr.frame_type == H2_FRAME_DATA && hdr.stream_id == 1u32 {
+            assert(plen <= 5) // Never exceeded granted window chunk!
+            for i in 0..plen {
+                got_body[got_len + i] = pay[i]
+            }
+            got_len += plen
+            data_chunks += 1
+            if (hdr.flags & H2_FLAG_END_STREAM) != 0u8 {
+                saw_end = true
+                break
+            }
+            // Grant next window credit (4 bytes, then 10 bytes).
+            let inc: u32 = if data_chunks == 1 {
+                4u32
+            } else {
+                10u32
+            }
+            let wn = EncodeH2WindowUpdate(1u32, inc, tx[..])
+            assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..wn]).err == 0)
+        }
+    }
+    assert(saw_end && data_chunks == 3)
+    assert(text.Equal(got_body[0..got_len], b"flow-ctrl-1"))
+
+    let gn = EncodeH2Goaway(1u32, H2_ERR_NO_ERROR, tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..gn]).err == 0)
+    assert(readH2Frame(&mut r, &mut g_cli_conn, fd.val, &mut hdr, pay[..]))
+    tls.Close(&mut g_cli_conn, fd.val)
+    atomic.store_i64(&mut g_fc_cli_ok, 1)
+}
+
+test "live loopback H2 flow control with reduced peer window and WINDOW_UPDATE" uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    initCerts()
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_fc_srv_ok, 0)
+    atomic.store_i64(&mut g_fc_cli_ok, 0)
+    par {
+        runH2FlowCtrlServer()
+        runH2FlowCtrlClient()
+    }
+    assert(atomic.load_i64(&g_fc_srv_ok) == 1 && atomic.load_i64(&g_fc_cli_ok) == 1)
+}
+
+func runH1Server() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewTlsServerConfig(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    assert(ar.err == 0 && tls.IsPostQuantum(&g_srv_conn) && !IsH2Negotiated(&g_srv_conn) && text.Equal(NegotiatedProtocol(&g_srv_conn), b"http/1.1"))
+    var io_buf: [1024]u8
+    var resp_buf: [1024]u8
+    var req: Http1Request
+    let sr = ServeTls(&mut g_srv_conn, fd.val, 8, io_buf[..], resp_buf[..], 201u16, b"application/json", b"{\"hello\":\"tls13\"}", &mut req)
+    assert(sr.err == 0 && sr.val.protocol == TLS_PROTO_HTTP1 && sr.val.h1_ok)
+    assert(text.Equal(req.Method(), b"GET") && text.Equal(req.Path(), b"/health"))
+    CloseTls(&mut g_srv_conn, fd.val)
+}
+
+func runH1Client() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"http/1.1"))
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    assert(cr.err == 0 && tls.NegotiatedGroup(&g_cli_conn) == 0x11ec && text.Equal(tls.NegotiatedAlpn(&g_cli_conn), b"http/1.1"))
+    assert(tls.Write(&mut g_cli_conn, fd.val, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").err == 0)
+    var buf: [1024]u8
+    var total: usize = 0
+    while total < buf.len {
+        let nr = tls.Read(&mut g_cli_conn, fd.val, buf[total..buf.len])
+        if nr.err != 0 || nr.val == 0 {
+            break
+        }
+        total += nr.val
+    }
+    let resp = buf[0..total]
+    assert(findSub(resp, b"HTTP/1.1 201 Created") >= 0)
+    assert(findSub(resp, b"Content-Type: application/json") >= 0)
+    assert(findSub(resp, b"Content-Length: 17") >= 0)
+    assert(findSub(resp, b"Strict-Transport-Security:") >= 0)
+    assert(findSub(resp, b"X-Content-Type-Options: nosniff") >= 0)
+    assert(findSub(resp, b"X-Frame-Options: DENY") >= 0)
+    assert(findSub(resp, b"{\"hello\":\"tls13\"}") >= 0)
+    tls.Close(&mut g_cli_conn, fd.val)
+    atomic.store_i64(&mut g_h1_ok, 1)
+}
+
+test "live loopback TLS 1.3 HTTPS GET round-trip" uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    initCerts()
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_h1_ok, 0)
+    par {
+        runH1Server()
+        runH1Client()
+    }
+    assert(atomic.load_i64(&g_h1_ok) == 1)
+}
+
+func runMtlsServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewMtlsServerConfig(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], g_ca_pem[0..g_ca_pem_len], 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    assert(ar.err == 0 && tls.IsMutualTls(&g_srv_conn))
+    assert(text.Equal(tls.PeerCommonName(&g_srv_conn), b"edge-node-1"))
+    assert(text.Equal(tls.PeerIssuerCommonName(&g_srv_conn), b"shimu-test-ca"))
+    var io_buf: [1024]u8
+    var resp_buf: [1024]u8
+    var req: Http1Request
+    let sr = ServeTlsHttp1(&mut g_srv_conn, fd.val, io_buf[..], resp_buf[..], 200u16, b"text/plain", b"mtls-verified", &mut req)
+    assert(sr.err == 0 && sr.val && req.has_peer_cn)
+    assert(text.Equal(req.PeerCN(), b"edge-node-1"))
+    CloseTls(&mut g_srv_conn, fd.val)
+}
+
+func runMtlsClient() uses /net:rw, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cr = tls.ConnectHybridMtls(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], g_cli_cert_der[0..g_cli_cert_len], g_cli_priv[..], 15000)
+    assert(cr.err == 0)
+    assert(tls.Write(&mut g_cli_conn, fd.val, b"GET /mtls HTTP/1.1\r\nHost: localhost\r\n\r\n").err == 0)
+    var buf: [1024]u8
+    let nr = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    assert(nr.err == 0 && findSub(buf[0..nr.val], b"mtls-verified") >= 0)
+    tls.Close(&mut g_cli_conn, fd.val)
+    atomic.store_i64(&mut g_mtls_ok, 1)
+}
+
+func runMtlsNegServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewMtlsServerConfig(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], g_ca_pem[0..g_ca_pem_len], 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    if ar.err != 0 {
+        atomic.store_i64(&mut g_mtls_neg_rejected, 1)
+    }
+}
+
+func runMtlsNegClient() uses /net:rw, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let _cr = tls.ConnectHybridMtls(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], g_rogue_cli_cert_der[0..g_rogue_cli_cert_len], g_rogue_cli_priv[..], 15000)
+    var buf: [64]u8
+    let _rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+}
+
+test "live loopback TLS 1.3 mTLS verifies client cert and rejects rogue CA" uses /net:rw, /clock:ro, /rand:ro {
+    initCerts()
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_mtls_ok, 0)
+    par {
+        runMtlsServer()
+        runMtlsClient()
+    }
+    assert(atomic.load_i64(&g_mtls_ok) == 1)
+
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_mtls_neg_rejected, 0)
+    par {
+        runMtlsNegServer()
+        runMtlsNegClient()
+    }
+    assert(atomic.load_i64(&g_mtls_neg_rejected) == 1)
+}
+
+func runH2Server() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewTlsServerConfig(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    assert(ar.err == 0 && tls.IsPostQuantum(&g_srv_conn) && IsH2Negotiated(&g_srv_conn))
+    var io_buf: [512]u8
+    var resp_buf: [512]u8
+    var req: Http1Request
+    let sr = ServeTls(&mut g_srv_conn, fd.val, 32, io_buf[..], resp_buf[..], 201u16, b"application/json", b"{\"hello\":\"tls13\"}", &mut req)
+    assert(sr.err == 0 && sr.val.protocol == TLS_PROTO_H2)
+    let st = sr.val.h2_conn
+    assert(st.settings_acked)
+    assert(st.ping_acks_sent == 1)
+    assert(st.responses_sent == 3)
+    assert(st.goaway_received && st.goaway_sent)
+    CloseTls(&mut g_srv_conn, fd.val)
+    atomic.store_i64(&mut g_h2_srv_ok, 1)
+}
+
+func readH2Frame(r: &mut H2TlsReader, conn: &mut tls.Conn, fd: i32, hdr_out: &mut H2FrameHeader, mut payload_out: []mut u8) -> bool uses /net:rw, /clock:ro {
+    var hbuf: [9]u8
+    let got_h = r.ReadExact(conn, fd, hbuf[..])
+    if got_h.err != 0 || !got_h.val {
+        return false
+    }
+    if !DecodeH2FrameHeader(hbuf[..], H2_DEFAULT_MAX_FRAME_SIZE, hdr_out) {
+        return false
+    }
+    let plen = hdr_out.length as usize
+    if plen > payload_out.len {
+        return false
+    }
+    if plen > 0 {
+        let got_p = r.ReadExact(conn, fd, payload_out[0..plen])
+        if got_p.err != 0 || !got_p.val {
+            return false
+        }
+    }
+    return true
+}
+
+func runH2Client() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"h2,http/1.1"))
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    assert(cr.err == 0 && tls.NegotiatedGroup(&g_cli_conn) == 0x11ec && text.Equal(tls.NegotiatedAlpn(&g_cli_conn), b"h2"))
+
+    var tx: [512]u8
+    var hp: [256]u8
+    // 1. Send HTTP/2 connection preface + client SETTINGS.
+    assert(WriteTls(&mut g_cli_conn, fd.val, H2Preface()).err == 0)
+    let sn = EncodeH2Settings(16u32, H2_DEFAULT_WINDOW_SIZE, H2_DEFAULT_MAX_FRAME_SIZE, tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..sn]).err == 0)
+
+    // 2. Send PING.
+    let ping_data = b"shimu-h2"
+    let pn = EncodeH2Ping(0u8, ping_data, tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..pn]).err == 0)
+
+    // 3. Send multiplexed streams:
+    //    Stream 1: GET /alpha (END_STREAM)
+    //    Stream 3: POST /beta (HEADERS open, body sent AFTER stream 5!)
+    //    Stream 5: GET /gamma (END_STREAM) interleaved before stream 3 DATA
+    //    Stream 3: DATA "payload3" (END_STREAM)
+    let h1 = HpackEncodeRequestHeaders(b"GET", b"/alpha", b"https", hp[..])
+    let f1 = EncodeH2Frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 1u32, hp[0..h1], tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..f1]).err == 0)
+
+    let h3 = HpackEncodeRequestHeaders(b"POST", b"/beta", b"https", hp[..])
+    let f3 = EncodeH2Frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 3u32, hp[0..h3], tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..f3]).err == 0)
+
+    let h5 = HpackEncodeRequestHeaders(b"GET", b"/gamma", b"https", hp[..])
+    let f5 = EncodeH2Frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 5u32, hp[0..h5], tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..f5]).err == 0)
+
+    let d3 = EncodeH2Frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, 3u32, b"payload3", tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..d3]).err == 0)
+
+    // 4. Read server SETTINGS, SETTINGS ACK, PING ACK, and responses for streams 1, 5, 3.
+    var r: H2TlsReader
+    r.Init()
+    var hdr: H2FrameHeader
+    var pay: [1024]u8
+    var saw_settings = false
+    var saw_settings_ack = false
+    var saw_ping_ack = false
+    var saw_s1_hdr = false
+    var saw_s1_data = false
+    var saw_s5_hdr = false
+    var saw_s5_data = false
+    var saw_s3_hdr = false
+    var saw_s3_data = false
+    var hl: H2HeaderList
+
+    for _ in 0..16 {
+        if !readH2Frame(&mut r, &mut g_cli_conn, fd.val, &mut hdr, pay[..]) {
+            break
+        }
+        let plen = hdr.length as usize
+        if hdr.frame_type == H2_FRAME_SETTINGS {
+            if (hdr.flags & H2_FLAG_ACK) != 0u8 {
+                saw_settings_ack = true
+            } else {
+                saw_settings = true
+                let ack_n = EncodeH2SettingsAck(tx[..])
+                assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..ack_n]).err == 0)
+            }
+        } else if hdr.frame_type == H2_FRAME_PING && (hdr.flags & H2_FLAG_ACK) != 0u8 {
+            assert(plen == 8 && text.Equal(pay[0..8], ping_data))
+            saw_ping_ack = true
+        } else if hdr.frame_type == H2_FRAME_HEADERS {
+            assert(HpackDecodeHeaders(pay[0..plen], &mut hl))
+            assert(text.Equal(hl.Get(b":status"), b"201"))
+            assert(text.Equal(hl.Get(b"content-type"), b"application/json"))
+            assert(text.Equal(hl.Get(b"content-length"), b"17"))
+            assert(hl.Get(b"strict-transport-security").len > 0)
+            assert(text.Equal(hl.Get(b"x-content-type-options"), b"nosniff"))
+            assert(text.Equal(hl.Get(b"x-frame-options"), b"DENY"))
+            if hdr.stream_id == 1u32 {
+                saw_s1_hdr = true
+            } else if hdr.stream_id == 5u32 {
+                saw_s5_hdr = true
+            } else if hdr.stream_id == 3u32 {
+                saw_s3_hdr = true
+            }
+        } else if hdr.frame_type == H2_FRAME_DATA {
+            let body = pay[0..plen]
+            assert(text.Equal(body, b"{\"hello\":\"tls13\"}"))
+            if hdr.stream_id == 1u32 {
+                saw_s1_data = true
+            } else if hdr.stream_id == 5u32 {
+                saw_s5_data = true
+            } else if hdr.stream_id == 3u32 {
+                saw_s3_data = true
+            }
+        }
+        if saw_settings && saw_settings_ack && saw_ping_ack && saw_s1_hdr && saw_s1_data && saw_s5_hdr && saw_s5_data && saw_s3_hdr && saw_s3_data {
+            break
+        }
+    }
+
+    assert(saw_settings && saw_settings_ack && saw_ping_ack)
+    assert(saw_s1_hdr && saw_s1_data && saw_s5_hdr && saw_s5_data && saw_s3_hdr && saw_s3_data)
+
+    // 5. Send GOAWAY and verify server GOAWAY response.
+    let gn = EncodeH2Goaway(5u32, H2_ERR_NO_ERROR, tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..gn]).err == 0)
+    assert(readH2Frame(&mut r, &mut g_cli_conn, fd.val, &mut hdr, pay[..]))
+    assert(hdr.frame_type == H2_FRAME_GOAWAY && hdr.length == 8u32)
+    assert(getU32BE(pay[..], 4) == H2_ERR_NO_ERROR)
+    tls.Close(&mut g_cli_conn, fd.val)
+    atomic.store_i64(&mut g_h2_cli_ok, 1)
+}
+
+test "live loopback RFC 9113 HTTP/2 multiplexed over TLS 1.3" uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    initCerts()
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_h2_srv_ok, 0)
+    atomic.store_i64(&mut g_h2_cli_ok, 0)
+    par {
+        runH2Server()
+        runH2Client()
+    }
+    assert(atomic.load_i64(&g_h2_srv_ok) == 1 && atomic.load_i64(&g_h2_cli_ok) == 1)
+}
+
+var g_alpn_fb_srv_ok: i64
+var g_alpn_fb_cli_ok: i64
+var g_alpn_rej_srv_ok: i64
+var g_alpn_rej_cli_ok: i64
+var g_alpn_disjoint_srv_ok: i64
+var g_alpn_disjoint_cli_ok: i64
+
+func runAlpnFallbackServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewTlsServerConfig(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    assert(ar.err == 0 && !IsH2Negotiated(&g_srv_conn) && text.Equal(NegotiatedProtocol(&g_srv_conn), b"http/1.1"))
+    var io_buf: [1024]u8
+    var resp_buf: [1024]u8
+    var req: Http1Request
+    let sr = ServeTls(&mut g_srv_conn, fd.val, 8, io_buf[..], resp_buf[..], 200u16, b"text/plain", b"alpn-http1-fallback", &mut req)
+    assert(sr.err == 0 && sr.val.protocol == TLS_PROTO_HTTP1 && sr.val.h1_ok)
+    CloseTls(&mut g_srv_conn, fd.val)
+    atomic.store_i64(&mut g_alpn_fb_srv_ok, 1)
+}
+
+func runAlpnFallbackClient() uses /net:rw, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"http/1.1"))
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    assert(cr.err == 0 && text.Equal(tls.NegotiatedAlpn(&g_cli_conn), b"http/1.1"))
+    assert(tls.Write(&mut g_cli_conn, fd.val, b"GET /fb HTTP/1.1\r\nHost: localhost\r\n\r\n").err == 0)
+    var buf: [1024]u8
+    var total: usize = 0
+    while total < buf.len {
+        let nr = tls.Read(&mut g_cli_conn, fd.val, buf[total..buf.len])
+        if nr.err != 0 || nr.val == 0 {
+            break
+        }
+        total += nr.val
+    }
+    assert(findSub(buf[0..total], b"alpn-http1-fallback") >= 0)
+    tls.Close(&mut g_cli_conn, fd.val)
+    atomic.store_i64(&mut g_alpn_fb_cli_ok, 1)
+}
+
+func runAlpnRejectH2PrefaceServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewTlsServerConfig(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    assert(ar.err == 0 && !IsH2Negotiated(&g_srv_conn))
+    // Direct ServeTlsH2 must also refuse when ALPN did not select "h2".
+    let direct_h2 = ServeTlsH2(&mut g_srv_conn, fd.val, 4, 200u16, b"text/plain", b"never")
+    assert(direct_h2.err == 0 && direct_h2.val.last_error == H2_ERR_PROTOCOL_ERROR)
+    // ServeTls dispatches to HTTP/1.1, which rejects the raw HTTP/2 preface.
+    var io_buf: [512]u8
+    var resp_buf: [512]u8
+    var req: Http1Request
+    let sr = ServeTls(&mut g_srv_conn, fd.val, 4, io_buf[..], resp_buf[..], 200u16, b"text/plain", b"never", &mut req)
+    assert(sr.err == 0 && sr.val.protocol == TLS_PROTO_HTTP1 && !sr.val.h1_ok)
+    CloseTls(&mut g_srv_conn, fd.val)
+    atomic.store_i64(&mut g_alpn_rej_srv_ok, 1)
+}
+
+func runAlpnRejectH2PrefaceClient() uses /net:rw, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"http/1.1"))
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    assert(cr.err == 0 && text.Equal(tls.NegotiatedAlpn(&g_cli_conn), b"http/1.1"))
+    assert(WriteTls(&mut g_cli_conn, fd.val, H2Preface()).err == 0)
+    var buf: [512]u8
+    let nr = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    assert(nr.err == 0 && findSub(buf[0..nr.val], b"HTTP/1.1 400 Bad Request") >= 0)
+    tls.Close(&mut g_cli_conn, fd.val)
+    atomic.store_i64(&mut g_alpn_rej_cli_ok, 1)
+}
+
+test "live loopback ALPN http/1.1 fallback and H2 preface rejection" uses /net:rw, /clock:ro, /rand:ro {
+    initCerts()
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_alpn_fb_srv_ok, 0)
+    atomic.store_i64(&mut g_alpn_fb_cli_ok, 0)
+    par {
+        runAlpnFallbackServer()
+        runAlpnFallbackClient()
+    }
+    assert(atomic.load_i64(&g_alpn_fb_srv_ok) == 1 && atomic.load_i64(&g_alpn_fb_cli_ok) == 1)
+
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_alpn_rej_srv_ok, 0)
+    atomic.store_i64(&mut g_alpn_rej_cli_ok, 0)
+    par {
+        runAlpnRejectH2PrefaceServer()
+        runAlpnRejectH2PrefaceClient()
+    }
+    assert(atomic.load_i64(&g_alpn_rej_srv_ok) == 1 && atomic.load_i64(&g_alpn_rej_cli_ok) == 1)
+}
+
+func runAlpnDisjointServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewTlsServerConfigWithAlpn(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], b"h2", 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    assert(ar.err != 0 && !tls.IsOpen(&g_srv_conn) && tls.NegotiatedAlpn(&g_srv_conn).len == 0)
+    let alert_ok = match ar {
+        tls.TlsErr.Alert(code) => code == 120u8,
+        _ => false,
+    }
+    assert(alert_ok)
+    atomic.store_i64(&mut g_alpn_disjoint_srv_ok, 1)
+}
+
+func runAlpnDisjointClient() uses /net:rw, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"http/1.1"))
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    assert(cr.err != 0 && !tls.IsOpen(&g_cli_conn) && tls.NegotiatedAlpn(&g_cli_conn).len == 0)
+    let alert_ok = match cr {
+        tls.TlsErr.Alert(code) => code == 120u8,
+        _ => false,
+    }
+    assert(alert_ok)
+    atomic.store_i64(&mut g_alpn_disjoint_cli_ok, 1)
+}
+
+test "live loopback disjoint ALPN fails with RFC 7301 fatal alert 120" uses /net:rw, /clock:ro, /rand:ro {
+    initCerts()
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_alpn_disjoint_srv_ok, 0)
+    atomic.store_i64(&mut g_alpn_disjoint_cli_ok, 0)
+    par {
+        runAlpnDisjointServer()
+        runAlpnDisjointClient()
+    }
+    assert(atomic.load_i64(&g_alpn_disjoint_srv_ok) == 1 && atomic.load_i64(&g_alpn_disjoint_cli_ok) == 1)
+}
+
+test "RFC 9113 HTTP/2 receive flow control window, padding, and exhaustion" {
+    var c: H2Conn
+    c.Init()
+    assert(c.conn_recv_window == H2_DEFAULT_WINDOW_SIZE as i64)
+
+    var hp: [128]u8
+    let hn = HpackEncodeRequestHeaders(b"POST", b"/upload", b"https", hp[..])
+    assert(hn > 0)
+    let h_open = H2FrameHeader.{ length: hn as u32, stream_id: 1u32, frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_HEADERS }
+    let o_open = advanceStream(&mut c, &h_open, hp[0..hn])
+    assert(o_open.ok && !o_open.should_reply)
+    let s1 = c.findStream(1u32)
+    assert(s1.is_some() && c.streams[s1.val].recv_window == H2_DEFAULT_WINDOW_SIZE as i64)
+
+    // 1. Empty DATA frame consumes 0 bytes and emits no WINDOW_UPDATE.
+    let d_empty = H2FrameHeader.{ length: 0u32, stream_id: 1u32, frame_type: H2_FRAME_DATA, flags: 0u8 }
+    let o_empty = advanceStream(&mut c, &d_empty, b"")
+    assert(o_empty.ok && o_empty.window_update_inc == 0u32 && !o_empty.window_update_stream)
+    assert(c.conn_recv_window == H2_DEFAULT_WINDOW_SIZE as i64)
+    assert(c.streams[s1.val].recv_window == H2_DEFAULT_WINDOW_SIZE as i64)
+
+    // 2. Non-END_STREAM padded DATA counts Pad Length + Padding bytes (1 + 100 + 10 = 111).
+    var pad_pay: [111]u8
+    pad_pay[0] = 10u8
+    for i in 1..101 {
+        pad_pay[i] = 0x41u8
+    }
+    for i in 101..111 {
+        pad_pay[i] = 0u8
+    }
+    let d_pad = H2FrameHeader.{ length: 111u32, stream_id: 1u32, frame_type: H2_FRAME_DATA, flags: H2_FLAG_PADDED }
+    let o_pad = advanceStream(&mut c, &d_pad, pad_pay[..])
+    assert(o_pad.ok && o_pad.window_update_inc == 111u32 && o_pad.window_update_stream)
+    assert(c.conn_recv_window == (H2_DEFAULT_WINDOW_SIZE as i64) - 111)
+    assert(c.streams[s1.val].recv_window == (H2_DEFAULT_WINDOW_SIZE as i64) - 111)
+    assert(c.streams[s1.val].body_len == 100)
+
+    // 3. END_STREAM DATA requests connection-only WINDOW_UPDATE (no stream update).
+    var body2: [200]u8
+    for i in 0..200 {
+        body2[i] = 0x42u8
+    }
+    let d_end = H2FrameHeader.{ length: 200u32, stream_id: 1u32, frame_type: H2_FRAME_DATA, flags: H2_FLAG_END_STREAM }
+    let o_end = advanceStream(&mut c, &d_end, body2[..])
+    assert(o_end.ok && o_end.should_reply && o_end.window_update_inc == 200u32 && !o_end.window_update_stream)
+    assert(c.conn_recv_window == (H2_DEFAULT_WINDOW_SIZE as i64) - 311)
+
+    // 4. Exceeding remaining stream recv_window fails with FLOW_CONTROL_ERROR.
+    let h_open3 = H2FrameHeader.{ length: hn as u32, stream_id: 3u32, frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_HEADERS }
+    assert(advanceStream(&mut c, &h_open3, hp[0..hn]).ok)
+    let s3 = c.findStream(3u32)
+    assert(s3.is_some())
+    c.streams[s3.val].recv_window = 50
+    let d_over_stream = H2FrameHeader.{ length: 51u32, stream_id: 3u32, frame_type: H2_FRAME_DATA, flags: H2_FLAG_END_STREAM }
+    let o_over_stream = advanceStream(&mut c, &d_over_stream, body2[0..51])
+    assert(!o_over_stream.ok && o_over_stream.error_code == H2_ERR_FLOW_CONTROL_ERROR && o_over_stream.close_conn)
+
+    // 5. Exceeding remaining conn_recv_window fails with FLOW_CONTROL_ERROR (including padding).
+    c.streams[s3.val].recv_window = H2_DEFAULT_WINDOW_SIZE as i64
+    c.conn_recv_window = 100
+    let d_over_conn = H2FrameHeader.{ length: 111u32, stream_id: 3u32, frame_type: H2_FRAME_DATA, flags: H2_FLAG_PADDED }
+    let o_over_conn = advanceStream(&mut c, &d_over_conn, pad_pay[..])
+    assert(!o_over_conn.ok && o_over_conn.error_code == H2_ERR_FLOW_CONTROL_ERROR && o_over_conn.close_conn)
+}
+
+var g_rw_srv_ok: i64
+var g_rw_cli_ok: i64
+
+func runH2RecvWindowServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_port, port.val as i64)
+    atomic.store_i64(&mut g_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let cfg = NewTlsServerConfig(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], 15000u32)
+    let ar = AcceptTls(&mut g_srv_conn, fd.val, &cfg)
+    assert(ar.err == 0 && IsH2Negotiated(&g_srv_conn))
+    let hr = ServeTlsH2(&mut g_srv_conn, fd.val, 256, 200u16, b"text/plain", b"ok")
+    assert(hr.err == 0 && hr.val.responses_sent == 80 && hr.val.goaway_received)
+    assert(hr.val.conn_recv_window == H2_DEFAULT_WINDOW_SIZE as i64)
+    CloseTls(&mut g_srv_conn, fd.val)
+    atomic.store_i64(&mut g_rw_srv_ok, 1)
+}
+
+func runH2RecvWindowClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"h2,http/1.1"))
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    assert(cr.err == 0 && text.Equal(tls.NegotiatedAlpn(&g_cli_conn), b"h2"))
+
+    var tx: [1024]u8
+    var hp: [128]u8
+    var data900: [900]u8
+    for i in 0..900 {
+        data900[i] = 0x78u8
+    }
+
+    assert(WriteTls(&mut g_cli_conn, fd.val, H2Preface()).err == 0)
+    let sn = EncodeH2Settings(16u32, H2_DEFAULT_WINDOW_SIZE, H2_DEFAULT_MAX_FRAME_SIZE, tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..sn]).err == 0)
+
+    var r: H2TlsReader
+    r.Init()
+    var hdr: H2FrameHeader
+    var pay: [1024]u8
+    var peer_conn_window: i64 = H2_DEFAULT_WINDOW_SIZE as i64
+    var total_conn_wu: i64 = 0
+    var stream1_wu: i64 = 0
+    var saw_stream1_end_wu = false
+    var saw_settings_ack = false
+
+    let hn = HpackEncodeRequestHeaders(b"POST", b"/bulk", b"https", hp[..])
+    assert(hn > 0)
+
+    // Stream 1: split into padded non-END_STREAM DATA (1 + 400 + 10 = 411 FC bytes)
+    // and END_STREAM DATA (489 FC bytes), totaling 900 FC bytes.
+    let f1h = EncodeH2Frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1u32, hp[0..hn], tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..f1h]).err == 0)
+    var pad_chunk: [411]u8
+    pad_chunk[0] = 10u8
+    for i in 1..401 {
+        pad_chunk[i] = 0x70u8
+    }
+    for i in 401..411 {
+        pad_chunk[i] = 0u8
+    }
+    assert(peer_conn_window >= 411)
+    peer_conn_window -= 411
+    let f1d1 = EncodeH2Frame(H2_FRAME_DATA, H2_FLAG_PADDED, 1u32, pad_chunk[..], tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..f1d1]).err == 0)
+
+    var got_s1_conn_wu1 = false
+    var got_s1_strm_wu1 = false
+    for _ in 0..16 {
+        assert(readH2Frame(&mut r, &mut g_cli_conn, fd.val, &mut hdr, pay[..]))
+        if hdr.frame_type == H2_FRAME_SETTINGS && (hdr.flags & H2_FLAG_ACK) == 0u8 {
+            let ack_n = EncodeH2SettingsAck(tx[..])
+            assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..ack_n]).err == 0)
+        } else if hdr.frame_type == H2_FRAME_SETTINGS && (hdr.flags & H2_FLAG_ACK) != 0u8 {
+            saw_settings_ack = true
+        } else if hdr.frame_type == H2_FRAME_WINDOW_UPDATE {
+            let inc = (getU32BE(pay[..], 0) & 0x7fffffffu32) as i64
+            if hdr.stream_id == 0u32 {
+                peer_conn_window += inc
+                total_conn_wu += inc
+                assert(inc == 411)
+                got_s1_conn_wu1 = true
+            } else if hdr.stream_id == 1u32 {
+                stream1_wu += inc
+                assert(inc == 411)
+                got_s1_strm_wu1 = true
+            }
+        }
+        if got_s1_conn_wu1 && got_s1_strm_wu1 {
+            break
+        }
+    }
+    assert(got_s1_conn_wu1 && got_s1_strm_wu1 && stream1_wu == 411)
+
+    assert(peer_conn_window >= 489)
+    peer_conn_window -= 489
+    let f1d2 = EncodeH2Frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, 1u32, data900[0..489], tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..f1d2]).err == 0)
+    var got_resp = false
+    var got_wu = false
+    for _ in 0..16 {
+        assert(readH2Frame(&mut r, &mut g_cli_conn, fd.val, &mut hdr, pay[..]))
+        if hdr.frame_type == H2_FRAME_SETTINGS && (hdr.flags & H2_FLAG_ACK) != 0u8 {
+            saw_settings_ack = true
+        } else if hdr.frame_type == H2_FRAME_WINDOW_UPDATE {
+            let inc = (getU32BE(pay[..], 0) & 0x7fffffffu32) as i64
+            if hdr.stream_id == 0u32 {
+                peer_conn_window += inc
+                total_conn_wu += inc
+                got_wu = true
+            } else if hdr.stream_id == 1u32 {
+                saw_stream1_end_wu = true
+            }
+        } else if hdr.frame_type == H2_FRAME_DATA && hdr.stream_id == 1u32 && (hdr.flags & H2_FLAG_END_STREAM) != 0u8 {
+            assert(text.Equal(pay[0..hdr.length as usize], b"ok"))
+            got_resp = true
+        }
+        if got_resp && got_wu {
+            break
+        }
+    }
+    assert(got_resp && got_wu && !saw_stream1_end_wu && saw_settings_ack)
+
+    // Remaining 79 streams x 900 B = 71,100 B (grand total = 72,000 B > 65,535 B).
+    for s in 1..80 {
+        let sid = (s * 2 + 1) as u32
+        assert(peer_conn_window >= 900)
+        let fh = EncodeH2Frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, sid, hp[0..hn], tx[..])
+        assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..fh]).err == 0)
+        peer_conn_window -= 900
+        let fd_msg = EncodeH2Frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, sid, data900[..], tx[..])
+        assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..fd_msg]).err == 0)
+        got_resp = false
+        got_wu = false
+        for _ in 0..8 {
+            assert(readH2Frame(&mut r, &mut g_cli_conn, fd.val, &mut hdr, pay[..]))
+            if hdr.frame_type == H2_FRAME_WINDOW_UPDATE && hdr.stream_id == 0u32 {
+                let inc = (getU32BE(pay[..], 0) & 0x7fffffffu32) as i64
+                assert(inc == 900)
+                peer_conn_window += inc
+                total_conn_wu += inc
+                got_wu = true
+            } else if hdr.frame_type == H2_FRAME_DATA && hdr.stream_id == sid && (hdr.flags & H2_FLAG_END_STREAM) != 0u8 {
+                assert(text.Equal(pay[0..hdr.length as usize], b"ok"))
+                got_resp = true
+            }
+            if got_resp && got_wu {
+                break
+            }
+        }
+        assert(got_resp && got_wu)
+    }
+
+    assert(total_conn_wu == 72000)
+    assert(peer_conn_window == H2_DEFAULT_WINDOW_SIZE as i64)
+
+    let gn = EncodeH2Goaway(159u32, H2_ERR_NO_ERROR, tx[..])
+    assert(WriteTls(&mut g_cli_conn, fd.val, tx[0..gn]).err == 0)
+    assert(readH2Frame(&mut r, &mut g_cli_conn, fd.val, &mut hdr, pay[..]))
+    assert(hdr.frame_type == H2_FRAME_GOAWAY)
+    tls.Close(&mut g_cli_conn, fd.val)
+    atomic.store_i64(&mut g_rw_cli_ok, 1)
+}
+
+test "live loopback H2 receive window replenishment exceeds 65535B" uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    initCerts()
+    atomic.store_i64(&mut g_ready, 0)
+    atomic.store_i64(&mut g_rw_srv_ok, 0)
+    atomic.store_i64(&mut g_rw_cli_ok, 0)
+    par {
+        runH2RecvWindowServer()
+        runH2RecvWindowClient()
+    }
+    assert(atomic.load_i64(&g_rw_srv_ok) == 1 && atomic.load_i64(&g_rw_cli_ok) == 1)
+}

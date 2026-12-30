@@ -1,0 +1,2701 @@
+// shimu.web.split — Single-file 5-tier compiler auto-splitter.
+//
+// Parses ONE `.kdm` component or route file containing mixed:
+//   - Static HTML markup (`BuildTime` — 0 B JS / 0 B Wasm)
+//   - `@query` / `@action` / `@derive` blocks (`ServerNative`)
+//   - `@island` / `@live` blocks (`BrowserCompactJS` — `// shimu:browser out=island.js compact`)
+//   - `@wasm` compute blocks (`BrowserWasm32` — 0-import freestanding module)
+//   - `<Stage>` / `@stage` GPU blocks (`GpuSelena` — uniform & shader manifest)
+//
+// Reuses `shimu.web.placement` for capability & directive classification and
+// fails closed on any cross-tier capability escape or leaked server symbol.
+// Zero heap allocation: fixed stack buffers throughout.
+pkg shimu.web.split
+
+import (
+    std.text
+    shimu.web.placement
+)
+
+const SPLIT_MAX_BLOCKS: usize = 32
+
+const SPLIT_MAX_SERVER_SYMS: usize = 32
+
+const SPLIT_MAX_UNIFORMS: usize = 16
+
+const SPLIT_MAX_SYM_LEN: usize = 48
+
+const SPLIT_MAX_TY_LEN: usize = 24
+
+const SPLIT_MAX_PATH_LEN: usize = 512
+
+const SPLIT_MAX_REASON_LEN: usize = 64
+
+const SPLIT_MAX_MSG_LEN: usize = 96
+
+const SPLIT_MAX_OUT_BYTES: usize = 32768
+
+const ERR_SPLIT_SYMBOL_LEAK: i32 = 1
+
+const ERR_SPLIT_IO: i32 = 5
+
+const ERR_SPLIT_CAP_ESCAPE: i32 = 13
+
+const ERR_SPLIT_SYNTAX: i32 = 22
+
+const ERR_SPLIT_NOSPC: i32 = 28
+
+const ERR_SPLIT_TRUNCATED: i32 = 75
+
+const BYTE_TAB: u8 = 9u8
+
+const BYTE_LF: u8 = 10u8
+
+const BYTE_CR: u8 = 13u8
+
+const BYTE_SPACE: u8 = 32u8
+
+const BYTE_QUOTE: u8 = 34u8
+
+const BYTE_SQUOTE: u8 = 39u8
+
+const BYTE_LPAREN: u8 = 40u8
+
+const BYTE_RPAREN: u8 = 41u8
+
+const BYTE_COMMA: u8 = 44u8
+
+const BYTE_DOT: u8 = 46u8
+
+const BYTE_SLASH: u8 = 47u8
+
+const BYTE_0: u8 = 48u8
+
+const BYTE_9: u8 = 57u8
+
+const BYTE_COLON: u8 = 58u8
+
+const BYTE_LT: u8 = 60u8
+
+const BYTE_EQ: u8 = 61u8
+
+const BYTE_GT: u8 = 62u8
+
+const BYTE_AT: u8 = 64u8
+
+const BYTE_BACKSLASH: u8 = 92u8
+
+const BYTE_UNDER: u8 = 95u8
+
+const BYTE_LOWER_A: u8 = 97u8
+
+const BYTE_LOWER_Z: u8 = 122u8
+
+const BYTE_LBRACE: u8 = 123u8
+
+const BYTE_RBRACE: u8 = 125u8
+
+enum SplitBlockKind : u8 {
+    Static = 0,
+    Query = 1,
+    Action = 2,
+    Derive = 3,
+    Island = 4,
+    Live = 5,
+    Wasm = 6,
+    Stage = 7,
+}
+
+struct SplitUniform {
+    name: [48]u8,
+    name_len: usize,
+    ty: [24]u8,
+    ty_len: usize,
+    stage_index: usize,
+}
+
+struct SplitServerSym {
+    name: [48]u8,
+    name_len: usize,
+    block_index: usize,
+    kind: SplitBlockKind,
+}
+
+struct SplitBlock {
+    kind: SplitBlockKind,
+    tier: placement.ExecutionTier,
+    symbol: [48]u8,
+    symbol_len: usize,
+    full_start: usize,
+    full_end: usize,
+    body_start: usize,
+    body_end: usize,
+    has_func_decl: bool,
+    func_start: usize,
+    shader_path: [512]u8,
+    shader_path_len: usize,
+    sim_path: [512]u8,
+    sim_path_len: usize,
+    width: u32,
+    height: u32,
+    uniform_count: usize,
+    caps: placement.CapFlags,
+    dirs: placement.DirFlags,
+    cap_escape: bool,
+    leaked_server_symbol: bool,
+    leaked_symbol: [48]u8,
+    leaked_symbol_len: usize,
+    reason: [64]u8,
+    reason_len: usize,
+}
+
+struct SplitPlan {
+    source_path: [512]u8,
+    source_path_len: usize,
+    component_name: [48]u8,
+    component_name_len: usize,
+    blocks: [32]SplitBlock,
+    block_count: usize,
+    server_syms: [32]SplitServerSym,
+    server_sym_count: usize,
+    uniforms: [16]SplitUniform,
+    uniform_count: usize,
+    placement_manifest: placement.PlacementManifest,
+    placement_report: placement.PlacementReport,
+    static_count: usize,
+    server_count: usize,
+    island_count: usize,
+    wasm_count: usize,
+    stage_count: usize,
+    truncated: bool,
+    syntax_error: bool,
+    has_cap_escape: bool,
+    has_leaked_symbol: bool,
+    safe: bool,
+    error_code: i32,
+    error_msg: [96]u8,
+    error_msg_len: usize,
+    total_js_bytes: u64,
+    total_wasm_bytes: u64,
+}
+
+struct DirParseMatch {
+    matched: bool,
+    kind: SplitBlockKind,
+    after_dir: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Pure SMT-verified security & emit predicates (shared by runtime & verify)
+// ---------------------------------------------------------------------------
+func HasServerOnlyCapFlag(cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_secret: bool) -> bool {
+    return cap_fs || cap_env || cap_proc || cap_db_write || cap_secret
+}
+
+func IsClientArtifactTierCode(tier_code: u8) -> bool {
+    return tier_code == 2u8 || tier_code == 3u8 || tier_code == 4u8
+}
+
+func CanEmitClientArtifact(cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_secret: bool, leaked_server_sym: bool, truncated: bool) -> bool {
+    return !HasServerOnlyCapFlag(cap_fs, cap_env, cap_proc, cap_db_write, cap_secret) && !leaked_server_sym && !truncated
+}
+
+func SplitPlanSafe(has_cap_escape: bool, has_leaked_server_sym: bool, truncated: bool, syntax_error: bool, placement_ok: bool) -> bool {
+    return !has_cap_escape && !has_leaked_server_sym && !truncated && !syntax_error && placement_ok
+}
+
+func MayWriteClientFiles(plan_safe: bool, client_artifact_allowed: bool) -> bool {
+    return plan_safe && client_artifact_allowed
+}
+
+func StaticTierZeroBudget(is_static: bool, js_bytes: u64, wasm_bytes: u64) -> bool {
+    return !is_static || (js_bytes == 0u64 && wasm_bytes == 0u64)
+}
+
+func BlockKindName(kind: SplitBlockKind) -> []u8 {
+    return match kind {
+        SplitBlockKind.Static => b"static",
+        SplitBlockKind.Query => b"query",
+        SplitBlockKind.Action => b"action",
+        SplitBlockKind.Derive => b"derive",
+        SplitBlockKind.Island => b"island",
+        SplitBlockKind.Live => b"live",
+        SplitBlockKind.Wasm => b"wasm",
+        SplitBlockKind.Stage => b"stage",
+    }
+}
+
+func isClientBlockKind(kind: SplitBlockKind) -> bool {
+    return kind == SplitBlockKind.Island || kind == SplitBlockKind.Live || kind == SplitBlockKind.Wasm || kind == SplitBlockKind.Stage
+}
+
+func isServerBlockKind(kind: SplitBlockKind) -> bool {
+    return kind == SplitBlockKind.Query || kind == SplitBlockKind.Action || kind == SplitBlockKind.Derive
+}
+
+func expectedTierForKind(kind: SplitBlockKind) -> placement.ExecutionTier {
+    return match kind {
+        SplitBlockKind.Static => placement.ExecutionTier.BuildTime,
+        SplitBlockKind.Query => placement.ExecutionTier.ServerNative,
+        SplitBlockKind.Action => placement.ExecutionTier.ServerNative,
+        SplitBlockKind.Derive => placement.ExecutionTier.ServerNative,
+        SplitBlockKind.Island => placement.ExecutionTier.BrowserCompactJS,
+        SplitBlockKind.Live => placement.ExecutionTier.BrowserCompactJS,
+        SplitBlockKind.Wasm => placement.ExecutionTier.BrowserWasm32,
+        SplitBlockKind.Stage => placement.ExecutionTier.GpuSelena,
+    }
+}
+
+func sourceKindForBlock(kind: SplitBlockKind) -> placement.SourceKind {
+    return match kind {
+        SplitBlockKind.Static => placement.SourceKind.Page,
+        SplitBlockKind.Query => placement.SourceKind.Server,
+        SplitBlockKind.Action => placement.SourceKind.Server,
+        SplitBlockKind.Derive => placement.SourceKind.Server,
+        SplitBlockKind.Island => placement.SourceKind.Browser,
+        SplitBlockKind.Live => placement.SourceKind.Browser,
+        SplitBlockKind.Wasm => placement.SourceKind.Client,
+        SplitBlockKind.Stage => placement.SourceKind.Shader,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level scanning helpers (zero-alloc)
+// ---------------------------------------------------------------------------
+func isWs(c: u8) -> bool {
+    return c == BYTE_SPACE || c == BYTE_TAB || c == BYTE_CR || c == BYTE_LF
+}
+
+func isHorizWs(c: u8) -> bool {
+    return c == BYTE_SPACE || c == BYTE_TAB || c == BYTE_CR
+}
+
+func isIdent(c: u8) -> bool {
+    let l = text.LowerASCII(c)
+    return (l >= BYTE_LOWER_A && l <= BYTE_LOWER_Z) || (c >= BYTE_0 && c <= BYTE_9) || c == BYTE_UNDER
+}
+
+func isIdentStart(c: u8) -> bool {
+    let l = text.LowerASCII(c)
+    return (l >= BYTE_LOWER_A && l <= BYTE_LOWER_Z) || c == BYTE_UNDER
+}
+
+func startsWith(s: []u8, pref: []u8) -> bool {
+    return s.len >= pref.len && text.Equal(s[0..pref.len], pref)
+}
+
+// clampCopy copies src into out without truncation. Returns false when
+// src.len > out.len (never returning out.len after text.Put returns Bad()).
+func clampCopy(mut out: []mut u8, src: []u8, out_len: &mut usize) -> bool {
+    guard src.len <= out.len else {
+        *out_len = 0
+        return false
+    }
+    if src.len == 0 {
+        *out_len = 0
+        return true
+    }
+    let n = text.Put(out, 0, src)
+    guard n == src.len else {
+        *out_len = 0
+        return false
+    }
+    *out_len = n
+    return true
+}
+
+func copyTruncatedMsg(mut out: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > out.len {
+        n = out.len
+    }
+    for i in 0..n {
+        out[i] = src[i]
+    }
+    return n
+}
+
+func findByteFrom(src: []u8, start: usize, needle: u8) -> usize {
+    var i = start
+    while i < src.len {
+        if src[i] == needle {
+            return i
+        }
+        i += 1
+    }
+    return src.len
+}
+
+func skipWs(src: []u8, start: usize) -> usize {
+    var i = start
+    while i < src.len && isWs(src[i]) {
+        i += 1
+    }
+    return i
+}
+
+func skipHorizWs(src: []u8, start: usize) -> usize {
+    var i = start
+    while i < src.len && isHorizWs(src[i]) {
+        i += 1
+    }
+    return i
+}
+
+func stripLineComment(line: []u8) -> []u8 {
+    var quote: u8 = 0u8
+    var i: usize = 0
+    while i < line.len {
+        let c = line[i]
+        if quote != 0u8 {
+            if c == BYTE_BACKSLASH && i + 1 < line.len {
+                i += 2
+                continue
+            }
+            if c == quote {
+                quote = 0u8
+            }
+        } else if c == BYTE_QUOTE || c == BYTE_SQUOTE {
+            quote = c
+        } else if c == BYTE_SLASH && i + 1 < line.len && line[i + 1] == BYTE_SLASH {
+            return text.TrimAscii(line[0..i])
+        }
+        i += 1
+    }
+    return text.TrimAscii(line)
+}
+
+func hasToken(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 {
+        return false
+    }
+    var pos: usize = 0
+    while pos + needle.len <= hay.len {
+        let found = text.Find(hay[pos..hay.len], needle)
+        guard found.is_some() else {
+            return false
+        }
+        let idx = pos + found.val
+        let after = idx + needle.len
+        let left_ok = idx == 0 || !isIdent(hay[idx - 1])
+        let right_ok = after >= hay.len || !isIdent(hay[after])
+        if left_ok && right_ok {
+            return true
+        }
+        pos = idx + 1
+    }
+    return false
+}
+
+// findMatchingBrace scans forward from `open_idx` (where src[open_idx] == '{')
+// respecting strings and line/block comments. Returns src.len if unbalanced.
+func findMatchingBrace(src: []u8, open_idx: usize) -> usize {
+    guard open_idx < src.len && src[open_idx] == BYTE_LBRACE else {
+        return src.len
+    }
+    var depth: usize = 1
+    var quote: u8 = 0u8
+    var i = open_idx + 1
+    while i < src.len {
+        let c = src[i]
+        if quote != 0u8 {
+            if c == BYTE_BACKSLASH && i + 1 < src.len {
+                i += 2
+                continue
+            }
+            if c == quote {
+                quote = 0u8
+            }
+            i += 1
+            continue
+        }
+        if c == BYTE_SLASH && i + 1 < src.len && src[i + 1] == BYTE_SLASH {
+            i = findByteFrom(src, i + 2, BYTE_LF)
+            continue
+        }
+        if c == BYTE_SLASH && i + 1 < src.len && src[i + 1] == 42u8 {
+            i += 2
+            while i + 1 < src.len {
+                if src[i] == 42u8 && src[i + 1] == BYTE_SLASH {
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == BYTE_QUOTE || c == BYTE_SQUOTE {
+            quote = c
+            i += 1
+            continue
+        }
+        if c == BYTE_LBRACE {
+            depth += 1
+        } else if c == BYTE_RBRACE {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return src.len
+}
+
+// findTagEnd finds the closing `>` of an opening JSX/HTML tag respecting quotes.
+func findTagEnd(src: []u8, start: usize) -> usize {
+    var quote: u8 = 0u8
+    var i = start
+    while i < src.len {
+        let c = src[i]
+        if quote != 0u8 {
+            if c == BYTE_BACKSLASH && i + 1 < src.len {
+                i += 2
+                continue
+            }
+            if c == quote {
+                quote = 0u8
+            }
+        } else if c == BYTE_QUOTE || c == BYTE_SQUOTE {
+            quote = c
+        } else if c == BYTE_GT {
+            return i
+        }
+        i += 1
+    }
+    return src.len
+}
+
+func extractAttrValue(attrs: []u8, name: []u8, mut out: []mut u8, out_len: &mut usize) -> (bool, bool) {
+    *out_len = 0
+    var pos: usize = 0
+    while pos + name.len < attrs.len {
+        let found = text.Find(attrs[pos..attrs.len], name)
+        guard found.is_some() else {
+            return (false, true)
+        }
+        let idx = pos + found.val
+        let left_ok = idx == 0 || !isIdent(attrs[idx - 1])
+        let after = skipHorizWs(attrs, idx + name.len)
+        if left_ok && after < attrs.len && attrs[after] == BYTE_EQ {
+            let vstart = skipHorizWs(attrs, after + 1)
+            if vstart < attrs.len && (attrs[vstart] == BYTE_QUOTE || attrs[vstart] == BYTE_SQUOTE) {
+                let q = attrs[vstart]
+                let vend = findByteFrom(attrs, vstart + 1, q)
+                if vend < attrs.len {
+                    let ok = clampCopy(out, attrs[vstart + 1..vend], out_len)
+                    return (true, ok)
+                }
+            } else {
+                var vend = vstart
+                while vend < attrs.len && !isWs(attrs[vend]) && attrs[vend] != BYTE_SLASH && attrs[vend] != BYTE_GT {
+                    vend += 1
+                }
+                let ok = clampCopy(out, attrs[vstart..vend], out_len)
+                return (true, ok)
+            }
+        }
+        pos = idx + 1
+    }
+    return (false, true)
+}
+
+func parseU32Slice(s: []u8) -> u32 {
+    var val: u32 = 0u32
+    var saw = false
+    for b in s {
+        if b >= BYTE_0 && b <= BYTE_9 {
+            val = val * 10u32 + ((b - BYTE_0) as u32)
+            saw = true
+        } else {
+            break
+        }
+    }
+    return if saw {
+        val
+    } else {
+        0u32
+    }
+}
+
+func extractIdent(src: []u8, start: usize, mut out: []mut u8, out_len: &mut usize) -> (usize, bool) {
+    *out_len = 0
+    let i = skipHorizWs(src, start)
+    guard i < src.len && isIdentStart(src[i]) else {
+        return (i, true)
+    }
+    var end = i
+    while end < src.len && isIdent(src[end]) {
+        end += 1
+    }
+    let ok = clampCopy(out, src[i..end], out_len)
+    return (end, ok)
+}
+
+func extractFuncName(line: []u8, mut out: []mut u8, out_len: &mut usize) -> (bool, bool) {
+    *out_len = 0
+    let fp = text.Find(line, b"func ")
+    guard fp.is_some() else {
+        return (false, true)
+    }
+    var rest = text.TrimAscii(line[fp.val + 5..line.len])
+    if rest.len > 0 && rest[0] == BYTE_LPAREN {
+        let close = findByteFrom(rest, 0, BYTE_RPAREN)
+        if close < rest.len {
+            rest = text.TrimAscii(rest[close + 1..rest.len])
+        }
+    }
+    var len: usize = 0
+    while len < rest.len && isIdent(rest[len]) {
+        len += 1
+    }
+    if len == 0 {
+        return (false, true)
+    }
+    let ok = clampCopy(out, rest[0..len], out_len)
+    return (true, ok)
+}
+
+func extractConstName(line: []u8, mut out: []mut u8, out_len: &mut usize) -> (bool, bool) {
+    *out_len = 0
+    let cp = text.Find(line, b"const ")
+    guard cp.is_some() else {
+        return (false, true)
+    }
+    let rest = text.TrimAscii(line[cp.val + 6..line.len])
+    var len: usize = 0
+    while len < rest.len && isIdent(rest[len]) {
+        len += 1
+    }
+    if len == 0 {
+        return (false, true)
+    }
+    let ok = clampCopy(out, rest[0..len], out_len)
+    return (true, ok)
+}
+
+func matchDirectiveAt(src: []u8, pos: usize) -> DirParseMatch {
+    let no_match = DirParseMatch.{ matched: false, kind: SplitBlockKind.Static, after_dir: pos }
+    guard pos < src.len && src[pos] == BYTE_AT else {
+        return no_match
+    }
+    let rest = src[pos..src.len]
+    if startsWith(rest, b"@public_action") && (rest.len == 14 || !isIdent(rest[14])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Action, after_dir: pos + 14 }
+    }
+    if startsWith(rest, b"@action") && (rest.len == 7 || !isIdent(rest[7])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Action, after_dir: pos + 7 }
+    }
+    if startsWith(rest, b"@query") && (rest.len == 6 || !isIdent(rest[6])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Query, after_dir: pos + 6 }
+    }
+    if startsWith(rest, b"@derive") && (rest.len == 7 || !isIdent(rest[7])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Derive, after_dir: pos + 7 }
+    }
+    if startsWith(rest, b"@island") && (rest.len == 7 || !isIdent(rest[7])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Island, after_dir: pos + 7 }
+    }
+    if startsWith(rest, b"@live") && (rest.len == 5 || !isIdent(rest[5])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Live, after_dir: pos + 5 }
+    }
+    if startsWith(rest, b"@wasm") && (rest.len == 5 || !isIdent(rest[5])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Wasm, after_dir: pos + 5 }
+    }
+    if startsWith(rest, b"@stage") && (rest.len == 6 || !isIdent(rest[6])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Stage, after_dir: pos + 6 }
+    }
+    if startsWith(rest, b"@static") && (rest.len == 7 || !isIdent(rest[7])) {
+        return DirParseMatch.{ matched: true, kind: SplitBlockKind.Static, after_dir: pos + 7 }
+    }
+    return no_match
+}
+
+func isStageTagAt(src: []u8, pos: usize) -> bool {
+    guard pos + 6 <= src.len && startsWith(src[pos..src.len], b"<Stage") else {
+        return false
+    }
+    if pos + 6 == src.len {
+        return false
+    }
+    let next = src[pos + 6]
+    return isWs(next) || next == BYTE_SLASH || next == BYTE_GT
+}
+
+func isComponentHeader(trimmed: []u8) -> bool {
+    return startsWith(trimmed, b"component ") || startsWith(trimmed, b"stream component ")
+}
+
+func isPkgHeader(trimmed: []u8) -> bool {
+    return startsWith(trimmed, b"pkg ") || startsWith(trimmed, b"package ")
+}
+
+// ---------------------------------------------------------------------------
+// Initialization & plan helpers
+// ---------------------------------------------------------------------------
+func InitSplitBlock(b: &mut SplitBlock) {
+    b.kind = SplitBlockKind.Static
+    b.tier = placement.ExecutionTier.BuildTime
+    b.symbol_len = 0
+    b.full_start = 0
+    b.full_end = 0
+    b.body_start = 0
+    b.body_end = 0
+    b.has_func_decl = false
+    b.func_start = 0
+    b.shader_path_len = 0
+    b.sim_path_len = 0
+    b.width = 0u32
+    b.height = 0u32
+    b.uniform_count = 0
+    b.caps.cap_fs = false
+    b.caps.cap_net = false
+    b.caps.cap_env = false
+    b.caps.cap_proc = false
+    b.caps.cap_clock = false
+    b.caps.cap_rand = false
+    b.caps.cap_gpu = false
+    b.caps.cap_db_query = false
+    b.caps.cap_db_write = false
+    b.caps.cap_db_secret = false
+    b.dirs.has_island = false
+    b.dirs.has_live = false
+    b.dirs.has_query = false
+    b.dirs.has_derive = false
+    b.dirs.has_action = false
+    b.dirs.has_stage = false
+    b.dirs.has_mdpp = false
+    b.dirs.has_static = false
+    b.dirs.has_sel_shader = false
+    b.dirs.has_dom_glue = false
+    b.dirs.has_wasm_compute = false
+    b.cap_escape = false
+    b.leaked_server_symbol = false
+    b.leaked_symbol_len = 0
+    b.reason_len = 0
+}
+
+func InitSplitPlan(plan: &mut SplitPlan, source_path: []u8) {
+    plan.source_path_len = 0
+    plan.component_name_len = 0
+    plan.block_count = 0
+    plan.server_sym_count = 0
+    plan.uniform_count = 0
+    placement.InitManifest(&mut plan.placement_manifest)
+    placement.InitReport(&mut plan.placement_report, true)
+    plan.static_count = 0
+    plan.server_count = 0
+    plan.island_count = 0
+    plan.wasm_count = 0
+    plan.stage_count = 0
+    plan.truncated = false
+    plan.syntax_error = false
+    plan.has_cap_escape = false
+    plan.has_leaked_symbol = false
+    plan.safe = false
+    plan.error_code = 0
+    plan.error_msg_len = 0
+    plan.total_js_bytes = 0u64
+    plan.total_wasm_bytes = 0u64
+    if !clampCopy(plan.source_path[..], source_path, &mut plan.source_path_len) {
+        plan.truncated = true
+    }
+}
+
+func setPlanError(plan: &mut SplitPlan, code: i32, msg: []u8) {
+    if plan.error_code == 0 {
+        plan.error_code = code
+        plan.error_msg_len = copyTruncatedMsg(plan.error_msg[..], msg)
+    }
+    plan.safe = false
+}
+
+func addServerSym(plan: &mut SplitPlan, name: []u8, block_idx: usize, kind: SplitBlockKind) {
+    if name.len < 2 {
+        return
+    }
+    // Deduplicate.
+    for i in 0..plan.server_sym_count {
+        if text.Equal(plan.server_syms[i].name[0..plan.server_syms[i].name_len], name) {
+            return
+        }
+    }
+    guard plan.server_sym_count < SPLIT_MAX_SERVER_SYMS else {
+        plan.truncated = true
+        return
+    }
+    let idx = plan.server_sym_count
+    guard clampCopy(plan.server_syms[idx].name[..], name, &mut plan.server_syms[idx].name_len) else {
+        plan.truncated = true
+        return
+    }
+    plan.server_syms[idx].block_index = block_idx
+    plan.server_syms[idx].kind = kind
+    plan.server_sym_count += 1
+}
+
+func addUniform(plan: &mut SplitPlan, stage_idx: usize, name: []u8, ty: []u8) {
+    if name.len == 0 {
+        return
+    }
+    guard plan.uniform_count < SPLIT_MAX_UNIFORMS else {
+        plan.truncated = true
+        return
+    }
+    let idx = plan.uniform_count
+    guard clampCopy(plan.uniforms[idx].name[..], name, &mut plan.uniforms[idx].name_len) else {
+        plan.truncated = true
+        return
+    }
+    guard clampCopy(plan.uniforms[idx].ty[..], ty, &mut plan.uniforms[idx].ty_len) else {
+        plan.truncated = true
+        return
+    }
+    plan.uniforms[idx].stage_index = stage_idx
+    plan.uniform_count += 1
+    plan.blocks[stage_idx].uniform_count += 1
+}
+
+func parseStageUniforms(plan: &mut SplitPlan, stage_idx: usize, body: []u8) {
+    var pos: usize = 0
+    while pos < body.len {
+        let end = findByteFrom(body, pos, BYTE_LF)
+        let line = stripLineComment(body[pos..end])
+        pos = end + 1
+        if startsWith(line, b"uniform ") {
+            let rest = text.TrimAscii(line[8..line.len])
+            var name_buf: [48]u8
+            var nlen: usize = 0
+            let (after_name, name_ok) = extractIdent(rest, 0, name_buf[..], &mut nlen)
+            if !name_ok {
+                plan.truncated = true
+                continue
+            }
+            if nlen > 0 {
+                let cpos = skipHorizWs(rest, after_name)
+                var ty_slice: []u8 = b"f32"
+                if cpos < rest.len && rest[cpos] == BYTE_COLON {
+                    var ty_raw = text.TrimAscii(rest[cpos + 1..rest.len])
+                    let eq_p = findByteFrom(ty_raw, 0, BYTE_EQ)
+                    if eq_p < ty_raw.len {
+                        ty_raw = text.TrimAscii(ty_raw[0..eq_p])
+                    }
+                    let cm_p = findByteFrom(ty_raw, 0, BYTE_COMMA)
+                    if cm_p < ty_raw.len {
+                        ty_raw = text.TrimAscii(ty_raw[0..cm_p])
+                    }
+                    if ty_raw.len > 0 {
+                        ty_slice = ty_raw
+                    }
+                }
+                addUniform(plan, stage_idx, name_buf[0..nlen], ty_slice)
+            }
+        }
+    }
+}
+
+func flushStaticBlock(plan: &mut SplitPlan, src: []u8, start: usize, end: usize) {
+    var s = start
+    var e = end
+    while s < e && isWs(src[s]) {
+        s += 1
+    }
+    while e > s && isWs(src[e - 1]) {
+        e -= 1
+    }
+    if s >= e {
+        return
+    }
+    // Skip comment-only gaps.
+    var has_content = false
+    var p = s
+    while p < e {
+        let lend = findByteFrom(src[0..e], p, BYTE_LF)
+        let stripped = stripLineComment(src[p..lend])
+        if stripped.len > 0 {
+            has_content = true
+            break
+        }
+        p = lend + 1
+    }
+    if !has_content {
+        return
+    }
+    guard plan.block_count < SPLIT_MAX_BLOCKS else {
+        plan.truncated = true
+        return
+    }
+    let idx = plan.block_count
+    InitSplitBlock(&mut plan.blocks[idx])
+    plan.blocks[idx].kind = SplitBlockKind.Static
+    plan.blocks[idx].tier = placement.ExecutionTier.BuildTime
+    plan.blocks[idx].full_start = s
+    plan.blocks[idx].full_end = e
+    plan.blocks[idx].body_start = s
+    plan.blocks[idx].body_end = e
+    var sym_buf: [48]u8
+    var sn = text.Put(sym_buf[..], 0, b"static_")
+    sn = putU64(sym_buf[..], sn, plan.static_count as u64)
+    guard sn <= sym_buf.len && clampCopy(plan.blocks[idx].symbol[..], sym_buf[0..sn], &mut plan.blocks[idx].symbol_len) else {
+        plan.truncated = true
+        return
+    }
+    plan.block_count += 1
+    plan.static_count += 1
+}
+
+// detectHasFunc checks if the block body declares a Kuda `func`.
+func bodyHasFuncDecl(body: []u8) -> bool {
+    var pos: usize = 0
+    while pos < body.len {
+        let end = findByteFrom(body, pos, BYTE_LF)
+        let line = stripLineComment(body[pos..end])
+        pos = end + 1
+        if startsWith(line, b"func ") || startsWith(line, b"@export(") {
+            return true
+        }
+    }
+    return false
+}
+
+// supplementaryServerCapCheck catches server-only primitives in client blocks
+// beyond placement.ScanSourceBuffer (e.g. fs.exists, proc.exec, secret_key).
+func supplementaryServerCapCheck(block_src: []u8, caps: &mut placement.CapFlags) {
+    var pos: usize = 0
+    while pos < block_src.len {
+        let end = findByteFrom(block_src, pos, BYTE_LF)
+        let line = stripLineComment(block_src[pos..end])
+        pos = end + 1
+        if line.len == 0 {
+            continue
+        }
+        if text.Find(line, b"fs.exists(").is_some() || text.Find(line, b"fs.fsize(").is_some() || text.Find(line, b"fs.append(").is_some() || text.Find(line, b"fs.rename(").is_some() || text.Find(line, b"fs.mmap_ro(").is_some() || text.Find(line, b"fs.rmdir(").is_some() || hasToken(line, b"/fs") {
+            caps.cap_fs = true
+        }
+        if hasToken(line, b"/env") || text.Find(line, b"os.env(").is_some() {
+            caps.cap_env = true
+        }
+        if hasToken(line, b"/proc") || text.Find(line, b"proc.exec(").is_some() || text.Find(line, b"proc.start(").is_some() || text.Find(line, b"proc.start_pipes(").is_some() {
+            caps.cap_proc = true
+        }
+        if text.Find(line, b"secret_key").is_some() || text.Find(line, b"api_secret").is_some() || text.Find(line, b"db_secret").is_some() || text.Find(line, b"client_secret").is_some() || text.Find(line, b"SECRET_KEY").is_some() || text.Find(line, b"API_SECRET").is_some() || text.Find(line, b"Secret(").is_some() || hasToken(line, b"secret") {
+            caps.cap_db_secret = true
+        }
+    }
+}
+
+func checkClientLeakedServerSym(plan: &SplitPlan, block_src: []u8, out_sym: &mut [48]u8, out_len: &mut usize) -> (bool, bool) {
+    *out_len = 0
+    if plan.server_sym_count == 0 {
+        return (false, true)
+    }
+    var pos: usize = 0
+    while pos < block_src.len {
+        let end = findByteFrom(block_src, pos, BYTE_LF)
+        let line = stripLineComment(block_src[pos..end])
+        pos = end + 1
+        if line.len == 0 {
+            continue
+        }
+        for si in 0..plan.server_sym_count {
+            let sym = plan.server_syms[si].name[0..plan.server_syms[si].name_len]
+            if sym.len >= 2 && hasToken(line, sym) {
+                let ok = clampCopy(out_sym[..], sym, out_len)
+                return (true, ok)
+            }
+        }
+    }
+    return (false, true)
+}
+
+func buildSyntheticPath(kind: SplitBlockKind, idx: usize, mut out: []mut u8) -> usize {
+    let prefix = match kind {
+        SplitBlockKind.Static => b"pages/static_",
+        SplitBlockKind.Query => b"server/query_",
+        SplitBlockKind.Action => b"server/action_",
+        SplitBlockKind.Derive => b"server/derive_",
+        SplitBlockKind.Island => b"browser/island_",
+        SplitBlockKind.Live => b"browser/live_",
+        SplitBlockKind.Wasm => b"client/wasm_",
+        SplitBlockKind.Stage => b"shaders/stage_",
+    }
+    let ext = match kind {
+        SplitBlockKind.Static => b".kdm",
+        SplitBlockKind.Stage => b".sel",
+        _ => b".kd",
+    }
+    var n = text.Put(out, 0, prefix)
+    n = putU64(out, n, idx as u64)
+    n = text.Put(out, n, ext)
+    return if n <= out.len {
+        n
+    } else {
+        out.len
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-file 5-tier `.kdm` parser + placement integration + fail-closed audit
+// ---------------------------------------------------------------------------
+func parseBlocks(src: []u8, plan: &mut SplitPlan) {
+    var pos: usize = 0
+    var static_start: usize = 0
+    var in_static = false
+    var comp_depth: usize = 0
+    while pos < src.len {
+        let line_end = findByteFrom(src, pos, BYTE_LF)
+        let raw_line = src[pos..line_end]
+        let ws_end = skipHorizWs(src, pos)
+        let trimmed = stripLineComment(raw_line)
+        // Skip empty / comment-only lines without breaking an active static run.
+        if trimmed.len == 0 {
+            pos = if line_end < src.len {
+                line_end + 1
+            } else {
+                src.len
+            }
+            continue
+        }
+        // Skip `pkg ...` / `package ...` header lines.
+        if isPkgHeader(trimmed) {
+            if in_static {
+                flushStaticBlock(plan, src, static_start, pos)
+                in_static = false
+            }
+            pos = if line_end < src.len {
+                line_end + 1
+            } else {
+                src.len
+            }
+            continue
+        }
+        // Unwrap an outer `[stream] component Name(...) { ... }` wrapper.
+        if comp_depth == 0 && isComponentHeader(trimmed) {
+            if in_static {
+                flushStaticBlock(plan, src, static_start, pos)
+                in_static = false
+            }
+            let cp = text.Find(trimmed, b"component ")
+            if cp.is_some() {
+                var nbuf: [48]u8
+                var nlen: usize = 0
+                let (_, n_ok) = extractIdent(trimmed, cp.val + 10, nbuf[..], &mut nlen)
+                if !n_ok {
+                    plan.truncated = true
+                } else if nlen > 0 && plan.component_name_len == 0 {
+                    if !clampCopy(plan.component_name[..], nbuf[0..nlen], &mut plan.component_name_len) {
+                        plan.truncated = true
+                    }
+                }
+            }
+            let ob = findByteFrom(src[pos..line_end], 0, BYTE_LBRACE)
+            if ob < line_end - pos {
+                comp_depth = 1
+            }
+            pos = if line_end < src.len {
+                line_end + 1
+            } else {
+                src.len
+            }
+            continue
+        }
+        // Closing brace of an outer component wrapper.
+        if comp_depth == 1 && trimmed.len == 1 && trimmed[0] == BYTE_RBRACE {
+            if in_static {
+                flushStaticBlock(plan, src, static_start, pos)
+                in_static = false
+            }
+            comp_depth = 0
+            pos = if line_end < src.len {
+                line_end + 1
+            } else {
+                src.len
+            }
+            continue
+        }
+        // Check for `<Stage ... />` or `<Stage ...>...</Stage>`.
+        if isStageTagAt(src, ws_end) {
+            if in_static {
+                flushStaticBlock(plan, src, static_start, pos)
+                in_static = false
+            }
+            let tag_end = findTagEnd(src, ws_end + 6)
+            if tag_end >= src.len {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unclosed <Stage> tag")
+                return
+            }
+            let self_closing = tag_end > ws_end && src[tag_end - 1] == BYTE_SLASH
+            let attrs_end = if self_closing {
+                tag_end - 1
+            } else {
+                tag_end
+            }
+            let attrs = src[ws_end + 6..attrs_end]
+            var full_end = tag_end + 1
+            var body_start = full_end
+            var body_end = full_end
+            if !self_closing {
+                let close_found = text.Find(src[tag_end + 1..src.len], b"</Stage>")
+                if close_found.is_none() {
+                    plan.syntax_error = true
+                    setPlanError(plan, ERR_SPLIT_SYNTAX, b"missing </Stage> closing tag")
+                    return
+                }
+                body_end = tag_end + 1 + close_found.val
+                full_end = body_end + 8
+            }
+            guard plan.block_count < SPLIT_MAX_BLOCKS else {
+                plan.truncated = true
+                return
+            }
+            let idx = plan.block_count
+            InitSplitBlock(&mut plan.blocks[idx])
+            plan.blocks[idx].kind = SplitBlockKind.Stage
+            plan.blocks[idx].tier = placement.ExecutionTier.GpuSelena
+            plan.blocks[idx].full_start = ws_end
+            plan.blocks[idx].full_end = full_end
+            plan.blocks[idx].body_start = body_start
+            plan.blocks[idx].body_end = body_end
+            let (_, sym_ok) = extractAttrValue(attrs, b"name", plan.blocks[idx].symbol[..], &mut plan.blocks[idx].symbol_len)
+            if !sym_ok {
+                plan.truncated = true
+            }
+            if plan.blocks[idx].symbol_len == 0 && sym_ok {
+                var sbuf: [48]u8
+                var sn = text.Put(sbuf[..], 0, b"stage_")
+                sn = putU64(sbuf[..], sn, plan.stage_count as u64)
+                if sn > sbuf.len || !clampCopy(plan.blocks[idx].symbol[..], sbuf[0..sn], &mut plan.blocks[idx].symbol_len) {
+                    plan.truncated = true
+                }
+            }
+            let (_, sh_ok) = extractAttrValue(attrs, b"shader", plan.blocks[idx].shader_path[..], &mut plan.blocks[idx].shader_path_len)
+            if !sh_ok {
+                plan.truncated = true
+            }
+            let (_, sim_ok) = extractAttrValue(attrs, b"sim", plan.blocks[idx].sim_path[..], &mut plan.blocks[idx].sim_path_len)
+            if !sim_ok {
+                plan.truncated = true
+            }
+            var wbuf: [16]u8
+            var wlen: usize = 0
+            let (_, w_ok) = extractAttrValue(attrs, b"width", wbuf[..], &mut wlen)
+            if !w_ok {
+                plan.truncated = true
+            } else if wlen > 0 {
+                plan.blocks[idx].width = parseU32Slice(wbuf[0..wlen])
+            }
+            var hbuf: [16]u8
+            var hlen: usize = 0
+            let (_, h_ok) = extractAttrValue(attrs, b"height", hbuf[..], &mut hlen)
+            if !h_ok {
+                plan.truncated = true
+            } else if hlen > 0 {
+                plan.blocks[idx].height = parseU32Slice(hbuf[0..hlen])
+            }
+            plan.block_count += 1
+            plan.stage_count += 1
+            if body_end > body_start {
+                parseStageUniforms(plan, idx, src[body_start..body_end])
+            }
+            pos = full_end
+            continue
+        }
+        // Check for `@directive` blocks.
+        let dm = matchDirectiveAt(src, ws_end)
+        if dm.matched {
+            if in_static {
+                flushStaticBlock(plan, src, static_start, pos)
+                in_static = false
+            }
+            // `@static` without `{` is a line-level marker; surrounding HTML stays static.
+            let next_non_horiz = skipHorizWs(src, dm.after_dir)
+            if dm.kind == SplitBlockKind.Static && (next_non_horiz >= line_end || src[next_non_horiz] != BYTE_LBRACE) {
+                pos = if line_end < src.len {
+                    line_end + 1
+                } else {
+                    src.len
+                }
+                continue
+            }
+            // Locate the opening `{` of the directive block (may be after `func Name(...) -> T` or `Name`).
+            let scan_start = skipWs(src, dm.after_dir)
+            var brace_pos = findByteFrom(src, scan_start, BYTE_LBRACE)
+            // Guard against scanning past a line containing no `{` only when followed by another `@directive`.
+            if brace_pos >= src.len {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"directive block missing opening '{'")
+                return
+            }
+            // Preserve optional `@export("...")` right before `func` if present on the next line.
+            let close_pos = findMatchingBrace(src, brace_pos)
+            if close_pos >= src.len {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unbalanced '{' in directive block")
+                return
+            }
+            guard plan.block_count < SPLIT_MAX_BLOCKS else {
+                plan.truncated = true
+                return
+            }
+            let idx = plan.block_count
+            InitSplitBlock(&mut plan.blocks[idx])
+            plan.blocks[idx].kind = dm.kind
+            plan.blocks[idx].tier = expectedTierForKind(dm.kind)
+            plan.blocks[idx].full_start = ws_end
+            plan.blocks[idx].full_end = close_pos + 1
+            plan.blocks[idx].body_start = brace_pos + 1
+            plan.blocks[idx].body_end = close_pos
+            let header = text.TrimAscii(src[scan_start..brace_pos])
+            if startsWith(header, b"func ") {
+                plan.blocks[idx].has_func_decl = true
+                plan.blocks[idx].func_start = scan_start
+                let (_, fn_ok) = extractFuncName(header, plan.blocks[idx].symbol[..], &mut plan.blocks[idx].symbol_len)
+                if !fn_ok {
+                    plan.truncated = true
+                }
+            } else if startsWith(header, b"@export(") {
+                plan.blocks[idx].has_func_decl = true
+                plan.blocks[idx].func_start = scan_start
+                let (_, fn_ok) = extractFuncName(header, plan.blocks[idx].symbol[..], &mut plan.blocks[idx].symbol_len)
+                if !fn_ok {
+                    plan.truncated = true
+                }
+            } else if header.len > 0 {
+                let (_, id_ok) = extractIdent(header, 0, plan.blocks[idx].symbol[..], &mut plan.blocks[idx].symbol_len)
+                if !id_ok {
+                    plan.truncated = true
+                }
+            }
+            if !plan.blocks[idx].has_func_decl && bodyHasFuncDecl(src[brace_pos + 1..close_pos]) {
+                plan.blocks[idx].has_func_decl = true
+                plan.blocks[idx].func_start = brace_pos + 1
+            }
+            // Extract symbol from body if header had none.
+            if plan.blocks[idx].symbol_len == 0 && !plan.truncated {
+                let body = src[brace_pos + 1..close_pos]
+                var bp: usize = 0
+                while bp < body.len {
+                    let bend = findByteFrom(body, bp, BYTE_LF)
+                    let bline = stripLineComment(body[bp..bend])
+                    bp = bend + 1
+                    let (fn_found, fn_ok) = extractFuncName(bline, plan.blocks[idx].symbol[..], &mut plan.blocks[idx].symbol_len)
+                    if !fn_ok {
+                        plan.truncated = true
+                        break
+                    }
+                    if fn_found && plan.blocks[idx].symbol_len > 0 {
+                        break
+                    }
+                }
+            }
+            if plan.blocks[idx].symbol_len == 0 && !plan.truncated {
+                var sbuf: [48]u8
+                var sn = text.Put(sbuf[..], 0, BlockKindName(dm.kind))
+                sn = text.Byte(sbuf[..], sn, BYTE_UNDER)
+                sn = putU64(sbuf[..], sn, idx as u64)
+                if sn > sbuf.len || !clampCopy(plan.blocks[idx].symbol[..], sbuf[0..sn], &mut plan.blocks[idx].symbol_len) {
+                    plan.truncated = true
+                }
+            }
+            // Track counts and stage uniforms.
+            if dm.kind == SplitBlockKind.Static {
+                plan.static_count += 1
+            } else if isServerBlockKind(dm.kind) {
+                plan.server_count += 1
+            } else if dm.kind == SplitBlockKind.Island || dm.kind == SplitBlockKind.Live {
+                plan.island_count += 1
+            } else if dm.kind == SplitBlockKind.Wasm {
+                plan.wasm_count += 1
+            } else if dm.kind == SplitBlockKind.Stage {
+                plan.stage_count += 1
+                parseStageUniforms(plan, idx, src[brace_pos + 1..close_pos])
+            }
+            plan.block_count += 1
+            pos = close_pos + 1
+            continue
+        }
+        // Otherwise accumulate into static HTML markup run.
+        if !in_static {
+            static_start = pos
+            in_static = true
+        }
+        pos = if line_end < src.len {
+            line_end + 1
+        } else {
+            src.len
+        }
+    }
+    if in_static {
+        flushStaticBlock(plan, src, static_start, src.len)
+    }
+}
+
+func collectServerSymbols(plan: &mut SplitPlan, src: []u8) {
+    for i in 0..plan.block_count {
+        let kind = plan.blocks[i].kind
+        if !isServerBlockKind(kind) {
+            continue
+        }
+        let full_start = plan.blocks[i].full_start
+        let full_end = plan.blocks[i].full_end
+        var sym_buf: [48]u8
+        var sym_len: usize = 0
+        if !clampCopy(sym_buf[..], plan.blocks[i].symbol[0..plan.blocks[i].symbol_len], &mut sym_len) {
+            plan.truncated = true
+        } else {
+            addServerSym(plan, sym_buf[0..sym_len], i, kind)
+        }
+        // Also collect every `func` and `const` declared inside the server block.
+        let bsrc = src[full_start..full_end]
+        var pos: usize = 0
+        while pos < bsrc.len {
+            let end = findByteFrom(bsrc, pos, BYTE_LF)
+            let line = stripLineComment(bsrc[pos..end])
+            pos = end + 1
+            var nbuf: [48]u8
+            var fnlen: usize = 0
+            let (fn_found, fn_ok) = extractFuncName(line, nbuf[..], &mut fnlen)
+            if !fn_ok {
+                plan.truncated = true
+            } else if fn_found && fnlen > 0 {
+                addServerSym(plan, nbuf[0..fnlen], i, kind)
+            }
+            var clen: usize = 0
+            let (c_found, c_ok) = extractConstName(line, nbuf[..], &mut clen)
+            if !c_ok {
+                plan.truncated = true
+            } else if c_found && clen > 0 {
+                addServerSym(plan, nbuf[0..clen], i, kind)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shorthand @island/@live state declaration & @wasm arithmetic expression codecs
+// ---------------------------------------------------------------------------
+const WASM_TOK_NUM: u8 = 1u8
+
+const WASM_TOK_X: u8 = 2u8
+
+const WASM_TOK_PLUS: u8 = 3u8
+
+const WASM_TOK_MINUS: u8 = 4u8
+
+const WASM_TOK_STAR: u8 = 5u8
+
+const WASM_TOK_SLASH: u8 = 6u8
+
+const WASM_TOK_PCT: u8 = 7u8
+
+const WASM_TOK_LPAREN: u8 = 8u8
+
+const WASM_TOK_RPAREN: u8 = 9u8
+
+const WASM_TOK_UNARY_MINUS: u8 = 10u8
+
+struct WasmTok {
+    kind: u8,
+    val: u64,
+}
+
+func isStateKeyChar(c: u8) -> bool {
+    return isIdent(c) || c == 45u8
+}
+
+func isValidStateKey(s: []u8) -> bool {
+    guard s.len > 0 && isIdentStart(s[0]) else {
+        return false
+    }
+    for b in s {
+        if !isStateKeyChar(b) {
+            return false
+        }
+    }
+    return true
+}
+
+func isValidQuotedStr(s: []u8, quote: u8) -> bool {
+    guard s.len >= 2 && s[0] == quote && s[s.len - 1] == quote else {
+        return false
+    }
+    var i: usize = 1
+    while i + 1 < s.len {
+        let c = s[i]
+        if c < 32u8 {
+            return false
+        }
+        if c == BYTE_BACKSLASH {
+            if i + 2 >= s.len {
+                return false
+            }
+            i += 2
+            continue
+        }
+        if c == quote {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func isValidStateValue(s: []u8) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    if text.Equal(s, b"true") || text.Equal(s, b"false") {
+        return true
+    }
+    if s[0] == BYTE_QUOTE {
+        return isValidQuotedStr(s, BYTE_QUOTE)
+    }
+    if s[0] == BYTE_SQUOTE {
+        return isValidQuotedStr(s, BYTE_SQUOTE)
+    }
+    var i: usize = 0
+    if s[i] == 45u8 {
+        i += 1
+    }
+    guard i < s.len && s[i] >= BYTE_0 && s[i] <= BYTE_9 else {
+        return false
+    }
+    while i < s.len && s[i] >= BYTE_0 && s[i] <= BYTE_9 {
+        i += 1
+    }
+    if i < s.len && s[i] == BYTE_DOT {
+        i += 1
+        guard i < s.len && s[i] >= BYTE_0 && s[i] <= BYTE_9 else {
+            return false
+        }
+        while i < s.len && s[i] >= BYTE_0 && s[i] <= BYTE_9 {
+            i += 1
+        }
+    }
+    return i == s.len
+}
+
+func parseIslandStateLine(raw: []u8) -> ([]u8, []u8, bool, bool) {
+    let stripped = stripLineComment(raw)
+    if stripped.len == 0 {
+        return (b"", b"", true, true)
+    }
+    var line = stripped
+    let last = line[line.len - 1]
+    if last == BYTE_COMMA || last == 59u8 {
+        line = text.TrimAscii(line[0..line.len - 1])
+    }
+    if line.len == 0 {
+        return (b"", b"", false, false)
+    }
+    let colon = findByteFrom(line, 0, BYTE_COLON)
+    guard colon < line.len else {
+        return (b"", b"", false, false)
+    }
+    let key = text.TrimAscii(line[0..colon])
+    let val = text.TrimAscii(line[colon + 1..line.len])
+    guard isValidStateKey(key) && isValidStateValue(val) else {
+        return (b"", b"", false, false)
+    }
+    return (key, val, true, false)
+}
+
+func validateIslandShorthand(body: []u8) -> bool {
+    var pos: usize = 0
+    var count: usize = 0
+    while pos < body.len {
+        let end = findByteFrom(body, pos, BYTE_LF)
+        let (_, _, ok, skip) = parseIslandStateLine(body[pos..end])
+        pos = end + 1
+        if !ok {
+            return false
+        }
+        if !skip {
+            count += 1
+        }
+    }
+    return count > 0
+}
+
+func emitIslandStateValue(mut out: []mut u8, pos: usize, val: []u8) -> usize {
+    if val.len >= 2 && val[0] == BYTE_SQUOTE && val[val.len - 1] == BYTE_SQUOTE {
+        var n = text.Byte(out, pos, BYTE_QUOTE)
+        var i: usize = 1
+        while i + 1 < val.len {
+            let c = val[i]
+            if c == BYTE_BACKSLASH && i + 2 < val.len {
+                if val[i + 1] == BYTE_SQUOTE {
+                    n = text.Byte(out, n, BYTE_SQUOTE)
+                } else {
+                    n = text.Byte(out, n, BYTE_BACKSLASH)
+                    n = text.Byte(out, n, val[i + 1])
+                }
+                i += 2
+                continue
+            }
+            if c == BYTE_QUOTE {
+                n = text.Put(out, n, b"\\\"")
+            } else {
+                n = text.Byte(out, n, c)
+            }
+            i += 1
+        }
+        return text.Byte(out, n, BYTE_QUOTE)
+    }
+    return text.Put(out, pos, val)
+}
+
+func wasmOpPrec(op: u8) -> u8 {
+    return match op {
+        WASM_TOK_UNARY_MINUS => 3u8,
+        WASM_TOK_STAR => 2u8,
+        WASM_TOK_SLASH => 2u8,
+        WASM_TOK_PCT => 2u8,
+        WASM_TOK_PLUS => 1u8,
+        WASM_TOK_MINUS => 1u8,
+        _ => 0u8,
+    }
+}
+
+func isWasmBinOp(kind: u8) -> bool {
+    return kind == WASM_TOK_PLUS || kind == WASM_TOK_MINUS || kind == WASM_TOK_STAR || kind == WASM_TOK_SLASH || kind == WASM_TOK_PCT
+}
+
+func checkedAddI64(a: i64, b: i64) -> (i64, bool) {
+    if b > 0i64 && a > 0x7fffffffffffffffi64 - b {
+        return (0i64, false)
+    }
+    if b < 0i64 && a < (-0x7fffffffffffffffi64 - 1i64) - b {
+        return (0i64, false)
+    }
+    return (a + b, true)
+}
+
+func checkedSubI64(a: i64, b: i64) -> (i64, bool) {
+    if b < 0i64 && a > 0x7fffffffffffffffi64 + b {
+        return (0i64, false)
+    }
+    if b > 0i64 && a < (-0x7fffffffffffffffi64 - 1i64) + b {
+        return (0i64, false)
+    }
+    return (a - b, true)
+}
+
+func checkedMulI64(a: i64, b: i64) -> (i64, bool) {
+    if a == 0i64 || b == 0i64 {
+        return (0i64, true)
+    }
+    let min_i64 = -0x7fffffffffffffffi64 - 1i64
+    if a == min_i64 || b == min_i64 {
+        return (0i64, false)
+    }
+    let lim = 0x7fffffffffffffffi64
+    let abs_a = if a < 0i64 {
+        0i64 - a
+    } else {
+        a
+    }
+    let abs_b = if b < 0i64 {
+        0i64 - b
+    } else {
+        b
+    }
+    if abs_a > lim / abs_b {
+        return (0i64, false)
+    }
+    return (a * b, true)
+}
+
+// compileWasmShorthand validates and compiles a non-function `@wasm` shorthand
+// body consisting of a single arithmetic/literal expression (optional leading
+// `return` and trailing `;`). Pure constant expressions are evaluated at split
+// time; expressions referencing `x` are validated and emitted as `u32` Kuda code.
+func compileWasmShorthand(body: []u8, mut expr_out: []mut u8) -> (usize, bool) {
+    var expr_slice: []u8 = b""
+    var non_empty_lines: usize = 0
+    var pos: usize = 0
+    while pos < body.len {
+        let end = findByteFrom(body, pos, BYTE_LF)
+        let line = stripLineComment(body[pos..end])
+        pos = end + 1
+        if line.len == 0 {
+            continue
+        }
+        non_empty_lines += 1
+        if non_empty_lines > 1 {
+            return (0, false)
+        }
+        expr_slice = line
+    }
+    guard non_empty_lines == 1 else {
+        return (0, false)
+    }
+    if startsWith(expr_slice, b"return") && expr_slice.len > 6 && isWs(expr_slice[6]) {
+        expr_slice = text.TrimAscii(expr_slice[6..expr_slice.len])
+    }
+    if expr_slice.len > 0 && expr_slice[expr_slice.len - 1] == 59u8 {
+        expr_slice = text.TrimAscii(expr_slice[0..expr_slice.len - 1])
+    }
+    guard expr_slice.len > 0 else {
+        return (0, false)
+    }
+
+    var toks: [64]WasmTok
+    var tok_count: usize = 0
+    var has_x = false
+    var expect_operand = true
+    var i: usize = 0
+    while i < expr_slice.len {
+        i = skipHorizWs(expr_slice, i)
+        if i >= expr_slice.len {
+            break
+        }
+        guard tok_count < 64 else {
+            return (0, false)
+        }
+        let c = expr_slice[i]
+        if expect_operand {
+            if c == BYTE_LPAREN {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_LPAREN, val: 0u64 }
+                tok_count += 1
+                i += 1
+            } else if c == 43u8 {
+                // Unary plus is a no-op.
+                i += 1
+            } else if c == 45u8 {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_UNARY_MINUS, val: 0u64 }
+                tok_count += 1
+                i += 1
+            } else if c >= BYTE_0 && c <= BYTE_9 {
+                var acc: u64 = 0u64
+                while i < expr_slice.len && expr_slice[i] >= BYTE_0 && expr_slice[i] <= BYTE_9 {
+                    let d = (expr_slice[i] - BYTE_0) as u64
+                    guard acc <= (0xffffffffu64 - d) / 10u64 else {
+                        return (0, false)
+                    }
+                    acc = acc * 10u64 + d
+                    i += 1
+                }
+                if i + 3 <= expr_slice.len && startsWith(expr_slice[i..expr_slice.len], b"u32") {
+                    i += 3
+                }
+                if i < expr_slice.len && isIdent(expr_slice[i]) {
+                    return (0, false)
+                }
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_NUM, val: acc }
+                tok_count += 1
+                expect_operand = false
+            } else if c == 120u8 && (i + 1 >= expr_slice.len || !isIdent(expr_slice[i + 1])) {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_X, val: 0u64 }
+                tok_count += 1
+                has_x = true
+                expect_operand = false
+                i += 1
+            } else {
+                return (0, false)
+            }
+        } else {
+            if c == BYTE_RPAREN {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_RPAREN, val: 0u64 }
+                tok_count += 1
+                i += 1
+            } else if c == 43u8 {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_PLUS, val: 0u64 }
+                tok_count += 1
+                expect_operand = true
+                i += 1
+            } else if c == 45u8 {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_MINUS, val: 0u64 }
+                tok_count += 1
+                expect_operand = true
+                i += 1
+            } else if c == 42u8 {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_STAR, val: 0u64 }
+                tok_count += 1
+                expect_operand = true
+                i += 1
+            } else if c == BYTE_SLASH {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_SLASH, val: 0u64 }
+                tok_count += 1
+                expect_operand = true
+                i += 1
+            } else if c == 37u8 {
+                toks[tok_count] = WasmTok.{ kind: WASM_TOK_PCT, val: 0u64 }
+                tok_count += 1
+                expect_operand = true
+                i += 1
+            } else {
+                return (0, false)
+            }
+        }
+    }
+    guard tok_count > 0 && !expect_operand else {
+        return (0, false)
+    }
+
+    // Shunting-yard conversion to RPN (non-recursive, bounded stacks).
+    var rpn: [64]WasmTok
+    var rpn_count: usize = 0
+    var ops: [32]u8
+    var op_top: usize = 0
+    for ti in 0..tok_count {
+        let tk = toks[ti]
+        if tk.kind == WASM_TOK_NUM || tk.kind == WASM_TOK_X {
+            guard rpn_count < 64 else {
+                return (0, false)
+            }
+            rpn[rpn_count] = tk
+            rpn_count += 1
+        } else if tk.kind == WASM_TOK_LPAREN {
+            guard op_top < 32 else {
+                return (0, false)
+            }
+            ops[op_top] = tk.kind
+            op_top += 1
+        } else if tk.kind == WASM_TOK_RPAREN {
+            var found_lp = false
+            while op_top > 0 {
+                op_top -= 1
+                let top = ops[op_top]
+                if top == WASM_TOK_LPAREN {
+                    found_lp = true
+                    break
+                }
+                guard rpn_count < 64 else {
+                    return (0, false)
+                }
+                rpn[rpn_count] = WasmTok.{ kind: top, val: 0u64 }
+                rpn_count += 1
+            }
+            guard found_lp else {
+                return (0, false)
+            }
+        } else {
+            let p_cur = wasmOpPrec(tk.kind)
+            let is_right = tk.kind == WASM_TOK_UNARY_MINUS
+            while op_top > 0 {
+                let top = ops[op_top - 1]
+                if top == WASM_TOK_LPAREN {
+                    break
+                }
+                let p_top = wasmOpPrec(top)
+                if p_top > p_cur || (!is_right && p_top == p_cur) {
+                    op_top -= 1
+                    guard rpn_count < 64 else {
+                        return (0, false)
+                    }
+                    rpn[rpn_count] = WasmTok.{ kind: top, val: 0u64 }
+                    rpn_count += 1
+                } else {
+                    break
+                }
+            }
+            guard op_top < 32 else {
+                return (0, false)
+            }
+            ops[op_top] = tk.kind
+            op_top += 1
+        }
+    }
+    while op_top > 0 {
+        op_top -= 1
+        let top = ops[op_top]
+        guard top != WASM_TOK_LPAREN && rpn_count < 64 else {
+            return (0, false)
+        }
+        rpn[rpn_count] = WasmTok.{ kind: top, val: 0u64 }
+        rpn_count += 1
+    }
+
+    if !has_x {
+        var estack: [32]i64
+        var sp: usize = 0
+        for ri in 0..rpn_count {
+            let rt = rpn[ri]
+            if rt.kind == WASM_TOK_NUM {
+                guard sp < 32 else {
+                    return (0, false)
+                }
+                estack[sp] = rt.val as i64
+                sp += 1
+            } else if rt.kind == WASM_TOK_UNARY_MINUS {
+                guard sp >= 1 else {
+                    return (0, false)
+                }
+                estack[sp - 1] = 0i64 - estack[sp - 1]
+            } else if isWasmBinOp(rt.kind) {
+                guard sp >= 2 else {
+                    return (0, false)
+                }
+                let b = estack[sp - 1]
+                let a = estack[sp - 2]
+                sp -= 1
+                var res: i64 = 0i64
+                var ok = false
+                if rt.kind == WASM_TOK_PLUS {
+                    let (v, ok2) = checkedAddI64(a, b)
+                    res = v
+                    ok = ok2
+                } else if rt.kind == WASM_TOK_MINUS {
+                    let (v, ok2) = checkedSubI64(a, b)
+                    res = v
+                    ok = ok2
+                } else if rt.kind == WASM_TOK_STAR {
+                    let (v, ok2) = checkedMulI64(a, b)
+                    res = v
+                    ok = ok2
+                } else if rt.kind == WASM_TOK_SLASH {
+                    if b != 0i64 {
+                        res = a / b
+                        ok = true
+                    }
+                } else if rt.kind == WASM_TOK_PCT {
+                    if b != 0i64 {
+                        res = a % b
+                        ok = true
+                    }
+                }
+                guard ok else {
+                    return (0, false)
+                }
+                estack[sp - 1] = res
+            } else {
+                return (0, false)
+            }
+        }
+        guard sp == 1 && estack[0] >= 0i64 && estack[0] <= 0xffffffffi64 else {
+            return (0, false)
+        }
+        var n = putU64(expr_out, 0, estack[0] as u64)
+        n = text.Put(expr_out, n, b"u32")
+        guard n <= expr_out.len else {
+            return (0, false)
+        }
+        return (n, true)
+    }
+
+    // Parameterized expression using `x`: reject unary `-` on u32 and literal `/ 0` or `% 0`.
+    var depth: usize = 0
+    for ri in 0..rpn_count {
+        let rt = rpn[ri]
+        if rt.kind == WASM_TOK_NUM || rt.kind == WASM_TOK_X {
+            depth += 1
+        } else if rt.kind == WASM_TOK_UNARY_MINUS {
+            return (0, false)
+        } else if isWasmBinOp(rt.kind) {
+            guard depth >= 2 else {
+                return (0, false)
+            }
+            depth -= 1
+        } else {
+            return (0, false)
+        }
+    }
+    guard depth == 1 else {
+        return (0, false)
+    }
+    var n: usize = 0
+    for ti in 0..tok_count {
+        let tk = toks[ti]
+        if (tk.kind == WASM_TOK_SLASH || tk.kind == WASM_TOK_PCT) && ti + 1 < tok_count && toks[ti + 1].kind == WASM_TOK_NUM && toks[ti + 1].val == 0u64 {
+            return (0, false)
+        }
+        if tk.kind == WASM_TOK_NUM {
+            n = putU64(expr_out, n, tk.val)
+            n = text.Put(expr_out, n, b"u32")
+        } else if tk.kind == WASM_TOK_X {
+            n = text.Byte(expr_out, n, 120u8)
+        } else if tk.kind == WASM_TOK_LPAREN {
+            n = text.Byte(expr_out, n, BYTE_LPAREN)
+        } else if tk.kind == WASM_TOK_RPAREN {
+            n = text.Byte(expr_out, n, BYTE_RPAREN)
+        } else if tk.kind == WASM_TOK_PLUS {
+            n = text.Put(expr_out, n, b" + ")
+        } else if tk.kind == WASM_TOK_MINUS {
+            n = text.Put(expr_out, n, b" - ")
+        } else if tk.kind == WASM_TOK_STAR {
+            n = text.Put(expr_out, n, b" * ")
+        } else if tk.kind == WASM_TOK_SLASH {
+            n = text.Put(expr_out, n, b" / ")
+        } else if tk.kind == WASM_TOK_PCT {
+            n = text.Put(expr_out, n, b" % ")
+        } else {
+            return (0, false)
+        }
+        guard n <= expr_out.len else {
+            return (0, false)
+        }
+    }
+    return (n, true)
+}
+
+func validateShorthandBlocks(plan: &mut SplitPlan, src: []u8) {
+    var expr_buf: [512]u8
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.has_func_decl {
+            continue
+        }
+        let body = src[b.body_start..b.body_end]
+        if b.kind == SplitBlockKind.Island || b.kind == SplitBlockKind.Live {
+            if !validateIslandShorthand(body) {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported shorthand @island/@live body; expected key: value or func")
+                return
+            }
+        } else if b.kind == SplitBlockKind.Wasm {
+            let (_, ok) = compileWasmShorthand(body, expr_buf[..])
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported shorthand @wasm body; expected arithmetic/literal expr or func")
+                return
+            }
+        }
+    }
+}
+
+// auditSplitPlan runs shimu.web.placement classification + auditing and
+// cross-tier server symbol leak detection, wiring CanEmitClientArtifact and
+// SplitPlanSafe directly into the pass/fail decision.
+func auditSplitPlan(plan: &mut SplitPlan, src: []u8) {
+    placement.InitManifest(&mut plan.placement_manifest)
+    for i in 0..plan.block_count {
+        let bsrc = src[plan.blocks[i].full_start..plan.blocks[i].full_end]
+        var pbuf: [96]u8
+        let plen = buildSyntheticPath(plan.blocks[i].kind, i, pbuf[..])
+        var entry: placement.PlacementEntry
+        let sk = sourceKindForBlock(plan.blocks[i].kind)
+        let is_rt = plan.blocks[i].kind == SplitBlockKind.Static
+        placement.ScanSourceBuffer(pbuf[0..plen], sk, is_rt, bsrc, &mut entry)
+        // Ensure explicit directive flags match block kind.
+        if plan.blocks[i].kind == SplitBlockKind.Island {
+            entry.dirs.has_island = true
+            entry.explicit_browser = true
+        } else if plan.blocks[i].kind == SplitBlockKind.Live {
+            entry.dirs.has_live = true
+            entry.explicit_browser = true
+        } else if plan.blocks[i].kind == SplitBlockKind.Wasm {
+            entry.dirs.has_wasm_compute = true
+            entry.explicit_wasm = true
+        } else if plan.blocks[i].kind == SplitBlockKind.Stage {
+            entry.dirs.has_stage = true
+            entry.explicit_gpu = true
+        } else if plan.blocks[i].kind == SplitBlockKind.Static {
+            entry.dirs.has_static = true
+        } else if plan.blocks[i].kind == SplitBlockKind.Query {
+            entry.dirs.has_query = true
+        } else if plan.blocks[i].kind == SplitBlockKind.Action {
+            entry.dirs.has_action = true
+        } else if plan.blocks[i].kind == SplitBlockKind.Derive {
+            entry.dirs.has_derive = true
+        }
+        if isClientBlockKind(plan.blocks[i].kind) {
+            supplementaryServerCapCheck(bsrc, &mut entry.caps)
+        }
+        let resolved_tier = placement.ResolveTier(&mut entry)
+        plan.blocks[i].caps = entry.caps
+        plan.blocks[i].dirs = entry.dirs
+        plan.blocks[i].tier = resolved_tier
+        if !clampCopy(plan.blocks[i].reason[..], entry.reason[0..entry.reason_len], &mut plan.blocks[i].reason_len) {
+            plan.truncated = true
+        }
+        if isClientBlockKind(plan.blocks[i].kind) {
+            var leak_buf: [48]u8
+            var llen: usize = 0
+            let (leaked, leak_ok) = checkClientLeakedServerSym(plan, bsrc, &mut leak_buf, &mut llen)
+            if !leak_ok {
+                plan.truncated = true
+            }
+            if leaked {
+                plan.blocks[i].leaked_server_symbol = true
+                if !clampCopy(plan.blocks[i].leaked_symbol[..], leak_buf[0..llen], &mut plan.blocks[i].leaked_symbol_len) {
+                    plan.truncated = true
+                }
+                plan.has_leaked_symbol = true
+            }
+            let srv_cap = HasServerOnlyCapFlag(entry.caps.cap_fs, entry.caps.cap_env, entry.caps.cap_proc, entry.caps.cap_db_write, entry.caps.cap_db_secret)
+            if srv_cap {
+                plan.blocks[i].cap_escape = true
+                plan.has_cap_escape = true
+            }
+            let allow_client = CanEmitClientArtifact(entry.caps.cap_fs, entry.caps.cap_env, entry.caps.cap_proc, entry.caps.cap_db_write, entry.caps.cap_db_secret, plan.blocks[i].leaked_server_symbol, plan.truncated)
+            if !allow_client {
+                if srv_cap {
+                    plan.has_cap_escape = true
+                }
+            }
+        }
+        let added = placement.AddEntry(&mut plan.placement_manifest, &entry)
+        if !added {
+            plan.truncated = true
+        }
+    }
+    placement.SortManifest(&mut plan.placement_manifest)
+    placement.RecomputeTotals(&mut plan.placement_manifest)
+    plan.total_js_bytes = plan.placement_manifest.total_js_bytes
+    plan.total_wasm_bytes = plan.placement_manifest.total_wasm_bytes
+    if plan.placement_manifest.truncated {
+        plan.truncated = true
+    }
+    let audit_ok = placement.AuditPlacement(&plan.placement_manifest, true, &mut plan.placement_report)
+    if !audit_ok {
+        for fi in 0..plan.placement_report.count {
+            if plan.placement_report.findings[fi].kind == placement.PlacementFindingKind.CapabilityEscape {
+                plan.has_cap_escape = true
+            }
+        }
+    }
+    if !plan.has_cap_escape && !plan.has_leaked_symbol && !plan.truncated && !plan.syntax_error {
+        validateShorthandBlocks(plan, src)
+    }
+    plan.safe = SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, audit_ok)
+    if !plan.safe {
+        if plan.has_cap_escape {
+            setPlanError(plan, ERR_SPLIT_CAP_ESCAPE, b"cross-tier capability escape into client/wasm/GPU block")
+        } else if plan.has_leaked_symbol {
+            setPlanError(plan, ERR_SPLIT_SYMBOL_LEAK, b"server symbol leaked into client/wasm/GPU block")
+        } else if plan.truncated {
+            setPlanError(plan, ERR_SPLIT_TRUNCATED, b"split plan truncated (path or identifier overflow); fail closed")
+        } else if plan.syntax_error {
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"invalid .kdm block syntax")
+        } else {
+            setPlanError(plan, ERR_SPLIT_CAP_ESCAPE, b"placement audit failed closed")
+        }
+    }
+}
+
+// SplitSource parses and audits a single `.kdm` source buffer into `plan`.
+// Returns true iff the split plan passed all capability and leak checks.
+func SplitSource(source_path: []u8, src: []u8, plan: &mut SplitPlan) -> bool {
+    InitSplitPlan(plan, source_path)
+    parseBlocks(src, plan)
+    collectServerSymbols(plan, src)
+    auditSplitPlan(plan, src)
+    return plan.safe
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+func putU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
+    if val == 0u64 {
+        return text.Byte(out, pos, BYTE_0)
+    }
+    var tmp: [20]u8
+    var v = val
+    var k: usize = 0
+    while v > 0u64 {
+        tmp[k] = BYTE_0 + ((v % 10u64) as u8)
+        v /= 10u64
+        k += 1
+    }
+    var n = pos
+    while k > 0 {
+        k -= 1
+        n = text.Byte(out, n, tmp[k])
+    }
+    return n
+}
+
+func putJsonStr(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    var n = text.Byte(out, pos, BYTE_QUOTE)
+    for b in s {
+        if b == BYTE_QUOTE {
+            n = text.Put(out, n, b"\\\"")
+        } else if b == BYTE_BACKSLASH {
+            n = text.Put(out, n, b"\\\\")
+        } else if b == BYTE_LF {
+            n = text.Put(out, n, b"\\n")
+        } else if b == BYTE_CR {
+            n = text.Put(out, n, b"\\r")
+        } else if b == BYTE_TAB {
+            n = text.Put(out, n, b"\\t")
+        } else if b < 32u8 {
+            n = text.Byte(out, n, BYTE_SPACE)
+        } else {
+            n = text.Byte(out, n, b)
+        }
+    }
+    return text.Byte(out, n, BYTE_QUOTE)
+}
+
+func putKudaBytesLit(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    var n = text.Put(out, pos, b"b\"")
+    for b in s {
+        if b == BYTE_QUOTE {
+            n = text.Put(out, n, b"\\\"")
+        } else if b == BYTE_BACKSLASH {
+            n = text.Put(out, n, b"\\\\")
+        } else if b == BYTE_LF {
+            n = text.Put(out, n, b"\\n")
+        } else if b == BYTE_CR {
+            n = text.Put(out, n, b"\\r")
+        } else if b == BYTE_TAB {
+            n = text.Put(out, n, b"\\t")
+        } else if b < 32u8 {
+            n = text.Byte(out, n, BYTE_SPACE)
+        } else {
+            n = text.Byte(out, n, b)
+        }
+    }
+    return text.Byte(out, n, BYTE_QUOTE)
+}
+
+func putBoolLit(mut out: []mut u8, pos: usize, v: bool) -> usize {
+    return if v {
+        text.Put(out, pos, b"true")
+    } else {
+        text.Put(out, pos, b"false")
+    }
+}
+
+func emitBoolConst(mut out: []mut u8, pos: usize, name: []u8, v: bool) -> usize {
+    var n = text.Put(out, pos, b"const ")
+    n = text.Put(out, n, name)
+    n = text.Put(out, n, b": bool = ")
+    n = putBoolLit(out, n, v)
+    return text.Byte(out, n, BYTE_LF)
+}
+
+func emitUsizeConst(mut out: []mut u8, pos: usize, name: []u8, v: usize) -> usize {
+    var n = text.Put(out, pos, b"const ")
+    n = text.Put(out, n, name)
+    n = text.Put(out, n, b": usize = ")
+    n = putU64(out, n, v as u64)
+    return text.Byte(out, n, BYTE_LF)
+}
+
+func emitU64Const(mut out: []mut u8, pos: usize, name: []u8, v: u64) -> usize {
+    var n = text.Put(out, pos, b"const ")
+    n = text.Put(out, n, name)
+    n = text.Put(out, n, b": u64 = ")
+    n = putU64(out, n, v)
+    return text.Put(out, n, b"u64\n")
+}
+
+func putSafeIdent(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    var n = pos
+    for b in s {
+        if isIdent(b) {
+            n = text.Byte(out, n, b)
+        } else {
+            n = text.Byte(out, n, BYTE_UNDER)
+        }
+    }
+    return n
+}
+
+func emitCapItem(mut out: []mut u8, pos: usize, first: &mut bool, label: []u8) -> usize {
+    var n = pos
+    if !*first {
+        n = text.Byte(out, n, BYTE_COMMA)
+    }
+    *first = false
+    return putJsonStr(out, n, label)
+}
+
+func emitCapsJsonArray(mut out: []mut u8, pos: usize, c: &placement.CapFlags) -> usize {
+    var n = text.Byte(out, pos, 91u8)
+    var first = true
+    if c.cap_fs {
+        n = emitCapItem(out, n, &mut first, b"/fs")
+    }
+    if c.cap_net {
+        n = emitCapItem(out, n, &mut first, b"/net")
+    }
+    if c.cap_env {
+        n = emitCapItem(out, n, &mut first, b"/env")
+    }
+    if c.cap_proc {
+        n = emitCapItem(out, n, &mut first, b"/proc")
+    }
+    if c.cap_clock {
+        n = emitCapItem(out, n, &mut first, b"/clock")
+    }
+    if c.cap_rand {
+        n = emitCapItem(out, n, &mut first, b"/rand")
+    }
+    if c.cap_gpu {
+        n = emitCapItem(out, n, &mut first, b"/gpu")
+    }
+    if c.cap_db_query {
+        n = emitCapItem(out, n, &mut first, b"db:query")
+    }
+    if c.cap_db_write {
+        n = emitCapItem(out, n, &mut first, b"db:write")
+    }
+    if c.cap_db_secret {
+        n = emitCapItem(out, n, &mut first, b"db:secret")
+    }
+    return text.Byte(out, n, 93u8)
+}
+
+// ---------------------------------------------------------------------------
+// Per-tier source emitters (real, compilable Kuda artifacts)
+// ---------------------------------------------------------------------------
+// EmitStaticGen emits `static_gen.kd` (`BuildTime` tier — 0 B JS / 0 B Wasm).
+func EmitStaticGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
+    guard StaticTierZeroBudget(true, 0u64, 0u64) else {
+        fail ERR_SPLIT_CAP_ESCAPE
+    }
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (BuildTime tier — 0 B JS, 0 B Wasm).\npkg staticgen\n\n")
+    n = emitUsizeConst(out, n, b"SPLIT_STATIC_BLOCK_COUNT", plan.static_count)
+    n = emitU64Const(out, n, b"SPLIT_STATIC_JS_BYTES", 0u64)
+    n = emitU64Const(out, n, b"SPLIT_STATIC_WASM_BYTES", 0u64)
+    n = text.Put(out, n, b"\nconst SPLIT_STATIC_HTML: []u8 = b\"")
+    var first = true
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Static {
+            continue
+        }
+        if !first {
+            n = text.Put(out, n, b"\\n")
+        }
+        first = false
+        let frag = src[b.body_start..b.body_end]
+        for ch in frag {
+            if ch == BYTE_QUOTE {
+                n = text.Put(out, n, b"\\\"")
+            } else if ch == BYTE_BACKSLASH {
+                n = text.Put(out, n, b"\\\\")
+            } else if ch == BYTE_LF {
+                n = text.Put(out, n, b"\\n")
+            } else if ch == BYTE_CR {
+                n = text.Put(out, n, b"\\r")
+            } else if ch == BYTE_TAB {
+                n = text.Put(out, n, b"\\t")
+            } else if ch < 32u8 {
+                n = text.Byte(out, n, BYTE_SPACE)
+            } else {
+                n = text.Byte(out, n, ch)
+            }
+        }
+    }
+    n = text.Put(out, n, b"\"\n\nfunc StaticHTML() -> []u8 {\n    return SPLIT_STATIC_HTML\n}\n\nfunc StaticBlockCount() -> usize {\n    return SPLIT_STATIC_BLOCK_COUNT\n}\n\nfunc StaticJsBytes() -> u64 {\n    return SPLIT_STATIC_JS_BYTES\n}\n\nfunc StaticWasmBytes() -> u64 {\n    return SPLIT_STATIC_WASM_BYTES\n}\n")
+    guard n <= out.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    return n
+}
+
+// EmitServerGen emits `server_gen.kd` (`ServerNative` tier — capability-checked RPC).
+func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
+    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+        fail if plan.error_code != 0 {
+            plan.error_code
+        } else {
+            ERR_SPLIT_CAP_ESCAPE
+        }
+    }
+    var cap_fs = false
+    var cap_env = false
+    var cap_proc = false
+    var cap_net = false
+    var cap_db_query = false
+    var cap_db_write = false
+    var cap_db_secret = false
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if isServerBlockKind(b.kind) {
+            cap_fs = cap_fs || b.caps.cap_fs
+            cap_env = cap_env || b.caps.cap_env
+            cap_proc = cap_proc || b.caps.cap_proc
+            cap_net = cap_net || b.caps.cap_net
+            cap_db_query = cap_db_query || b.caps.cap_db_query
+            cap_db_write = cap_db_write || b.caps.cap_db_write
+            cap_db_secret = cap_db_secret || b.caps.cap_db_secret
+        }
+    }
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (ServerNative tier — capability-checked RPC).\npkg servergen\n\nimport std.text\n\n")
+    n = emitUsizeConst(out, n, b"SPLIT_SERVER_BLOCK_COUNT", plan.server_count)
+    n = emitBoolConst(out, n, b"SERVER_CAP_FS", cap_fs)
+    n = emitBoolConst(out, n, b"SERVER_CAP_ENV", cap_env)
+    n = emitBoolConst(out, n, b"SERVER_CAP_PROC", cap_proc)
+    n = emitBoolConst(out, n, b"SERVER_CAP_NET", cap_net)
+    n = emitBoolConst(out, n, b"SERVER_CAP_DB_QUERY", cap_db_query)
+    n = emitBoolConst(out, n, b"SERVER_CAP_DB_WRITE", cap_db_write)
+    n = emitBoolConst(out, n, b"SERVER_CAP_DB_SECRET", cap_db_secret)
+    n = text.Put(out, n, b"\n// Returns RPC kind: 1=query, 2=action, 3=derive, 255=unknown.\nfunc ServerRouteKind(symbol: []u8) -> u8 {\n")
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if !isServerBlockKind(b.kind) {
+            continue
+        }
+        n = text.Put(out, n, b"    if text.Equal(symbol, ")
+        n = putKudaBytesLit(out, n, b.symbol[0..b.symbol_len])
+        n = text.Put(out, n, b") {\n        return ")
+        n = putU64(out, n, (b.kind as u8) as u64)
+        n = text.Put(out, n, b"u8\n    }\n")
+    }
+    n = text.Put(out, n, b"    return 255u8\n}\n")
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if !isServerBlockKind(b.kind) {
+            continue
+        }
+        n = text.Put(out, n, b"\n// ")
+        n = text.Put(out, n, BlockKindName(b.kind))
+        n = text.Put(out, n, b": ")
+        n = text.Put(out, n, b.symbol[0..b.symbol_len])
+        n = text.Byte(out, n, BYTE_LF)
+        if b.has_func_decl {
+            let code = if b.func_start < b.body_start {
+                src[b.func_start..b.full_end]
+            } else {
+                src[b.body_start..b.body_end]
+            }
+            n = text.Put(out, n, code)
+            n = text.Byte(out, n, BYTE_LF)
+        } else {
+            // Preserve declarative SQL / non-func block spec faithfully as bytes.
+            n = text.Put(out, n, b"const SPEC_")
+            n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
+            n = text.Put(out, n, b": []u8 = ")
+            n = putKudaBytesLit(out, n, text.TrimAscii(src[b.body_start..b.body_end]))
+            n = text.Byte(out, n, BYTE_LF)
+        }
+    }
+    guard n <= out.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    return n
+}
+
+// EmitIslandGen emits `browser/island_gen.kd` (`BrowserCompactJS` tier).
+// Fails closed if ANY island/live block carries server-only caps or leaked symbols.
+func EmitIslandGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
+    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+        fail if plan.error_code != 0 {
+            plan.error_code
+        } else {
+            ERR_SPLIT_CAP_ESCAPE
+        }
+    }
+    var uses_browser = false
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind == SplitBlockKind.Island || b.kind == SplitBlockKind.Live {
+            let allowed = CanEmitClientArtifact(b.caps.cap_fs, b.caps.cap_env, b.caps.cap_proc, b.caps.cap_db_write, b.caps.cap_db_secret, b.leaked_server_symbol, plan.truncated)
+            guard MayWriteClientFiles(plan.safe, allowed) else {
+                fail ERR_SPLIT_CAP_ESCAPE
+            }
+            if !b.has_func_decl || text.Find(src[b.full_start..b.full_end], b"browser.").is_some() {
+                uses_browser = true
+            }
+        }
+    }
+    var n = text.Put(out, 0, b"// shimu:browser out=island.js compact\npkg islandgen\n\n")
+    if uses_browser {
+        n = text.Put(out, n, b"import x.browser\n\n")
+    }
+    n = text.Put(out, n, b"const SPLIT_ISLAND_COUNT: f64 = ")
+    n = putU64(out, n, plan.island_count as u64)
+    n = text.Byte(out, n, BYTE_LF)
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Island && b.kind != SplitBlockKind.Live {
+            continue
+        }
+        n = text.Put(out, n, b"\n// ")
+        n = text.Put(out, n, BlockKindName(b.kind))
+        n = text.Put(out, n, b": ")
+        n = text.Put(out, n, b.symbol[0..b.symbol_len])
+        n = text.Byte(out, n, BYTE_LF)
+        if b.has_func_decl {
+            let code = if b.func_start < b.body_start {
+                src[b.func_start..b.full_end]
+            } else {
+                src[b.body_start..b.body_end]
+            }
+            n = text.Put(out, n, code)
+            n = text.Byte(out, n, BYTE_LF)
+        } else {
+            let body = src[b.body_start..b.body_end]
+            guard validateIslandShorthand(body) else {
+                fail ERR_SPLIT_SYNTAX
+            }
+            n = text.Put(out, n, b"@export(\"mount_")
+            n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
+            n = text.Put(out, n, b"\")\nfunc Mount_")
+            n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
+            n = text.Put(out, n, b"(root: browser.Value) -> browser.Value {\n    let state = browser.New(browser.Global().Map)\n")
+            var bp: usize = 0
+            while bp < body.len {
+                let bend = findByteFrom(body, bp, BYTE_LF)
+                let (key, val, ok, skip) = parseIslandStateLine(body[bp..bend])
+                bp = bend + 1
+                guard ok else {
+                    fail ERR_SPLIT_SYNTAX
+                }
+                if skip {
+                    continue
+                }
+                n = text.Put(out, n, b"    state.set(")
+                n = putJsonStr(out, n, key)
+                n = text.Put(out, n, b", ")
+                n = emitIslandStateValue(out, n, val)
+                n = text.Put(out, n, b")\n")
+            }
+            n = text.Put(out, n, b"    let getFn = |k: browser.Value| {\n        return state.get(k)\n    }\n    let setFn = |k: browser.Value, v: browser.Value| {\n        state.set(k, v)\n        return v\n    }\n    return browser.Object.{ name: \"")
+            n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
+            n = text.Put(out, n, b"\", root: root, state: state, get: getFn, set: setFn }\n}\n")
+        }
+    }
+    guard n <= out.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    return n
+}
+
+// EmitWasmGen emits `wasm_gen.kd` (`BrowserWasm32` tier — 0-import freestanding module).
+// Fails closed if ANY `@wasm` block carries server-only caps or leaked symbols.
+func EmitWasmGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
+    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+        fail if plan.error_code != 0 {
+            plan.error_code
+        } else {
+            ERR_SPLIT_CAP_ESCAPE
+        }
+    }
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind == SplitBlockKind.Wasm {
+            let allowed = CanEmitClientArtifact(b.caps.cap_fs, b.caps.cap_env, b.caps.cap_proc, b.caps.cap_db_write, b.caps.cap_db_secret, b.leaked_server_symbol, plan.truncated)
+            guard MayWriteClientFiles(plan.safe, allowed) else {
+                fail ERR_SPLIT_CAP_ESCAPE
+            }
+        }
+    }
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (BrowserWasm32 tier — 0 imports, freestanding).\npkg wasmgen\n\n")
+    n = emitUsizeConst(out, n, b"SPLIT_WASM_BLOCK_COUNT", plan.wasm_count)
+    n = emitU64Const(out, n, b"SPLIT_WASM_JS_BYTES", 0u64)
+    var has_dispatch = false
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Wasm {
+            continue
+        }
+        if text.Find(src[b.full_start..b.full_end], b"shimu_dispatch").is_some() {
+            has_dispatch = true
+        }
+        n = text.Put(out, n, b"\n// wasm: ")
+        n = text.Put(out, n, b.symbol[0..b.symbol_len])
+        n = text.Byte(out, n, BYTE_LF)
+        if b.has_func_decl {
+            let code = if b.func_start < b.body_start {
+                src[b.func_start..b.full_end]
+            } else {
+                src[b.body_start..b.body_end]
+            }
+            n = text.Put(out, n, code)
+            n = text.Byte(out, n, BYTE_LF)
+        } else {
+            var expr_buf: [512]u8
+            let (elen, eok) = compileWasmShorthand(src[b.body_start..b.body_end], expr_buf[..])
+            guard eok && elen > 0 else {
+                fail ERR_SPLIT_SYNTAX
+            }
+            n = text.Put(out, n, b"func wasm_block_")
+            n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
+            n = text.Put(out, n, b"(x: u32) -> u32 {\n    return ")
+            n = text.Put(out, n, expr_buf[0..elen])
+            n = text.Put(out, n, b"\n}\n")
+        }
+    }
+    if !has_dispatch {
+        n = text.Put(out, n, b"\nfunc shimu_dispatch(action: u32) -> u32 {\n    return action\n}\n")
+    }
+    guard n <= out.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    return n
+}
+
+// EmitStageManifestGen emits `stage_manifest_gen.kd` (`GpuSelena` tier).
+// Fails closed if ANY `<Stage>` / `@stage` block carries server-only caps or leaked symbols.
+func EmitStageManifestGen(plan: &SplitPlan, mut out: []mut u8) -> !usize {
+    guard SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+        fail if plan.error_code != 0 {
+            plan.error_code
+        } else {
+            ERR_SPLIT_CAP_ESCAPE
+        }
+    }
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind == SplitBlockKind.Stage {
+            let allowed = CanEmitClientArtifact(b.caps.cap_fs, b.caps.cap_env, b.caps.cap_proc, b.caps.cap_db_write, b.caps.cap_db_secret, b.leaked_server_symbol, plan.truncated)
+            guard MayWriteClientFiles(plan.safe, allowed) else {
+                fail ERR_SPLIT_CAP_ESCAPE
+            }
+        }
+    }
+    var n = text.Put(out, 0, b"// Generated by shimu.web.split (GpuSelena tier — uniform & shader manifest).\npkg stagemanifest\n\nimport std.text\n\n")
+    n = emitUsizeConst(out, n, b"SPLIT_STAGE_COUNT", plan.stage_count)
+    n = emitUsizeConst(out, n, b"SPLIT_UNIFORM_COUNT", plan.uniform_count)
+    n = emitU64Const(out, n, b"SPLIT_STAGE_JS_BYTES", 0u64)
+    n = emitU64Const(out, n, b"SPLIT_STAGE_WASM_BYTES", 0u64)
+    // StageName
+    n = text.Put(out, n, b"\nfunc StageName(idx: usize) -> []u8 {\n")
+    var si: usize = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Stage {
+            continue
+        }
+        n = text.Put(out, n, b"    if idx == ")
+        n = putU64(out, n, si as u64)
+        n = text.Put(out, n, b" {\n        return ")
+        n = putKudaBytesLit(out, n, b.symbol[0..b.symbol_len])
+        n = text.Put(out, n, b"\n    }\n")
+        si += 1
+    }
+    n = text.Put(out, n, b"    return b\"\"\n}\n")
+    // StageShaderPath
+    n = text.Put(out, n, b"\nfunc StageShaderPath(idx: usize) -> []u8 {\n")
+    si = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Stage {
+            continue
+        }
+        n = text.Put(out, n, b"    if idx == ")
+        n = putU64(out, n, si as u64)
+        n = text.Put(out, n, b" {\n        return ")
+        n = putKudaBytesLit(out, n, b.shader_path[0..b.shader_path_len])
+        n = text.Put(out, n, b"\n    }\n")
+        si += 1
+    }
+    n = text.Put(out, n, b"    return b\"\"\n}\n")
+    // StageSimPath
+    n = text.Put(out, n, b"\nfunc StageSimPath(idx: usize) -> []u8 {\n")
+    si = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Stage {
+            continue
+        }
+        n = text.Put(out, n, b"    if idx == ")
+        n = putU64(out, n, si as u64)
+        n = text.Put(out, n, b" {\n        return ")
+        n = putKudaBytesLit(out, n, b.sim_path[0..b.sim_path_len])
+        n = text.Put(out, n, b"\n    }\n")
+        si += 1
+    }
+    n = text.Put(out, n, b"    return b\"\"\n}\n")
+    // StageUniformCount
+    n = text.Put(out, n, b"\nfunc StageUniformCount(idx: usize) -> usize {\n")
+    si = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Stage {
+            continue
+        }
+        n = text.Put(out, n, b"    if idx == ")
+        n = putU64(out, n, si as u64)
+        n = text.Put(out, n, b" {\n        return ")
+        n = putU64(out, n, b.uniform_count as u64)
+        n = text.Put(out, n, b"\n    }\n")
+        si += 1
+    }
+    n = text.Put(out, n, b"    return 0\n}\n")
+    // UniformName & UniformType
+    n = text.Put(out, n, b"\nfunc UniformName(idx: usize) -> []u8 {\n")
+    for ui in 0..plan.uniform_count {
+        let u = &plan.uniforms[ui]
+        n = text.Put(out, n, b"    if idx == ")
+        n = putU64(out, n, ui as u64)
+        n = text.Put(out, n, b" {\n        return ")
+        n = putKudaBytesLit(out, n, u.name[0..u.name_len])
+        n = text.Put(out, n, b"\n    }\n")
+    }
+    n = text.Put(out, n, b"    return b\"\"\n}\n")
+    n = text.Put(out, n, b"\nfunc UniformType(idx: usize) -> []u8 {\n")
+    for ui in 0..plan.uniform_count {
+        let u = &plan.uniforms[ui]
+        n = text.Put(out, n, b"    if idx == ")
+        n = putU64(out, n, ui as u64)
+        n = text.Put(out, n, b" {\n        return ")
+        n = putKudaBytesLit(out, n, u.ty[0..u.ty_len])
+        n = text.Put(out, n, b"\n    }\n")
+    }
+    n = text.Put(out, n, b"    return b\"\"\n}\n")
+    // StageIndexByName
+    n = text.Put(out, n, b"\nfunc StageIndexByName(name: []u8) -> i32 {\n")
+    si = 0
+    for i in 0..plan.block_count {
+        let b = &plan.blocks[i]
+        if b.kind != SplitBlockKind.Stage {
+            continue
+        }
+        n = text.Put(out, n, b"    if text.Equal(name, ")
+        n = putKudaBytesLit(out, n, b.symbol[0..b.symbol_len])
+        n = text.Put(out, n, b") {\n        return ")
+        n = putU64(out, n, si as u64)
+        n = text.Put(out, n, b"\n    }\n")
+        si += 1
+    }
+    n = text.Put(out, n, b"    return -1\n}\n")
+    guard n <= out.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    return n
+}
+
+// FormatSplitManifestJSON emits a deterministic JSON summary of the split plan.
+func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
+    var n = text.Put(out, 0, b"{\"source\":")
+    n = putJsonStr(out, n, plan.source_path[0..plan.source_path_len])
+    n = text.Put(out, n, b",\"component\":")
+    n = putJsonStr(out, n, plan.component_name[0..plan.component_name_len])
+    n = text.Put(out, n, b",\"safe\":")
+    n = putBoolLit(out, n, plan.safe)
+    n = text.Put(out, n, b",\"has_cap_escape\":")
+    n = putBoolLit(out, n, plan.has_cap_escape)
+    n = text.Put(out, n, b",\"has_leaked_symbol\":")
+    n = putBoolLit(out, n, plan.has_leaked_symbol)
+    n = text.Put(out, n, b",\"truncated\":")
+    n = putBoolLit(out, n, plan.truncated)
+    n = text.Put(out, n, b",\"syntax_error\":")
+    n = putBoolLit(out, n, plan.syntax_error)
+    n = text.Put(out, n, b",\"error_code\":")
+    n = putU64(out, n, (if plan.error_code < 0 {
+        0
+    } else {
+        plan.error_code
+    }) as u64)
+    n = text.Put(out, n, b",\"counts\":{\"blocks\":")
+    n = putU64(out, n, plan.block_count as u64)
+    n = text.Put(out, n, b",\"static\":")
+    n = putU64(out, n, plan.static_count as u64)
+    n = text.Put(out, n, b",\"server\":")
+    n = putU64(out, n, plan.server_count as u64)
+    n = text.Put(out, n, b",\"island\":")
+    n = putU64(out, n, plan.island_count as u64)
+    n = text.Put(out, n, b",\"wasm\":")
+    n = putU64(out, n, plan.wasm_count as u64)
+    n = text.Put(out, n, b",\"stage\":")
+    n = putU64(out, n, plan.stage_count as u64)
+    n = text.Put(out, n, b",\"uniforms\":")
+    n = putU64(out, n, plan.uniform_count as u64)
+    n = text.Put(out, n, b"},\"js_bytes\":")
+    n = putU64(out, n, plan.total_js_bytes)
+    n = text.Put(out, n, b",\"wasm_bytes\":")
+    n = putU64(out, n, plan.total_wasm_bytes)
+    n = text.Put(out, n, b",\"blocks\":[")
+    for i in 0..plan.block_count {
+        if i > 0 {
+            n = text.Byte(out, n, BYTE_COMMA)
+        }
+        let b = &plan.blocks[i]
+        n = text.Put(out, n, b"{\"kind\":")
+        n = putJsonStr(out, n, BlockKindName(b.kind))
+        n = text.Put(out, n, b",\"symbol\":")
+        n = putJsonStr(out, n, b.symbol[0..b.symbol_len])
+        n = text.Put(out, n, b",\"tier\":")
+        n = putJsonStr(out, n, placement.TierName(b.tier))
+        n = text.Put(out, n, b",\"caps\":")
+        n = emitCapsJsonArray(out, n, &b.caps)
+        n = text.Put(out, n, b",\"cap_escape\":")
+        n = putBoolLit(out, n, b.cap_escape)
+        n = text.Put(out, n, b",\"leaked_symbol\":")
+        n = putJsonStr(out, n, b.leaked_symbol[0..b.leaked_symbol_len])
+        if b.kind == SplitBlockKind.Stage {
+            n = text.Put(out, n, b",\"shader\":")
+            n = putJsonStr(out, n, b.shader_path[0..b.shader_path_len])
+            n = text.Put(out, n, b",\"sim\":")
+            n = putJsonStr(out, n, b.sim_path[0..b.sim_path_len])
+            n = text.Put(out, n, b",\"uniforms\":")
+            n = putU64(out, n, b.uniform_count as u64)
+        }
+        n = text.Byte(out, n, 125u8)
+    }
+    n = text.Put(out, n, b"],\"artifacts\":[\"static_gen.kd\",\"server_gen.kd\",\"browser/island_gen.kd\",\"wasm_gen.kd\",\"stage_manifest_gen.kd\",\"split_manifest.json\"]}")
+    guard n <= out.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Pure artifact manifest & indexed emitter (zero capabilities; callers such as
+// `cmd/shimu` own `/fs:rw` disk writes, matching `shimu.web.placement`).
+// ---------------------------------------------------------------------------
+const SPLIT_ARTIFACT_COUNT: usize = 6
+
+func SplitArtifactRelPath(idx: usize) -> []u8 {
+    return match idx {
+        0 => b"static_gen.kd",
+        1 => b"server_gen.kd",
+        2 => b"browser/island_gen.kd",
+        3 => b"wasm_gen.kd",
+        4 => b"stage_manifest_gen.kd",
+        5 => b"split_manifest.json",
+        _ => b"",
+    }
+}
+
+// EmitSplitArtifact enforces SplitPlanSafe + per-tier capability gates and
+// writes artifact `idx` (0..6) into `out`. Fails closed on any violation.
+func EmitSplitArtifact(plan: &SplitPlan, src: []u8, idx: usize, mut out: []mut u8) -> !usize {
+    guard plan.safe && SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+        fail if plan.error_code != 0 {
+            plan.error_code
+        } else {
+            ERR_SPLIT_CAP_ESCAPE
+        }
+    }
+    if idx == 0 {
+        return EmitStaticGen(plan, src, out)?
+    }
+    if idx == 1 {
+        return EmitServerGen(plan, src, out)?
+    }
+    if idx == 2 {
+        return EmitIslandGen(plan, src, out)?
+    }
+    if idx == 3 {
+        return EmitWasmGen(plan, src, out)?
+    }
+    if idx == 4 {
+        return EmitStageManifestGen(plan, out)?
+    }
+    if idx == 5 {
+        return FormatSplitManifestJSON(plan, out)?
+    }
+    fail ERR_SPLIT_SYNTAX
+}
+
+func joinPath(mut out: []mut u8, base: []u8, name: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != BYTE_SLASH {
+        n = text.Byte(out, n, BYTE_SLASH)
+    }
+    return text.Put(out, n, name)
+}
+
+// ---------------------------------------------------------------------------
+// SMT formal verification blocks (non-tautological, wired into emit & audit)
+// ---------------------------------------------------------------------------
+verify "CanEmitClientArtifact never returns true with server-only capabilities"(cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_secret: bool, leaked_server_sym: bool, truncated: bool) {
+    verify.invariant(!(cap_fs || cap_env || cap_proc || cap_db_write || cap_secret) || !CanEmitClientArtifact(cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated), "any server-only capability blocks client artifact emission")
+    verify.invariant(!leaked_server_sym || !CanEmitClientArtifact(cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated), "leaked server symbol blocks client artifact emission")
+    verify.invariant(!truncated || !CanEmitClientArtifact(cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated), "truncated scan blocks client artifact emission")
+    verify.invariant(CanEmitClientArtifact(false, false, false, false, false, false, false), "clean client artifact is permitted (non-tautological witness)")
+}
+
+verify "SplitPlanSafe rejects any leaked server symbol or capability escape"(has_cap_escape: bool, has_leaked_server_sym: bool, truncated: bool, syntax_error: bool, placement_ok: bool) {
+    verify.invariant(!has_leaked_server_sym || !SplitPlanSafe(has_cap_escape, has_leaked_server_sym, truncated, syntax_error, placement_ok), "SplitPlanSafe rejects leaked server symbol")
+    verify.invariant(!has_cap_escape || !SplitPlanSafe(has_cap_escape, has_leaked_server_sym, truncated, syntax_error, placement_ok), "SplitPlanSafe rejects capability escape")
+    verify.invariant(!truncated || !SplitPlanSafe(has_cap_escape, has_leaked_server_sym, truncated, syntax_error, placement_ok), "SplitPlanSafe rejects truncated plan")
+    verify.invariant(!syntax_error || !SplitPlanSafe(has_cap_escape, has_leaked_server_sym, truncated, syntax_error, placement_ok), "SplitPlanSafe rejects syntax error")
+    verify.invariant(placement_ok || !SplitPlanSafe(has_cap_escape, has_leaked_server_sym, truncated, syntax_error, placement_ok), "SplitPlanSafe requires placement audit OK")
+    verify.invariant(SplitPlanSafe(false, false, false, false, true), "clean split plan is accepted (non-tautological witness)")
+}
+
+verify "MayWriteClientFiles and StaticTierZeroBudget fail closed"(cap_fs: bool, cap_env: bool, cap_proc: bool, cap_db_write: bool, cap_secret: bool, leaked_server_sym: bool, truncated: bool, syntax_error: bool, placement_ok: bool, js_bytes: u64, wasm_bytes: u64) {
+    verify.invariant(!(cap_fs || cap_env || cap_proc || cap_db_write || cap_secret || leaked_server_sym || truncated) || !MayWriteClientFiles(SplitPlanSafe(cap_fs, leaked_server_sym, truncated, syntax_error, placement_ok), CanEmitClientArtifact(cap_fs, cap_env, cap_proc, cap_db_write, cap_secret, leaked_server_sym, truncated)), "combined emit gate never allows unsafe client file writes")
+    verify.invariant(!StaticTierZeroBudget(true, js_bytes, wasm_bytes) || (js_bytes == 0u64 && wasm_bytes == 0u64), "Static tier enforces 0 B JS and 0 B Wasm")
+    verify.invariant(StaticTierZeroBudget(true, 0u64, 0u64), "Static tier accepts 0 B JS and 0 B Wasm (witness)")
+}

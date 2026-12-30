@@ -1,9 +1,10 @@
 // shimu.bench.fullstack — Full-Stack 4-Layer Reactive Benchmark Suite.
 //
-// Measures real host performance across 3 legs (zero hardcoded/synthetic numbers):
-//   Leg 1: In-Memory Graph -> ScopedHub KDB1 -> Loopback TCP/SSE -> Base64/KDB1 Decode
-//   Leg 2: Live DeltaDB RESP Commit -> Graph -> KDB1 -> Loopback TCP/SSE -> Decode
-//   Leg 3: Live Headless Chrome Mutation-to-DOM-Updated Round-Trip (via CDP + fetch ack)
+// Measures real host performance across 4 legs (zero hardcoded/synthetic numbers):
+//   Leg 1:  In-Memory Graph -> ScopedHub KDB1 -> Loopback TCP/SSE -> Base64/KDB1 Decode
+//   Leg 2:  Live DeltaDB RESP Commit (single-op) -> Graph -> KDB1 -> Loopback TCP/SSE -> Decode
+//   Leg 2b: Live DeltaDB PGWire Group-Commit (BEGIN..COMMIT, 64 ops/tx) -> Graph -> KDB1 -> SSE -> Decode
+//   Leg 3:  Live Headless Chrome Mutation-to-DOM-Updated Round-Trip (via CDP + fetch ack)
 //
 // Spawned deltadbd processes, Chrome instances, and /tmp/shimu-* directories are
 // always cleaned up via defer.
@@ -26,6 +27,9 @@ const LEG1_QUICK_ITERS: usize = 200
 const LEG1_FULL_ITERS: usize = 1000
 const LEG2_QUICK_ITERS: usize = 30
 const LEG2_FULL_ITERS: usize = 100
+const LEG2B_QUICK_BATCHES: usize = 1
+const LEG2B_FULL_BATCHES: usize = 20
+const LEG2B_BATCH_SIZE: usize = 64
 const LEG3_QUICK_ITERS: usize = 15
 const LEG3_FULL_ITERS: usize = 30
 
@@ -52,6 +56,10 @@ struct LegResult {
     iterations: usize,
     completed: usize,
     failed: usize,
+    transactions: usize,
+    mutations: usize,
+    batch_size: usize,
+    latency_samples: usize,
     elapsed_ns: u64,
     mut_per_sec: u64,
     last_frame_bytes: usize,
@@ -60,6 +68,7 @@ struct LegResult {
     total_sse_bytes: u64,
     ops_decoded: u64,
     latency: Percentiles,
+    batch_latency_us: Percentiles,
     note: [128]u8,
     note_len: usize,
 }
@@ -68,6 +77,7 @@ struct Report {
     quick: bool,
     leg1: LegResult,
     leg2: LegResult,
+    leg2b: LegResult,
     leg3: LegResult,
 }
 
@@ -543,9 +553,9 @@ func ParseAckPath(path: []u8) -> AckMsg {
 func readNextSSEEvent(fd: i32, mut buf: []mut u8, have: &mut usize, mut out: []mut u8, timeout_ms: i32) -> usize uses /net:rw {
     while true {
         if *have >= 2 {
-            let hit = text.IndexOfSub(buf[0..*have], b"\n\n")
-            if hit >= 0 {
-                let end = (hit as usize) + 2
+            let hit = text.Find(buf[0..*have], b"\n\n")
+            if hit.has_val {
+                let end = hit.val + 2
                 let n = copyBytes(out, buf[0..end])
                 let rem = *have - end
                 for i in 0..rem {
@@ -569,9 +579,9 @@ func readNextSSEEvent(fd: i32, mut buf: []mut u8, have: &mut usize, mut out: []m
 
 func readUntilHeaders(fd: i32, mut buf: []mut u8, have: &mut usize, timeout_ms: i32) -> i64 uses /net:rw {
     while *have < buf.len {
-        let hit = text.IndexOfSub(buf[0..*have], b"\r\n\r\n")
-        if hit >= 0 {
-            return hit
+        let hit = text.Find(buf[0..*have], b"\r\n\r\n")
+        if hit.has_val {
+            return hit.val as i64
         }
         let rd = net.read_timeout(fd, buf[*have..buf.len], timeout_ms)
         if rd.err != 0 || rd.val == 0 {
@@ -614,6 +624,49 @@ func initBenchGraph(mut g: &mut graph.Graph, mut hub: &mut graph.ScopedHub) -> b
     }
     let subOpt = hub.Subscribe(b"metrics:", b"metric-val", live.MATCH_PREFIX, b"", b"", -1)
     return subOpt.is_some()
+}
+
+func initBenchSqlGraph(mut g: &mut graph.Graph, mut hub: &mut graph.ScopedHub) -> bool {
+    g.Init()
+    hub.Init()
+    let srcOpt = g.AddSourceTable(b"src_tbl", b"fsb_metrics")
+    guard srcOpt.is_some() else { return false }
+    let src = srcOpt.val
+    let qOpt = g.AddQueryNode(b"q_tbl", src, b"SELECT id, v FROM fsb_metrics", 5000u64)
+    guard qOpt.is_some() else { return false }
+    let q = qOpt.val
+    let dOpt = g.AddDerivedNode(b"d_copy", graph.DERIVE_COPY)
+    let sinkValOpt = g.AddViewSink(b"sink_val", b"metric-val", kdb.KDB_TEXT, b"", b"", b"")
+    guard dOpt.is_some() && sinkValOpt.is_some() else {
+        return false
+    }
+    guard g.AddEdge(q, dOpt.val) && g.AddEdge(dOpt.val, sinkValOpt.val) else {
+        return false
+    }
+    guard g.Compile() else {
+        return false
+    }
+    let subOpt = hub.Subscribe(b"fsb_metrics", b"metric-val", live.MATCH_PREFIX, b"", b"", -1)
+    return subOpt.is_some()
+}
+
+func formatSelectMetricSql(id: usize, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"SELECT id, v FROM fsb_metrics WHERE id = ")
+    w.U64(id as u64)
+    return w.Finish()
+}
+
+func formatInsertMetricSql(id: usize, val: usize, mut out: []mut u8) -> usize {
+    var w: BufWriter
+    w.Init(out)
+    w.Bytes(b"INSERT INTO fsb_metrics VALUES (")
+    w.U64(id as u64)
+    w.Bytes(b",")
+    w.U64(val as u64)
+    w.Byte(41u8)
+    return w.Finish()
 }
 
 func formatVal(iter: usize, mut out: []mut u8) -> usize {
@@ -778,6 +831,9 @@ func ssePipeServer(
 
     res.completed = completed
     res.failed = failed
+    res.transactions = completed
+    res.mutations = completed
+    res.batch_size = 1
     res.elapsed_ns = batchEnd - batchStart
     res.mut_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
     res.last_frame_bytes = lastFrame
@@ -786,6 +842,8 @@ func ssePipeServer(
     res.total_sse_bytes = totalSse
     let sc = if completed < MAX_SAMPLES { completed } else { MAX_SAMPLES }
     res.latency = ComputePercentiles(samples[0..sc])
+    res.latency_samples = res.latency.count
+    res.batch_latency_us = res.latency
     res.ok = completed == iters && failed == 0
 }
 
@@ -853,6 +911,10 @@ func runSsePipeLeg(iters: usize, use_deltadb: bool, db_addr: []u8) -> LegResult 
     res.iterations = n
     res.completed = 0
     res.failed = 0
+    res.transactions = 0
+    res.mutations = 0
+    res.batch_size = 1
+    res.latency_samples = 0
     res.elapsed_ns = 0u64
     res.mut_per_sec = 0u64
     res.last_frame_bytes = 0
@@ -901,6 +963,10 @@ func BenchLeg2(iters: usize) -> LegResult uses /env:ro, /fs:ro, /net:rw, /proc:e
     res.iterations = iters
     res.completed = 0
     res.failed = 0
+    res.transactions = 0
+    res.mutations = 0
+    res.batch_size = 1
+    res.latency_samples = 0
     res.elapsed_ns = 0u64
     res.mut_per_sec = 0u64
     res.last_frame_bytes = 0
@@ -978,6 +1044,306 @@ func BenchLeg2(iters: usize) -> LegResult uses /env:ro, /fs:ro, /net:rw, /proc:e
     var liveRes = runSsePipeLeg(iters, true, respAddr[0..respn])
     liveRes.available = true
     return liveRes
+}
+
+// ── Leg 2b: DeltaDB PGWire Group-Commit Batch -> Graph -> KDB1 -> SSE ───────
+
+func sseBatchPipeServer(
+    listen_fd: i32,
+    batches: usize,
+    batch_size: usize,
+    pg_addr: []u8,
+    ack_ch: chan<u64>,
+    res: &mut LegResult,
+) uses /net:rw, /clock:ro {
+    let ln = http.Listener.{ fd: listen_fd }
+    let conn = ln.AcceptClient(5000)
+    guard conn.err == 0 else {
+        setNote(res, b"accept failed")
+        return
+    }
+    let fd = conn.val
+    defer net.close(fd)
+
+    var reqBuf: [2048]u8
+    let reqOpt = server.Receive(fd, reqBuf[..], 3000)
+    guard reqOpt.is_some() else {
+        setNote(res, b"SSE request receive failed")
+        return
+    }
+
+    let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+    guard writeAll(fd, hdr, 3000) else {
+        setNote(res, b"SSE header write failed")
+        return
+    }
+
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    guard initBenchSqlGraph(&mut g, &mut hub) else {
+        setNote(res, b"sql graph init failed")
+        return
+    }
+    let qNodeOpt = g.FindNode(b"q_tbl")
+    guard qNodeOpt.is_some() else {
+        setNote(res, b"sql query node missing")
+        return
+    }
+    let qNodeId = qNodeOpt.val as u32
+
+    let pgCfg = deltadb.Config.{ addr: pg_addr, user: b"root", database: b"default", password: b"" }
+    var ops: [64]graph.Mutation
+    var vals: [64]graph.MaterializedValue
+    var sqlBuf: [96]u8
+    var selBuf: [96]u8
+    var rowBuf: [512]u8
+    var sseBuf: [2048]u8
+    var totalKdb: u64 = 0u64
+    var totalSse: u64 = 0u64
+    var lastFrame: usize = 0
+    var lastSse: usize = 0
+    var samples: [1024]u64
+    var batchOkCount: usize = 0
+    var completedOps: usize = 0
+    var failedOps: usize = 0
+    var nextId: usize = 1
+
+    let batchStart = clock.mono_ns()
+    for bi in 0..batches {
+        for j in 0..batch_size {
+            let sl = formatInsertMetricSql(nextId, nextId * 10, sqlBuf[..])
+            ops[j] = graph.NewSqlExec(b"fsb_metrics", sqlBuf[0..sl])
+            nextId += 1
+        }
+        let lastId = nextId - 1
+        let expectedVal = (lastId as u64) * 10u64
+        let t0 = clock.mono_ns()
+        let gc = graph.GroupCommitBatch(&pgCfg, ops[0..batch_size])
+        if !gc.ok || gc.outcome != graph.BatchTxOutcome.Committed || gc.ops != batch_size || gc.affected != batch_size {
+            failedOps += batch_size
+            continue
+        }
+        // Execute real SELECT after COMMIT against committed DeltaDB rows; never
+        // publish SQL statement text as the query result.
+        let selLen = formatSelectMetricSql(lastId, selBuf[..])
+        let qres = pgCfg.Query(selBuf[0..selLen], rowBuf[..])
+        if qres.err != 0 || qres.val == 0 {
+            failedOps += batch_size
+            continue
+        }
+        var row: deltadb.PgRow
+        if !deltadb.PgIterRows(rowBuf[0..qres.val], 0, &mut row) || row.count < 2 || row.isNull[1] {
+            failedOps += batch_size
+            continue
+        }
+        let rowValBytes = rowBuf[row.start[1]..row.end[1]]
+        let (parsedV, parsedOk) = parseU64Ascii(rowValBytes)
+        if !parsedOk || parsedV != expectedVal {
+            failedOps += batch_size
+            continue
+        }
+        let mv_res = graph.NewMaterializedValue(qNodeId, rowValBytes)
+        if mv_res.err != 0 {
+            failedOps += batch_size
+            continue
+        }
+        let mv = mv_res.val
+        for j in 0..batch_size {
+            vals[j] = mv
+        }
+        let prop_res = graph.PropagateBatchValues(&mut g, &mut hub, ops[0..batch_size], vals[0..batch_size], (bi + 1) as u64)
+        if prop_res.err != 0 || prop_res.val.ops_encoded == 0u16 || hub.subs[0].last_frame_len == 0 {
+            failedOps += batch_size
+            continue
+        }
+        let fLen = hub.subs[0].last_frame_len
+        let sseLen = hub.hub.EncodeSSEPatch(sseBuf[..], hub.subs[0].last_frame[0..fLen])
+        if sseLen == text.Bad() || sseLen == 0 {
+            failedOps += batch_size
+            continue
+        }
+        // Verify decoded SSE/KDB1 payload independently equals committed DB row.
+        let dec = ParseSSEKdbEvent(sseBuf[0..sseLen])
+        if !dec.ok || !dec.has_val || !text.Equal(dec.val[0..dec.val_len], rowValBytes) {
+            failedOps += batch_size
+            continue
+        }
+        if dec.val_len >= 6 && text.Equal(dec.val[0..6], b"INSERT") {
+            failedOps += batch_size
+            continue
+        }
+        if !writeAll(fd, sseBuf[0..sseLen], 5000) {
+            failedOps += batch_size
+            break
+        }
+        let ackT1 = <-ack_ch
+        if ackT1 == 0u64 {
+            failedOps += batch_size
+            break
+        }
+        let dtUs = if ackT1 >= t0 { (ackT1 - t0) / 1000u64 } else { 0u64 }
+        if batchOkCount < MAX_SAMPLES {
+            samples[batchOkCount] = dtUs
+        }
+        batchOkCount += 1
+        completedOps += batch_size
+        lastFrame = fLen
+        lastSse = sseLen
+        totalKdb += fLen as u64
+        totalSse += sseLen as u64
+    }
+    let batchEnd = clock.mono_ns()
+
+    res.completed = completedOps
+    res.failed = failedOps
+    res.transactions = batchOkCount
+    res.mutations = completedOps
+    res.batch_size = batch_size
+    res.elapsed_ns = batchEnd - batchStart
+    res.mut_per_sec = ratePerSec(completedOps as u64, res.elapsed_ns)
+    res.last_frame_bytes = lastFrame
+    res.last_sse_bytes = lastSse
+    res.total_kdb_bytes = totalKdb
+    res.total_sse_bytes = totalSse
+    let sc = if batchOkCount < MAX_SAMPLES { batchOkCount } else { MAX_SAMPLES }
+    res.latency = ComputePercentiles(samples[0..sc])
+    res.latency_samples = res.latency.count
+    res.batch_latency_us = res.latency
+    res.ok = completedOps == batches * batch_size && failedOps == 0
+}
+
+// BenchLeg2b spawns an ephemeral deltadbd and runs PGWire BEGIN..COMMIT
+// group-commit batches (64 SQL INSERTs per tx) -> PropagateBatchCommitted ->
+// fused KDB1 -> Loopback TCP/SSE -> Decode.
+func BenchLeg2b(batches: usize, batch_size: usize) -> LegResult uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    var res: LegResult
+    res.ok = false
+    res.available = false
+    var bs = batch_size
+    if bs == 0 {
+        bs = 1
+    }
+    if bs > LEG2B_BATCH_SIZE {
+        bs = LEG2B_BATCH_SIZE
+    }
+    var bc = batches
+    if bc > MAX_SAMPLES {
+        bc = MAX_SAMPLES
+    }
+    res.iterations = bc * bs
+    res.completed = 0
+    res.failed = 0
+    res.transactions = 0
+    res.mutations = 0
+    res.batch_size = bs
+    res.latency_samples = 0
+    res.elapsed_ns = 0u64
+    res.mut_per_sec = 0u64
+    res.last_frame_bytes = 0
+    res.last_sse_bytes = 0
+    res.total_kdb_bytes = 0u64
+    res.total_sse_bytes = 0u64
+    res.ops_decoded = 0u64
+    res.note_len = 0
+
+    var binBuf: [512]u8
+    let bn = FindDeltaDBD(binBuf[..])
+    if bn == 0 {
+        setNote(&mut res, b"deltadbd not found")
+        return res
+    }
+
+    let pgPort = pickFreePort()
+    let respPort = pickFreePort()
+    if pgPort == 0u16 || respPort == 0u16 {
+        setNote(&mut res, b"could not allocate free loopback ports")
+        return res
+    }
+
+    var pgAddr: [64]u8
+    let pgn = formatAddr(pgPort, pgAddr[..])
+    var respAddr: [64]u8
+    let respn = formatAddr(respPort, respAddr[..])
+
+    let stamp = clock.mono_ns()
+    var dirBuf: [128]u8
+    var dw: BufWriter
+    dw.Init(dirBuf[..])
+    dw.Bytes(b"/tmp/shimu-fsb2b-")
+    dw.U64(stamp)
+    let dn = dw.Finish()
+    guard dn > 0 else {
+        setNote(&mut res, b"temp dir format failed")
+        return res
+    }
+    let dataDir = dirBuf[0..dn]
+    defer removeDirRecursive(dataDir)
+
+    var args: [6]str = [
+        "--pg",
+        pgAddr[0..pgn].as_str(),
+        "--resp",
+        respAddr[0..respn].as_str(),
+        "--data",
+        dataDir.as_str(),
+    ]
+    var env: [0]str
+    let started = proc.start(binBuf[0..bn].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+    if started.err != 0 || started.val <= 0 {
+        setNote(&mut res, b"failed to spawn deltadbd")
+        return res
+    }
+    let pid = started.val
+    defer { let _ = browsertest.CleanupProcess(pid) }
+
+    let respCfg = deltadb.Config.{ addr: respAddr[0..respn], user: b"", database: b"", password: b"" }
+    var ready = false
+    for _ in 0..50 {
+        let p = respCfg.Ping()
+        if p.err == 0 {
+            ready = true
+            break
+        }
+        clock.sleep_ms(50)
+    }
+    if !ready {
+        setNote(&mut res, b"deltadbd did not answer PING within 2.5s")
+        return res
+    }
+
+    let pgCfg = deltadb.Config.{ addr: pgAddr[0..pgn], user: b"root", database: b"default", password: b"" }
+    let mk = pgCfg.Exec(b"CREATE TABLE fsb_metrics (id INT PRIMARY KEY, v INT)")
+    if mk.err != 0 {
+        res.available = true
+        setNote(&mut res, b"CREATE TABLE fsb_metrics failed")
+        return res
+    }
+
+    let lnRes = http.Bind("127.0.0.1:0")
+    guard lnRes.err == 0 else {
+        res.available = true
+        setNote(&mut res, b"bind failed")
+        return res
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let portRes = ln.LocalPort()
+    guard portRes.err == 0 else {
+        res.available = true
+        setNote(&mut res, b"local port failed")
+        return res
+    }
+    let port = portRes.val
+    let lfd = ln.fd
+    let ackCh = chan<u64>(2)
+    var opsDecoded: u64 = 0u64
+    par {
+        { sseBatchPipeServer(lfd, bc, bs, pgAddr[0..pgn], ackCh, &mut res) }
+        { ssePipeClient(port, bc, ackCh, &mut opsDecoded) }
+    }
+    res.available = true
+    res.ops_decoded = opsDecoded
+    return res
 }
 
 // ── Leg 3: Live Headless Chrome Mutation-to-DOM Round-Trip ───────────────────
@@ -1228,6 +1594,9 @@ func leg3Driver(
 
     res.completed = completed
     res.failed = failed
+    res.transactions = completed
+    res.mutations = completed
+    res.batch_size = 1
     res.elapsed_ns = batchEnd - batchStart
     res.mut_per_sec = ratePerSec(completed as u64, res.elapsed_ns)
     res.last_frame_bytes = lastFrame
@@ -1237,6 +1606,8 @@ func leg3Driver(
     res.ops_decoded = (completed as u64) * 2u64
     let sc = if completed < MAX_SAMPLES { completed } else { MAX_SAMPLES }
     res.latency = ComputePercentiles(samples[0..sc])
+    res.latency_samples = res.latency.count
+    res.batch_latency_us = res.latency
     res.ok = completed == iters && failed == 0
 }
 
@@ -1254,6 +1625,10 @@ func BenchLeg3(root: []u8, iters: usize) -> LegResult uses /env:ro, /fs:ro, /net
     res.iterations = n
     res.completed = 0
     res.failed = 0
+    res.transactions = 0
+    res.mutations = 0
+    res.batch_size = 1
+    res.latency_samples = 0
     res.elapsed_ns = 0u64
     res.mut_per_sec = 0u64
     res.last_frame_bytes = 0
@@ -1315,11 +1690,13 @@ func RunAll(opt: &Options) -> Report uses /env:ro, /fs:ro, /net:rw, /proc:exec, 
     let root = opt.root[0..opt.root_len]
     let n1 = if opt.quick { LEG1_QUICK_ITERS } else { LEG1_FULL_ITERS }
     let n2 = if opt.quick { LEG2_QUICK_ITERS } else { LEG2_FULL_ITERS }
+    let b2b = if opt.quick { LEG2B_QUICK_BATCHES } else { LEG2B_FULL_BATCHES }
     let n3 = if opt.quick { LEG3_QUICK_ITERS } else { LEG3_FULL_ITERS }
     var rep: Report
     rep.quick = opt.quick
     rep.leg1 = BenchLeg1(n1)
     rep.leg2 = BenchLeg2(n2)
+    rep.leg2b = BenchLeg2b(b2b, LEG2B_BATCH_SIZE)
     rep.leg3 = BenchLeg3(root, n3)
     return rep
 }
@@ -1355,6 +1732,14 @@ func writeLegMarkdown(w: &mut BufWriter, title: []u8, leg: &LegResult, use_ms: b
         w.Bytes(b"ms p99=")
         w.MsFromUs(leg.latency.p99_us)
         w.Bytes(b"ms")
+    } else if leg.batch_size > 1 {
+        w.Bytes(b"batch_p50=")
+        w.U64(leg.batch_latency_us.p50_us)
+        w.Bytes(b"us batch_p95=")
+        w.U64(leg.batch_latency_us.p95_us)
+        w.Bytes(b"us batch_p99=")
+        w.U64(leg.batch_latency_us.p99_us)
+        w.Bytes(b"us")
     } else {
         w.Bytes(b"p50=")
         w.U64(leg.latency.p50_us)
@@ -1364,8 +1749,14 @@ func writeLegMarkdown(w: &mut BufWriter, title: []u8, leg: &LegResult, use_ms: b
         w.U64(leg.latency.p99_us)
         w.Bytes(b"us")
     }
-    w.Bytes(b" (n=")
-    w.U64(leg.completed as u64)
+    w.Bytes(b" (tx=")
+    w.U64(leg.transactions as u64)
+    w.Bytes(b", mut=")
+    w.U64(leg.mutations as u64)
+    w.Bytes(b", batch=")
+    w.U64(leg.batch_size as u64)
+    w.Bytes(b", samples=")
+    w.U64(leg.latency_samples as u64)
     w.Bytes(b", kdb=")
     w.U64(leg.last_frame_bytes as u64)
     w.Bytes(b"B, sse=")
@@ -1386,7 +1777,8 @@ func FormatReportMarkdown(rep: &Report, mut out: []mut u8) -> usize {
     w.Bytes(b"| Leg | Status | Measured |\n")
     w.Bytes(b"| --- | --- | --- |\n")
     writeLegMarkdown(&mut w, b"1. Graph -> KDB1 -> Loopback TCP/SSE", &rep.leg1, false)
-    writeLegMarkdown(&mut w, b"2. DeltaDB RESP -> Graph -> KDB1 -> SSE", &rep.leg2, false)
+    writeLegMarkdown(&mut w, b"2. DeltaDB RESP (1-op) -> Graph -> KDB1 -> SSE", &rep.leg2, false)
+    writeLegMarkdown(&mut w, b"2b. DeltaDB PGWire Group-Commit (64/tx) -> KDB1 -> SSE", &rep.leg2b, false)
     writeLegMarkdown(&mut w, b"3. Headless Chrome Mut -> DOM -> Ack", &rep.leg3, true)
     w.Bytes(b"\nBENCH_FULLSTACK_OK\n")
     return w.Finish()
@@ -1405,6 +1797,14 @@ func writeLegJSON(w: &mut BufWriter, leg: &LegResult, avail_key: []u8) {
     w.U64(leg.completed as u64)
     w.Bytes(b",\"failed\":")
     w.U64(leg.failed as u64)
+    w.Bytes(b",\"transactions\":")
+    w.U64(leg.transactions as u64)
+    w.Bytes(b",\"mutations\":")
+    w.U64(leg.mutations as u64)
+    w.Bytes(b",\"batch_size\":")
+    w.U64(leg.batch_size as u64)
+    w.Bytes(b",\"latency_samples\":")
+    w.U64(leg.latency_samples as u64)
     w.Bytes(b",\"elapsed_ns\":")
     w.U64(leg.elapsed_ns)
     w.Bytes(b",\"mut_per_sec\":")
@@ -1431,7 +1831,21 @@ func writeLegJSON(w: &mut BufWriter, leg: &LegResult, avail_key: []u8) {
     w.U64(leg.latency.max_us)
     w.Bytes(b",\"avg_us\":")
     w.U64(leg.latency.avg_us)
-    w.Bytes(b",\"note\":")
+    w.Bytes(b",\"batch_latency_us\":{\"count\":")
+    w.U64(leg.batch_latency_us.count as u64)
+    w.Bytes(b",\"min_us\":")
+    w.U64(leg.batch_latency_us.min_us)
+    w.Bytes(b",\"p50_us\":")
+    w.U64(leg.batch_latency_us.p50_us)
+    w.Bytes(b",\"p95_us\":")
+    w.U64(leg.batch_latency_us.p95_us)
+    w.Bytes(b",\"p99_us\":")
+    w.U64(leg.batch_latency_us.p99_us)
+    w.Bytes(b",\"max_us\":")
+    w.U64(leg.batch_latency_us.max_us)
+    w.Bytes(b",\"avg_us\":")
+    w.U64(leg.batch_latency_us.avg_us)
+    w.Bytes(b"},\"note\":")
     w.JSONString(leg.note[0..leg.note_len])
     w.Byte(125u8)
 }
@@ -1449,6 +1863,8 @@ func FormatReportJSON(rep: &Report, mut out: []mut u8) -> usize {
     writeLegJSON(&mut w, &rep.leg1, b"available")
     w.Bytes(b",\"leg2_deltadb\":")
     writeLegJSON(&mut w, &rep.leg2, b"deltadb_available")
+    w.Bytes(b",\"leg2b_deltadb_group_commit\":")
+    writeLegJSON(&mut w, &rep.leg2b, b"deltadb_available")
     w.Bytes(b",\"leg3_chrome\":")
     writeLegJSON(&mut w, &rep.leg3, b"chrome_available")
     w.Bytes(b",\"status\":\"BENCH_FULLSTACK_OK\"}\n")

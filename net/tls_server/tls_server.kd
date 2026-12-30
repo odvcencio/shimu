@@ -1,0 +1,344 @@
+// shimu.net.tls_server — Native Hybrid PQ TLS 1.3 + mTLS server over std.tls.
+//
+// Zero-alloc wrappers around std.tls (Accept, AcceptMtls, Read, Write, Close)
+// plus zero-alloc HTTP/1.1 request parsing and security-header response framing.
+pkg shimu.net.tls_server
+
+import (
+    std.text
+    std.tls
+    std.x509
+)
+
+const (
+    TLS_MAX_RECORD_DATA: usize = 16384
+    HTTP1_MAX_METHOD: usize = 16
+    HTTP1_MAX_PATH: usize = 256
+    HTTP1_MAX_HEADER: usize = 2048
+)
+
+struct TlsServerConfig {
+    cert_der: []u8,
+    priv_p256: []u8,
+    client_roots_pem: []u8,
+    alpn_protocols: []u8,
+    timeout_ms: u32,
+    require_mtls: bool,
+}
+
+func NewTlsServerConfig(cert_der: []u8, priv_p256: []u8, timeout_ms: u32) -> TlsServerConfig {
+    return TlsServerConfig.{ cert_der: cert_der, priv_p256: priv_p256, client_roots_pem: b"", alpn_protocols: b"h2,http/1.1", timeout_ms: timeout_ms, require_mtls: false }
+}
+
+func NewMtlsServerConfig(cert_der: []u8, priv_p256: []u8, client_roots_pem: []u8, timeout_ms: u32) -> TlsServerConfig {
+    return TlsServerConfig.{ cert_der: cert_der, priv_p256: priv_p256, client_roots_pem: client_roots_pem, alpn_protocols: b"h2,http/1.1", timeout_ms: timeout_ms, require_mtls: true }
+}
+
+func NewTlsServerConfigWithAlpn(cert_der: []u8, priv_p256: []u8, alpn_protocols: []u8, timeout_ms: u32) -> TlsServerConfig {
+    return TlsServerConfig.{ cert_der: cert_der, priv_p256: priv_p256, client_roots_pem: b"", alpn_protocols: alpn_protocols, timeout_ms: timeout_ms, require_mtls: false }
+}
+
+func NegotiatedProtocol(conn: &tls.Conn) -> []u8 {
+    return tls.NegotiatedAlpn(conn)
+}
+
+func IsH2Negotiated(conn: &tls.Conn) -> bool {
+    return text.Equal(tls.NegotiatedAlpn(conn), b"h2")
+}
+
+const (
+    TLS_PROTO_HTTP1: u8 = 1u8
+    TLS_PROTO_H2: u8 = 2u8
+)
+
+func copySlice(mut dst: []mut u8, off: usize, src: []u8) -> usize {
+    guard off <= dst.len && src.len <= dst.len - off else {
+        return dst.len + 1
+    }
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
+    return off + src.len
+}
+
+func appendU16Dec(mut dst: []mut u8, off: usize, val: usize) -> usize {
+    var tmp: [24]u8
+    var p: usize = 24
+    var x = val
+    while true {
+        p -= 1
+        tmp[p] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    return copySlice(dst, off, tmp[p..24])
+}
+
+func statusReason(status: u16) -> []u8 {
+    if status == 200u16 {
+        return b"OK"
+    }
+    if status == 201u16 {
+        return b"Created"
+    }
+    if status == 204u16 {
+        return b"No Content"
+    }
+    if status == 400u16 {
+        return b"Bad Request"
+    }
+    if status == 401u16 {
+        return b"Unauthorized"
+    }
+    if status == 403u16 {
+        return b"Forbidden"
+    }
+    if status == 404u16 {
+        return b"Not Found"
+    }
+    if status == 405u16 {
+        return b"Method Not Allowed"
+    }
+    return b"Internal Server Error"
+}
+
+// AcceptTls performs a live TLS 1.3 handshake (with optional mutual TLS and RFC 7301 ALPN).
+func AcceptTls(conn: &mut tls.Conn, fd: i32, cfg: &TlsServerConfig) -> void ! (tls.TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro, /rand:ro {
+    if cfg.alpn_protocols.len > 0 {
+        guard tls.OfferAlpn(conn, cfg.alpn_protocols) else {
+            fail tls.TlsErr.Extension
+        }
+    }
+    if cfg.require_mtls {
+        tls.AcceptMtls(conn, fd, cfg.cert_der, cfg.priv_p256, cfg.client_roots_pem, cfg.timeout_ms)?
+    } else {
+        tls.Accept(conn, fd, cfg.cert_der, cfg.priv_p256, cfg.timeout_ms)?
+    }
+}
+
+func ReadTls(conn: &mut tls.Conn, fd: i32, mut out: []mut u8) -> usize ! (tls.TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro {
+    return tls.Read(conn, fd, out)?
+}
+
+func WriteTls(conn: &mut tls.Conn, fd: i32, data: []u8) -> void ! (tls.TlsErr | Errno) uses /net:rw, /clock:ro {
+    var off: usize = 0
+    while off < data.len {
+        var chunk = data.len - off
+        if chunk > TLS_MAX_RECORD_DATA {
+            chunk = TLS_MAX_RECORD_DATA
+        }
+        tls.Write(conn, fd, data[off..off + chunk])?
+        off += chunk
+    }
+}
+
+func CloseTls(conn: &mut tls.Conn, fd: i32) uses /net:rw, /clock:ro {
+    tls.Close(conn, fd)
+}
+
+// Http1Request holds a parsed zero-alloc HTTP/1.1 request line.
+struct Http1Request {
+    method: [16]u8,
+    method_len: usize,
+    path: [256]u8,
+    path_len: usize,
+    header_end: usize,
+    has_peer_cn: bool,
+    peer_cn: [128]u8,
+    peer_cn_len: usize,
+}
+
+func (r: &Http1Request) Method() -> []u8 {
+    return r.method[0..r.method_len]
+}
+
+func (r: &Http1Request) Path() -> []u8 {
+    return r.path[0..r.path_len]
+}
+
+func (r: &Http1Request) PeerCN() -> []u8 {
+    return r.peer_cn[0..r.peer_cn_len]
+}
+
+func findSub(hay: []u8, needle: []u8) -> i64 {
+    if needle.len == 0 || hay.len < needle.len {
+        return -1
+    }
+    var i: usize = 0
+    let limit = hay.len - needle.len
+    while i <= limit {
+        var matched = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return i as i64
+        }
+        i += 1
+    }
+    return -1
+}
+
+func ParseHttp1Request(raw: []u8, out: &mut Http1Request) -> bool {
+    out.method_len = 0
+    out.path_len = 0
+    out.header_end = 0
+    out.has_peer_cn = false
+    out.peer_cn_len = 0
+    let hdr_pos = findSub(raw, b"\r\n\r\n")
+    guard hdr_pos >= 0 else {
+        return false
+    }
+    let line_end = findSub(raw[0..hdr_pos as usize], b"\r\n")
+    let req_line = if line_end >= 0 {
+        raw[0..line_end as usize]
+    } else {
+        raw[0..hdr_pos as usize]
+    }
+    let sp1 = findSub(req_line, b" ")
+    guard sp1 > 0 else {
+        return false
+    }
+    let m_len = sp1 as usize
+    guard m_len <= HTTP1_MAX_METHOD else {
+        return false
+    }
+    let rest = req_line[m_len + 1..req_line.len]
+    let sp2 = findSub(rest, b" ")
+    guard sp2 > 0 else {
+        return false
+    }
+    let p_len = sp2 as usize
+    guard p_len <= HTTP1_MAX_PATH else {
+        return false
+    }
+    let ver = rest[p_len + 1..rest.len]
+    guard text.Equal(ver, b"HTTP/1.1") || text.Equal(ver, b"HTTP/1.0") else {
+        return false
+    }
+    let _ = copySlice(out.method[..], 0, req_line[0..m_len])
+    let _ = copySlice(out.path[..], 0, rest[0..p_len])
+    out.method_len = m_len
+    out.path_len = p_len
+    out.header_end = (hdr_pos as usize) + 4
+    return true
+}
+
+// FormatHttp1Response writes a complete HTTP/1.1 response with strict security headers.
+func FormatHttp1Response(status: u16, content_type: []u8, body: []u8, mut out: []mut u8) -> usize {
+    var n: usize = 0
+    n = copySlice(out, n, b"HTTP/1.1 ")
+    guard n <= out.len else {
+        return 0
+    }
+    n = appendU16Dec(out, n, status as usize)
+    guard n <= out.len else {
+        return 0
+    }
+    n = copySlice(out, n, b" ")
+    guard n <= out.len else {
+        return 0
+    }
+    n = copySlice(out, n, statusReason(status))
+    guard n <= out.len else {
+        return 0
+    }
+    n = copySlice(out, n, b"\r\nContent-Type: ")
+    guard n <= out.len else {
+        return 0
+    }
+    n = copySlice(out, n, content_type)
+    guard n <= out.len else {
+        return 0
+    }
+    n = copySlice(out, n, b"\r\nContent-Length: ")
+    guard n <= out.len else {
+        return 0
+    }
+    n = appendU16Dec(out, n, body.len)
+    guard n <= out.len else {
+        return 0
+    }
+    n = copySlice(out, n, b"\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n")
+    guard n <= out.len else {
+        return 0
+    }
+    n = copySlice(out, n, body)
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+// ReadHttp1Request reads from an open std.tls connection into io_buf until headers complete.
+func ReadHttp1Request(conn: &mut tls.Conn, fd: i32, mut io_buf: []mut u8, req_out: &mut Http1Request) -> bool ! (tls.TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro {
+    var total: usize = 0
+    while total < io_buf.len {
+        let nr = ReadTls(conn, fd, io_buf[total..io_buf.len])?
+        if nr == 0 {
+            return false
+        }
+        total += nr
+        if ParseHttp1Request(io_buf[0..total], req_out) {
+            if tls.IsMutualTls(conn) {
+                let cn = tls.PeerCommonName(conn)
+                var clen = cn.len
+                if clen > req_out.peer_cn.len {
+                    clen = req_out.peer_cn.len
+                }
+                let _ = copySlice(req_out.peer_cn[..], 0, cn[0..clen])
+                req_out.peer_cn_len = clen
+                req_out.has_peer_cn = clen > 0
+            }
+            return true
+        }
+        if findSub(io_buf[0..total], b"\r\n\r\n") >= 0 {
+            return false
+        }
+    }
+    return false
+}
+
+// ServeTlsHttp1 reads one HTTP/1.1 request over an open std.tls connection and writes
+// a security-hardened HTTP/1.1 response using caller-owned zero-alloc buffers.
+func ServeTlsHttp1(conn: &mut tls.Conn, fd: i32, mut io_buf: []mut u8, mut resp_buf: []mut u8, status: u16, content_type: []u8, body: []u8, req_out: &mut Http1Request) -> bool ! (tls.TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro {
+    let ok = ReadHttp1Request(conn, fd, io_buf, req_out)?
+    if !ok {
+        let n_bad = FormatHttp1Response(400u16, b"text/plain", b"Bad Request", resp_buf)
+        if n_bad > 0 {
+            WriteTls(conn, fd, resp_buf[0..n_bad])?
+        }
+        return false
+    }
+    let n = FormatHttp1Response(status, content_type, body, resp_buf)
+    guard n > 0 else {
+        return false
+    }
+    WriteTls(conn, fd, resp_buf[0..n])?
+    return true
+}
+
+struct ServeTlsResult {
+    protocol: u8,
+    h1_ok: bool,
+    h2_conn: H2Conn,
+}
+
+// ServeTls dispatches strictly on negotiated RFC 7301 ALPN:
+//   - "h2"      -> ServeTlsH2
+//   - otherwise -> ServeTlsHttp1 (rejecting HTTP/2 preface on non-h2 connections)
+func ServeTls(conn: &mut tls.Conn, fd: i32, max_h2_frames: usize, mut io_buf: []mut u8, mut resp_buf: []mut u8, status: u16, content_type: []u8, body: []u8, req_out: &mut Http1Request) -> ServeTlsResult ! (tls.TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro {
+    if IsH2Negotiated(conn) {
+        let h2 = ServeTlsH2(conn, fd, max_h2_frames, status, content_type, body)?
+        return ServeTlsResult.{ protocol: TLS_PROTO_H2, h1_ok: false, h2_conn: h2 }
+    }
+    let ok = ServeTlsHttp1(conn, fd, io_buf, resp_buf, status, content_type, body, req_out)?
+    var h2: H2Conn
+    h2.Init()
+    return ServeTlsResult.{ protocol: TLS_PROTO_HTTP1, h1_ok: ok, h2_conn: h2 }
+}

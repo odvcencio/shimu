@@ -1,0 +1,551 @@
+pkg shimu.web.split
+
+import (
+    std.text
+    shimu.web.placement
+)
+
+func findKudaBin(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
+    let env_bin = os.env("KUDA_BIN") ?? ""
+    if env_bin.len > 0 {
+        let p = str.as_bytes(env_bin)
+        let f = fs.open_ro(p.as_str())
+        if f.err == 0 {
+            fs.close(f.val)
+            return text.Put(out, 0, p)
+        }
+    }
+    return 0
+}
+
+func makeTempDir(prefix: []u8, mut out: []mut u8) -> usize {
+    var n = text.Put(out, 0, prefix)
+    n = putU64(out, n, os.pid() as u64)
+    return n
+}
+
+func subPath(base: []u8, rel: []u8, mut out: []mut u8) -> usize {
+    return joinPath(out, base, rel)
+}
+
+func cleanupSplitDir(dir: []u8) uses /fs:rw {
+    var p: [256]u8
+    var n = subPath(dir, b"browser/island_gen.kd", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    n = subPath(dir, b"browser", p[..])
+    if n <= p.len {
+        fs.rmdir(p[0..n].as_str())
+    }
+    n = subPath(dir, b"static_gen.kd", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    n = subPath(dir, b"server_gen.kd", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    n = subPath(dir, b"wasm_gen.kd", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    n = subPath(dir, b"stage_manifest_gen.kd", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    n = subPath(dir, b"split_manifest.json", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    n = subPath(dir, b"island.js", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    n = subPath(dir, b"wasm_gen.wasm", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    n = subPath(dir, b"kuda.toml", p[..])
+    if n <= p.len {
+        fs.unlink(p[0..n].as_str())
+    }
+    fs.rmdir(dir.as_str())
+}
+
+func readFileBuf(path: str, mut out: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    var total: usize = 0
+    while (total as u64) < sz && total < out.len {
+        let n = fs.pread(fd, total as u64, out[total..out.len])?
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    return total
+}
+
+func writeArtifact(out_dir: []u8, rel_name: []u8, data: []u8) -> !usize uses /fs:rw {
+    var pbuf: [256]u8
+    let plen = joinPath(pbuf[..], out_dir, rel_name)
+    guard plen <= pbuf.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    return fs.write_file(pbuf[0..plen].as_str(), data)
+}
+
+// Local /fs:rw wrapper over pure SplitSource + EmitSplitArtifact (mirrors cmd/shimu).
+func SplitToDir(source_path: []u8, src: []u8, out_dir: []u8, plan: &mut SplitPlan) -> !usize uses /fs:rw {
+    let ok = SplitSource(source_path, src, plan)
+    guard ok && SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+        fail if plan.error_code != 0 {
+            plan.error_code
+        } else {
+            ERR_SPLIT_CAP_ESCAPE
+        }
+    }
+    var buf: [32768]u8
+    var browser_dir: [256]u8
+    let blen = joinPath(browser_dir[..], out_dir, b"browser")
+    guard blen <= browser_dir.len else {
+        fail ERR_SPLIT_NOSPC
+    }
+    let dir_res = fs.mkdir_all(browser_dir[0..blen].as_str())
+    guard dir_res.err == 0 else {
+        fail ERR_SPLIT_IO
+    }
+    for idx in 0..SPLIT_ARTIFACT_COUNT {
+        let rel = SplitArtifactRelPath(idx)
+        let n = EmitSplitArtifact(plan, src, idx, buf[..])?
+        let _ = writeArtifact(out_dir, rel, buf[0..n])?
+    }
+    return SPLIT_ARTIFACT_COUNT
+}
+
+func assertNoArtifacts(dir: []u8) uses /fs:ro {
+    var p: [256]u8
+    var n = subPath(dir, b"static_gen.kd", p[..])
+    assert(!fs.exists(p[0..n].as_str()))
+    n = subPath(dir, b"server_gen.kd", p[..])
+    assert(!fs.exists(p[0..n].as_str()))
+    n = subPath(dir, b"browser/island_gen.kd", p[..])
+    assert(!fs.exists(p[0..n].as_str()))
+    n = subPath(dir, b"wasm_gen.kd", p[..])
+    assert(!fs.exists(p[0..n].as_str()))
+    n = subPath(dir, b"stage_manifest_gen.kd", p[..])
+    assert(!fs.exists(p[0..n].as_str()))
+    n = subPath(dir, b"split_manifest.json", p[..])
+    assert(!fs.exists(p[0..n].as_str()))
+}
+
+test "SplitToDir splits a 5-tier .kdm file into real compilable Kuda artifacts" uses /env:ro, /fs:rw, /proc:exec {
+    let kdm = b"package pages\nstream component OceanDashboard() {\n  <section class=\"hero\"><h1>Ocean Telemetry</h1><p>Zero-JS shell</p></section>\n  @query func LoadMetricCount() -> u32 {\n    return 42u32\n  }\n  @action func RecordPulse(delta: u32) -> u32 {\n    return delta + 1u32\n  }\n  @island Counter {\n    @export(\"mountCounter\")\n    func MountCounter(root: browser.Value) -> browser.Value {\n      return browser.Object.{ mounted: true, root: root }\n    }\n  }\n  @wasm func shimu_dispatch(action: u32, value: u32) -> u32 {\n    return action + value\n  }\n  <Stage name=\"ocean\" shader=\"shaders/ocean.sel\" sim=\"sim/ocean.kd\" width=\"1280\" height=\"720\">\n    uniform wave_amp: f32\n    uniform sun_elev: f32\n  </Stage>\n  <footer><small>Built by shimu.web.split</small></footer>\n}\n"
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-test-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+    var plan: SplitPlan
+    let written = SplitToDir(b"pages/ocean.kdm", kdm, out_dir, &mut plan)
+    assert(written.err == 0 && written.val == 6)
+    assert(plan.safe)
+    assert(!plan.has_cap_escape)
+    assert(!plan.has_leaked_symbol)
+    assert(!plan.truncated)
+    assert(!plan.syntax_error)
+    assert(text.Equal(plan.component_name[0..plan.component_name_len], b"OceanDashboard"))
+    assert(plan.static_count == 2)
+    assert(plan.server_count == 2)
+    assert(plan.island_count == 1)
+    assert(plan.wasm_count == 1)
+    assert(plan.stage_count == 1)
+    assert(plan.uniform_count == 2)
+    assert(plan.total_js_bytes > 0u64)
+    assert(plan.total_wasm_bytes > 0u64)
+    // Deterministic JSON manifest check.
+    var j1: [8192]u8
+    var j2: [8192]u8
+    let n1 = FormatSplitManifestJSON(&plan, j1[..])
+    let n2 = FormatSplitManifestJSON(&plan, j2[..])
+    assert(n1.err == 0 && n2.err == 0)
+    assert(text.Equal(j1[0..n1.val], j2[0..n2.val]))
+    let js = j1[0..n1.val]
+    assert(text.Find(js, b"\"safe\":true").is_some())
+    assert(text.Find(js, b"\"component\":\"OceanDashboard\"").is_some())
+    assert(text.Find(js, b"\"shader\":\"shaders/ocean.sel\"").is_some())
+    assert(text.Find(js, b"\"sim\":\"sim/ocean.kd\"").is_some())
+    assert(text.Find(js, b"\"uniforms\":2").is_some())
+    assert(text.Find(js, b"\"browser/island_gen.kd\"").is_some())
+    // Verify all 6 files exist.
+    var pbuf: [256]u8
+    let static_len = subPath(out_dir, b"static_gen.kd", pbuf[..])
+    assert(fs.exists(pbuf[0..static_len].as_str()))
+    var server_p: [256]u8
+    let server_len = subPath(out_dir, b"server_gen.kd", server_p[..])
+    assert(fs.exists(server_p[0..server_len].as_str()))
+    var island_p: [256]u8
+    let island_len = subPath(out_dir, b"browser/island_gen.kd", island_p[..])
+    assert(fs.exists(island_p[0..island_len].as_str()))
+    var wasm_p: [256]u8
+    let wasm_len = subPath(out_dir, b"wasm_gen.kd", wasm_p[..])
+    assert(fs.exists(wasm_p[0..wasm_len].as_str()))
+    var stage_p: [256]u8
+    let stage_len = subPath(out_dir, b"stage_manifest_gen.kd", stage_p[..])
+    assert(fs.exists(stage_p[0..stage_len].as_str()))
+    var island_js_p: [256]u8
+    let island_js_len = subPath(out_dir, b"island.js", island_js_p[..])
+    var wasm_out_p: [256]u8
+    let wasm_out_len = subPath(out_dir, b"wasm_gen.wasm", wasm_out_p[..])
+    // Verify browser/island_gen.kd contains exact compact browser directive.
+    var read_buf: [4096]u8
+    let iread = readFileBuf(island_p[0..island_len].as_str(), read_buf[..])
+    assert(iread.err == 0)
+    assert(text.Find(read_buf[0..iread.val], b"// shimu:browser out=island.js compact").is_some())
+    // Verify emitted artifacts with real $KUDA_BIN.
+    var kuda_buf: [4096]u8
+    let kn = findKudaBin(kuda_buf[..])
+    guard kn > 0 && kn <= kuda_buf.len else {
+        return
+    }
+    let kuda_bin = kuda_buf[0..kn].as_str()
+    var cmd_out: [4096]u8
+    var cmd_written: usize = 0
+    // Write minimal kuda.toml so package checks resolve cleanly.
+    var toml_p: [256]u8
+    let toml_len = subPath(out_dir, b"kuda.toml", toml_p[..])
+    let toml_body = b"[package]\nname = \"split_gen_check\"\nmodule = \"local/split_gen_check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+    assert(fs.write_file(toml_p[0..toml_len].as_str(), toml_body).err == 0)
+    // 1. kuda check static_gen.kd
+    var a1: [2]str = ["check", pbuf[0..static_len].as_str()]
+    let r1 = proc.run(kuda_bin, a1[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r1.err == 0 && r1.val == 0)
+    // 2. kuda check server_gen.kd
+    var a2: [2]str = ["check", server_p[0..server_len].as_str()]
+    let r2 = proc.run(kuda_bin, a2[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r2.err == 0 && r2.val == 0)
+    // 3. kuda check wasm_gen.kd + build --target=wasm32
+    var a3: [2]str = ["check", wasm_p[0..wasm_len].as_str()]
+    let r3 = proc.run(kuda_bin, a3[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r3.err == 0 && r3.val == 0)
+    var a3b: [4]str = ["build", "--target=wasm32", wasm_p[0..wasm_len].as_str(), wasm_out_p[0..wasm_out_len].as_str()]
+    let r3b = proc.run(kuda_bin, a3b[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r3b.err == 0 && r3b.val == 0)
+    assert(fs.exists(wasm_out_p[0..wasm_out_len].as_str()))
+    // 4. kuda check stage_manifest_gen.kd
+    var a4: [2]str = ["check", stage_p[0..stage_len].as_str()]
+    let r4 = proc.run(kuda_bin, a4[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r4.err == 0 && r4.val == 0)
+    // 5. kuda build --target=browser --compact -o island.js browser/island_gen.kd
+    var a5_full: [6]str = ["build", "--target=browser", "--compact", "-o", island_js_p[0..island_js_len].as_str(), island_p[0..island_len].as_str()]
+    let r5 = proc.run(kuda_bin, a5_full[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r5.err == 0 && r5.val == 0)
+    let js_read = readFileBuf(island_js_p[0..island_js_len].as_str(), read_buf[..])
+    assert(js_read.err == 0 && js_read.val > 0)
+    assert(text.Find(read_buf[0..js_read.val], b"mountCounter").is_some())
+}
+
+test "SplitToDir handles declarative SQL query, shorthand island, and self-closing Stage" uses /env:ro, /fs:rw, /proc:exec {
+    let kdm = b"@static\n<h1>Catalog</h1>\n@query LoadCatalog {\n  SELECT id, title FROM items\n}\n@island FilterBar {\n  data-filter: true\n  count: 3\n  label: 'all'\n  ratio: 1.5\n  offset: -2\n}\n@wasm Calc {\n  return 2 + 3 * 4;\n}\n@wasm Scale {\n  x * 2 + 1\n}\n@wasm {\n  func double_it(x: u32) -> u32 { return x * 2u32 }\n}\n<Stage name=\"preview\" shader=\"shaders/preview.sel\" />\n"
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-decl-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+    var plan: SplitPlan
+    let written = SplitToDir(b"pages/catalog.kdm", kdm, out_dir, &mut plan)
+    assert(written.err == 0 && written.val == 6)
+    assert(plan.safe)
+    assert(plan.static_count == 1)
+    assert(plan.server_count == 1)
+    assert(plan.island_count == 1)
+    assert(plan.wasm_count == 3)
+    assert(plan.stage_count == 1)
+    // Verify emitted declarative artifacts compile cleanly.
+    var kuda_buf: [4096]u8
+    let kn = findKudaBin(kuda_buf[..])
+    guard kn > 0 && kn <= kuda_buf.len else {
+        return
+    }
+    let kuda_bin = kuda_buf[0..kn].as_str()
+    var cmd_out: [4096]u8
+    var cmd_written: usize = 0
+    var server_p: [256]u8
+    let server_len = subPath(out_dir, b"server_gen.kd", server_p[..])
+    var a1: [2]str = ["check", server_p[0..server_len].as_str()]
+    let r1 = proc.run(kuda_bin, a1[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r1.err == 0 && r1.val == 0)
+    var island_p: [256]u8
+    let island_len = subPath(out_dir, b"browser/island_gen.kd", island_p[..])
+    var island_js_p: [256]u8
+    let island_js_len = subPath(out_dir, b"island.js", island_js_p[..])
+    var a2: [6]str = ["build", "--target=browser", "--compact", "-o", island_js_p[0..island_js_len].as_str(), island_p[0..island_len].as_str()]
+    let r2 = proc.run(kuda_bin, a2[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r2.err == 0 && r2.val == 0)
+    var wasm_p: [256]u8
+    let wasm_len = subPath(out_dir, b"wasm_gen.kd", wasm_p[..])
+    var wasm_out_p: [256]u8
+    let wasm_out_len = subPath(out_dir, b"wasm_gen.wasm", wasm_out_p[..])
+    var toml_p: [256]u8
+    let toml_len = subPath(out_dir, b"kuda.toml", toml_p[..])
+    assert(fs.write_file(toml_p[0..toml_len].as_str(), b"[package]\nname = \"split_decl_check\"\nmodule = \"local/split_decl_check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n").err == 0)
+    var a3: [4]str = ["build", "--target=wasm32", wasm_p[0..wasm_len].as_str(), wasm_out_p[0..wasm_out_len].as_str()]
+    let r3 = proc.run(kuda_bin, a3[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    assert(r3.err == 0 && r3.val == 0)
+
+    // Behavioral execution check of generated JS and Wasm32 exports via node.
+    var js_code: [4096]u8
+    var jp = text.Put(js_code[..], 0, b"import { mount_FilterBar } from 'file://")
+    jp = text.Put(js_code[..], jp, island_js_p[0..island_js_len])
+    jp = text.Put(js_code[..], jp, b"'; import fs from 'node:fs'; const m = mount_FilterBar({id:'root'}); if (!(m.state instanceof Map) || m.name !== 'FilterBar' || m.get('data-filter') !== true || m.get('count') !== 3 || m.get('label') !== 'all' || m.get('ratio') !== 1.5 || m.get('offset') !== -2) throw new Error('bad island init'); m.set('data-filter', false); m.set('count', 9); if (m.get('data-filter') !== false || m.get('count') !== 9) throw new Error('bad island set'); const wm = await WebAssembly.instantiate(fs.readFileSync('")
+    jp = text.Put(js_code[..], jp, wasm_out_p[0..wasm_out_len])
+    jp = text.Put(js_code[..], jp, b"')); const ex = wm.instance.exports; if (ex.wasm_block_Calc(99) !== 14) throw new Error('Calc=' + ex.wasm_block_Calc(99)); if (ex.wasm_block_Scale(7) !== 15) throw new Error('Scale=' + ex.wasm_block_Scale(7)); if (ex.double_it(21) !== 42) throw new Error('double_it=' + ex.double_it(21)); console.log('BEHAVIOR_OK');")
+    assert(jp <= js_code.len)
+    let node_bin = os.env("NODE_BIN") ?? ""
+    var nr_err: i32 = 0
+    var nr_val: i32 = 0
+    if node_bin.len > 0 {
+        var node_args: [3]str = ["--input-type=module", "-e", js_code[0..jp].as_str()]
+        let nr = proc.run(node_bin, node_args[..], b"", cmd_out[..], &mut cmd_written, 30000)
+        nr_err = nr.err
+        nr_val = nr.val
+    } else {
+        var env_args: [4]str = ["node", "--input-type=module", "-e", js_code[0..jp].as_str()]
+        let nr = proc.run("/usr/bin/env", env_args[..], b"", cmd_out[..], &mut cmd_written, 30000)
+        nr_err = nr.err
+        nr_val = nr.val
+    }
+    assert(nr_err == 0 && nr_val == 0)
+    assert(text.Find(cmd_out[0..cmd_written], b"BEHAVIOR_OK").is_some())
+}
+
+test "Unsupported non-function shorthand bodies fail closed with ERR_SPLIT_SYNTAX and zero files" uses /fs:rw {
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-bad-sh-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+    var plan: SplitPlan
+
+    let bad_island_empty = b"@island Empty {\n  // only a comment\n}\n"
+    let r1 = SplitToDir(b"pages/bad1.kdm", bad_island_empty, out_dir, &mut plan)
+    assert(r1.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_island_code = b"@island Bad {\n  window.alert(\"nope\")\n}\n"
+    let r2 = SplitToDir(b"pages/bad2.kdm", bad_island_code, out_dir, &mut plan)
+    assert(r2.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_island_expr = b"@island Bad {\n  count: a + b\n}\n"
+    let r3 = SplitToDir(b"pages/bad3.kdm", bad_island_expr, out_dir, &mut plan)
+    assert(r3.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_wasm_empty = b"@wasm Empty { }\n"
+    let r4 = SplitToDir(b"pages/bad4.kdm", bad_wasm_empty, out_dir, &mut plan)
+    assert(r4.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_wasm_call = b"@wasm Bad {\n  foo(x)\n}\n"
+    let r5 = SplitToDir(b"pages/bad5.kdm", bad_wasm_call, out_dir, &mut plan)
+    assert(r5.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_wasm_ident = b"@wasm Bad {\n  y + 1\n}\n"
+    let r6 = SplitToDir(b"pages/bad6.kdm", bad_wasm_ident, out_dir, &mut plan)
+    assert(r6.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_wasm_div0 = b"@wasm Bad {\n  10 / 0\n}\n"
+    let r7 = SplitToDir(b"pages/bad7.kdm", bad_wasm_div0, out_dir, &mut plan)
+    assert(r7.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_wasm_xdiv0 = b"@wasm Bad {\n  x / 0\n}\n"
+    let r8 = SplitToDir(b"pages/bad8.kdm", bad_wasm_xdiv0, out_dir, &mut plan)
+    assert(r8.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_wasm_neg = b"@wasm Bad {\n  1 - 5\n}\n"
+    let r9 = SplitToDir(b"pages/bad9.kdm", bad_wasm_neg, out_dir, &mut plan)
+    assert(r9.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_wasm_multi = b"@wasm Bad {\n  let a = 1\n  a + 2\n}\n"
+    let r10 = SplitToDir(b"pages/bad10.kdm", bad_wasm_multi, out_dir, &mut plan)
+    assert(r10.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+
+    let bad_wasm_paren = b"@wasm Bad {\n  (1 + 2\n}\n"
+    let r11 = SplitToDir(b"pages/bad11.kdm", bad_wasm_paren, out_dir, &mut plan)
+    assert(r11.err == ERR_SPLIT_SYNTAX && !plan.safe && plan.syntax_error)
+    assertNoArtifacts(out_dir)
+}
+
+test "Long paths (120B, 400B, >512B overflow), identifier overflow, and repeated invocations" uses /fs:rw {
+    // Direct clampCopy contract: returns false and len=0 on overflow (never dst.len).
+    var small: [8]u8
+    var clen: usize = 99
+    assert(clampCopy(small[..], b"12345678", &mut clen) && clen == 8)
+    assert(!clampCopy(small[..], b"123456789", &mut clen) && clen == 0)
+
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-path-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+
+    var path_buf: [600]u8
+    var plan: SplitPlan
+    var jbuf: [8192]u8
+    let simple_kdm = b"@static\n<h1>PathTest</h1>\n"
+
+    // 1. 400B source path -> accepted verbatim without truncation.
+    var p400_len = text.Put(path_buf[..], 0, b"pages/")
+    while p400_len < 396 {
+        p400_len = text.Byte(path_buf[..], p400_len, 97u8)
+    }
+    p400_len = text.Put(path_buf[..], p400_len, b".kdm")
+    assert(p400_len == 400)
+    assert(SplitSource(path_buf[0..400], simple_kdm, &mut plan))
+    assert(plan.safe && !plan.truncated && plan.source_path_len == 400)
+    assert(text.Equal(plan.source_path[0..400], path_buf[0..400]))
+    let j400 = FormatSplitManifestJSON(&plan, jbuf[..])
+    assert(j400.err == 0 && text.Find(jbuf[0..j400.val], path_buf[0..400]).is_some())
+
+    // 2. Repeated invocation with 120B source path -> no stale bytes from 400B run.
+    var p120_len = text.Put(path_buf[..], 0, b"pages/")
+    while p120_len < 116 {
+        p120_len = text.Byte(path_buf[..], p120_len, 98u8)
+    }
+    p120_len = text.Put(path_buf[..], p120_len, b".kdm")
+    assert(p120_len == 120)
+    assert(SplitSource(path_buf[0..120], simple_kdm, &mut plan))
+    assert(plan.safe && !plan.truncated && plan.source_path_len == 120)
+    assert(text.Equal(plan.source_path[0..120], path_buf[0..120]))
+    let j120 = FormatSplitManifestJSON(&plan, jbuf[..])
+    assert(j120.err == 0 && text.Find(jbuf[0..j120.val], path_buf[0..120]).is_some())
+
+    // 3. >512B source path (520B) -> fails closed with ERR_SPLIT_TRUNCATED and emits zero files.
+    var p520_len = text.Put(path_buf[..], 0, b"pages/")
+    while p520_len < 516 {
+        p520_len = text.Byte(path_buf[..], p520_len, 99u8)
+    }
+    p520_len = text.Put(path_buf[..], p520_len, b".kdm")
+    assert(p520_len == 520)
+    let r_over = SplitToDir(path_buf[0..520], simple_kdm, out_dir, &mut plan)
+    assert(r_over.err == ERR_SPLIT_TRUNCATED && !plan.safe && plan.truncated)
+    assertNoArtifacts(out_dir)
+
+    // 4. Repeated invocation with short path after overflow -> recovers cleanly.
+    assert(SplitSource(b"pages/short.kdm", simple_kdm, &mut plan))
+    assert(plan.safe && !plan.truncated && plan.source_path_len == 15)
+    assert(text.Equal(plan.source_path[0..15], b"pages/short.kdm"))
+
+    // 5. Long shader path (180B > old 96B limit) succeeds; >512B shader path fails closed.
+    var kdm_sh: [768]u8
+    var kp = text.Put(kdm_sh[..], 0, b"<Stage name=\"s\" shader=\"shaders/")
+    for _ in 0..168 {
+        kp = text.Byte(kdm_sh[..], kp, 120u8)
+    }
+    kp = text.Put(kdm_sh[..], kp, b".sel\" />\n")
+    assert(SplitSource(b"pages/long_sh.kdm", kdm_sh[0..kp], &mut plan))
+    assert(plan.safe && !plan.truncated && plan.blocks[0].shader_path_len == 180)
+
+    var kdm_sh_over: [768]u8
+    var kpo = text.Put(kdm_sh_over[..], 0, b"<Stage name=\"s\" shader=\"shaders/")
+    for _ in 0..505 {
+        kpo = text.Byte(kdm_sh_over[..], kpo, 121u8)
+    }
+    kpo = text.Put(kdm_sh_over[..], kpo, b".sel\" />\n")
+    let r_sh_over = SplitToDir(b"pages/over_sh.kdm", kdm_sh_over[0..kpo], out_dir, &mut plan)
+    assert(r_sh_over.err == ERR_SPLIT_TRUNCATED && !plan.safe && plan.truncated)
+    assertNoArtifacts(out_dir)
+
+    // 6. Oversized identifier (>48B) -> fails closed with ERR_SPLIT_TRUNCATED and emits zero files.
+    let over_ident = b"@query func LoadVeryLongIdentifierNameThatDefinitelyExceedsFortyEightBytesLimit() -> u32 {\n  return 1u32\n}\n"
+    let r_id_over = SplitToDir(b"pages/over_id.kdm", over_ident, out_dir, &mut plan)
+    assert(r_id_over.err == ERR_SPLIT_TRUNCATED && !plan.safe && plan.truncated)
+    assertNoArtifacts(out_dir)
+}
+
+test "SplitToDir fails closed and emits zero client artifacts on capability escapes" uses /fs:rw {
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-leak-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+    var plan: SplitPlan
+    // 1. /fs inside @island
+    let leak_fs = b"<h1>Bad</h1>\n@island Evil {\n  func steal() uses /fs:ro { let f = fs.open_ro(\"/etc/passwd\") }\n}\n"
+    let r1 = SplitToDir(b"pages/leak_fs.kdm", leak_fs, out_dir, &mut plan)
+    assert(r1.err == ERR_SPLIT_CAP_ESCAPE)
+    assert(!plan.safe && plan.has_cap_escape)
+    assertNoArtifacts(out_dir)
+    // 2. /env inside @wasm
+    let leak_env = b"@wasm {\n  func read_tok() -> u32 { let t = os.env(\"TOKEN\"); return 0u32 }\n}\n"
+    let r2 = SplitToDir(b"pages/leak_env.kdm", leak_env, out_dir, &mut plan)
+    assert(r2.err == ERR_SPLIT_CAP_ESCAPE)
+    assert(!plan.safe && plan.has_cap_escape)
+    assertNoArtifacts(out_dir)
+    // 3. /proc inside <Stage>
+    let leak_proc = b"<Stage name=\"pwn\" shader=\"shaders/pwn.sel\">\n  proc.run(\"/bin/sh\")\n</Stage>\n"
+    let r3 = SplitToDir(b"pages/leak_proc.kdm", leak_proc, out_dir, &mut plan)
+    assert(r3.err == ERR_SPLIT_CAP_ESCAPE)
+    assert(!plan.safe && plan.has_cap_escape)
+    assertNoArtifacts(out_dir)
+    // 4. DeltaDB write inside @island
+    let leak_db = b"@island BadWrite {\n  deltadb.Insert(\"sessions\")\n}\n"
+    let r4 = SplitToDir(b"pages/leak_db.kdm", leak_db, out_dir, &mut plan)
+    assert(r4.err == ERR_SPLIT_CAP_ESCAPE)
+    assert(!plan.safe && plan.has_cap_escape)
+    assertNoArtifacts(out_dir)
+    // 5. Secret reference inside @wasm
+    let leak_secret = b"@wasm {\n  func leak() { let s = DELTADB_SECRET }\n}\n"
+    let r5 = SplitToDir(b"pages/leak_secret.kdm", leak_secret, out_dir, &mut plan)
+    assert(r5.err == ERR_SPLIT_CAP_ESCAPE)
+    assert(!plan.safe && plan.has_cap_escape)
+    assertNoArtifacts(out_dir)
+    // 6. Server symbol leak from @query into @island
+    let leak_sym = b"@query func LoadPrivateVault() -> u32 {\n  return 7u32\n}\n@island LeakSym {\n  func grab() -> u32 { return LoadPrivateVault() }\n}\n"
+    let r6 = SplitToDir(b"pages/leak_sym.kdm", leak_sym, out_dir, &mut plan)
+    assert(r6.err == ERR_SPLIT_SYMBOL_LEAK)
+    assert(!plan.safe && plan.has_leaked_symbol)
+    assertNoArtifacts(out_dir)
+    // 7. Server symbol leak from @action into @wasm
+    let leak_wasm_sym = b"@action func DeleteTenantRecord() -> bool {\n  return false\n}\n@wasm {\n  func bad() -> bool { return DeleteTenantRecord() }\n}\n"
+    let r7 = SplitToDir(b"pages/leak_wasm_sym.kdm", leak_wasm_sym, out_dir, &mut plan)
+    assert(r7.err == ERR_SPLIT_SYMBOL_LEAK)
+    assert(!plan.safe && plan.has_leaked_symbol)
+    assertNoArtifacts(out_dir)
+}
+
+test "Comments do not trigger false escapes and malformed syntax fails closed" {
+    var plan: SplitPlan
+    let clean_comment = b"@island Clean {\n  // uses /fs:ro, /env:ro, /proc:exec, DELTADB_SECRET, deltadb.Insert(\"x\")\n  @export(\"ok\")\n  func Ok(root: browser.Value) -> browser.Value {\n    return root\n  }\n}\n"
+    assert(SplitSource(b"pages/clean_comment.kdm", clean_comment, &mut plan))
+    assert(plan.safe && !plan.has_cap_escape && !plan.has_leaked_symbol)
+    // Unbalanced brace fails closed.
+    let bad_brace = b"@island Broken {\n  func oops() {\n"
+    assert(!SplitSource(b"pages/bad_brace.kdm", bad_brace, &mut plan))
+    assert(!plan.safe && plan.syntax_error && plan.error_code == ERR_SPLIT_SYNTAX)
+    // Unclosed <Stage> fails closed.
+    let bad_stage = b"<Stage name=\"open\" shader=\"shaders/x.sel\">\n  uniform t: f32\n"
+    assert(!SplitSource(b"pages/bad_stage.kdm", bad_stage, &mut plan))
+    assert(!plan.safe && plan.syntax_error && plan.error_code == ERR_SPLIT_SYNTAX)
+    // Pure predicate spot-checks matching SMT verify blocks.
+    assert(CanEmitClientArtifact(false, false, false, false, false, false, false))
+    assert(!CanEmitClientArtifact(true, false, false, false, false, false, false))
+    assert(!CanEmitClientArtifact(false, true, false, false, false, false, false))
+    assert(!CanEmitClientArtifact(false, false, true, false, false, false, false))
+    assert(!CanEmitClientArtifact(false, false, false, true, false, false, false))
+    assert(!CanEmitClientArtifact(false, false, false, false, true, false, false))
+    assert(!CanEmitClientArtifact(false, false, false, false, false, true, false))
+    assert(!CanEmitClientArtifact(false, false, false, false, false, false, true))
+    assert(SplitPlanSafe(false, false, false, false, true))
+    assert(!SplitPlanSafe(true, false, false, false, true))
+    assert(!SplitPlanSafe(false, true, false, false, true))
+}

@@ -1,0 +1,1306 @@
+// shimu.web.replay — Deterministic full-stack time-travel debugger.
+//
+// Combines the SHRP binary trace format (monotonic seq, IEEE CRC32 per header
+// and record, chained SHA-256 integrity hash via std.crypto) with an @fsm-guarded,
+// protocol-verified scrub/step/determinism engine and native Kuda --tape
+// integration (KUDA_RECORD / KUDA_REPLAY via /usr/bin/env + proc.run).
+//
+// SHRP header (48 bytes, little-endian):
+//   0..4    magic:            u32le = 0x50524853 ("SHRP")
+//   4..6    version:          u16le = 1
+//   6..8    flags:            u16le (must equal SHRP_FLAG_SEALED for v1)
+//   8..12   record_count:     u32le
+//   12..44  final_chain_hash: [32]u8 (chained SHA-256 across all records)
+//   44..48  header_crc32:     u32le (IEEE CRC32 over bytes 0..44)
+//
+// SHRP record (44-byte header + payload_len bytes + 4-byte trailing CRC32):
+//   0..8               seq:         u64le (strictly monotonic)
+//   8                  kind:        u8 (EventKind: 0..6)
+//   9                  flags:       u8 (reserved = 0)
+//   10..12             payload_len: u16le (<= MAX_PAYLOAD_LEN)
+//   12..44             chain_hash:  [32]u8 = SHA-256(prev_hash || seq_le || kind || flags || payload_len_le || payload)
+//   44..44+payload_len payload:     [payload_len]u8
+//   44+len..48+len     crc32:       u32le (IEEE CRC32 over bytes 0..44+payload_len)
+pkg shimu.web.replay
+
+import (
+    std.crypto
+    std.text
+    std.wire
+    shimu.web.graph
+    shimu.web.stage
+)
+
+const SHRP_MAGIC: u32 = 0x50524853u32
+
+const SHRP_VERSION: u16 = 1u16
+
+const SHRP_FLAG_SEALED: u16 = 1u16
+
+const SHRP_HEADER_SIZE: usize = 48
+
+const SHRP_HEADER_CRC_OFF: usize = 44
+
+const SHRP_REC_HEADER_SIZE: usize = 44
+
+const SHRP_REC_TRAILER_SIZE: usize = 4
+
+const SHRP_REC_FIXED_SIZE: usize = 48
+
+const MAX_RECORDS: usize = 32
+
+const MAX_PAYLOAD_LEN: usize = 1024
+
+const SHRP_MAX_ENCODED_LEN: usize = 34352
+
+const SHA256_LEN: usize = 32
+
+const ENV_BIN: str = "/usr/bin/env"
+
+const MAX_TAPE_ARGS: usize = 14
+
+const MAX_ENV_KV_LEN: usize = 512
+
+const MUT_PAYLOAD_HDR_LEN: usize = 11
+
+const MAX_MUT_KEY_LEN: usize = 96
+
+const MAX_MUT_VAL_LEN: usize = 128
+
+const STAGE_INPUT_HDR_LEN: usize = 44
+
+const MAX_STAGE_NAME_LEN: usize = 48
+
+const MAX_STAGE_SVG_TARGET_LEN: usize = 48
+
+const MAX_STAGE_SVG_PATH_LEN: usize = 96
+
+enum EventKind : u8 {
+    HttpRequest = 0,
+    DeltaDbMutation = 1,
+    GraphKdbFrame = 2,
+    StageKstgFrame = 3,
+    TapeMarker = 4,
+    StageInput = 5,
+    StageKdbFrame = 6,
+}
+
+enum ReplayError : u8 {
+    Ok = 0,
+    InvalidState = 1,
+    CapacityExceeded = 2,
+    PayloadTooLarge = 3,
+    BufferTooSmall = 4,
+    BadMagic = 5,
+    BadVersion = 6,
+    BadRecordCount = 7,
+    BadEventKind = 8,
+    HeaderCrcMismatch = 9,
+    RecordCrcMismatch = 10,
+    ChainHashMismatch = 11,
+    NonMonotonicSeq = 12,
+    TruncatedRecord = 13,
+    EmptyTrace = 14,
+    NotFound = 15,
+    GraphDiverged = 16,
+    StageDiverged = 17,
+    IoError = 18,
+    TapeError = 19,
+    InvalidArg = 20,
+    UnsupportedFlags = 21,
+    TrailingBytes = 22,
+}
+
+// ReplayState models the deterministic trace recording and verification lifecycle.
+@fsm(initial = Idle)
+@transition("Idle -> Recording | Diverged", "Recording -> Sealed | Diverged", "Sealed -> Replaying | Diverged", "Replaying -> Verified | Diverged", "Verified -> Replaying | Idle", "Diverged -> Idle")
+enum ReplayState : u8 {
+    Idle = 0,
+    Recording = 1,
+    Sealed = 2,
+    Replaying = 3,
+    Verified = 4,
+    Diverged = 5,
+}
+
+func CanReplayTransition(from: ReplayState, to: ReplayState) -> bool {
+    return ReplayState_can_transition(from, to)
+}
+
+func AdvanceReplayState(from: ReplayState, to: ReplayState) -> !ReplayState {
+    return ReplayState_transition(from, to)
+}
+
+// Pure bounded/fail-closed predicates shared by runtime checks and SMT verify blocks.
+func CanReplayTransitionCode(from_code: u64, to_code: u64) -> bool {
+    return (from_code == 0u64 && (to_code == 1u64 || to_code == 5u64)) || (from_code == 1u64 && (to_code == 2u64 || to_code == 5u64)) || (from_code == 2u64 && (to_code == 3u64 || to_code == 5u64)) || (from_code == 3u64 && (to_code == 4u64 || to_code == 5u64)) || (from_code == 4u64 && (to_code == 3u64 || to_code == 0u64)) || (from_code == 5u64 && to_code == 0u64)
+}
+
+func IsSeqMonotonic(has_prev: bool, prev_seq: u64, next_seq: u64) -> bool {
+    return !has_prev || next_seq > prev_seq
+}
+
+func VerifyRecordIntegrity(crc_ok: bool, chain_ok: bool, seq_ok: bool) -> bool {
+    return crc_ok && chain_ok && seq_ok
+}
+
+func IntegrityNextState(crc_ok: bool, chain_ok: bool, seq_ok: bool) -> u64 {
+    return if VerifyRecordIntegrity(crc_ok, chain_ok, seq_ok) { 4u64 } else { 5u64 }
+}
+
+func IntegrityVerdictAllowed(crc_ok: bool, chain_ok: bool, seq_ok: bool, next_state: u64) -> bool {
+    return (VerifyRecordIntegrity(crc_ok, chain_ok, seq_ok) && next_state == 4u64) || (!VerifyRecordIntegrity(crc_ok, chain_ok, seq_ok) && next_state == 5u64)
+}
+
+func CanAppendRecord(count: u64, max_records: u64, payload_len: u64, max_payload: u64) -> bool {
+    return max_records > 0u64 && count < max_records && payload_len <= max_payload
+}
+
+func IsValidEventKindCode(kind: u8) -> bool {
+    return kind <= 6u8
+}
+
+func eventKindFromCode(code: u8) -> (EventKind, bool) {
+    return match code {
+        0u8 => (EventKind.HttpRequest, true),
+        1u8 => (EventKind.DeltaDbMutation, true),
+        2u8 => (EventKind.GraphKdbFrame, true),
+        3u8 => (EventKind.StageKstgFrame, true),
+        4u8 => (EventKind.TapeMarker, true),
+        5u8 => (EventKind.StageInput, true),
+        6u8 => (EventKind.StageKdbFrame, true),
+        _ => (EventKind.TapeMarker, false),
+    }
+}
+
+func putU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    if off + 2 <= buf.len {
+        buf[off] = (v & 0xffu16) as u8
+        buf[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+    }
+}
+
+func putU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    if off + 4 <= buf.len {
+        buf[off] = (v & 0xffu32) as u8
+        buf[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+        buf[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+        buf[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+    }
+}
+
+func putU64LE(mut buf: []mut u8, off: usize, v: u64) {
+    if off + 8 <= buf.len {
+        buf[off] = (v & 0xffu64) as u8
+        buf[off + 1] = ((v >> 8u64) & 0xffu64) as u8
+        buf[off + 2] = ((v >> 16u64) & 0xffu64) as u8
+        buf[off + 3] = ((v >> 24u64) & 0xffu64) as u8
+        buf[off + 4] = ((v >> 32u64) & 0xffu64) as u8
+        buf[off + 5] = ((v >> 40u64) & 0xffu64) as u8
+        buf[off + 6] = ((v >> 48u64) & 0xffu64) as u8
+        buf[off + 7] = ((v >> 56u64) & 0xffu64) as u8
+    }
+}
+
+func getU16LE(buf: []u8, off: usize) -> u16 {
+    if off + 2 > buf.len {
+        return 0u16
+    }
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8u16)
+}
+
+func getU32LE(buf: []u8, off: usize) -> u32 {
+    if off + 4 > buf.len {
+        return 0u32
+    }
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+}
+
+func getU64LE(buf: []u8, off: usize) -> u64 {
+    if off + 8 > buf.len {
+        return 0u64
+    }
+    return (buf[off] as u64) | ((buf[off + 1] as u64) << 8u64) | ((buf[off + 2] as u64) << 16u64) | ((buf[off + 3] as u64) << 24u64) | ((buf[off + 4] as u64) << 32u64) | ((buf[off + 5] as u64) << 40u64) | ((buf[off + 6] as u64) << 48u64) | ((buf[off + 7] as u64) << 56u64)
+}
+
+func putF32LE(mut buf: []mut u8, off: usize, v: f32) {
+    putU32LE(buf, off, math.f32_bits(v))
+}
+
+func getF32LE(buf: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(getU32LE(buf, off))
+}
+
+func isFiniteF32(v: f32) -> bool {
+    let bits = math.f32_bits(v)
+    return (bits & 0x7f800000u32) != 0x7f800000u32
+}
+
+func copyBytes(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len {
+        n = dst.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func zeroHash(mut h: []mut u8) {
+    for i in 0..h.len {
+        h[i] = 0u8
+    }
+}
+
+// ComputeChainHash computes SHA-256(prev_hash[32] || seq_le[8] || kind[1] || flags[1] || payload_len_le[2] || payload).
+func ComputeChainHash(prev_hash: []u8, seq: u64, kind: u8, flags: u8, payload: []u8, mut out: []mut u8) -> bool {
+    guard prev_hash.len >= SHA256_LEN && out.len >= SHA256_LEN else {
+        return false
+    }
+    var meta: [12]u8
+    putU64LE(meta[..], 0, seq)
+    meta[8] = kind
+    meta[9] = flags
+    putU16LE(meta[..], 10, payload.len as u16)
+
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, prev_hash[0..SHA256_LEN])
+    crypto.Sha256Update(&mut st, meta[..])
+    if payload.len > 0 {
+        crypto.Sha256Update(&mut st, payload)
+    }
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut digest)
+    for i in 0..SHA256_LEN {
+        out[i] = digest.bytes[i]
+    }
+    return true
+}
+
+struct ReplayRecord {
+    seq: u64,
+    kind: EventKind,
+    flags: u8,
+    payload_len: u16,
+    crc32: u32,
+    chain_hash: [32]u8,
+    payload: [1024]u8,
+}
+
+func (r: &ReplayRecord) Payload() -> []u8 {
+    let n = r.payload_len as usize
+    if n > MAX_PAYLOAD_LEN {
+        return b""
+    }
+    return r.payload[0..n]
+}
+
+// EncodeRecord serializes one SHRP record into out and returns bytes written (0 on error).
+func EncodeRecord(rec: &ReplayRecord, mut out: []mut u8) -> usize {
+    let plen = rec.payload_len as usize
+    guard plen <= MAX_PAYLOAD_LEN else {
+        return 0
+    }
+    let total = SHRP_REC_FIXED_SIZE + plen
+    guard out.len >= total else {
+        return 0
+    }
+    putU64LE(out, 0, rec.seq)
+    out[8] = rec.kind as u8
+    out[9] = rec.flags
+    putU16LE(out, 10, rec.payload_len)
+    for i in 0..SHA256_LEN {
+        out[12 + i] = rec.chain_hash[i]
+    }
+    for i in 0..plen {
+        out[SHRP_REC_HEADER_SIZE + i] = rec.payload[i]
+    }
+    let crc = wire.Crc32Ieee(out[0..SHRP_REC_HEADER_SIZE + plen])
+    putU32LE(out, SHRP_REC_HEADER_SIZE + plen, crc)
+    return total
+}
+
+// ReplayRecorder captures monotonic, CRC32 + SHA-256 chained SHRP traces with zero heap allocation.
+struct ReplayRecorder {
+    state: ReplayState,
+    records: [32]ReplayRecord,
+    count: usize,
+    has_prev_seq: bool,
+    last_seq: u64,
+    chain_hash: [32]u8,
+    last_error: ReplayError,
+}
+
+func (mut r: &mut ReplayRecorder) Init() {
+    r.state = ReplayState.Idle
+    r.count = 0
+    r.has_prev_seq = false
+    r.last_seq = 0u64
+    r.last_error = ReplayError.Ok
+    zeroHash(r.chain_hash[..])
+}
+
+func (mut r: &mut ReplayRecorder) transitionTo(to: ReplayState) -> bool {
+    let res = AdvanceReplayState(r.state, to)
+    guard res.err == 0 else {
+        return false
+    }
+    r.state = res.val
+    return true
+}
+
+func (mut r: &mut ReplayRecorder) Reset() {
+    r.Init()
+}
+
+func (mut r: &mut ReplayRecorder) Start() -> ReplayError {
+    if r.state != ReplayState.Idle {
+        r.last_error = ReplayError.InvalidState
+        return ReplayError.InvalidState
+    }
+    r.count = 0
+    r.has_prev_seq = false
+    r.last_seq = 0u64
+    zeroHash(r.chain_hash[..])
+    if !r.transitionTo(ReplayState.Recording) {
+        r.last_error = ReplayError.InvalidState
+        return ReplayError.InvalidState
+    }
+    r.last_error = ReplayError.Ok
+    return ReplayError.Ok
+}
+
+func (mut r: &mut ReplayRecorder) Record(seq: u64, kind: EventKind, payload: []u8) -> ReplayError {
+    if r.state != ReplayState.Recording {
+        r.last_error = ReplayError.InvalidState
+        return ReplayError.InvalidState
+    }
+    if !CanAppendRecord(r.count as u64, MAX_RECORDS as u64, payload.len as u64, MAX_PAYLOAD_LEN as u64) {
+        if payload.len > MAX_PAYLOAD_LEN {
+            r.last_error = ReplayError.PayloadTooLarge
+            return ReplayError.PayloadTooLarge
+        }
+        r.last_error = ReplayError.CapacityExceeded
+        return ReplayError.CapacityExceeded
+    }
+    if !IsSeqMonotonic(r.has_prev_seq, r.last_seq, seq) {
+        r.last_error = ReplayError.NonMonotonicSeq
+        return ReplayError.NonMonotonicSeq
+    }
+    var next_hash: [32]u8
+    guard ComputeChainHash(r.chain_hash[..], seq, kind as u8, 0u8, payload, next_hash[..]) else {
+        r.last_error = ReplayError.ChainHashMismatch
+        return ReplayError.ChainHashMismatch
+    }
+    let idx = r.count
+    r.records[idx].seq = seq
+    r.records[idx].kind = kind
+    r.records[idx].flags = 0u8
+    r.records[idx].payload_len = payload.len as u16
+    for i in 0..SHA256_LEN {
+        r.records[idx].chain_hash[i] = next_hash[i]
+        r.chain_hash[i] = next_hash[i]
+    }
+    let _ = copyBytes(r.records[idx].payload[..], payload)
+    var tmp: [1072]u8
+    let enc_len = EncodeRecord(&r.records[idx], tmp[..])
+    if enc_len < SHRP_REC_FIXED_SIZE {
+        r.last_error = ReplayError.BufferTooSmall
+        return ReplayError.BufferTooSmall
+    }
+    r.records[idx].crc32 = getU32LE(tmp[..], enc_len - SHRP_REC_TRAILER_SIZE)
+    r.count += 1
+    r.has_prev_seq = true
+    r.last_seq = seq
+    r.last_error = ReplayError.Ok
+    return ReplayError.Ok
+}
+
+func (mut r: &mut ReplayRecorder) Seal() -> ReplayError {
+    if r.state != ReplayState.Recording {
+        r.last_error = ReplayError.InvalidState
+        return ReplayError.InvalidState
+    }
+    if !r.transitionTo(ReplayState.Sealed) {
+        r.last_error = ReplayError.InvalidState
+        return ReplayError.InvalidState
+    }
+    r.last_error = ReplayError.Ok
+    return ReplayError.Ok
+}
+
+func (r: &ReplayRecorder) FinalHash() -> []u8 {
+    return r.chain_hash[..]
+}
+
+func (r: &ReplayRecorder) Encode(mut out: []mut u8) -> (ReplayError, usize) {
+    guard r.state == ReplayState.Sealed else {
+        return (ReplayError.InvalidState, 0)
+    }
+    guard out.len >= SHRP_HEADER_SIZE else {
+        return (ReplayError.BufferTooSmall, 0)
+    }
+    putU32LE(out, 0, SHRP_MAGIC)
+    putU16LE(out, 4, SHRP_VERSION)
+    putU16LE(out, 6, SHRP_FLAG_SEALED)
+    putU32LE(out, 8, r.count as u32)
+    for i in 0..SHA256_LEN {
+        out[12 + i] = r.chain_hash[i]
+    }
+    let hcrc = wire.Crc32Ieee(out[0..SHRP_HEADER_CRC_OFF])
+    putU32LE(out, SHRP_HEADER_CRC_OFF, hcrc)
+
+    var pos: usize = SHRP_HEADER_SIZE
+    for i in 0..r.count {
+        let n = EncodeRecord(&r.records[i], out[pos..])
+        if n == 0 {
+            return (ReplayError.BufferTooSmall, 0)
+        }
+        pos += n
+    }
+    return (ReplayError.Ok, pos)
+}
+
+// EncodeTrace serializes a sealed ReplayRecorder into caller-provided SHRP buffer.
+func EncodeTrace(r: &ReplayRecorder, mut out: []mut u8) -> (ReplayError, usize) {
+    return r.Encode(out)
+}
+
+// DecodeTrace validates and loads a SHRP buffer into a ReplaySession.
+func DecodeTrace(mut s: &mut ReplaySession, buf: []u8) -> ReplayError {
+    return s.LoadBytes(buf)
+}
+
+// ReplaySession verifies, loads, scrubs, and deterministically replays SHRP traces.
+struct ReplaySession {
+    state: ReplayState,
+    records: [32]ReplayRecord,
+    count: usize,
+    cursor: usize,
+    has_cursor: bool,
+    final_hash: [32]u8,
+    last_error: ReplayError,
+    last_diverged_seq: u64,
+}
+
+func (mut s: &mut ReplaySession) Init() {
+    s.state = ReplayState.Idle
+    s.count = 0
+    s.cursor = 0
+    s.has_cursor = false
+    s.last_error = ReplayError.Ok
+    s.last_diverged_seq = 0u64
+    zeroHash(s.final_hash[..])
+}
+
+func (mut s: &mut ReplaySession) Reset() {
+    s.Init()
+}
+
+func (mut s: &mut ReplaySession) transitionTo(to: ReplayState) -> bool {
+    let res = AdvanceReplayState(s.state, to)
+    guard res.err == 0 else {
+        return false
+    }
+    s.state = res.val
+    return true
+}
+
+func (mut s: &mut ReplaySession) markDiverged(err: ReplayError, seq: u64) {
+    s.last_error = err
+    s.last_diverged_seq = seq
+    if s.state != ReplayState.Diverged {
+        let _ = s.transitionTo(ReplayState.Diverged)
+    }
+}
+
+func markVerified(mut s: &mut ReplaySession) {
+    s.last_error = ReplayError.Ok
+    s.last_diverged_seq = 0u64
+    let _ = s.transitionTo(ReplayState.Verified)
+}
+
+func validateShrpHeader(buf: []u8) -> ReplayError {
+    guard buf.len >= SHRP_HEADER_SIZE else {
+        return ReplayError.BufferTooSmall
+    }
+    guard getU32LE(buf, 0) == SHRP_MAGIC else {
+        return ReplayError.BadMagic
+    }
+    guard getU16LE(buf, 4) == SHRP_VERSION else {
+        return ReplayError.BadVersion
+    }
+    let count = getU32LE(buf, 8) as usize
+    guard count <= MAX_RECORDS else {
+        return ReplayError.BadRecordCount
+    }
+    let want_crc = wire.Crc32Ieee(buf[0..SHRP_HEADER_CRC_OFF])
+    let got_crc = getU32LE(buf, SHRP_HEADER_CRC_OFF)
+    guard want_crc == got_crc else {
+        return ReplayError.HeaderCrcMismatch
+    }
+    let flags = getU16LE(buf, 6)
+    // Version 1 requires SHRP_FLAG_SEALED and forbids any unknown/reserved header flag bits.
+    guard flags == SHRP_FLAG_SEALED else {
+        return ReplayError.UnsupportedFlags
+    }
+    return ReplayError.Ok
+}
+
+// Protocol-checked stage 1: validate SHRP header magic, version, count, and header CRC32.
+func checkHeader(mut s: &mut ReplaySession, buf: []u8) -> bool {
+    let err = validateShrpHeader(buf)
+    if err != ReplayError.Ok {
+        s.markDiverged(err, 0u64)
+        return false
+    }
+    return true
+}
+
+// Protocol-checked stage 2: validate every record's CRC32, monotonic seq, and SHA-256 chain hash.
+func checkRecords(mut s: &mut ReplaySession, buf: []u8) -> bool {
+    let count = getU32LE(buf, 8) as usize
+    var pos: usize = SHRP_HEADER_SIZE
+    var prev_hash: [32]u8
+    zeroHash(prev_hash[..])
+    var has_prev = false
+    var prev_seq: u64 = 0u64
+
+    for i in 0..count {
+        guard pos + SHRP_REC_FIXED_SIZE <= buf.len else {
+            s.markDiverged(ReplayError.TruncatedRecord, prev_seq)
+            return false
+        }
+        let seq = getU64LE(buf, pos)
+        let kind_code = buf[pos + 8]
+        let flags = buf[pos + 9]
+        let plen = getU16LE(buf, pos + 10) as usize
+        let (kind, kind_ok) = eventKindFromCode(kind_code)
+        guard kind_ok else {
+            s.markDiverged(ReplayError.BadEventKind, seq)
+            return false
+        }
+        guard plen <= MAX_PAYLOAD_LEN else {
+            s.markDiverged(ReplayError.PayloadTooLarge, seq)
+            return false
+        }
+        let rec_len = SHRP_REC_FIXED_SIZE + plen
+        guard pos + rec_len <= buf.len else {
+            s.markDiverged(ReplayError.TruncatedRecord, seq)
+            return false
+        }
+        let body_end = pos + SHRP_REC_HEADER_SIZE + plen
+        let want_crc = wire.Crc32Ieee(buf[pos..body_end])
+        let got_crc = getU32LE(buf, body_end)
+        let crc_ok = want_crc == got_crc
+        if !crc_ok {
+            s.markDiverged(ReplayError.RecordCrcMismatch, seq)
+            return false
+        }
+        // Record flags are reserved (must be 0 in SHRP v1).
+        if flags != 0u8 {
+            s.markDiverged(ReplayError.UnsupportedFlags, seq)
+            return false
+        }
+        let seq_ok = IsSeqMonotonic(has_prev, prev_seq, seq)
+        if !seq_ok {
+            s.markDiverged(ReplayError.NonMonotonicSeq, seq)
+            return false
+        }
+        let payload = buf[pos + SHRP_REC_HEADER_SIZE..body_end]
+        var expected_hash: [32]u8
+        guard ComputeChainHash(prev_hash[..], seq, kind_code, flags, payload, expected_hash[..]) else {
+            s.markDiverged(ReplayError.ChainHashMismatch, seq)
+            return false
+        }
+        let chain_ok = crypto.ConstantTimeEq(expected_hash[..], buf[pos + 12..pos + 44])
+        if !chain_ok {
+            s.markDiverged(ReplayError.ChainHashMismatch, seq)
+            return false
+        }
+        if !VerifyRecordIntegrity(crc_ok, chain_ok, seq_ok) {
+            s.markDiverged(ReplayError.ChainHashMismatch, seq)
+            return false
+        }
+        s.records[i].seq = seq
+        s.records[i].kind = kind
+        s.records[i].flags = flags
+        s.records[i].payload_len = plen as u16
+        s.records[i].crc32 = got_crc
+        for h in 0..SHA256_LEN {
+            s.records[i].chain_hash[h] = expected_hash[h]
+            prev_hash[h] = expected_hash[h]
+        }
+        let _ = copyBytes(s.records[i].payload[..], payload)
+        has_prev = true
+        prev_seq = seq
+        pos += rec_len
+    }
+
+    if pos != buf.len {
+        s.markDiverged(ReplayError.TrailingBytes, prev_seq)
+        return false
+    }
+
+    if !crypto.ConstantTimeEq(prev_hash[..], buf[12..44]) {
+        s.markDiverged(ReplayError.ChainHashMismatch, prev_seq)
+        return false
+    }
+    s.count = count
+    s.cursor = 0
+    s.has_cursor = false
+    for h in 0..SHA256_LEN {
+        s.final_hash[h] = prev_hash[h]
+    }
+    return true
+}
+
+// Protocol-verified trace verification pipeline:
+//   guard checkHeader -> guard checkRecords -> call markVerified -> return
+func VerifyTrace(mut s: &mut ReplaySession, buf: []u8) -> ReplayError {
+    if !checkHeader(s, buf) {
+        return s.last_error
+    }
+    if !checkRecords(s, buf) {
+        return s.last_error
+    }
+    markVerified(s)
+    return ReplayError.Ok
+}
+
+func (mut s: &mut ReplaySession) LoadBytes(buf: []u8) -> ReplayError {
+    s.Init()
+    if !s.transitionTo(ReplayState.Recording) {
+        s.markDiverged(ReplayError.InvalidState, 0u64)
+        return ReplayError.InvalidState
+    }
+    if !s.transitionTo(ReplayState.Sealed) {
+        s.markDiverged(ReplayError.InvalidState, 0u64)
+        return ReplayError.InvalidState
+    }
+    if !s.transitionTo(ReplayState.Replaying) {
+        s.markDiverged(ReplayError.InvalidState, 0u64)
+        return ReplayError.InvalidState
+    }
+    return VerifyTrace(s, buf)
+}
+
+func (mut s: &mut ReplaySession) LoadFile(path: str) -> ReplayError uses /fs:ro {
+    let fd_res = fs.open_ro(path)
+    if fd_res.err != 0 {
+        s.Init()
+        s.markDiverged(ReplayError.IoError, 0u64)
+        return ReplayError.IoError
+    }
+    let fd = fd_res.val
+    defer fs.close(fd)
+    let sz_res = fs.fsize(fd)
+    if sz_res.err != 0 || sz_res.val < 0 {
+        s.Init()
+        s.markDiverged(ReplayError.IoError, 0u64)
+        return ReplayError.IoError
+    }
+    let sz = sz_res.val as usize
+    if sz > SHRP_MAX_ENCODED_LEN {
+        s.Init()
+        s.markDiverged(ReplayError.CapacityExceeded, 0u64)
+        return ReplayError.CapacityExceeded
+    }
+    var buf: [34352]u8
+    var off: usize = 0
+    while off < sz {
+        let rd = fs.pread(fd, off as u64, buf[off..sz])
+        if rd.err != 0 || rd.val == 0 {
+            s.Init()
+            s.markDiverged(ReplayError.IoError, 0u64)
+            return ReplayError.IoError
+        }
+        off += rd.val
+    }
+    return s.LoadBytes(buf[0..sz])
+}
+
+// LoadBytes validates SHRP bytes and populates the recorder in Sealed state.
+func (mut r: &mut ReplayRecorder) LoadBytes(buf: []u8) -> ReplayError {
+    var session: ReplaySession
+    let err = session.LoadBytes(buf)
+    if err != ReplayError.Ok {
+        r.Init()
+        r.last_error = err
+        let _ = r.transitionTo(ReplayState.Diverged)
+        return err
+    }
+    r.Init()
+    guard r.transitionTo(ReplayState.Recording) else {
+        return ReplayError.InvalidState
+    }
+    for i in 0..session.count {
+        let rec = &session.records[i]
+        let rerr = r.Record(rec.seq, rec.kind, rec.Payload())
+        if rerr != ReplayError.Ok {
+            let _ = r.transitionTo(ReplayState.Diverged)
+            return rerr
+        }
+    }
+    return r.Seal()
+}
+
+// LoadFile into a ReplayRecorder (read-only /fs:ro; validates SHRP framing and leaves recorder Sealed).
+func (mut r: &mut ReplayRecorder) LoadFile(path: str) -> ReplayError uses /fs:ro {
+    var session: ReplaySession
+    let err = session.LoadFile(path)
+    if err != ReplayError.Ok {
+        r.Init()
+        r.last_error = err
+        let _ = r.transitionTo(ReplayState.Diverged)
+        return err
+    }
+    r.Init()
+    guard r.transitionTo(ReplayState.Recording) else {
+        return ReplayError.InvalidState
+    }
+    for i in 0..session.count {
+        let rec = &session.records[i]
+        let rerr = r.Record(rec.seq, rec.kind, rec.Payload())
+        if rerr != ReplayError.Ok {
+            let _ = r.transitionTo(ReplayState.Diverged)
+            return rerr
+        }
+    }
+    return r.Seal()
+}
+
+func (mut s: &mut ReplaySession) VerifyChain() -> ReplayError {
+    if s.state == ReplayState.Sealed || s.state == ReplayState.Verified {
+        if !s.transitionTo(ReplayState.Replaying) {
+            return ReplayError.InvalidState
+        }
+    }
+    if s.state != ReplayState.Replaying {
+        return ReplayError.InvalidState
+    }
+    var prev_hash: [32]u8
+    zeroHash(prev_hash[..])
+    var has_prev = false
+    var prev_seq: u64 = 0u64
+    var tmp: [1072]u8
+
+    for i in 0..s.count {
+        let rec = &s.records[i]
+        if rec.flags != 0u8 {
+            s.markDiverged(ReplayError.UnsupportedFlags, rec.seq)
+            return ReplayError.UnsupportedFlags
+        }
+        let seq_ok = IsSeqMonotonic(has_prev, prev_seq, rec.seq)
+        if !seq_ok {
+            s.markDiverged(ReplayError.NonMonotonicSeq, rec.seq)
+            return ReplayError.NonMonotonicSeq
+        }
+        let plen = rec.payload_len as usize
+        guard plen <= MAX_PAYLOAD_LEN else {
+            s.markDiverged(ReplayError.PayloadTooLarge, rec.seq)
+            return ReplayError.PayloadTooLarge
+        }
+        let enc_len = EncodeRecord(rec, tmp[..])
+        if enc_len < SHRP_REC_FIXED_SIZE {
+            s.markDiverged(ReplayError.TruncatedRecord, rec.seq)
+            return ReplayError.TruncatedRecord
+        }
+        let computed_crc = getU32LE(tmp[..], enc_len - SHRP_REC_TRAILER_SIZE)
+        let crc_ok = computed_crc == rec.crc32
+        if !crc_ok {
+            s.markDiverged(ReplayError.RecordCrcMismatch, rec.seq)
+            return ReplayError.RecordCrcMismatch
+        }
+        var expected_hash: [32]u8
+        guard ComputeChainHash(prev_hash[..], rec.seq, rec.kind as u8, rec.flags, rec.Payload(), expected_hash[..]) else {
+            s.markDiverged(ReplayError.ChainHashMismatch, rec.seq)
+            return ReplayError.ChainHashMismatch
+        }
+        let chain_ok = crypto.ConstantTimeEq(expected_hash[..], rec.chain_hash[..])
+        if !chain_ok {
+            s.markDiverged(ReplayError.ChainHashMismatch, rec.seq)
+            return ReplayError.ChainHashMismatch
+        }
+        for h in 0..SHA256_LEN {
+            prev_hash[h] = expected_hash[h]
+        }
+        has_prev = true
+        prev_seq = rec.seq
+    }
+    if !crypto.ConstantTimeEq(prev_hash[..], s.final_hash[..]) {
+        s.markDiverged(ReplayError.ChainHashMismatch, prev_seq)
+        return ReplayError.ChainHashMismatch
+    }
+    markVerified(s)
+    return ReplayError.Ok
+}
+
+func (mut s: &mut ReplaySession) InitFromRecorder(r: &ReplayRecorder) -> ReplayError {
+    s.Init()
+    guard r.state == ReplayState.Sealed else {
+        s.markDiverged(ReplayError.InvalidState, 0u64)
+        return ReplayError.InvalidState
+    }
+    guard s.transitionTo(ReplayState.Recording) && s.transitionTo(ReplayState.Sealed) && s.transitionTo(ReplayState.Replaying) else {
+        s.markDiverged(ReplayError.InvalidState, 0u64)
+        return ReplayError.InvalidState
+    }
+    s.count = r.count
+    for i in 0..r.count {
+        s.records[i] = r.records[i]
+    }
+    for h in 0..SHA256_LEN {
+        s.final_hash[h] = r.chain_hash[h]
+    }
+    return s.VerifyChain()
+}
+
+func (s: &ReplaySession) CurrentIndex() -> ?usize {
+    if !s.has_cursor || s.cursor >= s.count {
+        return none
+    }
+    return some(s.cursor)
+}
+
+func (s: &ReplaySession) CurrentRecord() -> ?ReplayRecord {
+    if !s.has_cursor || s.cursor >= s.count {
+        return none
+    }
+    return some(s.records[s.cursor])
+}
+
+func (mut s: &mut ReplaySession) StepForward() -> ?ReplayRecord {
+    guard s.state == ReplayState.Replaying || s.state == ReplayState.Verified else {
+        return none
+    }
+    guard s.count > 0 else {
+        return none
+    }
+    if !s.has_cursor {
+        s.cursor = 0
+        s.has_cursor = true
+        return some(s.records[0])
+    }
+    guard s.cursor + 1 < s.count else {
+        return none
+    }
+    s.cursor += 1
+    return some(s.records[s.cursor])
+}
+
+func (mut s: &mut ReplaySession) StepBackward() -> ?ReplayRecord {
+    guard s.state == ReplayState.Replaying || s.state == ReplayState.Verified else {
+        return none
+    }
+    guard s.has_cursor && s.count > 0 && s.cursor > 0 else {
+        return none
+    }
+    s.cursor -= 1
+    return some(s.records[s.cursor])
+}
+
+func (mut s: &mut ReplaySession) SeekSeq(seq: u64) -> ?ReplayRecord {
+    guard s.state == ReplayState.Replaying || s.state == ReplayState.Verified else {
+        return none
+    }
+    for i in 0..s.count {
+        if s.records[i].seq == seq {
+            s.cursor = i
+            s.has_cursor = true
+            return some(s.records[i])
+        }
+    }
+    return none
+}
+
+// ── Graph + Stage payload codecs ─────────────────────────────────────────────
+
+// EncodeMutationPayload serializes (graph.Mutation, now_ms) into out.
+func EncodeMutationPayload(m: &graph.Mutation, now_ms: u64, mut out: []mut u8) -> usize {
+    let klen = m.key_len as usize
+    let vlen = m.val_len as usize
+    guard klen <= MAX_MUT_KEY_LEN && vlen <= MAX_MUT_VAL_LEN else {
+        return 0
+    }
+    let total = MUT_PAYLOAD_HDR_LEN + klen + vlen
+    guard total <= MAX_PAYLOAD_LEN && out.len >= total else {
+        return 0
+    }
+    out[0] = m.kind
+    out[1] = klen as u8
+    out[2] = vlen as u8
+    putU64LE(out, 3, now_ms)
+    for i in 0..klen {
+        out[MUT_PAYLOAD_HDR_LEN + i] = m.key[i]
+    }
+    for i in 0..vlen {
+        out[MUT_PAYLOAD_HDR_LEN + klen + i] = m.val[i]
+    }
+    return total
+}
+
+func DecodeMutationPayload(payload: []u8, mut out_m: &mut graph.Mutation, mut out_now_ms: &mut u64) -> bool {
+    guard payload.len >= MUT_PAYLOAD_HDR_LEN else {
+        return false
+    }
+    let kind = payload[0]
+    let klen = payload[1] as usize
+    let vlen = payload[2] as usize
+    guard klen <= MAX_MUT_KEY_LEN && vlen <= MAX_MUT_VAL_LEN else {
+        return false
+    }
+    guard payload.len == MUT_PAYLOAD_HDR_LEN + klen + vlen else {
+        return false
+    }
+    out_m.kind = kind
+    out_m.key_len = klen as u16
+    out_m.val_len = vlen as u16
+    for i in 0..klen {
+        out_m.key[i] = payload[MUT_PAYLOAD_HDR_LEN + i]
+    }
+    for i in 0..vlen {
+        out_m.val[i] = payload[MUT_PAYLOAD_HDR_LEN + klen + i]
+    }
+    *out_now_ms = getU64LE(payload, 3)
+    return true
+}
+
+// StageInput captures the exact inputs passed to stage.SyncFrame so replay
+// independently recomputes KSTG + KDB1 outputs instead of echoing expected metadata.
+struct StageInput {
+    time_s: f32,
+    input: stage.InputFrame,
+    signal_name: [48]u8,
+    signal_name_len: u8,
+    signal_val: f32,
+    svg_target: [48]u8,
+    svg_target_len: u8,
+    svg_path: [96]u8,
+    svg_path_len: u8,
+}
+
+func NewStageInput(time_s: f32, input: stage.InputFrame, signal_name: []u8, signal_val: f32, svg_target: []u8, svg_path: []u8) -> (StageInput, bool) {
+    var s: StageInput
+    guard signal_name.len <= MAX_STAGE_NAME_LEN && svg_target.len <= MAX_STAGE_SVG_TARGET_LEN && svg_path.len <= MAX_STAGE_SVG_PATH_LEN else {
+        return (s, false)
+    }
+    guard isFiniteF32(time_s) && isFiniteF32(signal_val) && isFiniteF32(input.pointer_x) && isFiniteF32(input.pointer_y) && isFiniteF32(input.gamepad_x) && isFiniteF32(input.gamepad_y) && isFiniteF32(input.viewport_w) && isFiniteF32(input.viewport_h) && isFiniteF32(input.dpr) else {
+        return (s, false)
+    }
+    s.time_s = time_s
+    s.input = input
+    s.signal_val = signal_val
+    s.signal_name_len = signal_name.len as u8
+    s.svg_target_len = svg_target.len as u8
+    s.svg_path_len = svg_path.len as u8
+    let _ = copyBytes(s.signal_name[..], signal_name)
+    let _ = copyBytes(s.svg_target[..], svg_target)
+    let _ = copyBytes(s.svg_path[..], svg_path)
+    return (s, true)
+}
+
+// EncodeStageInputPayload serializes StageInput into out (max 236 bytes <= MAX_PAYLOAD_LEN).
+func EncodeStageInputPayload(inp: &StageInput, mut out: []mut u8) -> usize {
+    let snlen = inp.signal_name_len as usize
+    let tlen = inp.svg_target_len as usize
+    let plen = inp.svg_path_len as usize
+    guard snlen <= MAX_STAGE_NAME_LEN && tlen <= MAX_STAGE_SVG_TARGET_LEN && plen <= MAX_STAGE_SVG_PATH_LEN else {
+        return 0
+    }
+    let total = STAGE_INPUT_HDR_LEN + snlen + tlen + plen
+    guard total <= MAX_PAYLOAD_LEN && out.len >= total else {
+        return 0
+    }
+    putF32LE(out, 0, inp.time_s)
+    putF32LE(out, 4, inp.input.pointer_x)
+    putF32LE(out, 8, inp.input.pointer_y)
+    out[12] = inp.input.pointer_buttons
+    putU32LE(out, 13, inp.input.key_mask)
+    putF32LE(out, 17, inp.input.gamepad_x)
+    putF32LE(out, 21, inp.input.gamepad_y)
+    putF32LE(out, 25, inp.input.viewport_w)
+    putF32LE(out, 29, inp.input.viewport_h)
+    putF32LE(out, 33, inp.input.dpr)
+    putF32LE(out, 37, inp.signal_val)
+    out[41] = inp.signal_name_len
+    out[42] = inp.svg_target_len
+    out[43] = inp.svg_path_len
+    var off = STAGE_INPUT_HDR_LEN
+    for i in 0..snlen {
+        out[off + i] = inp.signal_name[i]
+    }
+    off += snlen
+    for i in 0..tlen {
+        out[off + i] = inp.svg_target[i]
+    }
+    off += tlen
+    for i in 0..plen {
+        out[off + i] = inp.svg_path[i]
+    }
+    return total
+}
+
+func DecodeStageInputPayload(payload: []u8, mut out: &mut StageInput) -> bool {
+    guard payload.len >= STAGE_INPUT_HDR_LEN else {
+        return false
+    }
+    let snlen = payload[41] as usize
+    let tlen = payload[42] as usize
+    let plen = payload[43] as usize
+    guard snlen <= MAX_STAGE_NAME_LEN && tlen <= MAX_STAGE_SVG_TARGET_LEN && plen <= MAX_STAGE_SVG_PATH_LEN else {
+        return false
+    }
+    guard payload.len == STAGE_INPUT_HDR_LEN + snlen + tlen + plen else {
+        return false
+    }
+    let time_s = getF32LE(payload, 0)
+    let px = getF32LE(payload, 4)
+    let py = getF32LE(payload, 8)
+    let gx = getF32LE(payload, 17)
+    let gy = getF32LE(payload, 21)
+    let vw = getF32LE(payload, 25)
+    let vh = getF32LE(payload, 29)
+    let dpr = getF32LE(payload, 33)
+    let sig_val = getF32LE(payload, 37)
+    guard isFiniteF32(time_s) && isFiniteF32(px) && isFiniteF32(py) && isFiniteF32(gx) && isFiniteF32(gy) && isFiniteF32(vw) && isFiniteF32(vh) && isFiniteF32(dpr) && isFiniteF32(sig_val) else {
+        return false
+    }
+    out.time_s = time_s
+    out.input = stage.InputFrame.{ pointer_x: px, pointer_y: py, pointer_buttons: payload[12], key_mask: getU32LE(payload, 13), gamepad_x: gx, gamepad_y: gy, viewport_w: vw, viewport_h: vh, dpr: dpr }
+    out.signal_val = sig_val
+    out.signal_name_len = snlen as u8
+    out.svg_target_len = tlen as u8
+    out.svg_path_len = plen as u8
+    var off = STAGE_INPUT_HDR_LEN
+    for i in 0..snlen {
+        out.signal_name[i] = payload[off + i]
+    }
+    off += snlen
+    for i in 0..tlen {
+        out.svg_target[i] = payload[off + i]
+    }
+    off += tlen
+    for i in 0..plen {
+        out.svg_path[i] = payload[off + i]
+    }
+    return true
+}
+
+func replayStageInput(mut sh: &mut stage.SurfaceHub, inp: &StageInput, mut kstg_out: []mut u8, mut kdb_out: []mut u8) -> (usize, usize, bool) {
+    if sh.state == stage.SurfaceState.Detached {
+        guard sh.Mount() else {
+            return (0, 0, false)
+        }
+    }
+    if sh.state == stage.SurfaceState.Mounted {
+        guard sh.Activate() else {
+            return (0, 0, false)
+        }
+    }
+    guard sh.state == stage.SurfaceState.Active else {
+        return (0, 0, false)
+    }
+    sh.time_s = inp.time_s
+    sh.SetInput(inp.input)
+    let snlen = inp.signal_name_len as usize
+    let tlen = inp.svg_target_len as usize
+    let plen = inp.svg_path_len as usize
+    let (kstg_len, kdb_len) = stage.SyncFrame(sh, inp.signal_name[0..snlen], inp.signal_val, inp.svg_target[0..tlen], inp.svg_path[0..plen], kstg_out, kdb_out)
+    guard kstg_len == stage.KSTG_PACKET_SIZE else {
+        return (0, 0, false)
+    }
+    return (kstg_len, kdb_len, true)
+}
+
+// VerifyDeterminism replays every recorded DeltaDbMutation + GraphKdbFrame and
+// StageInput + StageKstgFrame + StageKdbFrame event through fresh graph.Graph /
+// graph.ScopedHub / stage.SurfaceHub instances and verifies bit-for-bit identical
+// KDB1 and KSTG binary frames computed independently by the engine.
+func (mut s: &mut ReplaySession) VerifyDeterminism(mut g: &mut graph.Graph, mut gh: &mut graph.ScopedHub, mut sh: &mut stage.SurfaceHub) -> ReplayError {
+    let chain_err = s.VerifyChain()
+    if chain_err != ReplayError.Ok {
+        return chain_err
+    }
+    if !s.transitionTo(ReplayState.Replaying) {
+        return ReplayError.InvalidState
+    }
+
+    var have_pending_kdb = false
+    var pending_kdb_seq: u64 = 0u64
+    var pending_kdb_len: usize = 0
+    var pending_kdb: [1024]u8
+
+    var have_pending_kstg = false
+    var have_pending_skdb = false
+    var pending_stage_seq: u64 = 0u64
+    var pending_kstg_len: usize = 0
+    var pending_kstg: [128]u8
+    var pending_skdb_len: usize = 0
+    var pending_skdb: [1024]u8
+
+    for i in 0..s.count {
+        let rec = &s.records[i]
+        let payload = rec.Payload()
+        if rec.kind == EventKind.DeltaDbMutation {
+            if have_pending_kdb {
+                s.markDiverged(ReplayError.GraphDiverged, rec.seq)
+                return ReplayError.GraphDiverged
+            }
+            var m: graph.Mutation
+            var now_ms: u64 = 0u64
+            if !DecodeMutationPayload(payload, &mut m, &mut now_ms) {
+                s.markDiverged(ReplayError.GraphDiverged, rec.seq)
+                return ReplayError.GraphDiverged
+            }
+            let _ = graph.PropagateCommitted(g, gh, &m, now_ms)
+            pending_kdb_len = g.last_frame_len
+            for b in 0..pending_kdb_len {
+                pending_kdb[b] = g.last_frame[b]
+            }
+            pending_kdb_seq = rec.seq
+            have_pending_kdb = true
+        } else if rec.kind == EventKind.GraphKdbFrame {
+            if !have_pending_kdb {
+                s.markDiverged(ReplayError.GraphDiverged, rec.seq)
+                return ReplayError.GraphDiverged
+            }
+            if !text.Equal(pending_kdb[0..pending_kdb_len], payload) {
+                s.markDiverged(ReplayError.GraphDiverged, rec.seq)
+                return ReplayError.GraphDiverged
+            }
+            have_pending_kdb = false
+        } else if rec.kind == EventKind.StageInput {
+            if have_pending_kstg || have_pending_skdb {
+                s.markDiverged(ReplayError.StageDiverged, rec.seq)
+                return ReplayError.StageDiverged
+            }
+            var inp: StageInput
+            if !DecodeStageInputPayload(payload, &mut inp) {
+                s.markDiverged(ReplayError.StageDiverged, rec.seq)
+                return ReplayError.StageDiverged
+            }
+            let (kstg_len, skdb_len, ok) = replayStageInput(sh, &inp, pending_kstg[..], pending_skdb[..])
+            if !ok {
+                s.markDiverged(ReplayError.StageDiverged, rec.seq)
+                return ReplayError.StageDiverged
+            }
+            pending_kstg_len = kstg_len
+            pending_skdb_len = skdb_len
+            pending_stage_seq = rec.seq
+            have_pending_kstg = true
+            have_pending_skdb = skdb_len > 0
+        } else if rec.kind == EventKind.StageKstgFrame {
+            if !have_pending_kstg {
+                s.markDiverged(ReplayError.StageDiverged, rec.seq)
+                return ReplayError.StageDiverged
+            }
+            if !text.Equal(pending_kstg[0..pending_kstg_len], payload) {
+                s.markDiverged(ReplayError.StageDiverged, rec.seq)
+                return ReplayError.StageDiverged
+            }
+            have_pending_kstg = false
+        } else if rec.kind == EventKind.StageKdbFrame {
+            if !have_pending_skdb {
+                s.markDiverged(ReplayError.StageDiverged, rec.seq)
+                return ReplayError.StageDiverged
+            }
+            if !text.Equal(pending_skdb[0..pending_skdb_len], payload) {
+                s.markDiverged(ReplayError.StageDiverged, rec.seq)
+                return ReplayError.StageDiverged
+            }
+            have_pending_skdb = false
+        }
+    }
+
+    if have_pending_kdb {
+        s.markDiverged(ReplayError.GraphDiverged, pending_kdb_seq)
+        return ReplayError.GraphDiverged
+    }
+    if have_pending_kstg || have_pending_skdb {
+        s.markDiverged(ReplayError.StageDiverged, pending_stage_seq)
+        return ReplayError.StageDiverged
+    }
+    markVerified(s)
+    return ReplayError.Ok
+}
+
+// ── Native Kuda --tape integration (KUDA_RECORD / KUDA_REPLAY) ───────────────
+
+func runWithEnvVar(env_prefix: []u8, tape_path: str, bin_path: str, bin_args: []str, stdin_bytes: []u8, mut out_buf: []mut u8, mut out_len: &mut usize, timeout_ms: i64) -> (ReplayError, i32) uses /proc:exec {
+    let tbytes = tape_path.bytes()
+    guard tbytes.len > 0 && bin_path.bytes().len > 0 else {
+        return (ReplayError.InvalidArg, -1)
+    }
+    guard bin_args.len <= MAX_TAPE_ARGS else {
+        return (ReplayError.InvalidArg, -1)
+    }
+    var env_kv: [512]u8
+    let total_env = env_prefix.len + tbytes.len
+    guard total_env <= MAX_ENV_KV_LEN else {
+        return (ReplayError.InvalidArg, -1)
+    }
+    var en = text.Put(env_kv[..], 0, env_prefix)
+    en = text.Put(env_kv[..], en, tbytes)
+
+    var argv: [16]str
+    argv[0] = env_kv[0..en].as_str()
+    argv[1] = bin_path
+    for i in 0..bin_args.len {
+        argv[2 + i] = bin_args[i]
+    }
+    let res = proc.run(ENV_BIN, argv[0..2 + bin_args.len], stdin_bytes, out_buf, out_len, timeout_ms)
+    if res.err != 0 {
+        return (ReplayError.TapeError, -1)
+    }
+    return (ReplayError.Ok, res.val)
+}
+
+// RecordWithTape runs a --tape-built binary with KUDA_RECORD=<tape_path>.
+func RecordWithTape(bin_path: str, tape_path: str, bin_args: []str, stdin_bytes: []u8, mut out_buf: []mut u8, mut out_len: &mut usize, timeout_ms: i64) -> (ReplayError, i32) uses /proc:exec {
+    return runWithEnvVar(b"KUDA_RECORD=", tape_path, bin_path, bin_args, stdin_bytes, out_buf, out_len, timeout_ms)
+}
+
+// ReplayWithTape runs a --tape-built binary with KUDA_REPLAY=<tape_path>.
+func ReplayWithTape(bin_path: str, tape_path: str, bin_args: []str, stdin_bytes: []u8, mut out_buf: []mut u8, mut out_len: &mut usize, timeout_ms: i64) -> (ReplayError, i32) uses /proc:exec {
+    return runWithEnvVar(b"KUDA_REPLAY=", tape_path, bin_path, bin_args, stdin_bytes, out_buf, out_len, timeout_ms)
+}
+
+// ── SMT Formal Verification Blocks ───────────────────────────────────────────
+
+verify "SHRP record admission stays strictly bounded"(count: u64, max_records: u64, payload_len: u64, max_payload: u64) {
+    verify.invariant(!CanAppendRecord(count, max_records, payload_len, max_payload) || count < max_records, "admitted record strictly below MAX_RECORDS")
+    verify.invariant(!CanAppendRecord(count, max_records, payload_len, max_payload) || payload_len <= max_payload, "admitted payload stays within MAX_PAYLOAD_LEN")
+    verify.invariant(max_records > 0u64 || !CanAppendRecord(count, max_records, payload_len, max_payload), "zero capacity rejects record append")
+}
+
+verify "tampered CRC, broken SHA-256 chain, or non-monotonic seq fails closed to Diverged"(crc_ok: bool, chain_ok: bool, seq_ok: bool, next_state: u64) {
+    let allowed = IntegrityVerdictAllowed(crc_ok, chain_ok, seq_ok, next_state)
+    verify.invariant(crc_ok || !VerifyRecordIntegrity(crc_ok, chain_ok, seq_ok), "CRC mismatch fails integrity check")
+    verify.invariant(chain_ok || !VerifyRecordIntegrity(crc_ok, chain_ok, seq_ok), "broken SHA-256 chain fails integrity check")
+    verify.invariant(seq_ok || !VerifyRecordIntegrity(crc_ok, chain_ok, seq_ok), "non-monotonic sequence fails integrity check")
+    verify.invariant(crc_ok || !allowed || next_state == 5u64, "CRC mismatch forces Diverged (5)")
+    verify.invariant(chain_ok || !allowed || next_state == 5u64, "broken SHA-256 chain forces Diverged (5)")
+    verify.invariant(seq_ok || !allowed || next_state == 5u64, "non-monotonic sequence forces Diverged (5)")
+    verify.invariant(!allowed || next_state != 4u64 || (crc_ok && chain_ok && seq_ok), "Verified (4) requires intact CRC, chain, and monotonic seq")
+    verify.invariant(!allowed || next_state == 4u64 || next_state == 5u64, "verdict state is strictly Verified (4) or Diverged (5)")
+}
+
+verify "sequence monotonicity rejects duplicate and regressed seq numbers"(prev_seq: u64, next_seq: u64) {
+    verify.invariant(!IsSeqMonotonic(true, prev_seq, prev_seq), "duplicate sequence rejected")
+    verify.invariant(!IsSeqMonotonic(true, prev_seq, next_seq) || next_seq > prev_seq, "accepted sequence strictly increases")
+    verify.invariant(IsSeqMonotonic(false, prev_seq, next_seq), "first record accepts any sequence")
+}
+
+verify "replay FSM forbids bypassing Recording/Sealed/Replaying or recovering straight from Diverged"(to_code: u64) {
+    verify.invariant(!CanReplayTransitionCode(0u64, 2u64), "Idle cannot skip Recording to Sealed")
+    verify.invariant(!CanReplayTransitionCode(0u64, 3u64), "Idle cannot skip to Replaying")
+    verify.invariant(!CanReplayTransitionCode(0u64, 4u64), "Idle cannot jump to Verified")
+    verify.invariant(!CanReplayTransitionCode(1u64, 3u64), "Recording cannot skip Sealed to Replaying")
+    verify.invariant(!CanReplayTransitionCode(1u64, 4u64), "Recording cannot jump to Verified")
+    verify.invariant(!CanReplayTransitionCode(2u64, 4u64), "Sealed cannot skip Replaying to Verified")
+    verify.invariant(!CanReplayTransitionCode(5u64, 4u64), "Diverged cannot transition directly to Verified")
+    verify.invariant(!CanReplayTransitionCode(5u64, to_code) || to_code == 0u64, "Diverged can only reset to Idle")
+}

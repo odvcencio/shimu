@@ -1,0 +1,1876 @@
+pkg shimu.web.graph
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+    shimu.web.kdb
+    shimu.web.live
+)
+
+test "RESP pipeline encoder packs binary-safe SET/DEL and enforces bounds" {
+    var ops: [3]Mutation
+    ops[0] = NewKvSet(b"k:1", b"hello\r\nworld")
+    ops[1] = NewKvSet(b"k:2", b"42")
+    ops[2] = NewKvDel(b"k:1")
+
+    var buf: [512]u8
+    let n = EncodeRespPipeline(ops[..], buf[..])
+    assert(n.err == 0 && n.val > 0)
+
+    // Overflow buffer rejected cleanly.
+    var tiny: [16]u8
+    let bad = EncodeRespPipeline(ops[..], tiny[..])
+    assert(bad.err != 0)
+
+    // Non-KV op rejected cleanly.
+    var sql_ops: [1]Mutation
+    sql_ops[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1, 2)")
+    let bad_kind = EncodeRespPipeline(sql_ops[..], buf[..])
+    assert(bad_kind.err != 0)
+
+    // Ordered stream reply parsing across mixed +OK, :1, bulk, and -ERR.
+    let stream = b"+OK\r\n:1\r\n$3\r\nabc\r\n+OK\r\n"
+    var out: [32]u8
+    var pos: usize = 0
+
+    let s1 = RespParseNext(stream[pos..stream.len], out[..])
+    assert(s1.err == 0 && s1.val.kind == RESP_BYTE_PLUS && text.Equal(out[0..s1.val.size], b"OK"))
+    pos += s1.val.consumed
+
+    let s2 = RespParseNext(stream[pos..stream.len], out[..])
+    assert(s2.err == 0 && s2.val.kind == RESP_BYTE_COLON && s2.val.number == 1i64)
+    pos += s2.val.consumed
+
+    let s3 = RespParseNext(stream[pos..stream.len], out[..])
+    assert(s3.err == 0 && s3.val.kind == RESP_BYTE_DOLLAR && text.Equal(out[0..s3.val.size], b"abc"))
+    pos += s3.val.consumed
+
+    let s4 = RespParseNext(stream[pos..stream.len], out[..])
+    assert(s4.err == 0 && s4.val.kind == RESP_BYTE_PLUS && text.Equal(out[0..s4.val.size], b"OK"))
+    pos += s4.val.consumed
+    assert(pos == stream.len)
+
+    // Truncated frame yields Incomplete; error frame surfaces Refused.
+    let inc = RespParseNext(b"$5\r\nab", out[..])
+    assert(inc.err != 0)
+    match inc {
+        deltadb.ClientErr.Incomplete => {},
+        _ => { assert(false) },
+    }
+    let errf = RespParseNext(b"-ERR boom\r\n", out[..])
+    assert(errf.err != 0)
+    match errf {
+        deltadb.ClientErr.Refused => {},
+        _ => { assert(false) },
+    }
+}
+
+test "PropagateBatchCommitted fuses multiple sources and coalesces repeat writes into one KDB1 frame" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let sa = g.AddSourceKey(b"src_a", b"m:a", false).val
+    let sb = g.AddSourceKey(b"src_b", b"m:b", false).val
+    let su = g.AddSourceKey(b"src_u", b"m:u", false).val
+    let qa = g.AddQueryNode(b"qa", sa, b"GET m:a", 5000u64).val
+    let qb = g.AddQueryNode(b"qb", sb, b"GET m:b", 5000u64).val
+    let qu = g.AddQueryNode(b"qu", su, b"GET m:u", 5000u64).val
+    assert(g.SeedValue(qu, b"untouched", 0u64))
+
+    let sink_a = g.AddViewSink(b"sink_a", b"el-a", kdb.KDB_TEXT, b"", b"acme", b"viewer").val
+    let sink_b = g.AddViewSink(b"sink_b", b"el-b", kdb.KDB_TEXT, b"", b"acme", b"viewer").val
+    let sink_beta = g.AddViewSink(b"sink_beta", b"el-beta", kdb.KDB_TEXT, b"", b"beta", b"viewer").val
+
+    assert(g.AddEdge(qa, sink_a))
+    assert(g.AddEdge(qb, sink_b))
+    assert(g.AddEdge(qb, sink_beta))
+    assert(g.Compile())
+
+    let sub_acme = hub.Subscribe(b"m:", b"el-a", live.MATCH_PREFIX, b"acme", b"viewer", -1).val
+    let sub_beta = hub.Subscribe(b"m:", b"el-beta", live.MATCH_PREFIX, b"beta", b"viewer", -1).val
+
+    var ops: [3]Mutation
+    ops[0] = NewKvSet(b"m:a", b"first")
+    ops[1] = NewKvSet(b"m:b", b"bravo")
+    ops[2] = NewKvSet(b"m:a", b"final")
+
+    let res = PropagateBatchCommitted(&mut g, &mut hub, ops[..], 100u64)
+    assert(res.invalidated == 2)
+    assert(g.IsQueryValid(qu, 100u64))
+    assert(res.ops_encoded == 3u16)
+    assert(res.subscribers_sent == 2)
+    assert(g.state == PropState.Idle)
+
+    // Repeat write to m:a coalesced to final value in a single fused frame.
+    let af = hub.LastFrame(sub_acme)
+    var r: kdb.Reader
+    assert(r.ParseHeader(af))
+    assert(r.op_count == 2u16)
+    let op0 = r.NextOp()
+    let op1 = r.NextOp()
+    assert(op0.is_some() && op1.is_some())
+    assert(op0.val.target_id == kdb.HashID(b"el-a") && text.Equal(op0.val.Val(af), b"final"))
+    assert(op1.val.target_id == kdb.HashID(b"el-b") && text.Equal(op1.val.Val(af), b"bravo"))
+
+    let bf = hub.LastFrame(sub_beta)
+    assert(r.ParseHeader(bf))
+    assert(r.op_count == 1u16)
+    let bop = r.NextOp()
+    assert(bop.is_some() && bop.val.target_id == kdb.HashID(b"el-beta"))
+}
+
+test "CommitBatchAndPropagate fails closed with zero invalidations and zero broadcast" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let src = g.AddSourceKey(b"src", b"ord:1", false).val
+    let q = g.AddQueryNode(b"q", src, b"GET ord:1", 60000u64).val
+    let sink = g.AddViewSink(b"sink", b"ord-el", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.SeedValue(q, b"open", 10u64))
+    assert(g.AddEdge(q, sink))
+    assert(g.Compile())
+    assert(hub.Subscribe(b"ord:", b"ord-el", live.MATCH_PREFIX, b"", b"", -1).is_some())
+
+    let bad_cfg = deltadb.Config.{ addr: b"127.0.0.1:1", user: b"", database: b"", password: b"" }
+    var ops: [2]Mutation
+    ops[0] = NewKvSet(b"ord:1", b"paid")
+    ops[1] = NewKvSet(b"ord:2", b"shipped")
+    let res = CommitBatchAndPropagate(&bad_cfg, &mut g, &mut hub, ops[..], 20u64)
+    assert(!res.ok && res.commit.has_err && !res.commit.rolled_back && res.commit.outcome == BatchTxOutcome.NotStarted)
+    assert(g.IsQueryValid(q, 20u64))
+    assert(g.total_invalidated == 0u64)
+    assert(g.total_broadcast_bytes == 0)
+    assert(g.state == PropState.Idle)
+
+    // Mixed SQL + KV batch rejected fail-closed without touching graph.
+    var mixed: [2]Mutation
+    mixed[0] = NewKvSet(b"ord:1", b"paid")
+    mixed[1] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1, 1)")
+    let mres = CommitBatchAndPropagate(&bad_cfg, &mut g, &mut hub, mixed[..], 20u64)
+    assert(!mres.ok && mres.commit.has_err && !mres.commit.rolled_back && mres.commit.outcome == BatchTxOutcome.NotStarted && mres.commit.db_err == deltadb.ClientErr.BadArgument)
+    assert(g.total_invalidated == 0u64)
+
+    // Pre-BEGIN failures report NotStarted (never RolledBack).
+    var sql_only: [1]Mutation
+    sql_only[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1, 1)")
+    let disabled_cfg = deltadb.Config.{ addr: b"", user: b"", database: b"", password: b"" }
+    let dres = GroupCommitBatchDetailed(&disabled_cfg, sql_only[..])
+    assert(!dres.ok && !dres.rolled_back && dres.outcome == BatchTxOutcome.NotStarted && dres.db_err == deltadb.ClientErr.Disabled)
+    let bad_addr_cfg = deltadb.Config.{ addr: b"127.0.0.1:0", user: b"", database: b"", password: b"" }
+    let ares = GroupCommitBatchDetailed(&bad_addr_cfg, sql_only[..])
+    assert(!ares.ok && !ares.rolled_back && ares.outcome == BatchTxOutcome.NotStarted && ares.db_err == deltadb.ClientErr.BadAddress)
+    let cres = GroupCommitBatchDetailed(&bad_cfg, sql_only[..])
+    assert(!cres.ok && !cres.rolled_back && cres.outcome == BatchTxOutcome.NotStarted && cres.db_err == deltadb.ClientErr.Closed)
+}
+
+func findDeltadbd(mut out: []mut u8) -> usize uses /fs:ro, /proc:exec {
+    let direct = b"/home/draco/.local/bin/deltadbd"
+    if fs.exists(direct.as_str()) {
+        return copyBytes(out, direct)
+    }
+    let sh_args: [3]str = [ "-c", "command -v deltadbd", "" ]
+    var n: usize = 0
+    let rc = proc.run("/bin/sh", sh_args[0..2], b"", out, &mut n, 3000)
+    if rc.err != 0 || rc.val != 0 || n == 0 {
+        return 0
+    }
+    while n > 0 && (out[n - 1] == 10u8 || out[n - 1] == 13u8) {
+        n -= 1
+    }
+    return n
+}
+
+func allocFreePort() -> usize ! Errno uses /net:rw {
+    let lfd = net.listen("127.0.0.1:0")?
+    defer net.close(lfd)
+    return net.local_port(lfd)?
+}
+
+func formatAddr(port: usize, mut out: []mut u8) -> usize {
+    var p = copyBytes(out, b"127.0.0.1:")
+    p += formatUsize(port, out[p..out.len])
+    return p
+}
+
+func waitForPort(addr: []u8, max_ms: u64) -> bool uses /net:rw, /clock:ro {
+    let deadline = (clock.mono_ns() as u64) + max_ms * 1000000u64
+    while (clock.mono_ns() as u64) < deadline {
+        let fd = net.dial_timeout(addr.as_str(), 100)
+        if fd.err == 0 {
+            net.close(fd.val)
+            return true
+        }
+    }
+    return false
+}
+
+func stopChild(pid: i32) uses /proc:exec, /clock:ro {
+    let _ = proc.kill(pid, 15)
+    var status: i32 = 0
+    let deadline = (clock.mono_ns() as u64) + 2000000000u64
+    while (clock.mono_ns() as u64) < deadline {
+        let w = proc.wait_nb(pid, &mut status)
+        if w.err == 0 && w.val {
+            return
+        }
+    }
+    let _ = proc.kill(pid, 9)
+    let _ = proc.wait_nb(pid, &mut status)
+}
+
+func removeDirRecursive(dir: []u8) uses /proc:exec {
+    var out: [64]u8
+    var n: usize = 0
+    let rm_args: [2]str = [ "-rf", dir.as_str() ]
+    let _ = proc.run("/bin/rm", rm_args[..], b"", out[..], &mut n, 5000)
+}
+
+func buildKey(prefix: []u8, idx: usize, mut out: []mut u8) -> usize {
+    var p = copyBytes(out, prefix)
+    p += formatUsize(idx, out[p..out.len])
+    return p
+}
+
+func buildInsertSql(id: usize, val: usize, mut out: []mut u8) -> usize {
+    var p = copyBytes(out, b"INSERT INTO items VALUES (")
+    p += formatUsize(id, out[p..out.len])
+    p += copyBytes(out[p..out.len], b",")
+    p += formatUsize(val, out[p..out.len])
+    p += copyBytes(out[p..out.len], b")")
+    return p
+}
+
+func mutPerSec(ops: usize, elapsed_ns: u64) -> u64 {
+    if elapsed_ns == 0u64 {
+        return 0u64
+    }
+    return (ops as u64) * 1000000000u64 / elapsed_ns
+}
+
+test "live deltadbd rollback, PGWire group-commit, RESP pipeline, and fused KDB1 benchmark" {
+    var bin_buf: [256]u8
+    let bin_len = findDeltadbd(bin_buf[..])
+    if bin_len == 0 {
+        println("SKIP live deltadbd batch benchmark (deltadbd not found)")
+        return
+    }
+    let pg_port = allocFreePort()
+    let resp_port = allocFreePort()
+    assert(pg_port.err == 0 && resp_port.err == 0)
+
+    var pg_addr_buf: [32]u8
+    var resp_addr_buf: [32]u8
+    let pg_addr_len = formatAddr(pg_port.val, pg_addr_buf[..])
+    let resp_addr_len = formatAddr(resp_port.val, resp_addr_buf[..])
+    let pg_addr = pg_addr_buf[0..pg_addr_len]
+    let resp_addr = resp_addr_buf[0..resp_addr_len]
+
+    var dir_buf: [64]u8
+    var dlen = copyBytes(dir_buf[..], b"/tmp/shimu-batch-")
+    dlen += formatI64(clock.mono_ns() as i64, dir_buf[dlen..dir_buf.len])
+    let data_dir = dir_buf[0..dlen]
+
+    let args: [6]str = [ "--pg", pg_addr.as_str(), "--resp", resp_addr.as_str(), "--data", data_dir.as_str() ]
+    let env: [0]str = []
+    let started = proc.start(bin_buf[0..bin_len].as_str(), args[..], env[..], "", "", "/dev/null", "/dev/null")
+    assert(started.err == 0)
+    let pid = started.val
+    defer removeDirRecursive(data_dir)
+    defer stopChild(pid)
+
+    assert(waitForPort(pg_addr, 5000u64))
+    assert(waitForPort(resp_addr, 5000u64))
+
+    let pg_cfg = deltadb.Config.{ addr: pg_addr, user: b"root", database: b"default", password: b"" }
+    let resp_cfg = deltadb.Config.{ addr: resp_addr, user: b"", database: b"", password: b"" }
+
+    let mk = pg_cfg.Exec(b"CREATE TABLE items (id INT PRIMARY KEY, v INT)")
+    assert(mk.err == 0)
+
+    // 1. Rollback-on-error: valid insert followed by bad SQL must leave 0 rows.
+    var bad_batch: [2]Mutation
+    bad_batch[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (999, 1)")
+    bad_batch[1] = NewSqlExec(b"items", b"INSERT INTO nonexistent_tbl VALUES (1)")
+    let rb = GroupCommitBatch(&pg_cfg, bad_batch[..])
+    assert(!rb.ok && rb.has_err && rb.rolled_back && rb.outcome == BatchTxOutcome.RolledBack)
+    var rows: [1024]u8
+    let check_rb = pg_cfg.Query(b"SELECT id FROM items WHERE id = 999", rows[..])
+    assert(check_rb.err == 0 && check_rb.val == 0)
+
+    // 2. Single-op baseline via deltadb.Config.Set (new TCP + per-op fsync).
+    let n_ops: usize = 64
+    var kbuf: [32]u8
+    let t_single_0 = clock.mono_ns() as u64
+    for i in 0..n_ops {
+        let kl = buildKey(b"s:", i, kbuf[..])
+        let sr = resp_cfg.Set(kbuf[0..kl], b"v")
+        assert(sr.err == 0)
+    }
+    let single_ns = (clock.mono_ns() as u64) - t_single_0
+
+    // 3. PGWire v3 GroupCommitBatch: 64 INSERTs in ONE BEGIN..COMMIT tx.
+    var sql_ops: [64]Mutation
+    var sbuf: [96]u8
+    for i in 0..n_ops {
+        let sl = buildInsertSql(i + 1, i * 10, sbuf[..])
+        sql_ops[i] = NewSqlExec(b"items", sbuf[0..sl])
+    }
+    let gc_res = GroupCommitBatch(&pg_cfg, sql_ops[..])
+    assert(gc_res.ok && gc_res.outcome == BatchTxOutcome.Committed && gc_res.ops == n_ops)
+    let cnt_res = pg_cfg.Query(b"SELECT id FROM items", rows[..])
+    assert(cnt_res.err == 0 && cnt_res.val > 0)
+    var row: deltadb.PgRow
+    var rpos: usize = 0
+    var row_count: usize = 0
+    while deltadb.PgIterRows(rows[0..cnt_res.val], rpos, &mut row) {
+        row_count += 1
+        rpos = row.next
+    }
+    assert(row_count == n_ops)
+
+    // 4. RESP Pipeline Batch: 64 pipelined SETs on ONE persistent TCP socket.
+    var kv_ops: [64]Mutation
+    for i in 0..n_ops {
+        let kl = buildKey(b"p:", i, kbuf[..])
+        kv_ops[i] = NewKvSet(kbuf[0..kl], b"pv")
+    }
+    let rp_res = RespPipelineBatch(&resp_cfg, kv_ops[..])
+    assert(rp_res.err == 0 && rp_res.val.ops == n_ops && rp_res.val.confirmed_count == n_ops && rp_res.val.total_count == n_ops && !rp_res.val.indeterminate && rp_res.val.affected == n_ops)
+    var get_buf: [32]u8
+    let gv = resp_cfg.Get(b"p:63", get_buf[..])
+    assert(gv.err == 0 && text.Equal(get_buf[0..gv.val], b"pv"))
+
+    // 5. CommitBatchAndPropagate rejects non-atomic KV batch fail-closed.
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+    let s0 = g.AddSourceKey(b"s0", b"e:0", false).val
+    let s1 = g.AddSourceKey(b"s1", b"e:1", false).val
+    let q0 = g.AddQueryNode(b"q0", s0, b"GET e:0", 5000u64).val
+    let q1 = g.AddQueryNode(b"q1", s1, b"GET e:1", 5000u64).val
+    let sink0 = g.AddViewSink(b"sink0", b"el-0", kdb.KDB_TEXT, b"", b"t1", b"r1").val
+    let sink1 = g.AddViewSink(b"sink1", b"el-1", kdb.KDB_TEXT, b"", b"t1", b"r1").val
+    assert(g.AddEdge(q0, sink0))
+    assert(g.AddEdge(q1, sink1))
+    assert(g.Compile())
+    let sub = hub.Subscribe(b"e:", b"el-0", live.MATCH_PREFIX, b"t1", b"r1", -1).val
+    var e2e_ops: [2]Mutation
+    e2e_ops[0] = NewKvSet(b"e:0", b"alpha")
+    e2e_ops[1] = NewKvSet(b"e:1", b"beta")
+    let reject_kv = CommitBatchAndPropagate(&resp_cfg, &mut g, &mut hub, e2e_ops[..], 100u64)
+    assert(!reject_kv.ok && reject_kv.commit.has_err && reject_kv.commit.db_err == deltadb.ClientErr.BadArgument)
+    assert(g.total_invalidated == 0u64)
+    // Caller propagates confirmed KV pipeline results explicitly via PropagateBatchCommitted.
+    let kv_pipe = RespPipelineBatch(&resp_cfg, e2e_ops[..])
+    assert(kv_pipe.err == 0 && !kv_pipe.val.indeterminate && kv_pipe.val.confirmed_count == 2)
+    let e2e = PropagateBatchCommitted(&mut g, &mut hub, e2e_ops[..], 100u64)
+    assert(e2e.ops_encoded == 2u16 && e2e.subscribers_sent == 1)
+    let f = hub.LastFrame(sub)
+    var r: kdb.Reader
+    assert(r.ParseHeader(f) && r.op_count == 2u16)
+
+    // Print real measured throughput numbers.
+    let single_mps = mutPerSec(n_ops, single_ns)
+    let gc_mps = mutPerSec(n_ops, gc_res.elapsed_ns)
+    let rp_mps = mutPerSec(n_ops, rp_res.val.elapsed_ns)
+    var msg: [256]u8
+    var mp = copyBytes(msg[..], b"BENCH deltadbd(64): single=")
+    mp += formatI64(single_mps as i64, msg[mp..msg.len])
+    mp += copyBytes(msg[mp..msg.len], b" mut/s (")
+    mp += formatI64((single_ns / 1000u64) as i64, msg[mp..msg.len])
+    mp += copyBytes(msg[mp..msg.len], b" us) | pg_group_commit=")
+    mp += formatI64(gc_mps as i64, msg[mp..msg.len])
+    mp += copyBytes(msg[mp..msg.len], b" mut/s (")
+    mp += formatI64((gc_res.elapsed_ns / 1000u64) as i64, msg[mp..msg.len])
+    mp += copyBytes(msg[mp..msg.len], b" us) | resp_pipeline=")
+    mp += formatI64(rp_mps as i64, msg[mp..msg.len])
+    mp += copyBytes(msg[mp..msg.len], b" mut/s (")
+    mp += formatI64((rp_res.val.elapsed_ns / 1000u64) as i64, msg[mp..msg.len])
+    mp += copyBytes(msg[mp..msg.len], b" us)")
+    println(msg[0..mp].as_str())
+}
+
+func mockRespPartialServer(lfd: i32) uses /net:rw {
+    let conn = net.accept_timeout(lfd, 3000)
+    guard conn.err == 0 else {
+        return
+    }
+    let fd = conn.val
+    defer net.close(fd)
+    var rx: [512]u8
+    let _ = net.read_timeout(fd, rx[..], 2000)
+    // Confirm only the FIRST command and close socket before second reply.
+    let _ = net.write_timeout(fd, b"+OK\r\n", 2000)
+}
+
+test "RespPipelineBatch reports partial confirmed_count and indeterminate on mid-stream close" {
+    let lfd = net.listen("127.0.0.1:0")
+    assert(lfd.err == 0)
+    defer net.close(lfd.val)
+    let port = net.local_port(lfd.val)
+    assert(port.err == 0)
+    var addr_buf: [32]u8
+    let addr_len = formatAddr(port.val, addr_buf[..])
+    let cfg = deltadb.Config.{ addr: addr_buf[0..addr_len], user: b"", database: b"", password: b"" }
+    var ops: [2]Mutation
+    ops[0] = NewKvSet(b"p:1", b"one")
+    ops[1] = NewKvSet(b"p:2", b"two")
+    var pres: PipelineResult
+    var ok = false
+    par {
+        { mockRespPartialServer(lfd.val) }
+        {
+            let r = RespPipelineBatch(&cfg, ops[..])
+            if r.err == 0 {
+                pres = r.val
+                ok = true
+            }
+        }
+    }
+    assert(ok)
+    assert(pres.confirmed_count == 1)
+    assert(pres.total_count == 2)
+    assert(pres.indeterminate)
+    assert(pres.affected == 1)
+}
+
+func pgSendFrame(fd: i32, kind: u8, payload: []u8) uses /net:rw {
+    var buf: [256]u8
+    let body = 4 + payload.len
+    buf[0] = kind
+    buf[1] = ((body >> 24) & 0xff) as u8
+    buf[2] = ((body >> 16) & 0xff) as u8
+    buf[3] = ((body >> 8) & 0xff) as u8
+    buf[4] = (body & 0xff) as u8
+    let _ = copyBytes(buf[5..buf.len], payload)
+    let _ = net.write_timeout(fd, buf[0..5 + payload.len], 2000)
+}
+
+func pgReadStartupOrQuery(fd: i32, mut buf: []mut u8) -> bool uses /net:rw {
+    let hdr = net.read_timeout(fd, buf[0..4], 2000)
+    guard hdr.err == 0 && hdr.val == 4 else { return false }
+    let n = (buf[0] as usize) * 16777216 + (buf[1] as usize) * 65536 + (buf[2] as usize) * 256 + (buf[3] as usize)
+    guard n >= 4 && n <= buf.len else { return false }
+    var pos: usize = 4
+    while pos < n {
+        let got = net.read_timeout(fd, buf[pos..n], 2000)
+        guard got.err == 0 && got.val > 0 else { return false }
+        pos += got.val
+    }
+    return true
+}
+
+func pgReadQueryMsg(fd: i32, mut buf: []mut u8) -> bool uses /net:rw {
+    let h = net.read_timeout(fd, buf[0..5], 2000)
+    guard h.err == 0 && h.val == 5 else { return false }
+    if buf[0] == 88u8 {
+        return false
+    }
+    let body = (buf[1] as usize) * 16777216 + (buf[2] as usize) * 65536 + (buf[3] as usize) * 256 + (buf[4] as usize)
+    guard body >= 4 && body + 1 <= buf.len else { return false }
+    var pos: usize = 5
+    let end = body + 1
+    while pos < end {
+        let got = net.read_timeout(fd, buf[pos..end], 2000)
+        guard got.err == 0 && got.val > 0 else { return false }
+        pos += got.val
+    }
+    return true
+}
+
+func mockPgCommitDropServer(lfd: i32) uses /net:rw {
+    let conn = net.accept_timeout(lfd, 3000)
+    guard conn.err == 0 else { return }
+    let fd = conn.val
+    defer net.close(fd)
+    var buf: [512]u8
+    guard pgReadStartupOrQuery(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_AUTH, b"\x00\x00\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+    // BEGIN -> 'T'
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"BEGIN\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"T")
+    // INSERT -> 'T'
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"INSERT 0 1\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"T")
+    // Read COMMIT and immediately drop connection before sending reply!
+    let _ = pgReadQueryMsg(fd, buf[..])
+}
+
+func mockPgRollbackFailServer(lfd: i32) uses /net:rw {
+    let conn = net.accept_timeout(lfd, 3000)
+    guard conn.err == 0 else { return }
+    let fd = conn.val
+    defer net.close(fd)
+    var buf: [512]u8
+    guard pgReadStartupOrQuery(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_AUTH, b"\x00\x00\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+    // BEGIN -> 'T'
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"BEGIN\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"T")
+    // Statement fails with SQLSTATE 23505 (Duplicate) inside 'E'
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_ERR, b"C23505\x00Mdup\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"E")
+    // ROLLBACK fails with ErrorResponse -> RollbackFailed, preserving Duplicate!
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_ERR, b"C42601\x00Mbad\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"E")
+}
+
+test "PGWire GroupCommitBatchDetailed distinguishes OutcomeUnknown and RollbackFailed preserving DB error" {
+    var ops: [1]Mutation
+    ops[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1, 1)")
+
+    // Case 1: drop after COMMIT -> OutcomeUnknown (NOT RolledBack).
+    let l1 = net.listen("127.0.0.1:0")
+    assert(l1.err == 0)
+    defer net.close(l1.val)
+    let p1 = net.local_port(l1.val)
+    assert(p1.err == 0)
+    var a1: [32]u8
+    let a1n = formatAddr(p1.val, a1[..])
+    let c1 = deltadb.Config.{ addr: a1[0..a1n], user: b"root", database: b"default", password: b"" }
+    var r1: BatchResult
+    par {
+        { mockPgCommitDropServer(l1.val) }
+        { r1 = GroupCommitBatchDetailed(&c1, ops[..]) }
+    }
+    assert(!r1.ok)
+    assert(!r1.rolled_back)
+    assert(r1.outcome == BatchTxOutcome.OutcomeUnknown)
+
+    // Case 2: Duplicate error + failed ROLLBACK -> RollbackFailed with Duplicate preserved.
+    let l2 = net.listen("127.0.0.1:0")
+    assert(l2.err == 0)
+    defer net.close(l2.val)
+    let p2 = net.local_port(l2.val)
+    assert(p2.err == 0)
+    var a2: [32]u8
+    let a2n = formatAddr(p2.val, a2[..])
+    let c2 = deltadb.Config.{ addr: a2[0..a2n], user: b"root", database: b"default", password: b"" }
+    var r2: BatchResult
+    par {
+        { mockPgRollbackFailServer(l2.val) }
+        { r2 = GroupCommitBatchDetailed(&c2, ops[..]) }
+    }
+    assert(!r2.ok)
+    assert(!r2.rolled_back)
+    assert(r2.outcome == BatchTxOutcome.RollbackFailed)
+    assert(r2.db_err == deltadb.ClientErr.Duplicate)
+}
+
+func mockPgBeginRejectIdleServer(lfd: i32) uses /net:rw {
+    let conn = net.accept_timeout(lfd, 3000)
+    guard conn.err == 0 else { return }
+    let fd = conn.val
+    defer net.close(fd)
+    var buf: [512]u8
+    guard pgReadStartupOrQuery(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_AUTH, b"\x00\x00\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+    // BEGIN rejected with ErrorResponse, connection confirmed idle ('I').
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_ERR, b"C42601\x00Mbegin denied\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+}
+
+func mockPgBeginDropServer(lfd: i32) uses /net:rw {
+    let conn = net.accept_timeout(lfd, 3000)
+    guard conn.err == 0 else { return }
+    let fd = conn.val
+    defer net.close(fd)
+    var buf: [512]u8
+    guard pgReadStartupOrQuery(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_AUTH, b"\x00\x00\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+    // Read BEGIN and immediately drop connection -> uncertain outcome.
+    let _ = pgReadQueryMsg(fd, buf[..])
+}
+
+func mockPgBeginErrStateServer(lfd: i32) uses /net:rw {
+    let conn = net.accept_timeout(lfd, 3000)
+    guard conn.err == 0 else { return }
+    let fd = conn.val
+    defer net.close(fd)
+    var buf: [512]u8
+    guard pgReadStartupOrQuery(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_AUTH, b"\x00\x00\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+    // BEGIN rejected with unexpected failed-tx state ('E') -> OutcomeUnknown.
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_ERR, b"C42601\x00Mbegin weird\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"E")
+}
+
+test "PGWire failed BEGIN reports NotStarted when idle and OutcomeUnknown when uncertain" {
+    var ops: [1]Mutation
+    ops[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1, 1)")
+
+    // Case 1: BEGIN rejected with ReadyForQuery('I') -> NotStarted (NOT RollbackFailed).
+    let l1 = net.listen("127.0.0.1:0")
+    assert(l1.err == 0)
+    defer net.close(l1.val)
+    let p1 = net.local_port(l1.val)
+    assert(p1.err == 0)
+    var a1: [32]u8
+    let a1n = formatAddr(p1.val, a1[..])
+    let c1 = deltadb.Config.{ addr: a1[0..a1n], user: b"root", database: b"default", password: b"" }
+    var r1: BatchResult
+    par {
+        { mockPgBeginRejectIdleServer(l1.val) }
+        { r1 = GroupCommitBatchDetailed(&c1, ops[..]) }
+    }
+    assert(!r1.ok)
+    assert(!r1.rolled_back)
+    assert(r1.outcome == BatchTxOutcome.NotStarted)
+    assert(r1.tx_state == PG_TX_IDLE)
+    assert(r1.db_err == deltadb.ClientErr.BadSQL)
+
+    // Case 2: connection dropped on BEGIN -> OutcomeUnknown (NOT RollbackFailed).
+    let l2 = net.listen("127.0.0.1:0")
+    assert(l2.err == 0)
+    defer net.close(l2.val)
+    let p2 = net.local_port(l2.val)
+    assert(p2.err == 0)
+    var a2: [32]u8
+    let a2n = formatAddr(p2.val, a2[..])
+    let c2 = deltadb.Config.{ addr: a2[0..a2n], user: b"root", database: b"default", password: b"" }
+    var r2: BatchResult
+    par {
+        { mockPgBeginDropServer(l2.val) }
+        { r2 = GroupCommitBatchDetailed(&c2, ops[..]) }
+    }
+    assert(!r2.ok)
+    assert(!r2.rolled_back)
+    assert(r2.outcome == BatchTxOutcome.OutcomeUnknown)
+
+    // Case 3: BEGIN rejected with ReadyForQuery('E') -> OutcomeUnknown (NOT RollbackFailed).
+    let l3 = net.listen("127.0.0.1:0")
+    assert(l3.err == 0)
+    defer net.close(l3.val)
+    let p3 = net.local_port(l3.val)
+    assert(p3.err == 0)
+    var a3: [32]u8
+    let a3n = formatAddr(p3.val, a3[..])
+    let c3 = deltadb.Config.{ addr: a3[0..a3n], user: b"root", database: b"default", password: b"" }
+    var r3: BatchResult
+    par {
+        { mockPgBeginErrStateServer(l3.val) }
+        { r3 = GroupCommitBatchDetailed(&c3, ops[..]) }
+    }
+    assert(!r3.ok)
+    assert(!r3.rolled_back)
+    assert(r3.outcome == BatchTxOutcome.OutcomeUnknown)
+    assert(r3.tx_state == PG_TX_FAILED)
+}
+
+test "multi-source batch delivers to exact subscriber on m:a even when m:b is last" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let sa = g.AddSourceKey(b"src_a", b"m:a", false).val
+    let sb = g.AddSourceKey(b"src_b", b"m:b", false).val
+    let qa = g.AddQueryNode(b"qa", sa, b"GET m:a", 5000u64).val
+    let qb = g.AddQueryNode(b"qb", sb, b"GET m:b", 5000u64).val
+    let sink_a = g.AddViewSink(b"sink_a", b"el-a", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink_b = g.AddViewSink(b"sink_b", b"el-b", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(qa, sink_a))
+    assert(g.AddEdge(qb, sink_b))
+    assert(g.Compile())
+
+    // Exact subscription on m:a (target does NOT match sink name/target).
+    let sub_a = hub.Subscribe(b"m:a", b"none", live.MATCH_EXACT, b"", b"", -1).val
+    let sub_b = hub.Subscribe(b"m:b", b"none", live.MATCH_EXACT, b"", b"", -1).val
+
+    var ops: [2]Mutation
+    ops[0] = NewKvSet(b"m:a", b"alpha")
+    ops[1] = NewKvSet(b"m:b", b"beta")
+
+    let res = PropagateBatchCommitted(&mut g, &mut hub, ops[..], 100u64)
+    assert(res.ops_encoded == 2u16)
+    assert(res.subscribers_sent == 2)
+
+    var r: kdb.Reader
+    let fa = hub.LastFrame(sub_a)
+    assert(r.ParseHeader(fa) && r.op_count == 1u16)
+    let oa = r.NextOp()
+    assert(oa.is_some() && oa.val.target_id == kdb.HashID(b"el-a") && text.Equal(oa.val.Val(fa), b"alpha"))
+
+    let fb = hub.LastFrame(sub_b)
+    assert(r.ParseHeader(fb) && r.op_count == 1u16)
+    let ob = r.NextOp()
+    assert(ob.is_some() && ob.val.target_id == kdb.HashID(b"el-b") && text.Equal(ob.val.Val(fb), b"beta"))
+}
+
+test "SQL batch never publishes SQL text; PropagateBatchValues publishes materialized rows" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let tbl = g.AddSourceTable(b"tbl", b"items").val
+    let q = g.AddQueryNode(b"q_items", tbl, b"SELECT id, v FROM items", 5000u64).val
+    let sink = g.AddViewSink(b"sink", b"el-item", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.SeedValue(q, b"old-row", 0u64))
+    assert(g.AddEdge(q, sink))
+    assert(g.Compile())
+    let sub = hub.Subscribe(b"items", b"el-item", live.MATCH_EXACT, b"", b"", -1).val
+
+    var ops: [1]Mutation
+    ops[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1,42)")
+
+    // PropagateBatchCommitted must invalidate q WITHOUT publishing SQL text.
+    let inv = PropagateBatchCommitted(&mut g, &mut hub, ops[..], 10u64)
+    assert(inv.invalidated == 1)
+    assert(inv.ops_encoded == 0u16)
+    assert(!g.IsQueryValid(q, 10u64))
+    assert(hub.LastFrame(sub).len == 0)
+
+    // PropagateBatchValues publishes real materialized post-commit row value.
+    var vals: [1]MaterializedValue
+    let mv = NewMaterializedValue(q as u32, b"42")
+    assert(mv.err == 0)
+    vals[0] = mv.val
+    let pub_r = PropagateBatchValues(&mut g, &mut hub, ops[..], vals[..], 20u64)
+    assert(pub_r.err == 0)
+    assert(pub_r.val.ops_encoded == 1u16 && pub_r.val.subscribers_sent == 1)
+    assert(g.IsQueryValid(q, 20u64))
+    assert(text.Equal(g.NodeValue(q), b"42"))
+    let f = hub.LastFrame(sub)
+    var r: kdb.Reader
+    assert(r.ParseHeader(f) && r.op_count == 1u16)
+    let op = r.NextOp()
+    assert(op.is_some() && text.Equal(op.val.Val(f), b"42"))
+}
+
+func mockPgUnexpectedTagServer(lfd: i32, tag_payload: []u8, fail_rollback: bool) uses /net:rw {
+    let conn = net.accept_timeout(lfd, 3000)
+    guard conn.err == 0 else { return }
+    let fd = conn.val
+    defer net.close(fd)
+    var buf: [512]u8
+    guard pgReadStartupOrQuery(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_AUTH, b"\x00\x00\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"BEGIN\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"T")
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, tag_payload)
+    pgSendFrame(fd, PG_WIRE_READY, b"T")
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    if fail_rollback {
+        pgSendFrame(fd, PG_WIRE_ERR, b"C42601\x00Mbad\x00\x00")
+        pgSendFrame(fd, PG_WIRE_READY, b"E")
+    } else {
+        pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"ROLLBACK\x00")
+        pgSendFrame(fd, PG_WIRE_READY, b"I")
+    }
+}
+
+func mockPgUpdateDeleteServer(lfd: i32) uses /net:rw {
+    let conn = net.accept_timeout(lfd, 3000)
+    guard conn.err == 0 else { return }
+    let fd = conn.val
+    defer net.close(fd)
+    var buf: [512]u8
+    guard pgReadStartupOrQuery(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_AUTH, b"\x00\x00\x00\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"BEGIN\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"T")
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"UPDATE 2\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"T")
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"DELETE 3\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"T")
+    guard pgReadQueryMsg(fd, buf[..]) else { return }
+    pgSendFrame(fd, PG_WIRE_CMDCOMPLETE, b"COMMIT\x00")
+    pgSendFrame(fd, PG_WIRE_READY, b"I")
+}
+
+test "CommitBatchAndPropagate preserves OutcomeUnknown and rejects non-mutation tags" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+    let tbl = g.AddSourceTable(b"tbl", b"items").val
+    let q = g.AddQueryNode(b"q", tbl, b"SELECT v FROM items", 5000u64).val
+    let sink = g.AddViewSink(b"sink", b"el", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.SeedValue(q, b"initial", 0u64))
+    assert(g.AddEdge(q, sink))
+    assert(g.Compile())
+
+    var ops: [1]Mutation
+    ops[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1, 1)")
+
+    // 1. CommitBatchAndPropagate preserves OutcomeUnknown on dropped COMMIT reply.
+    let l1 = net.listen("127.0.0.1:0")
+    assert(l1.err == 0)
+    defer net.close(l1.val)
+    let p1 = net.local_port(l1.val)
+    assert(p1.err == 0)
+    var a1: [32]u8
+    let a1n = formatAddr(p1.val, a1[..])
+    let c1 = deltadb.Config.{ addr: a1[0..a1n], user: b"root", database: b"default", password: b"" }
+    var cr1: BatchCommitResult
+    par {
+        { mockPgCommitDropServer(l1.val) }
+        { cr1 = CommitBatchAndPropagate(&c1, &mut g, &mut hub, ops[..], 10u64) }
+    }
+    assert(!cr1.ok)
+    assert(!cr1.commit.rolled_back)
+    assert(cr1.commit.outcome == BatchTxOutcome.OutcomeUnknown)
+    assert(g.IsQueryValid(q, 10u64))
+
+    // 2. SELECT command tag on mutation rolls back cleanly with Malformed.
+    let l2 = net.listen("127.0.0.1:0")
+    assert(l2.err == 0)
+    defer net.close(l2.val)
+    let p2 = net.local_port(l2.val)
+    assert(p2.err == 0)
+    var a2: [32]u8
+    let a2n = formatAddr(p2.val, a2[..])
+    let c2 = deltadb.Config.{ addr: a2[0..a2n], user: b"root", database: b"default", password: b"" }
+    var r2: BatchResult
+    par {
+        { mockPgUnexpectedTagServer(l2.val, b"SELECT 1\x00", false) }
+        { r2 = GroupCommitBatch(&c2, ops[..]) }
+    }
+    assert(!r2.ok && r2.rolled_back)
+    assert(r2.outcome == BatchTxOutcome.RolledBack)
+    assert(r2.db_err == deltadb.ClientErr.Malformed)
+
+    // 3. Empty command tag with failed ROLLBACK yields OutcomeProtocolErr.
+    let l3 = net.listen("127.0.0.1:0")
+    assert(l3.err == 0)
+    defer net.close(l3.val)
+    let p3 = net.local_port(l3.val)
+    assert(p3.err == 0)
+    var a3: [32]u8
+    let a3n = formatAddr(p3.val, a3[..])
+    let c3 = deltadb.Config.{ addr: a3[0..a3n], user: b"root", database: b"default", password: b"" }
+    var r3: BatchResult
+    par {
+        { mockPgUnexpectedTagServer(l3.val, b"\x00", true) }
+        { r3 = GroupCommitBatch(&c3, ops[..]) }
+    }
+    assert(!r3.ok && !r3.rolled_back)
+    assert(r3.outcome == BatchTxOutcome.OutcomeProtocolErr)
+    assert(r3.db_err == deltadb.ClientErr.Malformed)
+
+    // 4. UPDATE and DELETE command tags accepted with accurate affected count.
+    var ops_ud: [2]Mutation
+    ops_ud[0] = NewSqlExec(b"items", b"UPDATE items SET v = 2")
+    ops_ud[1] = NewSqlExec(b"items", b"DELETE FROM items WHERE v = 3")
+    let l4 = net.listen("127.0.0.1:0")
+    assert(l4.err == 0)
+    defer net.close(l4.val)
+    let p4 = net.local_port(l4.val)
+    assert(p4.err == 0)
+    var a4: [32]u8
+    let a4n = formatAddr(p4.val, a4[..])
+    let c4 = deltadb.Config.{ addr: a4[0..a4n], user: b"root", database: b"default", password: b"" }
+    var r4: BatchResult
+    par {
+        { mockPgUpdateDeleteServer(l4.val) }
+        { r4 = GroupCommitBatch(&c4, ops_ud[..]) }
+    }
+    assert(r4.ok && r4.outcome == BatchTxOutcome.Committed && r4.affected == 5)
+}
+
+test "oversized materialized SQL value returns ShortOutput without truncating or marking valid" {
+    var huge: [129]u8
+    for i in 0..129 {
+        huge[i] = 88u8
+    }
+    let bad_mv = NewMaterializedValue(0u32, huge[..])
+    assert(bad_mv.err != 0)
+    match bad_mv {
+        deltadb.ClientErr.ShortOutput => {},
+        _ => { assert(false) },
+    }
+
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+    let tbl = g.AddSourceTable(b"tbl", b"items").val
+    let q = g.AddQueryNode(b"q_items", tbl, b"SELECT v FROM items", 5000u64).val
+    let sink = g.AddViewSink(b"sink", b"el-item", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(q, sink))
+    assert(g.Compile())
+    let sub = hub.Subscribe(b"items", b"el-item", live.MATCH_EXACT, b"", b"", -1).val
+
+    var ops: [1]Mutation
+    ops[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1, 1)")
+    var vals: [1]MaterializedValue
+    vals[0].query_id = q as u32
+    vals[0].has_query_id = true
+    vals[0].len = 129u16
+    vals[0].overflow = false
+    let res = PropagateBatchValues(&mut g, &mut hub, ops[..], vals[..], 20u64)
+    assert(res.err != 0)
+    match res {
+        deltadb.ClientErr.ShortOutput => {},
+        _ => { assert(false) },
+    }
+    assert(!g.IsQueryValid(q, 20u64))
+    assert(g.NodeValue(q).len == 0)
+    assert(hub.LastFrame(sub).len == 0)
+    assert(g.state == PropState.Idle)
+}
+
+test "MAX_SUB_FRAME_LEN matches MAX_FRAME_LEN and delivers four 128-byte updates (572B)" {
+    assert(MAX_SUB_FRAME_LEN == MAX_FRAME_LEN)
+    assert(MAX_SUB_FRAME_LEN == 1024)
+
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    var big: [128]u8
+    for i in 0..128 {
+        big[i] = 65u8 + ((i % 26) as u8)
+    }
+
+    let s0 = g.AddSourceKey(b"k0", b"big:0", false).val
+    let s1 = g.AddSourceKey(b"k1", b"big:1", false).val
+    let s2 = g.AddSourceKey(b"k2", b"big:2", false).val
+    let s3 = g.AddSourceKey(b"k3", b"big:3", false).val
+    let sink0 = g.AddViewSink(b"v0", b"b0", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink1 = g.AddViewSink(b"v1", b"b1", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink2 = g.AddViewSink(b"v2", b"b2", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink3 = g.AddViewSink(b"v3", b"b3", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(s0, sink0))
+    assert(g.AddEdge(s1, sink1))
+    assert(g.AddEdge(s2, sink2))
+    assert(g.AddEdge(s3, sink3))
+    assert(g.Compile())
+
+    let sub = hub.Subscribe(b"big:", b"b0", live.MATCH_PREFIX, b"", b"", -1).val
+    var ops: [4]Mutation
+    ops[0] = NewKvSet(b"big:0", big[..])
+    ops[1] = NewKvSet(b"big:1", big[..])
+    ops[2] = NewKvSet(b"big:2", big[..])
+    ops[3] = NewKvSet(b"big:3", big[..])
+
+    let res = PropagateBatchCommitted(&mut g, &mut hub, ops[..], 1u64)
+    assert(res.ops_encoded == 4u16)
+    assert(res.frame_bytes == 572)
+    assert(res.subscribers_sent == 1)
+    assert(hub.LastFrame(sub).len == 572)
+}
+
+test "N3: 8x128B encoding overflow sets overflow flag, restores state, and retry does not short-circuit" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    var big: [128]u8
+    for i in 0..128 {
+        big[i] = 65u8 + ((i % 26) as u8)
+    }
+
+    let s0 = g.AddSourceKey(b"k0", b"ov:0", false).val
+    let s1 = g.AddSourceKey(b"k1", b"ov:1", false).val
+    let s2 = g.AddSourceKey(b"k2", b"ov:2", false).val
+    let s3 = g.AddSourceKey(b"k3", b"ov:3", false).val
+    let s4 = g.AddSourceKey(b"k4", b"ov:4", false).val
+    let s5 = g.AddSourceKey(b"k5", b"ov:5", false).val
+    let s6 = g.AddSourceKey(b"k6", b"ov:6", false).val
+    let s7 = g.AddSourceKey(b"k7", b"ov:7", false).val
+    let sink0 = g.AddViewSink(b"v0", b"t0", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink1 = g.AddViewSink(b"v1", b"t1", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink2 = g.AddViewSink(b"v2", b"t2", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink3 = g.AddViewSink(b"v3", b"t3", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink4 = g.AddViewSink(b"v4", b"t4", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink5 = g.AddViewSink(b"v5", b"t5", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink6 = g.AddViewSink(b"v6", b"t6", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink7 = g.AddViewSink(b"v7", b"t7", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(s0, sink0))
+    assert(g.AddEdge(s1, sink1))
+    assert(g.AddEdge(s2, sink2))
+    assert(g.AddEdge(s3, sink3))
+    assert(g.AddEdge(s4, sink4))
+    assert(g.AddEdge(s5, sink5))
+    assert(g.AddEdge(s6, sink6))
+    assert(g.AddEdge(s7, sink7))
+    assert(g.Compile())
+
+    let sub = hub.Subscribe(b"ov:", b"t0", live.MATCH_PREFIX, b"", b"", -1).val
+    var ops: [8]Mutation
+    ops[0] = NewKvSet(b"ov:0", big[..])
+    ops[1] = NewKvSet(b"ov:1", big[..])
+    ops[2] = NewKvSet(b"ov:2", big[..])
+    ops[3] = NewKvSet(b"ov:3", big[..])
+    ops[4] = NewKvSet(b"ov:4", big[..])
+    ops[5] = NewKvSet(b"ov:5", big[..])
+    ops[6] = NewKvSet(b"ov:6", big[..])
+    ops[7] = NewKvSet(b"ov:7", big[..])
+
+    // 12 + 8 * (12 + 128) = 1,132B > 1,024B MAX_FRAME_LEN.
+    let r1 = PropagateBatchCommitted(&mut g, &mut hub, ops[..], 1u64)
+    assert(r1.overflow)
+    assert(g.last_overflow)
+    assert(r1.ops_encoded == 0u16)
+    assert(r1.frame_bytes == 0)
+    assert(r1.subscribers_sent == 0)
+    assert(r1.total_bytes_sent == 0)
+    assert(g.revision == 0u64)
+    assert(hub.LastFrame(sub).len == 0)
+    assert(g.NodeValue(s0).len == 0)
+    assert(g.NodeValue(sink0).len == 0)
+    assert(g.dirty[sink0])
+    assert(g.state == PropState.Idle)
+
+    // Repeating the exact same batch MUST NOT short-circuit.
+    let r2 = PropagateBatchCommitted(&mut g, &mut hub, ops[..], 2u64)
+    assert(r2.overflow)
+    assert(g.last_overflow)
+    assert(r2.short_circuited == 0)
+    assert(r2.dirty_sinks == 8)
+    assert(r2.ops_encoded == 0u16)
+    assert(r2.frame_bytes == 0)
+
+    // Single op retry succeeds because s0/sink0 were restored.
+    var single: [1]Mutation
+    single[0] = NewKvSet(b"ov:0", big[..])
+    let r3 = PropagateBatchCommitted(&mut g, &mut hub, single[..], 3u64)
+    assert(!r3.overflow)
+    assert(!g.last_overflow)
+    assert(r3.ops_encoded == 1u16)
+    assert(r3.frame_bytes == 152)
+    assert(r3.subscribers_sent == 1)
+    assert(hub.LastFrame(sub).len == 152)
+}
+
+test "N4: distinct SQL queries on same table receive only their own query_id materialized result" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let tbl = g.AddSourceTable(b"tbl", b"orders").val
+    let q_count = g.AddQueryNode(b"q_count", tbl, b"SELECT COUNT(*) FROM orders", 5000u64).val
+    let q_sum = g.AddQueryNode(b"q_sum", tbl, b"SELECT SUM(amount) FROM orders", 5000u64).val
+    let q_avg = g.AddQueryNode(b"q_avg", tbl, b"SELECT AVG(amount) FROM orders", 5000u64).val
+    let sink_count = g.AddViewSink(b"sink_count", b"el-count", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink_sum = g.AddViewSink(b"sink_sum", b"el-sum", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink_avg = g.AddViewSink(b"sink_avg", b"el-avg", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(q_count, sink_count))
+    assert(g.AddEdge(q_sum, sink_sum))
+    assert(g.AddEdge(q_avg, sink_avg))
+    assert(g.Compile())
+
+    assert(g.SeedValue(q_avg, b"old-avg", 0u64))
+    let sub_count = hub.Subscribe(b"orders", b"el-count", live.MATCH_EXACT, b"", b"", -1).val
+    let sub_avg = hub.Subscribe(b"none", b"el-avg", live.MATCH_EXACT, b"", b"", -1).val
+
+    var ops: [2]Mutation
+    ops[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (1, 100)")
+    ops[1] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (2, 50)")
+    var vals: [2]MaterializedValue
+    vals[0] = NewMaterializedValue(q_count as u32, b"2").val
+    vals[1] = NewMaterializedValue(q_sum as u32, b"150").val
+
+    let res = PropagateBatchValues(&mut g, &mut hub, ops[..], vals[..], 10u64)
+    assert(res.err == 0)
+    assert(g.IsQueryValid(q_count, 10u64))
+    assert(g.IsQueryValid(q_sum, 10u64))
+    assert(!g.IsQueryValid(q_avg, 10u64))
+    assert(text.Equal(g.NodeValue(q_count), b"2"))
+    assert(text.Equal(g.NodeValue(q_sum), b"150"))
+    assert(text.Equal(g.NodeValue(sink_count), b"2"))
+    assert(text.Equal(g.NodeValue(sink_sum), b"150"))
+    assert(g.NodeValue(sink_avg).len == 0)
+    assert(res.val.ops_encoded == 2u16)
+    assert(hub.LastFrame(sub_avg).len == 0)
+
+    // Verify table-level subscriber frame contains COUNT=2 and SUM=150, never AVG.
+    let tf = hub.LastFrame(sub_count)
+    var r: kdb.Reader
+    assert(r.ParseHeader(tf) && r.op_count == 2u16)
+    var saw_count = false
+    var saw_sum = false
+    var saw_avg = false
+    while true {
+        let opt = r.NextOp()
+        if opt.is_none() {
+            break
+        }
+        let op = opt.val
+        if op.target_id == kdb.HashID(b"el-count") {
+            assert(text.Equal(op.Val(tf), b"2"))
+            saw_count = true
+        } else if op.target_id == kdb.HashID(b"el-sum") {
+            assert(text.Equal(op.Val(tf), b"150"))
+            saw_sum = true
+        } else if op.target_id == kdb.HashID(b"el-avg") {
+            saw_avg = true
+        }
+    }
+    assert(saw_count && saw_sum && !saw_avg)
+
+    // Single-op batch updating only q_count must invalidate q_sum without copying q_count's value.
+    var one_op: [1]Mutation
+    one_op[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (3, 25)")
+    var one_val: [1]MaterializedValue
+    one_val[0] = NewMaterializedValue(q_count as u32, b"3").val
+    let r2 = PropagateBatchValues(&mut g, &mut hub, one_op[..], one_val[..], 20u64)
+    assert(r2.err == 0)
+    assert(g.IsQueryValid(q_count, 20u64))
+    assert(text.Equal(g.NodeValue(q_count), b"3"))
+    assert(!g.IsQueryValid(q_sum, 20u64))
+    assert(text.Equal(g.NodeValue(q_sum), b"150"))
+}
+
+test "N8: PropagateBatchValues rejects mismatched value count with BadArgument without mutating state" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let tbl = g.AddSourceTable(b"tbl", b"items").val
+    let q = g.AddQueryNode(b"q", tbl, b"SELECT COUNT(*) FROM items", 5000u64).val
+    let sink = g.AddViewSink(b"sink", b"el-item", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(q, sink))
+    assert(g.Compile())
+    assert(g.SeedValue(q, b"5", 10u64))
+
+    var ops2: [2]Mutation
+    ops2[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (1, 1)")
+    ops2[1] = NewSqlExec(b"items", b"INSERT INTO items VALUES (2, 2)")
+    var vals1: [1]MaterializedValue
+    vals1[0] = NewMaterializedValue(q as u32, b"6").val
+
+    let res_short = PropagateBatchValues(&mut g, &mut hub, ops2[..], vals1[..], 20u64)
+    assert(res_short.err != 0)
+    match res_short {
+        deltadb.ClientErr.BadArgument => {},
+        _ => { assert(false) },
+    }
+    assert(g.IsQueryValid(q, 20u64))
+    assert(text.Equal(g.NodeValue(q), b"5"))
+    assert(g.total_invalidated == 0u64)
+    assert(g.total_recomputed == 0u64)
+    assert(g.revision == 0u64)
+    assert(g.state == PropState.Idle)
+
+    var ops1: [1]Mutation
+    ops1[0] = NewSqlExec(b"items", b"INSERT INTO items VALUES (3, 3)")
+    var vals2: [2]MaterializedValue
+    vals2[0] = NewMaterializedValue(q as u32, b"6").val
+    vals2[1] = NewMaterializedValue(q as u32, b"7").val
+
+    let res_long = PropagateBatchValues(&mut g, &mut hub, ops1[..], vals2[..], 20u64)
+    assert(res_long.err != 0)
+    match res_long {
+        deltadb.ClientErr.BadArgument => {},
+        _ => { assert(false) },
+    }
+    assert(g.IsQueryValid(q, 20u64))
+    assert(text.Equal(g.NodeValue(q), b"5"))
+    assert(g.total_invalidated == 0u64)
+    assert(g.state == PropState.Idle)
+}
+
+test "DerivedNode skips recompute and publish when any parent QueryNode is invalid" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let tbl = g.AddSourceTable(b"tbl", b"orders").val
+    let q_count = g.AddQueryNode(b"q_count", tbl, b"SELECT COUNT(*) FROM orders", 5000u64).val
+    let q_sum = g.AddQueryNode(b"q_sum", tbl, b"SELECT SUM(amount) FROM orders", 5000u64).val
+    let combined = g.AddDerivedNode(b"combined", DERIVE_CONCAT_PIPE).val
+    let sink_combined = g.AddViewSink(b"sink_combined", b"el-combined", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink_count = g.AddViewSink(b"sink_count", b"el-count", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(q_count, combined))
+    assert(g.AddEdge(q_sum, combined))
+    assert(g.AddEdge(combined, sink_combined))
+    assert(g.AddEdge(q_count, sink_count))
+    assert(g.Compile())
+
+    let sub = hub.Subscribe(b"orders", b"el-combined", live.MATCH_EXACT, b"", b"", -1).val
+
+    // 1. Both COUNT and SUM materialized -> derived publishes "2|150".
+    var ops2: [2]Mutation
+    ops2[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (1, 100)")
+    ops2[1] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (2, 50)")
+    var vals2: [2]MaterializedValue
+    vals2[0] = NewMaterializedValue(q_count as u32, b"2").val
+    vals2[1] = NewMaterializedValue(q_sum as u32, b"150").val
+    let r1 = PropagateBatchValues(&mut g, &mut hub, ops2[..], vals2[..], 10u64)
+    assert(r1.err == 0)
+    assert(g.IsQueryValid(q_count, 10u64))
+    assert(g.IsQueryValid(q_sum, 10u64))
+    assert(g.nodes[combined].query_valid)
+    assert(text.Equal(g.NodeValue(combined), b"2|150"))
+    assert(text.Equal(g.NodeValue(sink_combined), b"2|150"))
+    let evals_after_r1 = g.nodes[combined].eval_count
+    assert(evals_after_r1 == 1u64)
+
+    // 2. Supply ONLY q_count="3" while q_sum is invalidated (stale "150" retained).
+    //    DerivedNode MUST NOT recompute or publish "3|150"!
+    var ops1: [1]Mutation
+    ops1[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (3, 25)")
+    var vals1: [1]MaterializedValue
+    vals1[0] = NewMaterializedValue(q_count as u32, b"3").val
+    let r2 = PropagateBatchValues(&mut g, &mut hub, ops1[..], vals1[..], 20u64)
+    assert(r2.err == 0)
+    assert(g.IsQueryValid(q_count, 20u64))
+    assert(!g.IsQueryValid(q_sum, 20u64))
+    assert(!g.nodes[combined].query_valid)
+    assert(g.nodes[combined].eval_count == evals_after_r1)
+    assert(text.Equal(g.NodeValue(combined), b"2|150"))
+    assert(text.Equal(g.NodeValue(sink_combined), b"2|150"))
+    assert(text.Equal(g.NodeValue(sink_count), b"3"))
+
+    let f2 = hub.LastFrame(sub)
+    var kr: kdb.Reader
+    assert(kr.ParseHeader(f2) && kr.op_count == 1u16)
+    let op2 = kr.NextOp()
+    assert(op2.is_some() && op2.val.target_id == kdb.HashID(b"el-count") && text.Equal(op2.val.Val(f2), b"3"))
+
+    // 3. Supply BOTH q_count="4" and q_sum="200" -> DerivedNode recomputes and publishes "4|200".
+    var vals3: [2]MaterializedValue
+    vals3[0] = NewMaterializedValue(q_count as u32, b"4").val
+    vals3[1] = NewMaterializedValue(q_sum as u32, b"200").val
+    let r3 = PropagateBatchValues(&mut g, &mut hub, ops2[..], vals3[..], 30u64)
+    assert(r3.err == 0)
+    assert(g.nodes[combined].query_valid)
+    assert(g.nodes[combined].eval_count == evals_after_r1 + 1u64)
+    assert(text.Equal(g.NodeValue(combined), b"4|200"))
+    assert(text.Equal(g.NodeValue(sink_combined), b"4|200"))
+}
+
+test "deferred DerivedNode recomputes after recovery even when parent bytes match cached values" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let tbl = g.AddSourceTable(b"tbl", b"orders").val
+    let q_count = g.AddQueryNode(b"q_count", tbl, b"SELECT COUNT(*) FROM orders", 5000u64).val
+    let q_sum = g.AddQueryNode(b"q_sum", tbl, b"SELECT SUM(amount) FROM orders", 5000u64).val
+    let combined = g.AddDerivedNode(b"combined", DERIVE_CONCAT_PIPE).val
+    let sink_combined = g.AddViewSink(b"sink_combined", b"el-combined", kdb.KDB_TEXT, b"", b"", b"").val
+    let sink_count = g.AddViewSink(b"sink_count", b"el-count", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(q_count, combined))
+    assert(g.AddEdge(q_sum, combined))
+    assert(g.AddEdge(combined, sink_combined))
+    assert(g.AddEdge(q_count, sink_count))
+    assert(g.Compile())
+
+    let sub = hub.Subscribe(b"orders", b"el-combined", live.MATCH_EXACT, b"", b"", -1).val
+
+    // 1. Publish COUNT=2, SUM=150 -> combined="2|150".
+    var ops2: [2]Mutation
+    ops2[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (1, 100)")
+    ops2[1] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (2, 50)")
+    var vals2: [2]MaterializedValue
+    vals2[0] = NewMaterializedValue(q_count as u32, b"2").val
+    vals2[1] = NewMaterializedValue(q_sum as u32, b"150").val
+    let r1 = PropagateBatchValues(&mut g, &mut hub, ops2[..], vals2[..], 10u64)
+    assert(r1.err == 0)
+    assert(text.Equal(g.NodeValue(combined), b"2|150"))
+    assert(text.Equal(g.NodeValue(sink_combined), b"2|150"))
+    let evals1 = g.nodes[combined].eval_count
+    assert(evals1 == 1u64)
+
+    // 2. Supply COUNT=3 alone -> combined deferred (q_sum invalid).
+    var ops1: [1]Mutation
+    ops1[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (3, 0)")
+    var vals1: [1]MaterializedValue
+    vals1[0] = NewMaterializedValue(q_count as u32, b"3").val
+    let r2 = PropagateBatchValues(&mut g, &mut hub, ops1[..], vals1[..], 20u64)
+    assert(r2.err == 0)
+    assert(g.IsQueryValid(q_count, 20u64))
+    assert(!g.IsQueryValid(q_sum, 20u64))
+    assert(!g.nodes[combined].query_valid)
+    assert(text.Equal(g.NodeValue(combined), b"2|150"))
+    assert(text.Equal(g.NodeValue(sink_combined), b"2|150"))
+    assert(text.Equal(g.NodeValue(sink_count), b"3"))
+
+    // 3. Supply COUNT=3 and SUM=150 (BOTH unchanged bytes!) -> combined MUST recompute to "3|150".
+    var vals3: [2]MaterializedValue
+    vals3[0] = NewMaterializedValue(q_count as u32, b"3").val
+    vals3[1] = NewMaterializedValue(q_sum as u32, b"150").val
+    let r3 = PropagateBatchValues(&mut g, &mut hub, ops2[..], vals3[..], 30u64)
+    assert(r3.err == 0)
+    assert(g.nodes[combined].query_valid)
+    assert(g.nodes[combined].eval_count == evals1 + 1u64)
+    assert(text.Equal(g.NodeValue(combined), b"3|150"))
+    assert(text.Equal(g.NodeValue(sink_combined), b"3|150"))
+
+    let f3 = hub.LastFrame(sub)
+    var kr: kdb.Reader
+    assert(kr.ParseHeader(f3) && kr.op_count == 1u16)
+    let op3 = kr.NextOp()
+    assert(op3.is_some() && op3.val.target_id == kdb.HashID(b"el-combined") && text.Equal(op3.val.Val(f3), b"3|150"))
+}
+
+test "DerivedNode blocks transitive invalid DerivedA and expired QueryNode parents" {
+    // (a) Transitive invalidation: Query(t1) -> DerivedA -> DerivedB <- Query(t2)
+    var g1: Graph
+    g1.Init()
+    var h1: ScopedHub
+    h1.Init()
+
+    let t1 = g1.AddSourceTable(b"t1", b"orders").val
+    let t2 = g1.AddSourceTable(b"t2", b"users").val
+    let q1 = g1.AddQueryNode(b"q1", t1, b"SELECT COUNT(*) FROM orders", 5000u64).val
+    let q2 = g1.AddQueryNode(b"q2", t2, b"SELECT COUNT(*) FROM users", 5000u64).val
+    let d_a = g1.AddDerivedNode(b"d_a", DERIVE_COPY).val
+    let d_b = g1.AddDerivedNode(b"d_b", DERIVE_CONCAT_PIPE).val
+    let sink_b = g1.AddViewSink(b"sink_b", b"el-b", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g1.AddEdge(q1, d_a))
+    assert(g1.AddEdge(d_a, d_b))
+    assert(g1.AddEdge(q2, d_b))
+    assert(g1.AddEdge(d_b, sink_b))
+    assert(g1.Compile())
+    let sub1 = h1.Subscribe(b"users", b"el-b", live.MATCH_EXACT, b"", b"", -1).val
+
+    var ops_init: [2]Mutation
+    ops_init[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (1)")
+    ops_init[1] = NewSqlExec(b"users", b"INSERT INTO users VALUES (1)")
+    var vals_init: [2]MaterializedValue
+    vals_init[0] = NewMaterializedValue(q1 as u32, b"10").val
+    vals_init[1] = NewMaterializedValue(q2 as u32, b"20").val
+    let ir = PropagateBatchValues(&mut g1, &mut h1, ops_init[..], vals_init[..], 10u64)
+    assert(ir.err == 0)
+    assert(g1.nodes[d_a].query_valid && g1.nodes[d_b].query_valid)
+    assert(text.Equal(g1.NodeValue(d_b), b"10|20"))
+    let b_evals = g1.nodes[d_b].eval_count
+
+    // Invalidate orders (q1 -> d_a -> d_b). d_a retains stale "10" with query_valid=false.
+    let inv_m = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (2)")
+    let inv_r = PropagateCommitted(&mut g1, &mut h1, &inv_m, 20u64)
+    assert(inv_r.invalidated == 1)
+    assert(!g1.IsQueryValid(q1, 20u64))
+    assert(!g1.nodes[d_a].query_valid)
+    assert(!g1.nodes[d_b].query_valid)
+
+    // Update users (q2 = "21") while d_a is invalid -> d_b MUST NOT consume stale d_a="10"!
+    var ops_u: [1]Mutation
+    ops_u[0] = NewSqlExec(b"users", b"INSERT INTO users VALUES (2)")
+    var vals_u: [1]MaterializedValue
+    vals_u[0] = NewMaterializedValue(q2 as u32, b"21").val
+    let ur = PropagateBatchValues(&mut g1, &mut h1, ops_u[..], vals_u[..], 30u64)
+    assert(ur.err == 0)
+    assert(ur.val.subscribers_sent == 0)
+    assert(g1.IsQueryValid(q2, 30u64))
+    assert(!g1.nodes[d_b].query_valid)
+    assert(g1.nodes[d_b].eval_count == b_evals)
+    assert(text.Equal(g1.NodeValue(d_b), b"10|20"))
+    assert(text.Equal(g1.NodeValue(sink_b), b"10|20"))
+    let _ = sub1
+
+    // (b) Expired QueryNode parent: q_exp expires at now_ms=100 while query_valid is still true.
+    var g2: Graph
+    g2.Init()
+    var h2: ScopedHub
+    h2.Init()
+
+    let te = g2.AddSourceTable(b"te", b"exp").val
+    let tf = g2.AddSourceTable(b"tf", b"fresh").val
+    let q_exp = g2.AddQueryNode(b"q_exp", te, b"SELECT 1 FROM exp", 100u64).val
+    let q_fresh = g2.AddQueryNode(b"q_fresh", tf, b"SELECT 1 FROM fresh", 5000u64).val
+    let comb = g2.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink_c = g2.AddViewSink(b"sink_c", b"el-c", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g2.AddEdge(q_exp, comb))
+    assert(g2.AddEdge(q_fresh, comb))
+    assert(g2.AddEdge(comb, sink_c))
+    assert(g2.Compile())
+
+    var ops_e: [2]Mutation
+    ops_e[0] = NewSqlExec(b"exp", b"INSERT INTO exp VALUES (1)")
+    ops_e[1] = NewSqlExec(b"fresh", b"INSERT INTO fresh VALUES (1)")
+    var vals_e: [2]MaterializedValue
+    vals_e[0] = NewMaterializedValue(q_exp as u32, b"5").val
+    vals_e[1] = NewMaterializedValue(q_fresh as u32, b"6").val
+    let er1 = PropagateBatchValues(&mut g2, &mut h2, ops_e[..], vals_e[..], 0u64)
+    assert(er1.err == 0)
+    assert(text.Equal(g2.NodeValue(comb), b"5|6"))
+    let c_evals = g2.nodes[comb].eval_count
+
+    // At now_ms=150, q_exp.query_valid is still true, but IsQueryValid(q_exp, 150) is false!
+    assert(g2.nodes[q_exp].query_valid)
+    assert(!g2.IsQueryValid(q_exp, 150u64))
+
+    var ops_f: [1]Mutation
+    ops_f[0] = NewSqlExec(b"fresh", b"INSERT INTO fresh VALUES (2)")
+    var vals_f: [1]MaterializedValue
+    vals_f[0] = NewMaterializedValue(q_fresh as u32, b"7").val
+    let er2 = PropagateBatchValues(&mut g2, &mut h2, ops_f[..], vals_f[..], 150u64)
+    assert(er2.err == 0)
+    assert(!g2.nodes[comb].query_valid)
+    assert(g2.nodes[comb].eval_count == c_evals)
+    assert(text.Equal(g2.NodeValue(comb), b"5|6"))
+    assert(text.Equal(g2.NodeValue(sink_c), b"5|6"))
+
+    // Refresh expired q_exp with UNCHANGED bytes "5" at now_ms=160 -> comb recomputes to "5|7"!
+    var ops_r: [1]Mutation
+    ops_r[0] = NewSqlExec(b"exp", b"SELECT 1 FROM exp")
+    var vals_r: [1]MaterializedValue
+    vals_r[0] = NewMaterializedValue(q_exp as u32, b"5").val
+    let er3 = PropagateBatchValues(&mut g2, &mut h2, ops_r[..], vals_r[..], 160u64)
+    assert(er3.err == 0)
+    assert(g2.nodes[comb].query_valid)
+    assert(g2.nodes[comb].eval_count == c_evals + 1u64)
+    assert(text.Equal(g2.NodeValue(comb), b"5|7"))
+    assert(text.Equal(g2.NodeValue(sink_c), b"5|7"))
+}
+
+test "transitive expiration through derived parent blocks Combined until refresh" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let ta = g.AddSourceTable(b"ta", b"alpha").val
+    let tb = g.AddSourceTable(b"tb", b"beta").val
+    let qa = g.AddQueryNode(b"qa", ta, b"SELECT 1 FROM alpha", 100u64).val
+    let qb = g.AddQueryNode(b"qb", tb, b"SELECT 1 FROM beta", 5000u64).val
+    let da = g.AddDerivedNode(b"da", DERIVE_COPY).val
+    let comb = g.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink = g.AddViewSink(b"sink", b"el-comb", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(qa, da))
+    assert(g.AddEdge(da, comb))
+    assert(g.AddEdge(qb, comb))
+    assert(g.AddEdge(comb, sink))
+    assert(g.Compile())
+
+    var ops_init: [2]Mutation
+    ops_init[0] = NewSqlExec(b"alpha", b"INSERT INTO alpha VALUES (1)")
+    ops_init[1] = NewSqlExec(b"beta", b"INSERT INTO beta VALUES (1)")
+    var vals_init: [2]MaterializedValue
+    vals_init[0] = NewMaterializedValue(qa as u32, b"10").val
+    vals_init[1] = NewMaterializedValue(qb as u32, b"20").val
+    let r1 = PropagateBatchValues(&mut g, &mut hub, ops_init[..], vals_init[..], 0u64)
+    assert(r1.err == 0)
+    assert(g.nodes[da].query_valid && g.nodes[comb].query_valid)
+    assert(text.Equal(g.NodeValue(comb), b"10|20"))
+    let evals1 = g.nodes[comb].eval_count
+
+    // At 150ms, qa has expired even though da.query_valid is still cached true.
+    assert(g.nodes[da].query_valid)
+    assert(!g.IsQueryValid(qa, 150u64))
+
+    var ops_b: [1]Mutation
+    ops_b[0] = NewSqlExec(b"beta", b"INSERT INTO beta VALUES (2)")
+    var vals_b: [1]MaterializedValue
+    vals_b[0] = NewMaterializedValue(qb as u32, b"21").val
+    let r2 = PropagateBatchValues(&mut g, &mut hub, ops_b[..], vals_b[..], 150u64)
+    assert(r2.err == 0)
+    assert(!g.nodes[comb].query_valid)
+    assert(g.nodes[comb].eval_count == evals1)
+    assert(text.Equal(g.NodeValue(comb), b"10|20"))
+    assert(text.Equal(g.NodeValue(sink), b"10|20"))
+
+    // Refresh qa with unchanged bytes "10" at 160ms -> comb recovers to "10|21".
+    var ops_a: [1]Mutation
+    ops_a[0] = NewSqlExec(b"alpha", b"SELECT 1 FROM alpha")
+    var vals_a: [1]MaterializedValue
+    vals_a[0] = NewMaterializedValue(qa as u32, b"10").val
+    let r3 = PropagateBatchValues(&mut g, &mut hub, ops_a[..], vals_a[..], 160u64)
+    assert(r3.err == 0)
+    assert(g.nodes[da].query_valid && g.nodes[comb].query_valid)
+    assert(g.nodes[comb].eval_count == evals1 + 1u64)
+    assert(text.Equal(g.NodeValue(comb), b"10|21"))
+    assert(text.Equal(g.NodeValue(sink), b"10|21"))
+}
+
+test "unchanged-byte recovery in diamond COUNT -> Copy -> Combined graph" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    let tbl = g.AddSourceTable(b"tbl", b"orders").val
+    let q_count = g.AddQueryNode(b"q_count", tbl, b"SELECT COUNT(*) FROM orders", 5000u64).val
+    let q_sum = g.AddQueryNode(b"q_sum", tbl, b"SELECT SUM(amount) FROM orders", 5000u64).val
+    let copy_n = g.AddDerivedNode(b"copy_n", DERIVE_COPY).val
+    let combined = g.AddDerivedNode(b"combined", DERIVE_CONCAT_PIPE).val
+    let sink = g.AddViewSink(b"sink", b"el-diamond", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(q_count, copy_n))
+    assert(g.AddEdge(copy_n, combined))
+    assert(g.AddEdge(q_count, combined))
+    assert(g.AddEdge(q_sum, combined))
+    assert(g.AddEdge(combined, sink))
+    assert(g.Compile())
+
+    // Batch 1: COUNT=2, SUM=150 -> "2|2|150".
+    var ops2: [2]Mutation
+    ops2[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (1, 100)")
+    ops2[1] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (2, 50)")
+    var vals1: [2]MaterializedValue
+    vals1[0] = NewMaterializedValue(q_count as u32, b"2").val
+    vals1[1] = NewMaterializedValue(q_sum as u32, b"150").val
+    let r1 = PropagateBatchValues(&mut g, &mut hub, ops2[..], vals1[..], 10u64)
+    assert(r1.err == 0)
+    assert(text.Equal(g.NodeValue(combined), b"2|2|150"))
+    assert(text.Equal(g.NodeValue(sink), b"2|2|150"))
+
+    // Batch 2: COUNT=3, SUM missing -> Copy valid ("3"), Combined deferred.
+    var ops1: [1]Mutation
+    ops1[0] = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (3, 0)")
+    var vals2: [1]MaterializedValue
+    vals2[0] = NewMaterializedValue(q_count as u32, b"3").val
+    let r2 = PropagateBatchValues(&mut g, &mut hub, ops1[..], vals2[..], 20u64)
+    assert(r2.err == 0)
+    assert(g.nodes[copy_n].query_valid)
+    assert(text.Equal(g.NodeValue(copy_n), b"3"))
+    assert(!g.nodes[combined].query_valid)
+    assert(text.Equal(g.NodeValue(combined), b"2|2|150"))
+
+    // Batch 3: COUNT=3, SUM=150 (both unchanged bytes!) -> Copy stays valid and Combined = "3|3|150".
+    var vals3: [2]MaterializedValue
+    vals3[0] = NewMaterializedValue(q_count as u32, b"3").val
+    vals3[1] = NewMaterializedValue(q_sum as u32, b"150").val
+    let r3 = PropagateBatchValues(&mut g, &mut hub, ops2[..], vals3[..], 30u64)
+    assert(r3.err == 0)
+    assert(g.nodes[copy_n].query_valid)
+    assert(g.nodes[combined].query_valid)
+    assert(text.Equal(g.NodeValue(combined), b"3|3|150"))
+    assert(text.Equal(g.NodeValue(sink), b"3|3|150"))
+}
+
+test "identical SourceKey writes preserve derived validity for sibling updates" {
+    // (a) Single PropagateCommitted path
+    var g1: Graph
+    g1.Init()
+    var h1: ScopedHub
+    h1.Init()
+    let sa1 = g1.AddSourceKey(b"sa", b"k:a", false).val
+    let sb1 = g1.AddSourceKey(b"sb", b"k:b", false).val
+    let da1 = g1.AddDerivedNode(b"da", DERIVE_COPY).val
+    let comb1 = g1.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink1 = g1.AddViewSink(b"sink", b"el-src", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g1.AddEdge(sa1, da1))
+    assert(g1.AddEdge(da1, comb1))
+    assert(g1.AddEdge(sb1, comb1))
+    assert(g1.AddEdge(comb1, sink1))
+    assert(g1.Compile())
+
+    let ma1 = NewKvSet(b"k:a", b"10")
+    let mb1 = NewKvSet(b"k:b", b"20")
+    let _ = PropagateCommitted(&mut g1, &mut h1, &ma1, 10u64)
+    let _ = PropagateCommitted(&mut g1, &mut h1, &mb1, 20u64)
+    assert(g1.nodes[da1].query_valid && g1.nodes[comb1].query_valid)
+    assert(text.Equal(g1.NodeValue(comb1), b"10|20"))
+
+    // Identical write to Source A MUST restore da1 and comb1 validity.
+    let _ = PropagateCommitted(&mut g1, &mut h1, &ma1, 30u64)
+    assert(g1.nodes[da1].query_valid)
+    assert(g1.nodes[comb1].query_valid)
+
+    // Sibling Source B update MUST recompute comb1 to "10|21".
+    let mb2 = NewKvSet(b"k:b", b"21")
+    let _ = PropagateCommitted(&mut g1, &mut h1, &mb2, 40u64)
+    assert(g1.nodes[comb1].query_valid)
+    assert(text.Equal(g1.NodeValue(comb1), b"10|21"))
+    assert(text.Equal(g1.NodeValue(sink1), b"10|21"))
+
+    // (b) Batch PropagateBatchCommitted path
+    var g2: Graph
+    g2.Init()
+    var h2: ScopedHub
+    h2.Init()
+    let sa2 = g2.AddSourceKey(b"sa", b"k:a", false).val
+    let sb2 = g2.AddSourceKey(b"sb", b"k:b", false).val
+    let da2 = g2.AddDerivedNode(b"da", DERIVE_COPY).val
+    let comb2 = g2.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink2 = g2.AddViewSink(b"sink", b"el-src2", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g2.AddEdge(sa2, da2))
+    assert(g2.AddEdge(da2, comb2))
+    assert(g2.AddEdge(sb2, comb2))
+    assert(g2.AddEdge(comb2, sink2))
+    assert(g2.Compile())
+
+    var init_ops: [2]Mutation
+    init_ops[0] = ma1
+    init_ops[1] = mb1
+    let _ = PropagateBatchCommitted(&mut g2, &mut h2, init_ops[..], 10u64)
+    assert(text.Equal(g2.NodeValue(comb2), b"10|20"))
+
+    var same_a: [1]Mutation
+    same_a[0] = ma1
+    let _ = PropagateBatchCommitted(&mut g2, &mut h2, same_a[..], 20u64)
+    assert(g2.nodes[da2].query_valid && g2.nodes[comb2].query_valid)
+
+    var upd_b: [1]Mutation
+    upd_b[0] = mb2
+    let _ = PropagateBatchCommitted(&mut g2, &mut h2, upd_b[..], 30u64)
+    assert(g2.nodes[comb2].query_valid)
+    assert(text.Equal(g2.NodeValue(comb2), b"10|21"))
+    assert(text.Equal(g2.NodeValue(sink2), b"10|21"))
+}
+
+test "identical SourceKey writes preserve nonexpiring query-backed descendants" {
+    let ma = NewKvSet(b"k:a", b"10")
+    let mb = NewKvSet(b"k:b", b"20")
+    let mb2 = NewKvSet(b"k:b", b"21")
+
+    // (a) Single PropagateCommitted path:
+    // Source A -> Query A (nonexpiring) -> Derived A -> Combined <- Source B -> Sink
+    var g1: Graph
+    g1.Init()
+    var h1: ScopedHub
+    h1.Init()
+    let sa1 = g1.AddSourceKey(b"sa", b"k:a", false).val
+    let sb1 = g1.AddSourceKey(b"sb", b"k:b", false).val
+    let qa1 = g1.AddQueryNode(b"qa", sa1, b"GET k:a", 0u64).val
+    let da1 = g1.AddDerivedNode(b"da", DERIVE_COPY).val
+    let comb1 = g1.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink1 = g1.AddViewSink(b"sink", b"el-qsrc1", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g1.AddEdge(da1, comb1))
+    assert(g1.AddEdge(qa1, da1))
+    assert(g1.AddEdge(sb1, comb1))
+    assert(g1.AddEdge(comb1, sink1))
+    assert(g1.Compile())
+
+    let _ = PropagateCommitted(&mut g1, &mut h1, &ma, 10u64)
+    let _ = PropagateCommitted(&mut g1, &mut h1, &mb, 20u64)
+    assert(g1.nodes[qa1].query_valid && g1.nodes[da1].query_valid && g1.nodes[comb1].query_valid)
+    assert(text.Equal(g1.NodeValue(comb1), b"10|20"))
+    assert(text.Equal(g1.NodeValue(sink1), b"10|20"))
+
+    // Repeat A=10: Query A, Derived A, and Combined must all stay valid.
+    let r1 = PropagateCommitted(&mut g1, &mut h1, &ma, 30u64)
+    assert(r1.dirty_sinks == 0)
+    assert(g1.nodes[qa1].query_valid)
+    assert(g1.nodes[da1].query_valid)
+    assert(g1.nodes[comb1].query_valid)
+
+    // Write B=21: Combined must recompute to "10|21".
+    let _ = PropagateCommitted(&mut g1, &mut h1, &mb2, 40u64)
+    assert(g1.nodes[comb1].query_valid)
+    assert(text.Equal(g1.NodeValue(comb1), b"10|21"))
+    assert(text.Equal(g1.NodeValue(sink1), b"10|21"))
+
+    // (b) Batch PropagateBatchCommitted path
+    var g2: Graph
+    g2.Init()
+    var h2: ScopedHub
+    h2.Init()
+    let sa2 = g2.AddSourceKey(b"sa", b"k:a", false).val
+    let sb2 = g2.AddSourceKey(b"sb", b"k:b", false).val
+    let qa2 = g2.AddQueryNode(b"qa", sa2, b"GET k:a", 0u64).val
+    let da2 = g2.AddDerivedNode(b"da", DERIVE_COPY).val
+    let comb2 = g2.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink2 = g2.AddViewSink(b"sink", b"el-qsrc2", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g2.AddEdge(qa2, da2))
+    assert(g2.AddEdge(da2, comb2))
+    assert(g2.AddEdge(sb2, comb2))
+    assert(g2.AddEdge(comb2, sink2))
+    assert(g2.Compile())
+
+    var init_ops: [2]Mutation
+    init_ops[0] = ma
+    init_ops[1] = mb
+    let _ = PropagateBatchCommitted(&mut g2, &mut h2, init_ops[..], 10u64)
+    assert(g2.nodes[qa2].query_valid && g2.nodes[da2].query_valid && g2.nodes[comb2].query_valid)
+    assert(text.Equal(g2.NodeValue(comb2), b"10|20"))
+    assert(text.Equal(g2.NodeValue(sink2), b"10|20"))
+
+    var same_a: [1]Mutation
+    same_a[0] = ma
+    let rb = PropagateBatchCommitted(&mut g2, &mut h2, same_a[..], 20u64)
+    assert(rb.dirty_sinks == 0)
+    assert(g2.nodes[qa2].query_valid)
+    assert(g2.nodes[da2].query_valid)
+    assert(g2.nodes[comb2].query_valid)
+
+    var upd_b: [1]Mutation
+    upd_b[0] = mb2
+    let _ = PropagateBatchCommitted(&mut g2, &mut h2, upd_b[..], 30u64)
+    assert(g2.nodes[comb2].query_valid)
+    assert(text.Equal(g2.NodeValue(comb2), b"10|21"))
+    assert(text.Equal(g2.NodeValue(sink2), b"10|21"))
+}
+
+test "identical SourceKey write does not restore expired TTL query" {
+    let ma = NewKvSet(b"k:a", b"10")
+    let mb = NewKvSet(b"k:b", b"20")
+    let mb2 = NewKvSet(b"k:b", b"21")
+
+    // (a) Single PropagateCommitted path
+    var g1: Graph
+    g1.Init()
+    var h1: ScopedHub
+    h1.Init()
+    let sa1 = g1.AddSourceKey(b"sa", b"k:a", false).val
+    let sb1 = g1.AddSourceKey(b"sb", b"k:b", false).val
+    let qa1 = g1.AddQueryNode(b"qa", sa1, b"GET k:a", 100u64).val
+    let da1 = g1.AddDerivedNode(b"da", DERIVE_COPY).val
+    let comb1 = g1.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink1 = g1.AddViewSink(b"sink", b"el-qexp1", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g1.AddEdge(qa1, da1))
+    assert(g1.AddEdge(da1, comb1))
+    assert(g1.AddEdge(sb1, comb1))
+    assert(g1.AddEdge(comb1, sink1))
+    assert(g1.Compile())
+
+    let _ = PropagateCommitted(&mut g1, &mut h1, &ma, 0u64)
+    let _ = PropagateCommitted(&mut g1, &mut h1, &mb, 10u64)
+    assert(text.Equal(g1.NodeValue(comb1), b"10|20"))
+    let evals1 = g1.nodes[comb1].eval_count
+
+    // At now_ms=150, Query A (TTL 100ms from t=0) is expired. Repeat A=10 must NOT restore it.
+    let _ = PropagateCommitted(&mut g1, &mut h1, &ma, 150u64)
+    assert(!g1.nodes[qa1].query_valid)
+    assert(!g1.IsQueryValid(qa1, 150u64))
+    assert(!g1.nodes[da1].query_valid)
+    assert(!g1.nodes[comb1].query_valid)
+
+    // Write B=21 at 160ms: Combined must remain deferred/guarded at "10|20".
+    let _ = PropagateCommitted(&mut g1, &mut h1, &mb2, 160u64)
+    assert(!g1.nodes[comb1].query_valid)
+    assert(g1.nodes[comb1].eval_count == evals1)
+    assert(text.Equal(g1.NodeValue(comb1), b"10|20"))
+    assert(text.Equal(g1.NodeValue(sink1), b"10|20"))
+
+    // Once Query A refreshes (via materialized batch value), Combined recovers to "10|21".
+    var ref_ops: [1]Mutation
+    ref_ops[0] = ma
+    var ref_vals: [1]MaterializedValue
+    ref_vals[0] = NewMaterializedValue(qa1 as u32, b"10").val
+    let rr1 = PropagateBatchValues(&mut g1, &mut h1, ref_ops[..], ref_vals[..], 170u64)
+    assert(rr1.err == 0)
+    assert(g1.IsQueryValid(qa1, 170u64))
+    assert(g1.nodes[da1].query_valid && g1.nodes[comb1].query_valid)
+    assert(text.Equal(g1.NodeValue(comb1), b"10|21"))
+    assert(text.Equal(g1.NodeValue(sink1), b"10|21"))
+
+    // (b) Batch PropagateBatchCommitted path
+    var g2: Graph
+    g2.Init()
+    var h2: ScopedHub
+    h2.Init()
+    let sa2 = g2.AddSourceKey(b"sa", b"k:a", false).val
+    let sb2 = g2.AddSourceKey(b"sb", b"k:b", false).val
+    let qa2 = g2.AddQueryNode(b"qa", sa2, b"GET k:a", 100u64).val
+    let da2 = g2.AddDerivedNode(b"da", DERIVE_COPY).val
+    let comb2 = g2.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink2 = g2.AddViewSink(b"sink", b"el-qexp2", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g2.AddEdge(qa2, da2))
+    assert(g2.AddEdge(da2, comb2))
+    assert(g2.AddEdge(sb2, comb2))
+    assert(g2.AddEdge(comb2, sink2))
+    assert(g2.Compile())
+
+    var init_ops: [2]Mutation
+    init_ops[0] = ma
+    init_ops[1] = mb
+    let _ = PropagateBatchCommitted(&mut g2, &mut h2, init_ops[..], 0u64)
+    assert(text.Equal(g2.NodeValue(comb2), b"10|20"))
+    let evals2 = g2.nodes[comb2].eval_count
+
+    var same_a: [1]Mutation
+    same_a[0] = ma
+    let _ = PropagateBatchCommitted(&mut g2, &mut h2, same_a[..], 150u64)
+    assert(!g2.nodes[qa2].query_valid)
+    assert(!g2.IsQueryValid(qa2, 150u64))
+    assert(!g2.nodes[da2].query_valid)
+    assert(!g2.nodes[comb2].query_valid)
+
+    var upd_b: [1]Mutation
+    upd_b[0] = mb2
+    let _ = PropagateBatchCommitted(&mut g2, &mut h2, upd_b[..], 160u64)
+    assert(!g2.nodes[comb2].query_valid)
+    assert(g2.nodes[comb2].eval_count == evals2)
+    assert(text.Equal(g2.NodeValue(comb2), b"10|20"))
+    assert(text.Equal(g2.NodeValue(sink2), b"10|20"))
+}
+
+test "identical SourceKey write keeps previously-invalid sibling query and derived invalid" {
+    let ma = NewKvSet(b"k:a", b"10")
+    let mb = NewKvSet(b"k:b", b"20")
+
+    // Source A -> Query A (valid, nonexpiring) -> Derived A (valid) -> Combined <- Source B
+    // Source A -> Query Bad (previously invalid, !was_valid) -> Derived Bad (previously invalid)
+    var g: Graph
+    g.Init()
+    var h: ScopedHub
+    h.Init()
+    let sa = g.AddSourceKey(b"sa", b"k:a", false).val
+    let sb = g.AddSourceKey(b"sb", b"k:b", false).val
+    let qa = g.AddQueryNode(b"qa", sa, b"GET k:a", 0u64).val
+    let da = g.AddDerivedNode(b"da", DERIVE_COPY).val
+    let comb = g.AddDerivedNode(b"comb", DERIVE_CONCAT_PIPE).val
+    let sink = g.AddViewSink(b"sink", b"el-sib-inv", kdb.KDB_TEXT, b"", b"", b"").val
+    let q_bad = g.AddQueryNode(b"q_bad", sa, b"GET k:a#bad", 0u64).val
+    let d_bad = g.AddDerivedNode(b"d_bad", DERIVE_COPY).val
+    let d_sa_bad = g.AddDerivedNode(b"d_sa_bad", DERIVE_CONCAT_PIPE).val
+    assert(g.AddEdge(qa, da))
+    assert(g.AddEdge(da, comb))
+    assert(g.AddEdge(sb, comb))
+    assert(g.AddEdge(comb, sink))
+    assert(g.AddEdge(q_bad, d_bad))
+    assert(g.AddEdge(sa, d_sa_bad))
+    assert(g.AddEdge(q_bad, d_sa_bad))
+    assert(g.Compile())
+
+    let _ = PropagateCommitted(&mut g, &mut h, &ma, 10u64)
+    let _ = PropagateCommitted(&mut g, &mut h, &mb, 20u64)
+    // Explicitly mark sibling query and its derived descendants as previously invalid.
+    g.nodes[q_bad].query_valid = false
+    g.nodes[d_bad].query_valid = false
+    g.nodes[d_sa_bad].query_valid = false
+    let d_sa_bad_evals = g.nodes[d_sa_bad].eval_count
+
+    // Repeat A=10 on single path: qa/da/comb restored, q_bad/d_bad/d_sa_bad stay invalid
+    // and d_sa_bad is neither dirtied nor given sa's op mask.
+    let rs = PropagateCommitted(&mut g, &mut h, &ma, 30u64)
+    assert(rs.dirty_sinks == 0)
+    assert(rs.recomputed == 0)
+    assert(g.nodes[qa].query_valid && g.nodes[da].query_valid && g.nodes[comb].query_valid)
+    assert(!g.nodes[q_bad].query_valid)
+    assert(!g.nodes[d_bad].query_valid)
+    assert(!g.nodes[d_sa_bad].query_valid)
+    assert(!g.dirty[d_sa_bad])
+    assert(g.node_op_mask[d_sa_bad] == 0u64)
+    assert(g.nodes[d_sa_bad].eval_count == d_sa_bad_evals)
+
+    // Repeat A=10 on batch path: same invariant holds.
+    var same_a: [1]Mutation
+    same_a[0] = ma
+    let rb = PropagateBatchCommitted(&mut g, &mut h, same_a[..], 40u64)
+    assert(rb.dirty_sinks == 0)
+    assert(rb.recomputed == 0)
+    assert(g.nodes[qa].query_valid && g.nodes[da].query_valid && g.nodes[comb].query_valid)
+    assert(!g.nodes[q_bad].query_valid)
+    assert(!g.nodes[d_bad].query_valid)
+    assert(!g.nodes[d_sa_bad].query_valid)
+    assert(!g.dirty[d_sa_bad])
+    assert(g.nodes[d_sa_bad].eval_count == d_sa_bad_evals)
+
+    // Directly exercise short-circuit restore after invalidate: d_sa_bad must not be scheduled.
+    let _ = invalidate(&mut g, &ma)
+    g.restoreShortCircuitedValidityForSource(sa, 50u64)
+    assert(g.nodes[qa].query_valid && g.nodes[da].query_valid && g.nodes[comb].query_valid)
+    assert(!g.nodes[q_bad].query_valid)
+    assert(!g.nodes[d_bad].query_valid)
+    assert(!g.nodes[d_sa_bad].query_valid)
+    assert(!g.dirty[d_sa_bad])
+    assert(g.node_op_mask[d_sa_bad] == 0u64)
+}

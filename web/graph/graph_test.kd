@@ -177,8 +177,31 @@ test "tenant/role filtering isolates cross-tenant subscribers and fused multi-op
     let sub_beta = hub.Subscribe(b"orders", b"beta-text", live.MATCH_EXACT, b"beta", b"viewer", -1).val
     let sub_anon = hub.Subscribe(b"orders", b"acme-text", live.MATCH_EXACT, b"", b"", -1).val
 
-    let m = NewSqlExec(b"orders", b"shipped")
-    let res = PropagateCommitted(&mut g, &mut hub, &m, 50u64)
+    // Single-op SQL mutation MUST invalidate reachable QueryNode WITHOUT
+    // copying SQL statement text into cached values or broadcasting.
+    assert(g.SeedValue(q, b"pending", 10u64))
+    let m = NewSqlExec(b"orders", b"INSERT INTO orders VALUES (1, 'shipped')")
+    let inv = PropagateCommitted(&mut g, &mut hub, &m, 40u64)
+    assert(inv.invalidated == 1)
+    assert(inv.ops_encoded == 0u16)
+    assert(inv.frame_bytes == 0)
+    assert(inv.subscribers_sent == 0)
+    assert(!g.IsQueryValid(q, 40u64))
+    assert(g.NodeValue(tbl).len == 0)
+    assert(text.Equal(g.NodeValue(q), b"pending"))
+    assert(hub.LastFrame(sub_acme).len == 0)
+
+    // Materialized post-commit value propagates through all 5 allowed opcodes
+    // with strict tenant/role isolation.
+    var ops: [1]Mutation
+    ops[0] = m
+    var vals: [1]MaterializedValue
+    let mv = NewMaterializedValue(q as u32, b"shipped")
+    assert(mv.err == 0)
+    vals[0] = mv.val
+    let res_opt = PropagateBatchValues(&mut g, &mut hub, ops[..], vals[..], 50u64)
+    assert(res_opt.err == 0)
+    let res = res_opt.val
     assert(res.ops_encoded == 6u16)
     assert(res.subscribers_sent == 2)
 
@@ -235,4 +258,41 @@ test "tenant/role filtering isolates cross-tenant subscribers and fused multi-op
     assert(r.op_count == 1u16)
     let bop = r.NextOp()
     assert(bop.is_some() && bop.val.target_id == beta_tid)
+}
+
+test "derived value overflow fails explicitly without truncating or broadcasting" {
+    var g: Graph
+    g.Init()
+    var hub: ScopedHub
+    hub.Init()
+
+    var s1_val: [100]u8
+    var s2_val: [100]u8
+    for i in 0..100 {
+        s1_val[i] = 65u8
+        s2_val[i] = 66u8
+    }
+
+    let a = g.AddSourceKey(b"a", b"k:a", false).val
+    let b = g.AddSourceKey(b"b", b"k:b", false).val
+    let join = g.AddDerivedNode(b"join", DERIVE_CONCAT_PIPE).val
+    let sink = g.AddViewSink(b"sink", b"el-join", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.SeedValue(a, s1_val[..], 0u64))
+    assert(g.SeedValue(b, s2_val[..], 0u64))
+    assert(g.AddEdge(a, join))
+    assert(g.AddEdge(b, join))
+    assert(g.AddEdge(join, sink))
+    assert(g.Compile())
+    let sub = hub.Subscribe(b"k:", b"el-join", live.MATCH_PREFIX, b"", b"", -1).val
+
+    // Triggering recompute of join produces 100 + 1 + 100 = 201 bytes > MAX_VAL_LEN (128).
+    let m = NewKvSet(b"k:a", s1_val[0..90])
+    let res = PropagateCommitted(&mut g, &mut hub, &m, 10u64)
+    assert(res.overflow)
+    assert(res.ops_encoded == 0u16)
+    assert(res.frame_bytes == 0)
+    assert(res.subscribers_sent == 0)
+    assert(hub.LastFrame(sub).len == 0)
+    assert(g.NodeValue(join).len == 0)
+    assert(g.state == PropState.Idle)
 }

@@ -1,0 +1,260 @@
+// Zero-alloc 5-tier .kdm splitter CLI handler for:
+//   shimu split <file.kdm> [--out <dir>] [--json]
+//
+// Delegates parsing, placement auditing, and pure code generation to
+// `shimu.web.split`; disk writes (`/fs:rw`) live here so `web/split/split.kd`
+// stays pure. All scratch buffers are module-level static arrays so
+// `cmd/shimu/main.kd:main()` preserves `@assert_fact(allocates == none)`.
+pkg main
+
+import (
+    std.text
+    shimu.web.split
+)
+
+const SPLIT_CMD_DEFAULT_OUT: str = ".split_out"
+
+const SPLIT_CMD_MAX_PATH: usize = 512
+
+const SPLIT_CMD_MAX_BUF: usize = 32768
+
+var gSplitCmdSrcBuf: [SPLIT_CMD_MAX_BUF]u8
+
+var gSplitCmdOutBuf: [SPLIT_CMD_MAX_BUF]u8
+
+var gSplitCmdPlan: split.SplitPlan
+
+struct SplitCmdOpts {
+    hasFile: bool,
+    file: [SPLIT_CMD_MAX_PATH]u8,
+    fileLen: usize,
+    outDir: [SPLIT_CMD_MAX_PATH]u8,
+    outDirLen: usize,
+    json: bool,
+}
+
+func splitCmdValidPath(p: []u8) -> bool {
+    guard p.len > 0 && p.len <= SPLIT_CMD_MAX_PATH else {
+        return false
+    }
+    for b in p {
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func splitCmdParseArgs(args: []str, opts: &mut SplitCmdOpts) -> bool {
+    opts.hasFile = false
+    opts.fileLen = 0
+    opts.outDirLen = text.Put(opts.outDir[..], 0, str.as_bytes(SPLIT_CMD_DEFAULT_OUT))
+    opts.json = false
+    var i: usize = 0
+    while i < args.len {
+        let a = str.as_bytes(args[i])
+        i += 1
+        if text.Equal(a, b"--json") {
+            opts.json = true
+        } else if text.Equal(a, b"--out") {
+            guard i < args.len else {
+                return false
+            }
+            let d = str.as_bytes(args[i])
+            i += 1
+            guard splitCmdValidPath(d) && d[0] != BYTE_DASH else {
+                return false
+            }
+            opts.outDirLen = text.Put(opts.outDir[..], 0, d)
+        } else if a.len > 0 && a[0] == BYTE_DASH {
+            return false
+        } else {
+            guard !opts.hasFile && splitCmdValidPath(a) else {
+                return false
+            }
+            opts.fileLen = text.Put(opts.file[..], 0, a)
+            opts.hasFile = true
+        }
+    }
+    return opts.hasFile
+}
+
+func splitCmdJoin(mut out: []mut u8, base: []u8, rel: []u8) -> usize {
+    var n = text.Put(out, 0, base)
+    if n > 0 && n <= out.len && out[n - 1] != BYTE_SLASH {
+        n = text.Byte(out, n, BYTE_SLASH)
+    }
+    return text.Put(out, n, rel)
+}
+
+func splitCmdReadFile(path: []u8, mut out: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path.as_str())?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)?
+    if sz <= 0 {
+        fail ERR_PROTO
+    }
+    if (sz as usize) > out.len {
+        fail ERR_NOSPC
+    }
+    let target = sz as usize
+    var total: usize = 0
+    while total < target {
+        let n = fs.pread(fd, total as u64, out[total..target])?
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    if total != target {
+        fail ERR_IO
+    }
+    return total
+}
+
+func splitCmdPutJsonStr(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    var n = text.Byte(out, pos, BYTE_QUOTE)
+    for b in s {
+        if b == BYTE_QUOTE {
+            n = text.Put(out, n, b"\\\"")
+        } else if b == BYTE_BACKSLASH {
+            n = text.Put(out, n, b"\\\\")
+        } else if b == 10u8 {
+            n = text.Put(out, n, b"\\n")
+        } else if b == 13u8 {
+            n = text.Put(out, n, b"\\r")
+        } else if b == 9u8 {
+            n = text.Put(out, n, b"\\t")
+        } else if b < 32u8 {
+            n = text.Byte(out, n, 32u8)
+        } else {
+            n = text.Byte(out, n, b)
+        }
+    }
+    return text.Byte(out, n, BYTE_QUOTE)
+}
+
+func splitCmdPrintError(asJson: bool, msg: []u8) uses /io/stdout:wo {
+    if asJson {
+        var jbuf: [512]u8
+        var n = text.Put(jbuf[..], 0, b"{\"ok\":false,\"error\":")
+        n = splitCmdPutJsonStr(jbuf[..], n, msg)
+        n = text.Put(jbuf[..], n, b"}")
+        if n <= jbuf.len {
+            println("{}", jbuf[0..n].as_str())
+        } else {
+            println("{\"ok\":false,\"error\":\"split failed\"}")
+        }
+    } else {
+        println("[FAIL] shimu split: {}", msg.as_str())
+    }
+}
+
+func splitCmdWriteArtifacts(
+    plan: &split.SplitPlan,
+    src: []u8,
+    outDir: []u8,
+) -> !usize uses /fs:rw {
+    guard plan.safe && split.SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, plan.placement_report.ok) else {
+        fail if plan.error_code != 0 {
+            plan.error_code
+        } else {
+            split.ERR_SPLIT_CAP_ESCAPE
+        }
+    }
+    // Pre-generate every artifact into gSplitCmdOutBuf before touching disk
+    // so any emit/SMT failure leaves zero partial files behind.
+    for idx in 0..split.SPLIT_ARTIFACT_COUNT {
+        let _ = split.EmitSplitArtifact(plan, src, idx, gSplitCmdOutBuf[..])?
+    }
+    var browserDir: [SPLIT_CMD_MAX_PATH + 16]u8
+    let blen = splitCmdJoin(browserDir[..], outDir, b"browser")
+    guard blen <= browserDir.len else {
+        fail ERR_NAMETOOLONG
+    }
+    let dirRes = fs.mkdir_all(browserDir[0..blen].as_str())
+    guard dirRes.err == 0 else {
+        fail ERR_IO
+    }
+    var pathBuf: [SPLIT_CMD_MAX_PATH + 64]u8
+    for idx in 0..split.SPLIT_ARTIFACT_COUNT {
+        let rel = split.SplitArtifactRelPath(idx)
+        let n = split.EmitSplitArtifact(plan, src, idx, gSplitCmdOutBuf[..])?
+        let plen = splitCmdJoin(pathBuf[..], outDir, rel)
+        guard plen <= pathBuf.len else {
+            fail ERR_NAMETOOLONG
+        }
+        let wr = fs.write_file(pathBuf[0..plen].as_str(), gSplitCmdOutBuf[0..n])?
+        guard wr == n else {
+            fail ERR_IO
+        }
+    }
+    return split.SPLIT_ARTIFACT_COUNT
+}
+
+// splitCmdRun implements `shimu split <file.kdm> [--out <dir>] [--json]`.
+func splitCmdRun(args: []str) -> i32 uses /fs:rw, /io/stdout:wo {
+    var opts: SplitCmdOpts
+    guard splitCmdParseArgs(args, &mut opts) else {
+        println("usage: shimu split <file.kdm> [--out <dir>] [--json]")
+        return 2
+    }
+    let filePath = opts.file[0..opts.fileLen]
+    let outDir = opts.outDir[0..opts.outDirLen]
+
+    let readRes = splitCmdReadFile(filePath, gSplitCmdSrcBuf[..])
+    if readRes.err != 0 {
+        if readRes.err == ERR_NOENT {
+            splitCmdPrintError(opts.json, b"input file not found")
+        } else if readRes.err == ERR_NOSPC {
+            splitCmdPrintError(opts.json, b"input file exceeds 32 KiB limit")
+        } else if readRes.err == ERR_PROTO {
+            splitCmdPrintError(opts.json, b"input file is empty")
+        } else {
+            splitCmdPrintError(opts.json, b"failed to read input file")
+        }
+        return 1
+    }
+    let src = gSplitCmdSrcBuf[0..readRes.val]
+    let ok = split.SplitSource(filePath, src, &mut gSplitCmdPlan)
+    if !ok || !gSplitCmdPlan.safe || !split.SplitPlanSafe(gSplitCmdPlan.has_cap_escape, gSplitCmdPlan.has_leaked_symbol, gSplitCmdPlan.truncated, gSplitCmdPlan.syntax_error, gSplitCmdPlan.placement_report.ok) {
+        if gSplitCmdPlan.error_msg_len > 0 {
+            splitCmdPrintError(opts.json, gSplitCmdPlan.error_msg[0..gSplitCmdPlan.error_msg_len])
+        } else if gSplitCmdPlan.has_cap_escape {
+            splitCmdPrintError(opts.json, b"capability escape rejected (zero files emitted)")
+        } else if gSplitCmdPlan.has_leaked_symbol {
+            splitCmdPrintError(opts.json, b"server symbol leak rejected (zero files emitted)")
+        } else {
+            splitCmdPrintError(opts.json, b"split failed closed (zero files emitted)")
+        }
+        return 1
+    }
+
+    let emitted = splitCmdWriteArtifacts(&gSplitCmdPlan, src, outDir)
+    if emitted.err != 0 {
+        splitCmdPrintError(opts.json, b"failed to emit split artifacts")
+        return 1
+    }
+
+    if opts.json {
+        let jlen = split.FormatSplitManifestJSON(&gSplitCmdPlan, gSplitCmdOutBuf[..])
+        if jlen.err != 0 {
+            splitCmdPrintError(true, b"manifest buffer overflow")
+            return 1
+        }
+        println("{}", gSplitCmdOutBuf[0..jlen.val].as_str())
+    } else {
+        println(
+            "[OK] shimu split {}: static={} server={} island={} wasm={} stage={} emitted={} -> {}",
+            filePath.as_str(),
+            gSplitCmdPlan.static_count,
+            gSplitCmdPlan.server_count,
+            gSplitCmdPlan.island_count,
+            gSplitCmdPlan.wasm_count,
+            gSplitCmdPlan.stage_count,
+            emitted.val,
+            outDir.as_str(),
+        )
+    }
+    return 0
+}
