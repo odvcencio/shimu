@@ -1,0 +1,99 @@
+pkg shimu.web.telemetry
+
+import std.text
+
+test "Registry tracks counters, gauges, histograms, saturation, and name validation" {
+    var r: Registry
+    r.Init()
+
+    // Invalid names fail closed.
+    assert(!r.CounterInc(b""))
+    assert(!r.CounterInc(b"1bad"))
+    assert(!r.CounterInc(b"bad-name"))
+    assert(!r.GaugeSet(b"bad name", 1i64))
+
+    assert(r.CounterInc(b"http_requests_total"))
+    assert(r.CounterAdd(b"http_requests_total", 4u64))
+    assert(r.CounterVal(b"http_requests_total").val == 5u64)
+    assert(r.CounterVal(b"missing").is_none())
+
+    // Saturating add never wraps.
+    assert(r.CounterAdd(b"sat_cnt", U64_MAX - 2u64))
+    assert(r.CounterAdd(b"sat_cnt", 10u64))
+    assert(r.CounterVal(b"sat_cnt").val == U64_MAX)
+
+    assert(r.GaugeSet(b"queue_depth", -4i64))
+    assert(r.GaugeVal(b"queue_depth").val == -4i64)
+    assert(r.GaugeSet(b"queue_depth", 12i64))
+    assert(r.GaugeVal(b"queue_depth").val == 12i64)
+
+    // Non-monotonic histogram bounds are rejected.
+    var badBounds: [8]u64
+    badBounds[0] = 10u64
+    badBounds[1] = 5u64
+    assert(!r.RegisterHistogram(b"bad_h", badBounds))
+
+    assert(r.HistogramObserve(b"req_ms", 1u64))
+    assert(r.HistogramObserve(b"req_ms", 12u64))
+    assert(r.HistogramObserve(b"req_ms", 5000u64)) // +Inf bucket only
+
+    var prom: [2048]u8
+    let pn = r.WritePrometheus(prom[..])
+    assert(pn <= prom.len)
+    let ptxt = prom[0..pn]
+    assert(text.Find(ptxt, b"# TYPE http_requests_total counter\nhttp_requests_total 5\n").is_some())
+    assert(text.Find(ptxt, b"# TYPE queue_depth gauge\nqueue_depth 12\n").is_some())
+    assert(text.Find(ptxt, b"req_ms_bucket{le=\"1\"} 1\n").is_some())
+    assert(text.Find(ptxt, b"req_ms_bucket{le=\"25\"} 2\n").is_some())
+    assert(text.Find(ptxt, b"req_ms_bucket{le=\"+Inf\"} 3\n").is_some())
+    assert(text.Find(ptxt, b"req_ms_sum 5013\n").is_some())
+
+    var tiny: [16]u8
+    assert(r.WritePrometheus(tiny[..]) == text.Bad())
+
+    var js: [2048]u8
+    let jn = r.WriteJSON(js[..])
+    assert(jn <= js.len)
+    assert(text.Find(js[0..jn], b"\"http_requests_total\":5").is_some())
+    assert(text.Find(js[0..jn], b"\"queue_depth\":12").is_some())
+    assert(text.Find(js[0..jn], b"\"count\":3,\"sum\":5013").is_some())
+    assert(r.WriteJSON(tiny[..]) == text.Bad())
+}
+
+test "ParseTraceParent and FormatTraceParent enforce strict W3C rules" {
+    let valid = b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let tcOpt = ParseTraceParent(valid)
+    assert(tcOpt.is_some())
+    let tc = tcOpt.val
+    assert(tc.IsValid() && tc.IsSampled() && tc.remote && tc.version == 0u8)
+
+    var out: [55]u8
+    assert(FormatTraceParent(&tc, out[..]) == TRACEPARENT_LEN)
+    assert(text.Equal(out[..], valid))
+
+    var tooSmall: [54]u8
+    assert(FormatTraceParent(&tc, tooSmall[..]) == text.Bad())
+
+    // Invalid cases fail closed: uppercase, version ff, zero trace-id, zero parent-id, trailing fields on v00.
+    assert(ParseTraceParent(b"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01").is_none())
+    assert(ParseTraceParent(b"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none())
+    assert(ParseTraceParent(b"00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none())
+    assert(ParseTraceParent(b"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_none())
+    assert(ParseTraceParent(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra").is_none())
+
+    var logBuf: [512]u8
+    var lg: StructuredLog
+    assert(lg.Init(logBuf[..], 1700000000000i64, b"info", b"served"))
+    lg.Str(b"path", b"/ok")
+    lg.U64(b"status", 200u64)
+    lg.I64(b"delta", -3i64)
+    lg.Bool(b"cached", true)
+    lg.Trace(&tc)
+    let ln = lg.Finish()
+    assert(ln <= logBuf.len)
+    let line = logBuf[0..ln]
+    assert(text.Find(line, b"\"level\":\"info\"").is_some())
+    assert(text.Find(line, b"\"status\":200").is_some())
+    assert(text.Find(line, b"\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"").is_some())
+    assert(text.Find(line, b"\"span_id\":\"00f067aa0ba902b7\"").is_some())
+}
