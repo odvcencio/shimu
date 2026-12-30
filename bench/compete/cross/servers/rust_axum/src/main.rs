@@ -5,6 +5,7 @@ use axum::{
     Router,
 };
 use std::env;
+use std::io::Write;
 use tokio::net::TcpListener;
 
 const INDEX_HTML: &[u8] = b"<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Shimu Cross-Framework Loopback Benchmark</title>\n</head>\n<body>\n<header><h1>Cross-Framework Benchmark</h1></header>\n<main>\n<p>Identical HTTP/1.1 loopback payload served byte-for-byte across native runtimes.</p>\n<ul>\n<li>Item 1: alpha (active)</li>\n<li>Item 2: beta (active)</li>\n<li>Item 3: gamma (idle)</li>\n</ul>\n</main>\n<footer><span>v1.0</span></footer>\n</body>\n</html>\n";
@@ -75,5 +76,8 @@ async fn main() {
 
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).await.expect("bind");
+    let local_port = listener.local_addr().expect("local_addr").port();
+    println!("READY {local_port}");
+    let _ = std::io::stdout().flush();
     axum::serve(listener, app).await.expect("serve");
 }

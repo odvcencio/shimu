@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -61,11 +62,16 @@ func main() {
 		_, _ = w.Write(healthTxt)
 	})
 
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "go_http: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("READY %d\n", ln.Addr().(*net.TCPAddr).Port)
 	srv := &http.Server{
-		Addr:    "127.0.0.1:" + port,
 		Handler: mux,
 	}
-	if err := srv.ListenAndServe(); err != nil {
+	if err := srv.Serve(ln); err != nil {
 		fmt.Fprintf(os.Stderr, "go_http: %v\n", err)
 		os.Exit(1)
 	}

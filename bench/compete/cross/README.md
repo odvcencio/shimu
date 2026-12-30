@@ -1,14 +1,20 @@
 # Cross-Framework HTTP/1.1 Loopback Benchmark
 
-Apples-to-apples, same-host loopback HTTP/1.1 benchmark comparing native Shimu (`shimu.net.server` + `std.http`), Rust Axum (`axum 0.8` + `tokio`), Go `net/http`, and Node v26 `node:http` serving identical byte-for-byte payloads using a single compiled Go load driver (`cmd/main.go`).
+Apples-to-apples, same-host loopback HTTP/1.1 benchmark comparing native Shimu (`shimu.net.server` + `std.http`), Rust Axum (`axum 0.8` + `tokio`), Go `net/http`, and Node (`node:http`) serving identical byte-for-byte bodies using a single compiled Go load driver (`cmd/main.go`).
 
 ## Reproduce
 
 ```bash
+# Optional toolchain overrides (all recorded into bin/build-manifest.json at build time)
 export KUDA_BIN=/home/draco/work/kuda-vnext/dist/kuda
+export GO_BIN=/usr/local/go/bin/go
+export NODE_BIN="$(command -v node)"
 
-# Build all compiled servers and the Go load driver into bin/
+# Build all compiled servers (--locked for Rust Axum) and the Go load driver into bin/
 ./bench/compete/cross/build.sh
+
+# Run Go unit tests for response validation, median, READY parsing, and dynamic labels
+(cd ./bench/compete/cross && "$GO_BIN" test -v ./...)
 
 # Full benchmark (Markdown scoreboard)
 ./bench/compete/cross/bin/crossbench --root ./bench/compete/cross
@@ -20,66 +26,85 @@ export KUDA_BIN=/home/draco/work/kuda-vnext/dist/kuda
 ./bench/compete/cross/bin/crossbench --root ./bench/compete/cross --json
 ```
 
-All servers accept `--port <p>`, a positional `<p>`, or `PORT=<p>` and bind strictly to `127.0.0.1:<port>`.
+All servers accept `--port <p>`, a positional `<p>`, or `PORT=<p>`, bind strictly to `127.0.0.1:<port>`, and print `READY <assigned-port>\n` on stdout once listening. The load driver always passes `--port 0`, reads `READY <port>` from the child's stdout pipe (eliminating ephemeral port races), monitors child exit and bounded stderr throughout, and installs `SIGINT`/`SIGTERM` cleanup.
 
 ## Host Specifications
 
 - **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux`
 - **CPU**: `Intel(R) Core(TM) Ultra 9 285` (20 CPUs, `x86_64`)
-- **Memory**: `13 GiB` RAM (`2.8 GiB` available during run) / `24 GiB` swap
-- **Toolchains**:
+- **Memory**: `13 GiB` RAM / `24 GiB` swap
+- **Toolchains** (recorded in `bin/build-manifest.json` during build):
   - `kuda 0.22.0 (pure-Kuda native compiler, linux/amd64)` (`-O2`)
-  - `cargo 1.90.0 (840b83a10 2025-07-30)` / `rustc 1.90.0 (1159e78c4 2025-09-14)` (`--release`, thin LTO, `axum 0.8.9`, `tokio 1.55.1`, `hyper 1.13.1`)
+  - `rustc 1.90.0 (1159e78c4 2025-09-14)` (`cargo build --release --locked`, thin LTO, pinned via committed `servers/rust_axum/Cargo.lock`: `axum 0.8.9`, `tokio 1.55.1`, `hyper 1.13.1`)
   - `go version go1.25.1 linux/amd64`
-  - `node v26.12.1` / `npm 11.20.0`
-  - Phoenix LiveView / Elixir: not installed on host (unmeasured)
+  - `node v26.12.1` (label derived dynamically from `NODE_BIN` / `node` at runtime)
+  - Phoenix LiveView: unmeasured (no harness implementation in this repository; `elixir`/`mix` checked dynamically on `PATH`)
 
-## Canonical Payloads
+## Canonical Payloads & Header Policy
 
-Stored in [`payloads/`](./payloads/) and embedded identically in each server. The load driver loads `payloads/*` at startup and asserts status `200`, matching `Content-Type`, exact `Content-Length`, and byte-for-byte body equality on every single request.
+Stored in [`payloads/`](./payloads/) and embedded identically in each server. This is an **equal-body benchmark with framework-default headers**:
 
-| Endpoint | Content-Type | Size |
+| Endpoint | Required `Content-Type` | Canonical Body Size |
 | --- | --- | ---: |
 | `GET /` | `text/html; charset=utf-8` | `512 B` |
 | `GET /api/json` | `application/json` | `185 B` |
 | `GET /health` | `text/plain; charset=utf-8` | `3 B` |
 
+The driver validates every response strictly:
+- Exact CRLF line endings and exact status token (`HTTP/1.1 200` followed by space or EOL).
+- Exact media type and required charset parameter (rejects prefix attacks such as `application/jsonp` and missing/wrong charsets).
+- Rejects `Transfer-Encoding`, duplicate `Content-Length`, and duplicate `Content-Type`.
+- Checks `Content-Length == len(canonicalBody)` **before** allocating the body buffer, then verifies byte-for-byte equality.
+- Runs a separate `Connection: close` correctness probe asserting the peer closes the TCP socket (`io.EOF`) immediately after sending the response.
+- Measures and prints exact raw header byte counts per framework (`hdr` column).
+
+Observed default response header sizes (including status line and terminating CRLF):
+- **Shimu (`shimu.net.server`)**: `205 B` on `/`, `197 B` on `/api/json` (emits 3 extra security headers totaling ~106 B compared to minimal frameworks).
+- **Rust Axum (`axum 0.8` + `tokio`)**: `136 B` on `/`, `128 B` on `/api/json`.
+- **Go `net/http`**: `136 B` on `/`, `128 B` on `/api/json`.
+- **Node (`node:http`)**: `136 B` on `/`, `128 B` on `/api/json`.
+
 ## Workload
 
-Run sequentially per server on a freshly picked ephemeral loopback port:
+Run sequentially per server:
 
 1. **Disk Footprint**: `stat` size of each compiled ELF binary (or `server.mjs` script + `node` binary reported separately).
-2. **Cold Start**: Spawn server, poll `GET /health` until first byte-exact `200 ok\n`, kill process. Median of 5 starts (2 in `--quick`).
-3. **Warmup**: 200 sequential keep-alive round-trips to both `/` and `/api/json` (32 in `--quick`).
-4. **Keep-Alive Throughput & Tail Latency**: 8 concurrent workers × 2,000 sequential HTTP/1.1 keep-alive requests = 16,000 requests per endpoint (`/` and `/api/json`); 4w × 100 in `--quick`. Raw TCP with `TCP_NODELAY`.
-5. **Cold-Connection Burst**: 128 simultaneous goroutines opening fresh TCP connections (`Connection: close`) to `GET /health` at a synchronized barrier (32 in `--quick`).
+2. **Cold Start**: Spawn server with `--port 0`, wait for `READY <port>\n` on stdout, execute one strictly validated `GET /health`, kill and reap child. Median of 5 starts (2 in `--quick`; true average-of-middle median for even counts).
+3. **Connection-Close Probe**: Verify `GET /health` with `Connection: close` returns exact `200 ok\n` and then closes the socket (`io.EOF`).
+4. **Keep-Alive Throughput & Tail Latency**: 8 concurrent workers × 2,000 sequential HTTP/1.1 keep-alive requests = 16,000 requests per endpoint (`/` and `/api/json`); 4w × 100 in `--quick`. Each measured TCP connection (`TCP_NODELAY`) is warmed up (20 requests full, 5 quick) **before** a synchronized `readyWG` barrier releases the timed run.
+5. **Cold-Connection Burst**: 128 simultaneous goroutines (32 in `--quick`) wait at a `readyWG` readiness barrier before `startGate` closes. Latency is measured from the common `tRelease` timestamp (capturing scheduling skew, also reported separately as `skew µs`).
+6. **Counters**: Tracks `attempted`, `completed` (`Ok`), `failed` (`Fail`), and `skipped` (`Skip`) separately. Any incomplete or failed benchmark row is invalidated rather than printing partial throughput.
 
 ## Live Measured Results
 
 ```text
 Host: linux/amd64, 20 CPUs (Intel(R) Core(TM) Ultra 9 285)
-Toolchains: go1.25.1 | kuda 0.22.0 | rustc 1.90.0 | Node v26.12.1
-Workload: 5 cold starts (median) | keep-alive 8w x 2000 reqs (16000 total/endpoint) | cold burst 128 conns
+Toolchains: go version go1.25.1 linux/amd64 | kuda 0.22.0 | rustc 1.90.0 | Node v26.12.1 (from bin/build-manifest.json)
+Mode: equal-body verification with framework-default headers
+Workload: 5 cold starts (READY handshake + 1 /health, median) | keep-alive 8w x 2000 reqs (16000/endpoint, per-conn warmed 20 reqs) | cold burst 128 conns (barrier release)
 ```
 
-| Framework | Disk Size | Cold Start (p50) | `/` req/s (p50 / p95 / p99 µs) | `/api/json` req/s (p50 / p95 / p99 µs) | Cold 128 req/s (p99 µs) | Errors | Exact |
+| Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold 128 req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Shimu (`shimu.net.server` + `std.http`) | 49.1 KiB | 1753 µs | 85130 (84 / 159 / 310) | 78793 (91 / 179 / 283) | 4802 (25196) | 0 | yes |
-| Rust Axum (`axum 0.8` + `tokio`) | 1.36 MiB | 3362 µs | 75087 (91 / 196 / 513) | 74027 (102 / 176 / 282) | 50281 (1444) | 0 | yes |
-| Go `net/http` | 7.74 MiB | 5572 µs | 65757 (106 / 219 / 412) | 57273 (105 / 296 / 747) | 24878 (3649) | 0 | yes |
-| Node v26 `node:http` | 2.5 KiB (+143.36 MiB runtime) | 63234 µs | 38915 (135 / 476 / 1236) | 41542 (144 / 456 / 820) | 6652 (10253) | 0 | yes |
-| Phoenix LiveView | — | — | not installed on host (unmeasured) | — | — | — | — |
+| Shimu (`shimu.net.server` + `std.http`) | 50.4 KiB | 703 µs | 98022 (75/144/232, 205B) | 90554 (81/155/222, 197B) | 3678 (34748, 3140) | 32128 / 0 / 0 | yes |
+| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 2460 µs | 83318 (94/150/226, 136B) | 81175 (97/152/203, 128B) | 3941 (32420, 3803) | 32128 / 0 / 0 | yes |
+| Go `net/http` | 7.74 MiB | 5885 µs | 69031 (111/186/321, 136B) | 67843 (112/189/337, 128B) | 49157 (2585, 2498) | 32128 / 0 / 0 | yes |
+| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 59213 µs | 48404 (122/411/627, 136B) | 62437 (101/308/453, 128B) | 17512 (7273, 1732) | 32128 / 0 / 0 | yes |
+| Phoenix LiveView | — | — | unmeasured (no harness implementation in repo; elixir/mix not on PATH) | — | — | — | — |
 
-Exact artifact byte counts on this run:
+Exact artifact byte counts from this build:
 
-- `bin/shimu_srv`: `50,274 B` (`49.1 KiB`)
-- `bin/rust_axum`: `1,422,504 B` (`1.36 MiB`)
-- `bin/go_http`: `8,116,885 B` (`7.74 MiB`)
-- `servers/node_ssr/server.mjs`: `2,544 B` (`2.5 KiB`) + `node` runtime `150,319,168 B` (`143.36 MiB`)
+- `bin/shimu_srv`: `51,570 B` (`50.4 KiB`)
+- `bin/rust_axum`: `1,432,088 B` (`1.37 MiB`)
+- `bin/go_http`: `8,117,503 B` (`7.74 MiB`)
+- `servers/node_ssr/server.mjs`: `2,636 B` (`2.6 KiB`) + `node` runtime `150,319,168 B` (`143.36 MiB`)
 
-## Notes & Caveats
+## Concurrency & Methodology Notes
 
-- **Node label**: `servers/node_ssr/server.mjs` uses raw `node:http` (not Astro or SvelteKit) and is labeled accurately as `Node v26 node:http`.
-- **Phoenix LiveView**: Elixir/Mix are not installed on this host, so it is explicitly recorded as `not installed on host (unmeasured)`.
-- **Shimu cold-burst tail**: Shimu leads on binary size (`49.1 KiB`), cold start (`1.75 ms` p50), and keep-alive throughput (`85k` / `79k` req/s), while Rust Axum leads the 128-connection simultaneous cold-burst (`50.3k` req/s, `1.44 ms` p99). `shimu_srv` uses a fixed 8-worker pool with a single `server.Accept` loop and a 128-slot bounded channel, which increases queueing latency under a sudden 128-conn accept burst.
-- **No static artifacts committed**: `.gitignore` excludes `bin/`, `target/`, `node_modules/`, and `servers/rust_axum/Cargo.lock`.
+- **Concurrency models differ across runtimes**:
+  - `shimu_srv` runs a single `server.Accept` loop feeding a 128-slot channel consumed by 8 fixed worker tasks.
+  - `rust_axum` runs Tokio's multi-threaded async work-stealing runtime (`axum::serve`).
+  - `go_http` spawns a goroutine per accepted connection on Go's `net/http` server.
+  - `node_ssr` runs Node's single-threaded libuv event loop (`node:http`).
+- **Single-run dispersion**: The table above reflects one fixed-order run on a shared WSL2 host. Cold-connection burst latency in particular showed run-to-run variance on this host (for example, Rust Axum measured `50.3k` req/s in an earlier non-barrier run vs `3.9k` req/s in this barrier-synchronized run). Repeat trials in varied server order before drawing causal conclusions about accept-burst tails.
+- **Reproducible Rust builds**: `servers/rust_axum/Cargo.lock` is committed and built with `--locked` into an explicit `--target-dir` inside `bench/compete/cross/`. No binaries or `target/` directories are committed.

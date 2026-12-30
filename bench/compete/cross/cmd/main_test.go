@@ -1,0 +1,139 @@
+package main
+
+import (
+	"bufio"
+	"math"
+	"strings"
+	"testing"
+)
+
+func TestReadHTTPResponseValid(t *testing.T) {
+	raw := "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 5\r\n\r\nhello"
+	hdrBytes, err := readHTTPResponse(bufio.NewReader(strings.NewReader(raw)), "text/html; charset=utf-8", []byte("hello"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wantHdr := len(raw) - 5
+	if hdrBytes != wantHdr {
+		t.Fatalf("header bytes: got %d want %d", hdrBytes, wantHdr)
+	}
+
+	rawJSON := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+	if _, err := readHTTPResponse(bufio.NewReader(strings.NewReader(rawJSON)), "application/json", []byte("{}")); err != nil {
+		t.Fatalf("unexpected json error: %v", err)
+	}
+}
+
+func TestReadHTTPResponseRejectsMalformed(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		wantCT string
+		body   []byte
+	}{
+		{
+			name:   "status 2000",
+			raw:    "HTTP/1.1 2000 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "missing CRLF status line",
+			raw:    "HTTP/1.1 200 OK\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "application/jsonp prefix attack",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: application/jsonp\r\nContent-Length: 2\r\n\r\n{}",
+			wantCT: "application/json",
+			body:   []byte("{}"),
+		},
+		{
+			name:   "missing charset",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nhi",
+			wantCT: "text/html; charset=utf-8",
+			body:   []byte("hi"),
+		},
+		{
+			name:   "wrong charset",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=iso-8859-1\r\nContent-Length: 2\r\n\r\nhi",
+			wantCT: "text/html; charset=utf-8",
+			body:   []byte("hi"),
+		},
+		{
+			name:   "duplicate Content-Length",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "duplicate Content-Type",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "transfer-encoding chunked",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "huge Content-Length rejected before alloc",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9999999999\r\n\r\nok\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+		{
+			name:   "body content mismatch",
+			raw:    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nno\n",
+			wantCT: "text/plain; charset=utf-8",
+			body:   []byte("ok\n"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := readHTTPResponse(bufio.NewReader(strings.NewReader(tc.raw)), tc.wantCT, tc.body); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestMedian(t *testing.T) {
+	if got := median(nil); got != 0 {
+		t.Fatalf("empty median: got %v want 0", got)
+	}
+	if got := median([]float64{42}); got != 42 {
+		t.Fatalf("single median: got %v want 42", got)
+	}
+	if got := median([]float64{10, 20}); math.Abs(got-15) > 1e-9 {
+		t.Fatalf("even median: got %v want 15", got)
+	}
+	if got := median([]float64{10, 20, 100}); got != 20 {
+		t.Fatalf("odd median: got %v want 20", got)
+	}
+}
+
+func TestParseReadyLine(t *testing.T) {
+	p, err := parseReadyLine("READY 43210\n")
+	if err != nil || p != 43210 {
+		t.Fatalf("got (%d, %v), want (43210, nil)", p, err)
+	}
+	for _, bad := range []string{"", "OK 8080\n", "READY 0\n", "READY 70000\n", "READY abc\n"} {
+		if _, err := parseReadyLine(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestFormatNodeLabel(t *testing.T) {
+	if got := formatNodeLabel("v22.23.4"); got != "Node v22.23.4 `node:http`" {
+		t.Fatalf("got %q", got)
+	}
+	if got := formatNodeLabel("v26.12.1"); got != "Node v26.12.1 `node:http`" {
+		t.Fatalf("got %q", got)
+	}
+}
