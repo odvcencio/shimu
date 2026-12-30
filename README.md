@@ -571,6 +571,31 @@ The panel stays hidden in a browser without Web Audio, AudioWorklet or WebAssemb
 
 ## Change Shimu itself
 
+### Run the same checks as a pull request
+
+With Kuda and [Eusocia](https://github.com/odvcencio/eusocia) on your
+`PATH`, run these commands at the root of the repository on Linux.
+
+```sh
+eusocia check ci.eus
+eusocia run ci.eus
+```
+
+The [recipe](ci.eus) fetches dependencies, checks source and generated
+browser modules, compiles every tracked Selena file, verifies packages
+and protocols, runs the tests and builds the site. The site step uses
+`--build-only`. It never publishes an image or contacts a cluster.
+The [GitHub workflow](.github/workflows/ci.yml) pins both tools. It uses
+the released Kuda seed to rebuild a compiler with package support for KDM.
+
+For a shorter run, use `kuda run scripts/ci.kd -- --source`,
+`--verify` or `--test`. Without a flag the runner does all three.
+`kuda run scripts/shaders.kd` checks the shaders and slide backgrounds.
+Set `KUDA_BIN` to the absolute path of the same compiler as `kuda` on
+your `PATH` if you use more than one build.
+
+### Check one package
+
 Run these from the root of the checkout. `kuda test` takes one package folder, and a test program under `examples/` or a `tests/` folder is an ordinary program that exits with 0.
 
 ```sh

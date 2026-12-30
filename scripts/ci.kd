@@ -1,5 +1,6 @@
 // Pure-Kuda self-discovering parallel CI runner for Shimu.
-// Run with: kuda run scripts/ci.kd
+// Run all checks with kuda run scripts/ci.kd, or append -- --source,
+// -- --verify or -- --test for one job.
 // Exits non-zero on ANY command failure, KD7018 warning, or KD3002 error.
 pkg main
 
@@ -392,10 +393,9 @@ func findKuda(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
     return 0
 }
 
-func runStep(kuda_bin: str, label: str, args: []str) -> bool uses /proc:exec, /io/stdout:wo {
-    var out_buf: [65536]u8
+func captureStep(bin: str, label: str, args: []str, mut out_buf: []mut u8) -> !usize uses /proc:exec, /io/stdout:wo {
     var written: usize = 0
-    let res = proc.run(kuda_bin, args, b"", out_buf[..], &mut written, 180000)
+    let res = proc.run(bin, args, b"", out_buf, &mut written, 180000)
     let len = if written <= out_buf.len {
         written
     } else {
@@ -412,10 +412,120 @@ func runStep(kuda_bin: str, label: str, args: []str) -> bool uses /proc:exec, /i
             }
             println("{}", out_buf[0..preview].as_str())
         }
+        fail 1
+    }
+    if written >= out_buf.len {
+        println("FAIL [{}]: output exceeds capture limit", label)
+        fail 28
+    }
+    return written
+}
+
+func runStep(kuda_bin: str, label: str, args: []str) -> bool uses /proc:exec, /io/stdout:wo {
+    var out_buf: [65536]u8
+    let result = captureStep(kuda_bin, label, args, out_buf[..])
+    if result.err != 0 {
         return false
     }
     println("PASS [{}]", label)
     return true
+}
+
+func sameFile(copy: str, source: str) -> !bool uses /fs:ro {
+    let a = fs.open_ro(copy)?
+    defer fs.close(a)
+    let b = fs.open_ro(source)?
+    defer fs.close(b)
+    let size = fs.fsize(a)?
+    if fs.fsize(b)? != size {
+        return false
+    }
+    var left: [8192]u8
+    var right: [8192]u8
+    var offset: u64 = 0
+    while offset < size {
+        let n = fs.pread(a, offset, left[..])?
+        if n == 0 || fs.pread(b, offset, right[..n])? != n || !text.Equal(left[..n], right[..n]) {
+            return false
+        }
+        offset += n as u64
+    }
+    return true
+}
+
+func registered(manifest: []u8, file: []u8) -> bool {
+    var start: usize = 0
+    while start < manifest.len {
+        let end = findByte(manifest, start, BYTE_NL)
+        if text.Equal(manifest[start..end], file) {
+            return true
+        }
+        start = end + 1
+    }
+    return false
+}
+
+test "browser registration requires an exact output path" {
+    let manifest = b"ui/browser/ui.js\nslides/browser/deck.mjs\n"
+    assert(registered(manifest, b"ui/browser/ui.js"))
+    assert(registered(manifest, b"slides/browser/deck.mjs"))
+    assert(!registered(manifest, b"ui.js"))
+    assert(!registered(manifest, b"ui/browser/ui.js.map"))
+    assert(!registered(manifest, b"site/public/ui.js"))
+}
+
+test "site browser mirrors must match their own generated modules" uses /fs:ro {
+    assert(sameFile("site/public/deck.mjs", "slides/browser/deck.mjs")?)
+    assert(sameFile("site/public/ui.js", "ui/browser/ui.js")?)
+    assert(!sameFile("site/public/ui.js", "slides/browser/deck.mjs")?)
+}
+
+// Use the index for the production file list, independent of browser
+// module discovery. NUL delimiters preserve spaces and unusual path names.
+func browserRegistration(kuda: str) -> bool uses /fs:ro, /proc:exec, /io/stdout:wo {
+    var manifest: [MAX_SCAN_BYTES]u8
+    let list = ["run", "cmd/browser", "--", "--list"]
+    let modules = captureStep(kuda, "cmd/browser --list", list[..], manifest[..])
+    guard modules.err == 0 && modules.val > 0 else {
+        return false
+    }
+    var paths: [MAX_SCAN_BYTES]u8
+    let args = ["git", "ls-files", "-z", "--", "*.js", "*.mjs"]
+    let tracked = captureStep("/usr/bin/env", "git ls-files", args[..], paths[..])
+    guard tracked.err == 0 && tracked.val > 0 && paths[tracked.val - 1] == 0 else {
+        println("FAIL: missing or incomplete list of tracked browser files")
+        return false
+    }
+    var ok = true
+    var pos: usize = 0
+    while pos < tracked.val {
+        let end = findByte(paths[..tracked.val], pos, 0)
+        let file = paths[pos..end]
+        pos = end + 1
+        if hasSuffix(file, b".test.mjs") || hasSuffix(file, b"_test.mjs") {
+            continue
+        }
+        var source = ""
+        if text.Equal(file, b"site/public/deck.mjs") {
+            source = "slides/browser/deck.mjs"
+        } else if text.Equal(file, b"site/public/ui.js") {
+            source = "ui/browser/ui.js"
+        }
+        if source.len > 0 {
+            let matches = sameFile(file.as_str(), source)
+            if matches.err != 0 || !matches.val {
+                println("STALE_COPY: {}", file.as_str())
+                ok = false
+            }
+        } else if !registered(manifest[..modules.val], file) {
+            println("UNREGISTERED_JS: {}", file.as_str())
+            ok = false
+        }
+    }
+    if ok {
+        println("PASS [browser module registration and site copies]")
+    }
+    return ok
 }
 
 func runTestShard(lane: usize) -> usize uses /proc:exec, /io/stdout:wo {
@@ -448,7 +558,108 @@ func runVerifyShard(lane: usize) -> usize uses /proc:exec, /io/stdout:wo {
     return fails
 }
 
+func sourceChecks(kuda: str) -> usize uses /fs:ro, /proc:exec, /io/stdout:wo {
+    var failed: usize = 0
+    // Format check on desktop/CI Kuda sources.
+    var fmt_files: [11]str = ["desktop/platform.kd", "desktop/window.kd", "desktop/lifecycle.kd", "desktop/bridge.kd", "desktop/desktop.kd", "desktop/slides_presenter.kd", "desktop/desktop_test.kd", "cmd/shimu/desktop_build.kd", "cmd/shimu/desktop_build_test.kd", "cmd/browser/main.kd", "scripts/ci.kd"]
+    for f in fmt_files {
+        var args: [3]str = ["fmt", "--check", f]
+        if !runStep(kuda, f, args[..]) {
+            failed += 1
+        }
+    }
+    let tools = ["scripts/ci.kd", "cmd/browser/main.kd"]
+    for f in tools {
+        let args = ["lint", f]
+        var buf: [128]u8
+        let label = format(buf[..], "lint {}", f) ?? f
+        if !runStep(kuda, label, args[..]) {
+            failed += 1
+        }
+    }
+    let ciTests = ["test", "scripts/ci.kd"]
+    if !runStep(kuda, "browser registration tests", ciTests[..]) {
+        failed += 1
+    }
+    // Root check, selftest, and browser module freshness check.
+    var a_check_root: [2]str = ["check", "."]
+    if !runStep(kuda, "kuda check .", a_check_root[..]) {
+        failed += 1
+    }
+    var a_run_root: [2]str = ["run", "."]
+    if !runStep(kuda, "kuda run .", a_run_root[..]) {
+        failed += 1
+    }
+    var a_browser: [4]str = ["run", "cmd/browser", "--", "--check"]
+    if !runStep(kuda, "kuda run cmd/browser -- --check", a_browser[..]) {
+        failed += 1
+    }
+    if !browserRegistration(kuda) {
+        failed += 1
+    }
+    // Auto-discovered site/ and examples/* checks.
+    for i in 0..gAppCount {
+        let d = spanSlice(gAppDirs[i]).as_str()
+        var args: [2]str = ["check", d]
+        if !runStep(kuda, d, args[..]) {
+            failed += 1
+        }
+    }
+    return failed
+}
+
+func verifyChecks(kuda: str) -> usize uses /proc:exec, /io/stdout:wo {
+    var failed: usize = 0
+    // Auto-discovered SMT / @fsm / @constant_time verification (4-way parallel).
+    var vf0: usize = 0
+    var vf1: usize = 0
+    var vf2: usize = 0
+    var vf3: usize = 0
+    par {
+        vf0 = runVerifyShard(0)
+        vf1 = runVerifyShard(1)
+        vf2 = runVerifyShard(2)
+        vf3 = runVerifyShard(3)
+    }
+    failed += vf0 + vf1 + vf2 + vf3
+    // Auto-discovered formal protocol checks (all .protocol files).
+    for i in 0..gProtoCount {
+        let pf = spanSlice(gProtos[i].file).as_str()
+        let pd = spanSlice(gProtos[i].dir).as_str()
+        var args: [4]str = ["verify", "--protocol", pf, pd]
+        if !runStep(kuda, pf, args[..]) {
+            failed += 1
+        }
+    }
+    return failed
+}
+
+func testChecks() -> usize uses /proc:exec, /io/stdout:wo {
+    // Auto-discovered native unit tests across every package (4-way parallel).
+    var tf0: usize = 0
+    var tf1: usize = 0
+    var tf2: usize = 0
+    var tf3: usize = 0
+    par {
+        tf0 = runTestShard(0)
+        tf1 = runTestShard(1)
+        tf2 = runTestShard(2)
+        tf3 = runTestShard(3)
+    }
+    return tf0 + tf1 + tf2 + tf3
+}
+
 func main() -> i32 uses /env:ro, /fs:ro, /proc:exec, /io/stdout:wo {
+    let mode = if os.argc() == 2 {
+        os.argv(1)
+    } else {
+        "all"
+    }
+    let all = os.argc() == 1
+    guard all || (os.argc() == 2 && (mode == "--source" || mode == "--verify" || mode == "--test")) else {
+        println("Usage: kuda run scripts/ci.kd [-- --source|--verify|--test]")
+        return 2
+    }
     gKudaBinLen = findKuda(gKudaBinBuf[..])
     guard gKudaBinLen > 0 && gKudaBinLen <= gKudaBinBuf.len else {
         println("FAIL: kuda compiler not found (set KUDA_BIN or add kuda to PATH)")
@@ -466,72 +677,19 @@ func main() -> i32 uses /env:ro, /fs:ro, /proc:exec, /io/stdout:wo {
     sortSpans(gAppDirs[..], gAppCount)
     println("DISCOVERED: verify={} protocols={} tests={} apps={}", gVerifyCount, gProtoCount, gTestCount, gAppCount)
     var failed: usize = 0
-    // 1. Format check on desktop/CI Kuda sources.
-    var fmt_files: [11]str = ["desktop/platform.kd", "desktop/window.kd", "desktop/lifecycle.kd", "desktop/bridge.kd", "desktop/desktop.kd", "desktop/slides_presenter.kd", "desktop/desktop_test.kd", "cmd/shimu/desktop_build.kd", "cmd/shimu/desktop_build_test.kd", "cmd/browser/main.kd", "scripts/ci.kd"]
-    for f in fmt_files {
-        var args: [3]str = ["fmt", "--check", f]
-        if !runStep(kuda, f, args[..]) {
-            failed += 1
-        }
+    if all || mode == "--source" {
+        failed += sourceChecks(kuda)
     }
-    // 2. Root check, selftest, and browser module freshness check.
-    var a_check_root: [2]str = ["check", "."]
-    if !runStep(kuda, "kuda check .", a_check_root[..]) {
-        failed += 1
+    if all || mode == "--verify" {
+        failed += verifyChecks(kuda)
     }
-    var a_run_root: [2]str = ["run", "."]
-    if !runStep(kuda, "kuda run .", a_run_root[..]) {
-        failed += 1
-    }
-    var a_browser: [4]str = ["run", "cmd/browser", "--", "--check"]
-    if !runStep(kuda, "kuda run cmd/browser -- --check", a_browser[..]) {
-        failed += 1
-    }
-    // 3. Auto-discovered SMT / @fsm / @constant_time verification (4-way parallel).
-    var vf0: usize = 0
-    var vf1: usize = 0
-    var vf2: usize = 0
-    var vf3: usize = 0
-    par {
-        vf0 = runVerifyShard(0)
-        vf1 = runVerifyShard(1)
-        vf2 = runVerifyShard(2)
-        vf3 = runVerifyShard(3)
-    }
-    failed += vf0 + vf1 + vf2 + vf3
-    // 4. Auto-discovered formal protocol checks (all .protocol files).
-    for i in 0..gProtoCount {
-        let pf = spanSlice(gProtos[i].file).as_str()
-        let pd = spanSlice(gProtos[i].dir).as_str()
-        var args: [4]str = ["verify", "--protocol", pf, pd]
-        if !runStep(kuda, pf, args[..]) {
-            failed += 1
-        }
-    }
-    // 5. Auto-discovered native unit tests across every package (4-way parallel).
-    var tf0: usize = 0
-    var tf1: usize = 0
-    var tf2: usize = 0
-    var tf3: usize = 0
-    par {
-        tf0 = runTestShard(0)
-        tf1 = runTestShard(1)
-        tf2 = runTestShard(2)
-        tf3 = runTestShard(3)
-    }
-    failed += tf0 + tf1 + tf2 + tf3
-    // 6. Auto-discovered site/ and examples/* checks.
-    for i in 0..gAppCount {
-        let d = spanSlice(gAppDirs[i]).as_str()
-        var args: [2]str = ["check", d]
-        if !runStep(kuda, d, args[..]) {
-            failed += 1
-        }
+    if all || mode == "--test" {
+        failed += testChecks()
     }
     if failed > 0 {
         println("CI FAILED: {} step(s) failed or emitted KD7018/KD3002 diagnostics.", failed)
         return 1
     }
-    println("CI PASSED: verify={} protocols={} tests={} apps={} (0 failures, 0 KD7018, 0 KD3002).", gVerifyCount, gProtoCount, gTestCount, gAppCount)
+    println("CI PASSED: {} (0 failures, 0 KD7018, 0 KD3002).", mode)
     return 0
 }
