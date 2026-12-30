@@ -23,13 +23,21 @@ Shimu is a web framework written in [Kuda](https://github.com/odvcencio/kuda). Y
 
 The same language also reaches the browser as WebAssembly, so games, 3D scenes and their servers can share code. Your app needs no Node, npm or Go to build or run. Guides and live demos are at [shimu.m31labs.dev](https://shimu.m31labs.dev).
 
-### Cycle 1 highlights
+### Platform highlights (Cycles 1–4)
 
-- **Reactive data graph (`web/graph`):** Declarative `@query`, `@derive`, and `@live` DAG directives compiled into `pages/graph_gen.kd` with static cycle rejection and KDB delta streaming.
-- **Whole-app verification (`shimu verify --app`):** Static security/budget audits across routes, `@action` handlers, `@live` streams, and `<Stage>` elements, with `--facts` zero-alloc enforcement and emitted `pages/capacities_gen.kd` / `.kuda/app_security.protocol` proofs.
-- **Schema scaffolding (`web/schema` + `shimu generate`):** Zero-alloc `shimu generate resource|migration` emitting models, workbench `.kdm` views, WebMCP tools, and checksummed SQL migrations.
-- **Unified stage runtime (`web/stage`):** Verified `stage.protocol` contract and compiled browser runtime (`web/stage/stage_runtime.js`) powering progressive WebGPU/Canvas2D `<Stage>` surfaces.
-- **Generalized game foundation (`game/{entity,state,ai}`):** Reusable entity pools, hierarchical state machines, and steering/utility AI primitives with zero fighting-game coupling.
+Built and verified on **Kuda `v0.21.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.8.0`**.
+
+- **Cycle 1 — Reactive DAG, verification & unified stage:** Declarative `@query`, `@derive`, and `@live` DAG directives compiled into `pages/graph_gen.kd` (`web/graph`), whole-app security/budget auditing (`shimu verify --app` with `--facts` zero-alloc enforcement and emitted `pages/capacities_gen.kd` / `.kuda/app_security.protocol`), zero-alloc schema/migration codegen (`web/schema`, `shimu generate`), verified `<Stage>` runtime (`web/stage`), and generalized game primitives (`game/{entity,state,ai}`).
+- **Cycle 2 — Placement, streaming SSR & reproducible releases:** Compiler-directed execution tier analyzer (`shimu plan`), out-of-order streaming SSR, zero-hydration resumable islands, proven speculative prefetch, and reproducible sealed release receipts (`shimu release`).
+- **Cycle 3 — Keep-alive pipeline & flagship showcase:** Par-safe `KeepAliveConn` chunked streaming, live `shimu plan` dev overlay, signed CycloneDX SBOM receipts, and the 4-layer `examples/flagship_ops` showcase.
+- **Cycle 4 (`#122`) — Production distributed runtime, replay & HTML-in-3D:**
+  - **5-tier `.kdm` auto-splitter ([`web/split`](web/split/README.md), `shimu split`):** Splits single-file `.kdm` components into `static_gen.kd`, `server_gen.kd`, `browser/island_gen.kd`, `wasm_gen.kd`, `stage_manifest_gen.kd`, and `split_manifest.json` with SMT-proved capability-escape and symbol-leak gates.
+  - **Atomic PGWire v3 group-commit & reactive DAG ([`web/graph`](web/graph/README.md)):** `GroupCommitBatch` / `CommitBatchAndPropagate` (`6,133 mut/s` vs `312 mut/s` single-op = `19.7×`), 10/10 SMT verify blocks `PROVED`, and 15 protocol states (`graph.protocol`).
+  - **Local-first optimistic KDB1 + CRDT ([`web/optimistic`](web/optimistic/README.md)):** `optimistic.js` (**2,501 / 2,560 B**, Astra 6.3 `VERDICT: APPROVE`, 732/732 JS/DOM matrix) with CSP-free `browser.Try` rollback, raw attribute-level style/class snapshots, and strict leaf-only `textContent` `KDB_PROP`.
+  - **Native TLS 1.3/mTLS, ALPN, HTTP/2 & PQ mesh hub ([`net/tls_server`](net/tls_server/README.md), [`web/mesh_hub`](web/mesh_hub/README.md)):** RFC 7301 ALPN negotiation (fatal alert `120`), RFC 9113 HTTP/2 (128-entry 4,096 B HPACK dynamic table, window replenishment), and PQ-encrypted cross-node KDB replication (12/12 + 12/12 tests).
+  - **`SHRP` deterministic replay ([`web/replay`](web/replay/README.md), `shimu replay`):** SHA-256 chained, CRC-verified binary replay traces and Kuda `--tape` integration (8/8 tests).
+  - **W3C HTML-in-3D-Canvas + pure-Kuda fallback ([`web/canvas_html`](web/canvas_html/README.md), [`examples/html_in_3d`](examples/html_in_3d/README.md)):** `canvas_html.js` (**8,126 / 8,192 B**) using W3C `<canvas content="drawable" layoutsubtree="true">` with depth-tested pure-Kuda RGBA8 rasterization and 3D raycast fallback; live Chrome 156 CDP suite (`web/browsertest`) **21/21**.
+  - **Full-stack benchmark & CI:** `bench/fullstack` (**5/5** tests covering loopback SSE, DeltaDB RESP, PGWire group-commit, and Chrome CDP). Clean-env `scripts/ci.kd`: `verify=34 protocols=15 tests=180 apps=11` (0 failures, 0 `KD7018`, 0 `KD3002`); `cmd/browser -- --check` **48/48**; `cli.test.mjs` **10/10**.
 
 ## Build your first app
 
@@ -213,7 +221,7 @@ With the name `<Ada>`, the buffer holds `<p>Hello, &lt;Ada&gt;</p>`.
 
 ```kuda
 import (
-    "std/http"
+    std.http
     shimu.web.action
     shimu.web.auth
 )
@@ -250,6 +258,12 @@ More in this folder:
 
 | Package | Use it for |
 | --- | --- |
+| [`web/split`](web/split/README.md) | 5-tier `.kdm` auto-splitter with SMT-proved capability-escape and symbol-leak gates (`shimu split`) |
+| [`web/graph`](web/graph/README.md) | Zero-alloc reactive DAG engine, atomic PGWire v3 group-commit, and scoped KDB1 fan-out |
+| [`web/optimistic`](web/optimistic/README.md) | Local-first optimistic KDB1 + CRDT reconciliation with CSP-free `browser.Try` rollback (`optimistic.js`, 2,501 / 2,560 B) |
+| [`web/mesh_hub`](web/mesh_hub/README.md) | PQ-encrypted cross-node KDB1 replication hub with tenant/role scope enforcement |
+| [`web/replay`](web/replay/README.md) | `SHRP` SHA-256 chained deterministic replay recorder/verifier and Kuda `--tape` bridge (`shimu replay`) |
+| [`web/canvas_html`](web/canvas_html/README.md) | W3C HTML-in-3D-Canvas runtime (`canvas_html.js`, 8,126 / 8,192 B), UI parser, layout, 3D raycast, and RGBA8 rasterizer |
 | `web/cms`, `web/store`, `web/query` | Posts in DeltaDB, saves that update a cache only after the database accepts them, and the cache itself |
 | `web/oauth`, `web/traps`, `web/ratelimit` | GitHub sign-in, a 404 and a record for scanner probes, and request limits per key |
 | `web/content`, `web/imagepipe`, `web/assetpipe`, `web/font` | Front matter and tables of contents, image sizes, fingerprinted file names, font CSS |
@@ -290,11 +304,11 @@ Only use `nav.PublicHeaders` for public pages that can be reused for 15 seconds.
 
 ## Serve requests: `net/`
 
-A handler gets a request and a response from Kuda's `std/http` and returns whether it answered. [`net/static`](net/static) serves files with an `ETag`, picks a precompressed copy when there is one, and refuses paths that leave the folder.
+A handler gets a request and a response from Kuda's `std.http` and returns whether it answered. [`net/static`](net/static) serves files with an `ETag`, picks a precompressed copy when there is one, and refuses paths that leave the folder.
 
 ```kuda
 import (
-    "std/http"
+    std.http
     shimu.net.static
 )
 
@@ -306,7 +320,7 @@ func Handle(res: &http.Response, req: &http.Request) -> bool uses /net:rw, /fs:r
 }
 ```
 
-The folder also has path matching (`net/route`, `net/router`), a request queue with worker tasks and streamed page regions (`net/server`), WebSocket rooms and matchmaking (`net/ws`), event streams that resume (`net/sse`), 16-seat rooms with entity ownership (`net/room`), and input checks for predicted play (`net/prediction`).
+The folder also has native TLS 1.3/mTLS, RFC 7301 ALPN, and RFC 9113 HTTP/2 ([`net/tls_server`](net/tls_server/README.md)), path matching (`net/route`, `net/router`), a request queue with worker tasks and streamed page regions (`net/server`), WebSocket rooms and matchmaking (`net/ws`), event streams that resume (`net/sse`), 16-seat rooms with entity ownership (`net/room`), and input checks for predicted play (`net/prediction`).
 
 ### Admit requests and shut down gracefully
 
@@ -479,7 +493,7 @@ A normal takes 12 bytes as three `f32` values, and 4 bytes after `OctEncode16`. 
 
 ## Join byte strings: `bytes/`
 
-`bytes.Put` copies one slice into another at a position and returns the next position. It calls `text.Put` of Kuda's `std/text`, which is the one to use in new code.
+`bytes.Put` copies one slice into another at a position and returns the next position. It calls `text.Put` of Kuda's `std.text`, which is the one to use in new code.
 
 ```kuda
 import shimu.bytes

@@ -23,13 +23,13 @@ The project also includes a [Kuda Markup](/docs/kdm-components) home page in `ap
 | --- | --- |
 | `shimu.slides.deck` | Zero-alloc `deck.md` parser, include expander, cue collector, audience filter, and linter |
 | `shimu.slides.theme` | 12 themes (`aurora`, `blueprint`, `botanical`, `editorial`, `glass`, `neon`, `noir`, `paper`, `solar`, `studio`, `swiss`, `terminal`) and 15 layouts |
-| `shimu.slides.render` | Single-pass streaming renderer, 11 pure-Kuda SVG charts, 22 expressive directives, code blocks, and native TeX-to-MathML via `x.mdpp.RenderMath` |
+| `shimu.slides.render` | Single-pass streaming renderer, 11 pure-Kuda SVG charts, 22 expressive directives, code blocks, and native TeX-to-MathML via `std.mdpp.RenderMath` |
 | `shimu.slides.motion` | Transition and cue animation CSS emitter |
 | `shimu.slides.studio` | 16-tool HTTP `web/webmcp` + stdio MCP authoring surface |
 
 ## TeX to MathML and SVG charts
 
-Inline `$...$` and display `$$...$$` expressions compile straight to MathML via Kuda's built-in `x.mdpp.RenderMath`. Fenced `chart` blocks parse CSV with `std.csv` and emit accessible SVG charts:
+Inline `$...$` and display `$$...$$` expressions compile straight to MathML via Kuda's built-in `std.mdpp.RenderMath`. Fenced `chart` blocks parse CSV with `std.csv` and emit accessible SVG charts:
 
 ````markdown
 ## Revenue growth

@@ -36,11 +36,11 @@ func LoadObject(data: &mut Data, pattern: []u8, path: []u8) -> bool {
 
 ## Answer a request yourself
 
-Kuda's `std/http` has the request, the response and the HTTP rules. Your handler checks what was asked and returns whether it answered.
+Kuda's `std.http` has the request, the response and the HTTP rules. Your handler checks what was asked and returns whether it answered.
 
 ```kuda
 import (
-    "std/http"
+    std.http
     shimu.net.static
 )
 
@@ -65,7 +65,7 @@ For a table of routes, use `router.MatchOpt` for whole paths and `router.MatchPr
 
 ```kuda
 import (
-    "std/http"
+    std.http
     shimu.net.router
 )
 
@@ -88,7 +88,7 @@ func Find(method: usize, target: []u8) -> usize {
 A `ChunkWriter` sends a page while you are still writing it. It collects small writes in a buffer of 2 KiB and remembers the first error, so you only check `Finish`. Use `WriteEsc` for every value that you did not write yourself.
 
 ```kuda
-import "std/http"
+import std.http
 
 func SendPage(res: &http.Response, name: []u8) -> bool uses /net:rw {
     guard res.StartHTML(200, b"") else {

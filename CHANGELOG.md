@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased (Cycle 4 — PR #122)
+
+Merged at `3f353d9` (`36 files changed, 20337 insertions(+), 83 deletions(-)`). Built and verified against Kuda `v0.21.0` (`c83d12eb`, `std.*` stdlib layout).
+
+### Added
+- **5-tier `.kdm` auto-splitter (`web/split`, `cmd/shimu/split_cmd.kd`):** `shimu split <file.kdm> [--out <dir>] [--json]` parses `.kdm` components and emits `static_gen.kd`, `server_gen.kd`, `browser/island_gen.kd`, `wasm_gen.kd`, `stage_manifest_gen.kd`, and `split_manifest.json` gated by 3 SMT-proved `verify` blocks (`CanEmitClientArtifact`, `SplitPlanSafe`, `MayWriteClientFiles` / `StaticTierZeroBudget`).
+- **Atomic PGWire v3 group-commit & reactive DAG (`web/graph/batch.kd`, `web/graph/graph.kd`, `web/graph/graph.protocol`):** `GroupCommitBatch`, `GroupCommitBatchDetailed`, `RespPipelineBatch`, `PropagateBatchCommitted`, `PropagateBatchValues`, and `CommitBatchAndPropagate` with 10/10 SMT `verify` blocks `PROVED` and 15 reachable protocol states. Measured **6,133 mut/s** (group-commit) vs **312 mut/s** (single-op) = **19.7×** throughput gain.
+- **Local-first optimistic KDB1 + CRDT (`web/optimistic`):** `@fsm` `OptimisticState`, 4 SMT `verify` blocks, `optimistic.protocol`, and compact browser runtime `web/optimistic/optimistic.js` (**2,501 / 2,560 B**, Astra 6.3 `VERDICT: APPROVE`, 732/732 JS/DOM matrix). Strict mode uses CSP-free `browser.Try` rollback, raw attribute-level style/class snapshots, BOM-safe key checks, expanded form/group-attribute deny-list, and leaf-only `textContent` `KDB_PROP`.
+- **Native TLS 1.3/mTLS, ALPN & HTTP/2 (`net/tls_server`):** Zero-alloc `std.tls` server wrapper with RFC 7301 ALPN (`OfferAlpn` / `NegotiatedAlpn`, fatal alert `120`), RFC 9113 HTTP/2 frame codec, 128-entry 4,096 B HPACK dynamic table, RFC 9113 window replenishment, `@fsm` `H2StreamState`, 4 SMT `verify` blocks, and `tls_h2.protocol` (12/12 tests).
+- **PQ-encrypted cross-node mesh hub (`web/mesh_hub`):** `MeshClusterHub` envelope sealing/opening, tenant/role scope guards, per-subscriber retry queues, resync support, and 4 SMT `verify` blocks (12/12 tests).
+- **`SHRP` deterministic replay (`web/replay`, `cmd/shimu/replay_cmd.kd`):** `shimu replay <verify|scrub> <trace.shrp> [--seq N]`, SHA-256 hash-chained CRC-checked binary format, `@fsm` `ReplayState`, `replay.protocol`, 4 SMT `verify` blocks, and Kuda `--tape` integration (`RecordWithTape` / `ReplayWithTape`, 8/8 tests).
+- **W3C HTML-in-3D-Canvas + pure-Kuda fallback (`web/canvas_html`, `examples/html_in_3d`, `web/browsertest/cycle4_cdp_test.kd`):** `canvas_html.js` (**8,126 / 8,192 B**) targeting W3C `<canvas content="drawable" layoutsubtree="true">` (`gl.texElementSubImage2D` / `gl.texElementImage2D`) with pure-Kuda UI parsing, box layout, 3D ray-to-UV hit-testing, and RGBA8 rasterizer fallback (4 SMT `verify` blocks). Live Chrome 156 CDP suite (`web/browsertest`): **21/21**.
+- **Full-stack benchmark Leg 2b (`bench/fullstack`):** Added live DeltaDB PGWire v3 group-commit leg (`BenchLeg2b`, 64 ops/tx) alongside RESP single-op, loopback SSE, and headless Chrome CDP legs (5/5 unit tests).
+
+### Verification
+- Clean-env `kuda run scripts/ci.kd`: `verify=34 protocols=15 tests=180 apps=11`, **0 failures**, **0 `KD7018`**, **0 `KD3002`**.
+- `kuda run cmd/browser -- --check`: **48/48** clean (`optimistic.js` **2,501 / 2,560 B**, `canvas_html.js` **8,126 / 8,192 B**).
+- `node --test cmd/shimu/cli.test.mjs`: **10/10** PASS.
+- `web/browsertest` (live Chrome 156 CDP): **21/21** PASS.
+
 ## v0.8.1 (2026-12-30)
 
 ### Fixed

@@ -19,7 +19,7 @@ On the server, `BeginWith` checks the method, the size, the encoding and the tok
 
 ```kuda
 import (
-    "std/http"
+    std.http
     shimu.web.action
     shimu.web.auth
 )
@@ -87,13 +87,13 @@ To change the key without signing everyone out:
 3. Send the form that `GitHubTokenReq` writes to `https://github.com/login/oauth/access_token` as a `POST`, and read the reply with `ParseAccessToken`.
 4. Ask GitHub for the login name, compare it with `LoginAllowed`, and start a session with `IssueSessionCookie`.
 
-`https.Do` from `std/https` can send the `POST`. If your compiler reports `undefined name: https.Do`, as Kuda 0.18.0 does, send it with another program on your server.
+`https.Do` from `std.https` can send the `POST`. If your compiler reports `undefined name: https.Do`, as Kuda 0.18.0 does, send it with another program on your server.
 
 **Compare the nonce with the cookie before you use the code.** The signature shows that your server made the state. Only the cookie shows that this browser asked for it.
 
 ```kuda
 import (
-    "std/crypto"
+    std.crypto
     shimu.web.oauth
 )
 
@@ -120,7 +120,7 @@ func CheckAnswer(key: []u8, query: []u8, cookie: []u8, now: i64, mut code: []mut
 
 ```kuda
 import (
-    "std/http"
+    std.http
     shimu.web.oauth
 )
 
