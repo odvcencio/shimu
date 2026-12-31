@@ -70,6 +70,7 @@ struct CommitLogEntry {
 
 struct PendingCommit {
     seq: u64,
+    key_hash: u64,
     active: bool,
 }
 
@@ -82,6 +83,9 @@ struct ReplicaSyncCursor {
     skipped_self: u64,
     skipped_dup: u64,
     last_poll_count: usize,
+    key_count: usize,
+    key_hashes: [32]u64,
+    key_seqs: [32]u64,
 }
 
 struct ReplicaPollResult {
@@ -114,7 +118,38 @@ func InitReplicaSyncCursor(cur: &mut ReplicaSyncCursor, self_origin_id: []u8) ->
     cur.skipped_self = 0u64
     cur.skipped_dup = 0u64
     cur.last_poll_count = 0
+    cur.key_count = 0
+    for i in 0..32 {
+        cur.key_hashes[i] = 0u64
+        cur.key_seqs[i] = 0u64
+    }
     return true
+}
+
+func cursorKeySeq(cur: &ReplicaSyncCursor, kh: u64) -> u64 {
+    for i in 0..cur.key_count {
+        if cur.key_hashes[i] == kh {
+            return cur.key_seqs[i]
+        }
+    }
+    return 0u64
+}
+
+func cursorRecordKeySeq(cur: &mut ReplicaSyncCursor, kh: u64, seq: u64) {
+    if kh == 0u64 || seq == 0u64 {
+        return
+    }
+    for i in 0..cur.key_count {
+        if cur.key_hashes[i] == kh {
+            cur.key_seqs[i] = AdvanceCursorSeq(cur.key_seqs[i], seq)
+            return
+        }
+    }
+    if cur.key_count < 32 {
+        cur.key_hashes[cur.key_count] = kh
+        cur.key_seqs[cur.key_count] = seq
+        cur.key_count += 1
+    }
 }
 
 func (cur: &ReplicaSyncCursor) SelfOrigin() -> []u8 {
@@ -353,6 +388,7 @@ func ConfirmCommitLogSeq(cur: &mut ReplicaSyncCursor, pending: &mut PendingCommi
     if pending.seq < 0xffffffffffffffffu64 {
         cur.next_local_seq = AdvanceCursorSeq(cur.next_local_seq, pending.seq + 1u64)
     }
+    cursorRecordKeySeq(cur, pending.key_hash, pending.seq)
     pending.active = false
     return true
 }
@@ -376,6 +412,8 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
     var pending_last_seq = cur.last_seq
     var pending_self: usize = 0
     var pending_dup: usize = 0
+    var pending_kh: [32]u64
+    var pending_ks: [32]u64
     let self_id = cur.SelfOrigin()
     for i in 0..entries.len {
         let e = &entries[i]
@@ -389,6 +427,19 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
             pending_dup += 1
             continue
         }
+        let kh = Hash64(e.NodeKey())
+        var known_kseq = cursorKeySeq(cur, kh)
+        for pi in 0..mcount {
+            if pending_kh[pi] == kh && pending_ks[pi] > known_kseq {
+                known_kseq = pending_ks[pi]
+            }
+        }
+        pending_last_seq = AdvanceCursorSeq(pending_last_seq, e.seq)
+        if e.seq <= known_kseq {
+            // Per-key LWW guard: never regress a key with a newer local or applied seq.
+            pending_dup += 1
+            continue
+        }
         guard mcount < MAX_SYNC_BATCH else {
             res.overflow = true
             res.ok = false
@@ -397,9 +448,10 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
             return res
         }
         muts[mcount] = NewKvSet(e.NodeKey(), e.Value())
-        res.ingested_hashes[mcount] = Hash64(e.NodeKey())
+        res.ingested_hashes[mcount] = kh
+        pending_kh[mcount] = kh
+        pending_ks[mcount] = e.seq
         mcount += 1
-        pending_last_seq = AdvanceCursorSeq(pending_last_seq, e.seq)
     }
     res.skipped_self = pending_self
     res.skipped_dup = pending_dup
@@ -415,6 +467,9 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
             res.frame_bytes = 0
             res.revision = g.revision
             return res
+        }
+        for pi in 0..mcount {
+            cursorRecordKeySeq(cur, pending_kh[pi], pending_ks[pi])
         }
         res.ingested = mcount
         res.ingested_hash_count = mcount
@@ -453,7 +508,21 @@ func RecordCommitLogEntry(pc: &mut deltadb.PgConn, cur: &mut ReplicaSyncCursor, 
     guard aff == 1 else {
         fail deltadb.ClientErr.Malformed
     }
-    return PendingCommit.{ seq: seq, active: true }
+    return PendingCommit.{ seq: seq, key_hash: Hash64(node_key), active: true }
+}
+
+func isShortOutputErr(r: usize ! (deltadb.ClientErr | Errno)) -> bool {
+    return match r {
+        deltadb.ClientErr.ShortOutput => true,
+        _ => false,
+    }
+}
+
+func isShortOutputParseErr(r: usize ! deltadb.ClientErr) -> bool {
+    return match r {
+        deltadb.ClientErr.ShortOutput => true,
+        _ => false,
+    }
 }
 
 func PollAndIngestCommitLog(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor, mut g: &mut Graph, mut hub: &mut ScopedHub, limit: usize, now_ms: u64) -> ReplicaPollResult uses /net:rw, /clock:ro {
@@ -466,13 +535,18 @@ func PollAndIngestCommitLog(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor, m
         r.db_err = deltadb.ClientErr.BadArgument
         return r
     }
-    var rows_buf: [8192]u8
+    var rows_buf: [12288]u8
     let qr = deltadb.PgQuery(cfg, sql_buf[0..sl_res.val], rows_buf[..])
     if qr.err != 0 {
         var r = emptyReplicaPollResult(cur.last_seq, g.revision)
         r.ok = false
         r.has_err = true
-        r.db_err = deltadb.ClientErr.Refused
+        if isShortOutputErr(qr) {
+            r.overflow = true
+            r.db_err = deltadb.ClientErr.ShortOutput
+        } else {
+            r.db_err = deltadb.ClientErr.Refused
+        }
         return r
     }
     if qr.val == 0 {
@@ -485,7 +559,12 @@ func PollAndIngestCommitLog(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor, m
         var r = emptyReplicaPollResult(cur.last_seq, g.revision)
         r.ok = false
         r.has_err = true
-        r.db_err = deltadb.ClientErr.Malformed
+        if isShortOutputParseErr(pr) {
+            r.overflow = true
+            r.db_err = deltadb.ClientErr.ShortOutput
+        } else {
+            r.db_err = deltadb.ClientErr.Malformed
+        }
         return r
     }
     return IngestCommitLogEntries(cur, entries[0..pr.val], g, hub, now_ms)

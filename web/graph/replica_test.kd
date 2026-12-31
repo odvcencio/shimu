@@ -59,15 +59,16 @@ test "CommitLogEntry SQL escaping, max-seq SQL, and NUL rejection" {
     assert(text.Equal(psql[0..pl.val], b"SELECT seq, origin_id, node_key, val FROM shimu_commit_log WHERE seq > 0 AND origin_id != 'rep''b' ORDER BY seq LIMIT 16"))
 
     // ConfirmCommitLogSeq / AbortCommitLogSeq keep rollback isolated.
-    var pend_rb = PendingCommit.{ seq: 5u64, active: true }
+    var pend_rb = PendingCommit.{ seq: 5u64, key_hash: Hash64(b"tasks_total"), active: true }
     AbortCommitLogSeq(&mut pend_rb)
     assert(!pend_rb.active && cur.last_seq == 0u64 && cur.next_local_seq == 1u64)
     assert(!ConfirmCommitLogSeq(&mut cur, &mut pend_rb))
 
-    var pend_ok = PendingCommit.{ seq: 5u64, active: true }
+    var pend_ok = PendingCommit.{ seq: 5u64, key_hash: Hash64(b"tasks_total"), active: true }
     assert(ConfirmCommitLogSeq(&mut cur, &mut pend_ok))
     // ConfirmCommitLogSeq advances ONLY next_local_seq, NEVER last_seq!
     assert(!pend_ok.active && cur.last_seq == 0u64 && cur.next_local_seq == 6u64)
+    assert(cursorKeySeq(&cur, Hash64(b"tasks_total")) == 5u64)
 }
 
 test "ReplicaSyncCursor ingests remote commits into Graph+ScopedHub with zero self-echo, dedup, and hash tracking" {
@@ -170,33 +171,43 @@ test "ReplicaSyncCursor does NOT advance last_seq when propagation overflows and
     assert(ok2.ok && !ok2.overflow && ok2.ingested == 4 && cur.last_seq == 8u64)
 }
 
-test "ConfirmCommitLogSeq does NOT skip unpolled earlier remote commit" {
-    // Replica A commits seq=1, Replica B commits seq=2 before polling.
-    // B MUST still receive A's seq=1 on its next poll!
+test "ConfirmCommitLogSeq does NOT skip unpolled disjoint keys or regress same key" {
+    // Replica A commits seq=1 on tasks_total ("42") and seq=2 on other_total ("7").
+    // Replica B commits seq=3 on tasks_total ("99") BEFORE polling.
+    // On poll: tasks_total MUST stay "99" (no regression!), while other_total MUST ingest "7"!
     var gb: Graph
     var hubb: ScopedHub
     gb.Init()
     hubb.Init()
-    let s = gb.AddSourceKey(b"src_t", b"tasks_total", false)
-    assert(s.is_some())
-    let q = gb.AddQueryNode(b"tasks_total", s.val, b"tasks_total", 60000u64)
-    assert(q.is_some())
-    let v = gb.AddViewSink(b"sink_t", b"tasks_total", kdb.KDB_TEXT, b"", b"", b"")
-    assert(v.is_some() && gb.AddEdge(q.val, v.val))
+    let s1 = gb.AddSourceKey(b"src_t", b"tasks_total", false)
+    let s2 = gb.AddSourceKey(b"src_o", b"other_total", false)
+    assert(s1.is_some() && s2.is_some())
+    let q1 = gb.AddQueryNode(b"tasks_total", s1.val, b"tasks_total", 60000u64)
+    let q2 = gb.AddQueryNode(b"other_total", s2.val, b"other_total", 60000u64)
+    assert(q1.is_some() && q2.is_some())
+    let v1 = gb.AddViewSink(b"sink_t", b"tasks_total", kdb.KDB_TEXT, b"", b"", b"")
+    let v2 = gb.AddViewSink(b"sink_o", b"other_total", kdb.KDB_TEXT, b"", b"", b"")
+    assert(v1.is_some() && v2.is_some() && gb.AddEdge(q1.val, v1.val) && gb.AddEdge(q2.val, v2.val))
     assert(gb.Compile())
     assert(hubb.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1).is_some())
 
+    // Seed B's local value to "99".
+    var init_ops: [1]Mutation = [NewKvSet(b"tasks_total", b"99")]
+    assert(!PropagateBatchCommitted(&mut gb, &mut hubb, init_ops[..], 1u64).overflow)
+
     var cur_b: ReplicaSyncCursor
     assert(InitReplicaSyncCursor(&mut cur_b, b"replica-b"))
-    var pend_b = PendingCommit.{ seq: 2u64, active: true }
+    var pend_b = PendingCommit.{ seq: 3u64, key_hash: Hash64(b"tasks_total"), active: true }
     assert(ConfirmCommitLogSeq(&mut cur_b, &mut pend_b))
-    assert(cur_b.last_seq == 0u64 && cur_b.next_local_seq == 3u64)
+    assert(cur_b.last_seq == 0u64 && cur_b.next_local_seq == 4u64)
 
     let e1 = NewCommitLogEntry(1u64, b"replica-a", b"tasks_total", b"42")
-    let e2 = NewCommitLogEntry(2u64, b"replica-b", b"tasks_total", b"99")
-    assert(e1.err == 0 && e2.err == 0)
-    var batch: [2]CommitLogEntry = [e1.val, e2.val]
+    let e2 = NewCommitLogEntry(2u64, b"replica-a", b"other_total", b"7")
+    let e3 = NewCommitLogEntry(3u64, b"replica-b", b"tasks_total", b"99")
+    assert(e1.err == 0 && e2.err == 0 && e3.err == 0)
+    var batch: [3]CommitLogEntry = [e1.val, e2.val, e3.val]
     let res = IngestCommitLogEntries(&mut cur_b, batch[..], &mut gb, &mut hubb, 30u64)
-    assert(res.ok && res.ingested == 1 && res.skipped_self == 1 && cur_b.last_seq == 2u64)
-    assert(text.Equal(gb.NodeValue(q.val), b"42"))
+    assert(res.ok && res.ingested == 1 && res.skipped_self == 1 && res.skipped_dup == 1 && cur_b.last_seq == 3u64)
+    assert(text.Equal(gb.NodeValue(q1.val), b"99"))
+    assert(text.Equal(gb.NodeValue(q2.val), b"7"))
 }
