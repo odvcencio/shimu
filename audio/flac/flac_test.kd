@@ -1,0 +1,194 @@
+pkg shimu.audio.flac
+
+var tData: [256]u8
+
+var tLeft: [4096]f32
+
+var tRight: [4096]f32
+
+// Build STREAMINFO around independent frame vectors. The rate is 48 kHz.
+// Each frame below includes its own header and data CRCs.
+func tPacket(depth: usize, channels: usize, block: usize, total: usize, frames: []u8) -> usize {
+    for i in 0..42 {
+        tData[i] = 0
+    }
+    for i in 0..4 {
+        tData[i] = b"fLaC"[i]
+    }
+    tData[4] = 128
+    tData[7] = 34
+    tData[8] = (block >> 8) as u8
+    tData[9] = block as u8
+    tData[10] = tData[8]
+    tData[11] = tData[9]
+    tData[18] = 11
+    tData[19] = 184
+    tData[20] = ((channels - 1) * 2 + ((depth - 1) >> 4)) as u8
+    tData[21] = ((depth - 1) << 4) as u8
+    tData[24] = (total >> 8) as u8
+    tData[25] = total as u8
+    for i in 0..frames.len {
+        tData[42 + i] = frames[i]
+    }
+    return 42 + frames.len
+}
+
+func tRead(n: usize) -> Block {
+    return Read(tData[..n], tLeft[..], tRight[..])
+}
+
+func tRejected(n: usize) -> bool {
+    let info = Start(tData[..n])
+    if info.Rate == 0 {
+        return tRead(n).Failed
+    }
+    for i in 0..3 {
+        let block = tRead(n)
+        if block.Failed {
+            return block.Frames == 0 && tRead(n).Failed
+        }
+        if block.Done {
+            return false
+        }
+    }
+    return false
+}
+
+func tStereo(input: []u8) -> bool {
+    // Left/side, side/right and mid/side all describe the same rails.
+    // The side channel has 25 bits and a negative odd difference.
+    let n = tPacket(24, 2, 16, 16, input)
+    if Start(tData[..n]).Rate != 48000 {
+        return false
+    }
+    for j in 0..4 {
+        let b = Read(tData[..n], tLeft[..5], tRight[..4])
+        if b.Failed || b.Done != (j == 3) || b.Frames != 4 || b.Clipped != 8 {
+            return false
+        }
+        for i in 0..4 {
+            if tLeft[i] != -1.0f32 || tRight[i] != 8388607.0f32 / 8388608.0f32 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func tRamp(depth: usize, start: i32, step: i32, scale: f32, payload: []u8) -> bool {
+    let n = tPacket(depth, 1, 16, 16, payload)
+    if Start(tData[..n]).Bits != depth {
+        return false
+    }
+    let b = tRead(n)
+    if !b.Done || b.Failed || b.Frames != 16 || b.Clipped != 0 {
+        return false
+    }
+    for i in 0..16 {
+        let expected = start + (i as i32) * step
+        if tLeft[i] != (expected as f32) / scale || tRight[i] != 0.0f32 {
+            return false
+        }
+    }
+    return true
+}
+
+test "split constant frame spans caller buffers and rejects truncations or bit flips" {
+    let n = tPacket(16, 2, 4608, 4608, b"\xff\xf8\x5a\x18\x00\xd6\x00\x80\x00\x00\x7f\xff\xba\x61")
+    let info = Start(tData[..n])
+    assert(info.Rate == 48000 && info.Channels == 2 && info.Frames == 4608 && info.Bits == 16)
+    let a = tRead(n)
+    assert(a.Frames == 4096 && a.Clipped == 8192 && !a.Done && !a.Failed)
+    let b = tRead(n)
+    assert(b.Frames == 512 && b.Clipped == 1024 && b.Done && !b.Failed)
+    for i in 0..4096 {
+        assert(tLeft[i] == -1.0f32 && tRight[i] == 32767.0f32 / 32768.0f32)
+    }
+    let done = tRead(n)
+    assert(done.Done && !done.Failed && done.Frames == 0)
+    for i in 0..n {
+        assert(tRejected(i))
+    }
+    tData[n] = 0
+    assert(tRejected(n + 1))
+    for i in 42..n {
+        tData[i] ^= 1
+        assert(tRejected(n))
+        tData[i] ^= 1
+    }
+}
+
+test "stereo left-side, side-right, and mid-side decorrelation match rails" {
+    assert(tStereo(b"\xff\xf8\x60\x8c\x00\x0f\x36\x00\x80\x00\x00\x00\x80\x00\x00\x80\x5b\xbd"))
+    assert(tStereo(b"\xff\xf8\x60\x9c\x00\x0f\x94\x00\x80\x00\x00\x80\x3f\xff\xff\x80\x55\xb9"))
+    assert(tStereo(b"\xff\xf8\x60\xac\x00\x0f\x75\x00\xff\xff\xff\x00\x80\x00\x00\x80\xa7\xe0"))
+}
+
+test "fixed, LPC, and 32-bit prediction decode accurately with exact clip counting" {
+    // First order, three wasted bits, Rice2 and a raw signed partition.
+    let ok1 = tRamp(16, -128, 24, 32768.0f32, b"\xff\xf8\x60\x08\x00\x0f\x96\x13\x3f\xf0\x44\x4c\xcc\xcc\xcd\xf1\xb6\xdb\x6d\x80\xc5\x13")
+    assert(ok1)
+    // LPC coefficients [2, -1] with a zero-width escaped partition.
+    let ok2 = tRamp(12, -32, 7, 2048.0f32, b"\xff\xf8\x60\x04\x00\x0f\x6c\x42\xfe\x0f\xe7\x20\x2e\x07\x80\x8d\x66")
+    assert(ok2)
+    // Nearby 32-bit values round to +/-1 as f32 but only the integer
+    // endpoints should be counted as clipped.
+    let n = tPacket(32, 1, 16, 16, b"\xff\xf8\x60\x0e\x00\x0f\xeb\x02\x80\x00\x00\x00\x7f\xff\xff\xff\x80\x00\x00\x01\x7f\xff\xff\xfe\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x01\x20\x00\x00\x00\x80\x00\x00\x00\x7f\xff\xff\xff\x80\x00\x00\x01\x7f\xff\xff\xfe\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x01\x20\x00\x00\x00\x16\x4b")
+    assert(Start(tData[..n]).Bits == 32)
+    let b = tRead(n)
+    assert(b.Done && !b.Failed && b.Clipped == 4 && tLeft[2] == -1.0f32 && tLeft[3] == 1.0f32 && tLeft[7] == 0.25f32)
+}
+
+test "variable and fixed sample numbering handle short tails and reject mismatches" {
+    // Unknown total and a two-byte sample number in the variable stream.
+    let n = tPacket(16, 1, 192, 0, b"\xff\xf9\x10\x08\x00\x96\x00\x00\x0c\x59\x00\xff\xf9\x60\x08\xc3\x80\x04\x9b\x00\xff\xe9\xe6\x77")
+    let info = Start(tData[..n])
+    assert(info.Rate != 0 && info.Frames == 0)
+    let a = tRead(n)
+    assert(a.Frames == 192 && !a.Done && !a.Failed && tLeft[191] == 12.0f32 / 32768.0f32)
+    let b = tRead(n)
+    assert(b.Frames == 5 && b.Done && !b.Failed && tLeft[0] == -23.0f32 / 32768.0f32)
+    // Fixed stream with a three-sample final block.
+    let m = tPacket(16, 1, 16, 19, b"\xff\xf8\x60\x08\x00\x0f\x96\x00\x00\x05\xae\x9b\xff\xf8\x60\x08\x01\x02\xa0\x00\x00\x00\x6c\xd7")
+    assert(Start(tData[..m]).Frames == 19 && tRead(m).Frames == 16)
+    let tail = tRead(m)
+    assert(tail.Frames == 3 && tail.Done && !tail.Failed)
+    tData[25] = 20
+    assert(tRejected(m))
+    let badTail = tRejected(tPacket(16, 1, 16, 19, b"\xff\xf8\x60\x08\x00\x0f\x96\x00\x00\x05\xae\x9b\xff\xf8\x60\x08\x02\x02\x9f\x00\x00\x00\xe8\xdd"))
+    assert(badTail)
+}
+
+test "malformed frame vectors with valid checksums are rejected" {
+    assert(tRejected(tPacket(16, 1, 16, 16, b"\xff\xf8\x69\x08\x00\x0f\x30\x00\x00\x01\xc6\x85")))
+    assert(tRejected(tPacket(16, 1, 16, 16, b"\xff\xf8\x60\x08\xc0\x80\x0f\x3e\x00\x00\x01\x42\x57")))
+    assert(tRejected(tPacket(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x04\x97\x1e")))
+    assert(tRejected(tPacket(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x40\x00\x00\x1f\xa0\x78\x00\x39\x0c")))
+    let badRice = tRejected(tPacket(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x12\x7f\xff\x03\xc4\xaa\xaa\xaa\xa8\xca\x25"))
+    assert(badRice)
+    assert(tRejected(tPacket(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x01\x00\x00\x80\x08\x2c")))
+    assert(tRejected(tPacket(16, 1, 16, 16, b"\xff\xf8\x60\x00\x00\x0f\xc7\x10\x80\x66\x72")))
+    assert(tRejected(tPacket(16, 1, 16, 15, b"\xff\xf8\x60\x08\x00\x0e\x91\x10\x13\xc0\xab\x3d")))
+    assert(tRejected(tPacket(16, 1, 16, 16, b"\xff\xf8\x60\x08\x00\x0f\x96\x10\x03\xc1\xa7\x43")))
+    assert(tRejected(tPacket(16, 2, 16, 16, b"\xff\xf8\x60\x88\x00\x0f\x9d\x00\x7f\xff\x00\xff\xff\x80\xcf\x21")))
+}
+
+test "metadata block validation rejects malformed vorbis comments and headers" {
+    let n = tPacket(16, 1, 16, 16, b"\x84\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\xff\xf8\x60\x08\x00\x0f\x96\x00\x00\x05\xae\x9b")
+    tData[4] = 0
+    assert(Start(tData[..n]).Rate != 0 && tRead(n).Done)
+    tData[46] = 1
+    assert(tRejected(n))
+    tData[46] = 0
+    tData[42] = 128
+    assert(tRejected(n))
+    tData[42] = 129
+    tData[43] = 255
+    assert(tRejected(n))
+    tData[43] = 0
+    tData[9] = 15
+    assert(tRejected(n))
+    tData[9] = 16
+    tData[7] = 33
+    assert(tRejected(n))
+}
