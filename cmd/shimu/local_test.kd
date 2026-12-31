@@ -219,20 +219,43 @@ test "studio patch rejects symlink leaf, symlink parent, and symlink temp path w
     assert(text.Equal(readBuf[0..got], victimInit))
 }
 
-test "KdmWatchList diffing detects added and modified .kdm files" {
+test "KdmWatchList diffing detects added, modified, removed, and overflow .kdm files" {
     var prev: KdmWatchList
     var now: KdmWatchList
-    prev.Record(b"./pages/app.kdm", 100u64)
-    now.Record(b"./pages/app.kdm", 100u64)
+    assert(prev.Record(b"./pages/app.kdm", 100u64))
+    assert(now.Record(b"./pages/app.kdm", 100u64))
     var changed: [MAX_KDM_WATCH_FILES]usize
+    var removed: [MAX_KDM_WATCH_FILES]usize
     assert(DiffKdmWatch(&prev, &now, changed[..]) == 0)
+    assert(DiffKdmRemoved(&prev, &now, removed[..]) == 0)
 
     now.entries[0].stamp = 200u64
-    now.Record(b"./pages/new.kdm", 300u64)
+    assert(now.Record(b"./pages/new.kdm", 300u64))
     let n = DiffKdmWatch(&prev, &now, changed[..])
     assert(n == 2)
     assert(changed[0] == 0)
     assert(changed[1] == 1)
+    assert(DiffKdmRemoved(&now, &prev, removed[..]) == 1)
+    assert(removed[0] == 1)
+
+    // Verify capacity overflow and overlong paths are reported, not silently dropped.
+    var capList: KdmWatchList
+    var pbuf: [64]u8
+    var dig: [24]u8
+    for i in 0..MAX_KDM_WATCH_FILES {
+        var pn = text.Put(pbuf[..], 0, b"./pages/p")
+        pn = text.Put(pbuf[..], pn, text.FormatU64(i as u64, dig[..]) ?? b"0")
+        pn = text.Put(pbuf[..], pn, b".kdm")
+        assert(capList.Record(pbuf[0..pn], i as u64))
+    }
+    assert(!capList.Record(b"./pages/overflow.kdm", 99u64))
+    assert(capList.overflow_count == 1)
+    var longPath: [300]u8
+    for i in 0..300 {
+        longPath[i] = 97u8
+    }
+    assert(!capList.Record(longPath[..], 1u64))
+    assert(capList.too_long_count == 1)
 }
 
 test "devFormatGraphJSON and devFormatKdmGraphEvent expose nodes, tables, capabilities, and budgets" {
@@ -264,7 +287,11 @@ test "devFormatGraphJSON and devFormatKdmGraphEvent expose nodes, tables, capabi
     let ev = evBuf[0..eres.val]
     assert(text.Find(ev, b"\"mode\":\"kdm_graph\"").is_some())
     assert(text.Find(ev, b"\"tables\":1").is_some())
-    assert(text.Find(ev, b"\"graphUrl\":\"/_shimu/dev/graph.json\"").is_some())
+    assert(text.Find(ev, b"\"graphUrl\":\"/_shimu/dev/graph.json?path=./pages/app.kdm\"").is_some())
+
+    var remBuf: [512]u8
+    let rres = devFormatKdmRemovedEvent(b"./pages/app.kdm", 8u64, remBuf[..])
+    assert(rres.err == 0 && text.Find(remBuf[0..rres.val], b"\"removed\":true").is_some())
 }
 
 func runGraphJSONEndpointRoundtrip() -> bool uses /net:rw {
@@ -300,7 +327,7 @@ func runGraphJSONEndpointRoundtrip() -> bool uses /net:rw {
         gDevGraphLen = prevLen
     }
 
-    devHandleGraphJSON(srv)
+    devHandleGraphJSON(srv, b"/_shimu/dev/graph.json")
     var resp: [1024]u8
     let got = net.read_timeout(cli, resp[..], 2000)
     guard got.err == 0 && got.val > 0 else {
@@ -312,7 +339,82 @@ func runGraphJSONEndpointRoundtrip() -> bool uses /net:rw {
         text.Find(body, b"\"seq\":42").is_some()
 }
 
+func runGraphJSONPerPathRoundtrip() -> bool uses /net:rw {
+    var addr: [32]u8
+    let lres = http.Bind("127.0.0.1:0")
+    guard lres.err == 0 else {
+        return false
+    }
+    let listener = lres.val
+    defer listener.Close()
+    let portRes = listener.LocalPort()
+    guard portRes.err == 0 else {
+        return false
+    }
+    let port = portRes.val
+    let slotAOpt = devAllocGraphSlot(b"./pages/a.kdm")
+    guard slotAOpt.is_some() else {
+        return false
+    }
+    let siA = slotAOpt.val
+    gDevGraphs[siA].used = true
+    gDevGraphs[siA].path_len = text.Put(gDevGraphs[siA].path[..], 0, b"./pages/a.kdm")
+    gDevGraphs[siA].seq = 1u64
+    gDevGraphs[siA].json_len = text.Put(gDevGraphs[siA].json[..], 0, b"{\"seq\":1,\"path\":\"./pages/a.kdm\"}")
+    defer {
+        let _ = devRemoveGraphSlot(b"./pages/a.kdm")
+    }
+    let slotBOpt = devAllocGraphSlot(b"./pages/b.kdm")
+    guard slotBOpt.is_some() else {
+        return false
+    }
+    let siB = slotBOpt.val
+    gDevGraphs[siB].used = true
+    gDevGraphs[siB].path_len = text.Put(gDevGraphs[siB].path[..], 0, b"./pages/b.kdm")
+    gDevGraphs[siB].seq = 2u64
+    gDevGraphs[siB].json_len = text.Put(gDevGraphs[siB].json[..], 0, b"{\"seq\":2,\"path\":\"./pages/b.kdm\"}")
+    defer {
+        let _ = devRemoveGraphSlot(b"./pages/b.kdm")
+    }
+
+    // Request slot A specifically — must NOT be overwritten by slot B.
+    let cli1 = net.dial_timeout(localAddress(port, addr[..]), 2000)
+    guard cli1.err == 0 else {
+        return false
+    }
+    defer net.close(cli1.val)
+    let srv1 = net.accept_timeout(listener.fd, 2000)
+    guard srv1.err == 0 else {
+        return false
+    }
+    defer net.close(srv1.val)
+    devHandleGraphJSON(srv1.val, b"/_shimu/dev/graph.json?path=./pages/a.kdm")
+    var resp1: [1024]u8
+    let got1 = net.read_timeout(cli1.val, resp1[..], 2000)
+    guard got1.err == 0 && text.Find(resp1[0..got1.val], b"\"path\":\"./pages/a.kdm\"").is_some() else {
+        return false
+    }
+
+    // Missing path returns 404.
+    let cli2 = net.dial_timeout(localAddress(port, addr[..]), 2000)
+    guard cli2.err == 0 else {
+        return false
+    }
+    defer net.close(cli2.val)
+    let srv2 = net.accept_timeout(listener.fd, 2000)
+    guard srv2.err == 0 else {
+        return false
+    }
+    defer net.close(srv2.val)
+    devHandleGraphJSON(srv2.val, b"/_shimu/dev/graph.json?path=./pages/missing.kdm")
+    var resp2: [1024]u8
+    let got2 = net.read_timeout(cli2.val, resp2[..], 2000)
+    return got2.err == 0 && text.Find(resp2[0..got2.val], b"404").is_some()
+}
+
 test "devHandleGraphJSON serves live graph snapshot over loopback HTTP" uses /net:rw {
     let ok = runGraphJSONEndpointRoundtrip()
     assert(ok)
+    let ok2 = runGraphJSONPerPathRoundtrip()
+    assert(ok2)
 }

@@ -20,6 +20,21 @@ var gDevPlanJson: [32768]u8
 
 var gDevPlanJs: [devtools.PLACEMENT_OVERLAY_MAX_BYTES]u8
 
+struct DevGraphSnapshot {
+    used: bool,
+    path: [MAX_KDM_WATCH_PATH]u8,
+    path_len: usize,
+    seq: u64,
+    json: [32768]u8,
+    json_len: usize,
+}
+
+var gDevGraphs: [MAX_KDM_WATCH_FILES]DevGraphSnapshot
+
+var gDevGraphHasLatest: bool = false
+
+var gDevGraphLatestIdx: usize = 0
+
 var gDevGraphPlan: split.SplitPlan
 
 var gDevGraphSrc: [split.SPLIT_MAX_OUT_BYTES]u8
@@ -31,6 +46,67 @@ var gDevGraphJson: [65536]u8
 var gDevGraphLen: usize = 0
 
 var gDevGraphSeq: u64 = 0u64
+
+func devFindGraphSlot(path: []u8) -> ?usize {
+    for i in 0..MAX_KDM_WATCH_FILES {
+        if gDevGraphs[i].used && text.Equal(gDevGraphs[i].path[0..gDevGraphs[i].path_len], path) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func devAllocGraphSlot(path: []u8) -> ?usize {
+    let existing = devFindGraphSlot(path)
+    if existing.is_some() {
+        return existing
+    }
+    for i in 0..MAX_KDM_WATCH_FILES {
+        if !gDevGraphs[i].used {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func devRemoveGraphSlot(path: []u8) -> bool {
+    let idx = devFindGraphSlot(path)
+    guard idx.is_some() else {
+        return false
+    }
+    let i = idx.val
+    gDevGraphs[i].used = false
+    gDevGraphs[i].path_len = 0
+    gDevGraphs[i].json_len = 0
+    gDevGraphs[i].seq = 0u64
+    if gDevGraphHasLatest && gDevGraphLatestIdx == i {
+        gDevGraphHasLatest = false
+        gDevGraphLen = 0
+        for j in 0..MAX_KDM_WATCH_FILES {
+            if gDevGraphs[j].used {
+                if !gDevGraphHasLatest || gDevGraphs[j].seq >= gDevGraphs[gDevGraphLatestIdx].seq {
+                    gDevGraphHasLatest = true
+                    gDevGraphLatestIdx = j
+                    gDevGraphLen = text.Put(gDevGraphJson[..], 0, gDevGraphs[j].json[0..gDevGraphs[j].json_len])
+                }
+            }
+        }
+    }
+    return true
+}
+
+func devFormatKdmRemovedEvent(path: []u8, seq: u64, mut out: []mut u8) -> !usize {
+    var n: usize = 0
+    n = text.Put(out, n, b"{\"mode\":\"kdm_graph\",\"removed\":true,\"seq\":")
+    n = devPutU64(out, n, seq)
+    n = text.Put(out, n, b",\"path\":")
+    n = splitCmdPutJsonStr(out, n, path)
+    n = text.Put(out, n, b",\"graphUrl\":\"/_shimu/dev/graph.json\"}")
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
 
 const (
     DevScript = "<script defer src=\"/_shimu/dev/client.js\"></script>"
@@ -330,6 +406,53 @@ func devFormatGraphJSON(
     return n
 }
 
+func devPutQueryEncodedPath(mut out: []mut u8, mut n: usize, path: []u8) -> usize {
+    let hex = b"0123456789abcdef"
+    for b in path {
+        let safe = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8
+        if safe {
+            n = text.Byte(out, n, b)
+        } else {
+            n = text.Byte(out, n, 37u8)
+            n = text.Byte(out, n, hex[(b >> 4u8) as usize])
+            n = text.Byte(out, n, hex[(b & 15u8) as usize])
+        }
+    }
+    return n
+}
+
+func devHexVal(b: u8) -> ?u8 {
+    if b >= 48u8 && b <= 57u8 {
+        return some(b - 48u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return some(b - 97u8 + 10u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return some(b - 65u8 + 10u8)
+    }
+    return none
+}
+
+func devDecodeQueryPath(raw: []u8, mut out: []mut u8) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < raw.len {
+        if raw[i] == 37u8 && i + 2 < raw.len {
+            let hi = devHexVal(raw[i + 1])
+            let lo = devHexVal(raw[i + 2])
+            if hi.is_some() && lo.is_some() {
+                n = text.Byte(out, n, (hi.val << 4u8) | lo.val)
+                i += 3
+                continue
+            }
+        }
+        n = text.Byte(out, n, raw[i])
+        i += 1
+    }
+    return n
+}
+
 func devFormatKdmGraphEvent(
     plan: &split.SplitPlan,
     path: []u8,
@@ -363,7 +486,9 @@ func devFormatKdmGraphEvent(
     n = devPutU64(out, n, plan.total_js_bytes)
     n = text.Put(out, n, b",\"wasm_bytes\":")
     n = devPutU64(out, n, plan.total_wasm_bytes)
-    n = text.Put(out, n, b",\"graphUrl\":\"/_shimu/dev/graph.json\"}")
+    n = text.Put(out, n, b",\"graphUrl\":\"/_shimu/dev/graph.json?path=")
+    n = devPutQueryEncodedPath(out, n, path)
+    n = text.Put(out, n, b"\"}")
     guard n <= out.len else {
         fail ERR_NOSPC
     }
@@ -389,6 +514,24 @@ func devSplitKdmToGraph(path: []u8, seq: u64, mut evOut: []mut u8) -> usize uses
     if gn.err == 0 {
         gDevGraphLen = gn.val
         gDevGraphSeq = seq
+        let slotOpt = devAllocGraphSlot(path)
+        if slotOpt.is_some() {
+            let si = slotOpt.val
+            gDevGraphs[si].used = true
+            gDevGraphs[si].path_len = text.Put(gDevGraphs[si].path[..], 0, path)
+            gDevGraphs[si].seq = seq
+            if gn.val <= gDevGraphs[si].json.len {
+                gDevGraphs[si].json_len = text.Put(gDevGraphs[si].json[..], 0, gDevGraphJson[0..gn.val])
+            } else {
+                // Retry without embedded manifest so per-path slot always stays valid JSON.
+                let compact = devFormatGraphJSON(&gDevGraphPlan, path, seq, b"", gDevGraphs[si].json[..])
+                if compact.err == 0 {
+                    gDevGraphs[si].json_len = compact.val
+                }
+            }
+            gDevGraphHasLatest = true
+            gDevGraphLatestIdx = si
+        }
     }
     let en = devFormatKdmGraphEvent(&gDevGraphPlan, path, seq, evOut)
     if en.err != 0 {
@@ -397,12 +540,34 @@ func devSplitKdmToGraph(path: []u8, seq: u64, mut evOut: []mut u8) -> usize uses
     return en.val
 }
 
-func devHandleGraphJSON(fd: i32) uses /net:rw {
+func devHandleGraphJSON(fd: i32, target: []u8) uses /net:rw {
+    let prefix = b"/_shimu/dev/graph.json?path="
+    if target.len > prefix.len && text.Equal(target[0..prefix.len], prefix) {
+        var reqPath: [MAX_KDM_WATCH_PATH]u8
+        let rlen = devDecodeQueryPath(target[prefix.len..target.len], reqPath[..])
+        if rlen == 0 || rlen > reqPath.len {
+            http.SendPlain(fd, 400, DevCache.bytes(), b"Invalid graph path query")
+            return
+        }
+        let slotOpt = devFindGraphSlot(reqPath[0..rlen])
+        if slotOpt.is_none() {
+            http.SendPlain(fd, 404, DevCache.bytes(), b"Graph snapshot not found")
+            return
+        }
+        let s = &gDevGraphs[slotOpt.val]
+        http.SendBytes(fd, 200, b"application/json; charset=utf-8", DevCache.bytes(), s.json[0..s.json_len])
+        return
+    }
     if gDevGraphLen == 0 {
         http.SendBytes(fd, 200, b"application/json; charset=utf-8", DevCache.bytes(), b"{\"ok\":true,\"seq\":0,\"path\":\"\",\"component\":\"\",\"is_reactive\":false,\"safe\":true,\"nodes\":[],\"edges\":[],\"tables\":[],\"capabilities\":{\"has_cap_escape\":false,\"has_leaked_symbol\":false,\"has_dangling_invalidation\":false,\"has_dangling_optimistic\":false,\"has_dangling_read\":false,\"placement_ok\":true,\"errors\":0,\"warnings\":0},\"budgets\":{\"js_bytes\":0,\"wasm_bytes\":0,\"blocks\":0,\"static\":0,\"server\":0,\"island\":0,\"optimistic\":0,\"wasm\":0,\"stage\":0,\"edges\":0}}")
         return
     }
     http.SendBytes(fd, 200, b"application/json; charset=utf-8", DevCache.bytes(), gDevGraphJson[0..gDevGraphLen])
+}
+
+func devTargetIsGraphJSON(target: []u8) -> bool {
+    return text.Equal(target, DEV_GRAPH_JSON_PATH) ||
+        (target.len > DEV_GRAPH_JSON_PATH.len && text.Equal(target[0..DEV_GRAPH_JSON_PATH.len], DEV_GRAPH_JSON_PATH) && target[DEV_GRAPH_JSON_PATH.len] == 63u8)
 }
 
 func devHandlePlanJSON(fd: i32) uses /fs:ro, /net:rw {
@@ -462,8 +627,8 @@ func (c: &mut DevConnection) Request(app: LocalApp, overlay: []u8, failure: []u8
         devHandlePlanJSON(fd)
         return false
     }
-    if text.Equal(req.target, DEV_GRAPH_JSON_PATH) {
-        devHandleGraphJSON(fd)
+    if devTargetIsGraphJSON(req.target) {
+        devHandleGraphJSON(fd, req.target)
         return false
     }
     if text.Equal(req.target, devtools.PLACEMENT_OVERLAY_JS_PATH) {
@@ -884,8 +1049,8 @@ func (c: &mut DevConnection) StudioRequest(
         devHandlePlanJSON(fd)
         return false
     }
-    if text.Equal(req.target, DEV_GRAPH_JSON_PATH) {
-        devHandleGraphJSON(fd)
+    if devTargetIsGraphJSON(req.target) {
+        devHandleGraphJSON(fd, req.target)
         return false
     }
     if text.Equal(req.target, devtools.PLACEMENT_OVERLAY_JS_PATH) {

@@ -1,7 +1,7 @@
 // Pure-Kuda desktop host launcher descriptors and SMT-verified safety
 // predicates for strictly loopback URLs, bounded argv construction,
-// shell-metacharacter rejection, single-instance lock paths, and
-// READY/Listening port parsing.
+// shell-metacharacter rejection, dedicated profile dirs, single-instance lock
+// paths, and newline-terminated READY/Listening port parsing.
 // Zero capabilities: callers such as `cmd/shimu` own `/fs:rw`, `/net:rw`,
 // and `/proc:exec` side effects.
 pkg shimu.desktop
@@ -18,8 +18,12 @@ const (
 
 // Rejects control bytes, whitespace, quotes, and shell metacharacters so
 // launch arguments are safe for direct exec without a shell.
-func IsShellMetachar(b: u8) -> bool {
-    return b <= 32u8 || b == 127u8 || b == 34u8 || // "
+func IsShellControlByte(b: u8) -> bool {
+    return b <= 32u8 || b == 127u8
+}
+
+func IsShellPunctByte(b: u8) -> bool {
+    return b == 34u8 || // "
     b == 35u8 || // #
     b == 36u8 || // $
     b == 38u8 || // &
@@ -41,12 +45,16 @@ func IsShellMetachar(b: u8) -> bool {
     b == 126u8 // ~
 }
 
+func IsShellMetachar(b: u8) -> bool {
+    return IsShellControlByte(b) || IsShellPunctByte(b)
+}
+
 func IsValidLoopbackPort(port: u64) -> bool {
     return port >= 1u64 && port <= 65535u64
 }
 
 func IsSafeArgvCount(count: u64) -> bool {
-    return count >= 1u64 && count <= (MAX_HOST_ARGV as u64)
+    return count >= 1u64 && count <= 8u64
 }
 
 func IsSafeHostArg(arg: []u8) -> bool {
@@ -62,10 +70,7 @@ func IsSafeHostArg(arg: []u8) -> bool {
 }
 
 func IsSafeHostPathByte(b: u8) -> bool {
-    if IsShellMetachar(b) || b == 64u8 {
-        return false
-    }
-    return true
+    return !IsShellMetachar(b) && b != 64u8
 }
 
 func hasDotDotSegment(s: []u8) -> bool {
@@ -79,16 +84,13 @@ func hasDotDotSegment(s: []u8) -> bool {
     return false
 }
 
-// Strict loopback URL check:
-//   http://127.0.0.1:<port>[/<safe-path>]
-// Rejects non-HTTP schemes, non-numeric or non-loopback hosts, port 0 or
-// >65535, userinfo (@), `..` traversal, control chars, and shell metacharacters.
-func IsValidLoopbackURL(url: []u8) -> bool {
+// Parse port from `http://127.0.0.1:<port>[/<path>]`; returns 0 on failure.
+func parseLoopbackURLPort(url: []u8) -> u64 {
     guard url.len > LOOPBACK_PREFIX.len && url.len <= MAX_HOST_URL_LEN else {
-        return false
+        return 0u64
     }
     guard text.Equal(url[0..LOOPBACK_PREFIX.len], LOOPBACK_PREFIX) else {
-        return false
+        return 0u64
     }
     var i: usize = LOOPBACK_PREFIX.len
     var port: u64 = 0u64
@@ -96,34 +98,43 @@ func IsValidLoopbackURL(url: []u8) -> bool {
     while i < url.len && url[i] >= 48u8 && url[i] <= 57u8 {
         port = port * 10u64 + ((url[i] - 48u8) as u64)
         if port > 65535u64 {
-            return false
+            return 0u64
         }
         i += 1
     }
     guard i > port_start && IsValidLoopbackPort(port) else {
-        return false
+        return 0u64
     }
     if i == url.len {
-        return true
+        return port
     }
     guard url[i] == 47u8 else {
-        return false
+        return 0u64
     }
     let tail = url[i..url.len]
     guard !hasDotDotSegment(tail) else {
-        return false
+        return 0u64
     }
     for b in tail {
         if !IsSafeHostPathByte(b) {
-            return false
+            return 0u64
         }
     }
-    return true
+    return port
 }
 
-// Pure SMT model predicate combining every launch safety requirement.
+// Strict loopback URL check:
+//   http://127.0.0.1:<port>[/<safe-path>]
+// Rejects non-HTTP schemes, non-numeric or non-loopback hosts, port 0 or
+// >65535, userinfo (@), `..` traversal, control chars, and shell metacharacters.
+func IsValidLoopbackURL(url: []u8) -> bool {
+    return parseLoopbackURLPort(url) > 0u64
+}
+
+// Production safety predicate invoked directly by BuildPlatformLaunchCmd
+// and verified by the SMT `verify` blocks below.
 func IsSafeHostLaunch(url_len: u64, port: u64, argv_count: u64, has_meta: bool, is_loopback: bool) -> bool {
-    return is_loopback && url_len > 17u64 && url_len <= 256u64 && port >= 1u64 && port <= 65535u64 && argv_count >= 1u64 && argv_count <= 8u64 && !has_meta
+    return is_loopback && url_len > 17u64 && url_len <= 256u64 && IsValidLoopbackPort(port) && IsSafeArgvCount(argv_count) && !has_meta
 }
 
 // Format a strictly validated loopback URL: http://127.0.0.1:<port><path>.
@@ -221,12 +232,24 @@ func putHostAppFlag(mut out: []mut u8, url: []u8) -> usize {
     return n
 }
 
+func putHostProfileFlag(mut out: []mut u8, profile_dir: []u8) -> usize {
+    guard profile_dir.len > 0 && !hasDotDotSegment(profile_dir) && IsSafeHostArg(profile_dir) else {
+        return 0
+    }
+    var n = text.Put(out, 0, b"--user-data-dir=")
+    n = text.Put(out, n, profile_dir)
+    if n > out.len {
+        return 0
+    }
+    return n
+}
+
 func putHostSizeFlag(mut out: []mut u8, width: i32, height: i32) -> usize {
     guard IsValidPlacementSize(width, height) else {
         return 0
     }
     var n = text.Put(out, 0, b"--window-size=")
-    var digits: [16]u8
+    var digits: [24]u8
     let ws = text.FormatU64(width as u64, digits[..]) ?? b""
     n = text.Put(out, n, ws)
     n = text.Byte(out, n, 44u8)
@@ -239,9 +262,12 @@ func putHostSizeFlag(mut out: []mut u8, width: i32, height: i32) -> usize {
 }
 
 // Build a validated platform-native app-window command with zero shell use.
-// Note: argv never duplicates `exe`.
-func BuildPlatformLaunchCmd(platform: TargetPlatform, url: []u8, width: i32, height: i32, app_id: []u8, plan: &mut HostLaunchPlan) -> bool {
-    guard IsValidLoopbackURL(url) && IsValidAppID(app_id) && IsValidPlacementSize(width, height) else {
+// Requires a dedicated `profile_dir` so Chromium/Edge/Chrome runs in its own
+// process lifetime instead of handing off to an existing browser and exiting
+// immediately. Argv never duplicates `exe`.
+func BuildPlatformLaunchCmd(platform: TargetPlatform, url: []u8, width: i32, height: i32, app_id: []u8, profile_dir: []u8, plan: &mut HostLaunchPlan) -> bool {
+    let port = parseLoopbackURLPort(url)
+    guard port > 0u64 && IsValidAppID(app_id) && IsValidPlacementSize(width, height) else {
         return false
     }
     guard platform != TargetPlatform.IosArm64 else {
@@ -260,6 +286,11 @@ func BuildPlatformLaunchCmd(platform: TargetPlatform, url: []u8, width: i32, hei
     guard afn > 0 else {
         return false
     }
+    var profile_flag: [MAX_HOST_ARG_LEN]u8
+    let pfn = putHostProfileFlag(profile_flag[..], profile_dir)
+    guard pfn > 0 else {
+        return false
+    }
     var size_flag: [64]u8
     let sfn = putHostSizeFlag(size_flag[..], width, height)
     guard sfn > 0 else {
@@ -268,35 +299,56 @@ func BuildPlatformLaunchCmd(platform: TargetPlatform, url: []u8, width: i32, hei
     if platform == TargetPlatform.DarwinArm64 {
         plan.exe_len = text.Put(plan.exe_buf[..], 0, b"/usr/bin/open")
         plan.alt_exe_len = 0
-        guard pushHostArg(plan, b"-n") && pushHostArg(plan, b"-a") && pushHostArg(plan, b"Chromium") && pushHostArg(plan, b"--args") && pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
+        guard pushHostArg(plan, b"-W") && pushHostArg(plan, b"-n") && pushHostArg(plan, b"-a") && pushHostArg(plan, b"Chromium") && pushHostArg(plan, b"--args") && pushHostArg(plan, profile_flag[0..pfn]) && pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
             return false
         }
     } else if platform == TargetPlatform.WindowsAmd64 {
         plan.exe_len = text.Put(plan.exe_buf[..], 0, b"msedge.exe")
         plan.alt_exe_len = text.Put(plan.alt_exe_buf[..], 0, b"chrome.exe")
-        guard pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
+        guard pushHostArg(plan, profile_flag[0..pfn]) && pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
             return false
         }
     } else {
         plan.exe_len = text.Put(plan.exe_buf[..], 0, b"chromium")
         plan.alt_exe_len = text.Put(plan.alt_exe_buf[..], 0, b"google-chrome")
-        guard pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
+        guard pushHostArg(plan, profile_flag[0..pfn]) && pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
             return false
         }
     }
-    return IsSafeArgvCount(plan.arg_count as u64)
+    var has_meta = false
+    for i in 0..plan.arg_count {
+        if !IsSafeHostArg(plan.Arg(i)) {
+            has_meta = true
+        }
+    }
+    return IsSafeHostLaunch(plan.url_len as u64, port, plan.arg_count as u64, has_meta, port > 0u64)
 }
 
-// Parse either `READY <port>` or `Listening on port <port>` from child logs.
-func parsePortToken(raw: []u8) -> ?u16 {
+// Parse a complete port token on a single newline-terminated line.
+// Rejects trailing non-whitespace characters other than '\r'.
+func parsePortTokenLine(raw: []u8) -> ?u16 {
+    var trimmed = raw
+    if trimmed.len > 0 && trimmed[trimmed.len - 1] == 13u8 {
+        trimmed = trimmed[0..trimmed.len - 1]
+    }
     var end: usize = 0
-    while end < raw.len && raw[end] >= 48u8 && raw[end] <= 57u8 {
+    while end < trimmed.len && trimmed[end] >= 48u8 && trimmed[end] <= 57u8 {
         end += 1
     }
     if end == 0 {
         return none
     }
-    let parsed = match text.ParseUint(raw[0..end]) {
+    // Require end of line (or trailing ASCII whitespace) so truncated tokens
+    // or junk suffixes like "READY 80abc" are rejected.
+    var tail = end
+    while tail < trimmed.len {
+        let b = trimmed[tail]
+        if b != 32u8 && b != 9u8 {
+            return none
+        }
+        tail += 1
+    }
+    let parsed = match text.ParseUint(trimmed[0..end]) {
         Result.Ok(v) => v,
         _ => {
             return none
@@ -308,23 +360,33 @@ func parsePortToken(raw: []u8) -> ?u16 {
     return some(parsed as u16)
 }
 
+// Parse either `READY <port>` or `Listening on port <port>` from complete,
+// newline-terminated lines only so partial writes never produce a wrong port.
 func ParseReadyPort(log: []u8) -> ?u16 {
     let m1 = b"READY "
-    let hit1 = text.Find(log, m1)
-    if hit1.is_some() {
-        let s = hit1.val + m1.len
-        let p = parsePortToken(log[s..log.len])
-        if p.is_some() {
-            return p
-        }
-    }
     let m2 = b"Listening on port "
-    let hit2 = text.Find(log, m2)
-    if hit2.is_some() {
-        let s = hit2.val + m2.len
-        let p = parsePortToken(log[s..log.len])
-        if p.is_some() {
-            return p
+    var pos: usize = 0
+    while pos < log.len {
+        let nl = text.FindByte(log[pos..log.len], 10u8)
+        if nl.is_none() {
+            // Incomplete trailing line: wait for '\n' before parsing.
+            break
+        }
+        let line = log[pos..pos + nl.val]
+        pos = pos + nl.val + 1
+        let hit1 = text.Find(line, m1)
+        if hit1.is_some() {
+            let p = parsePortTokenLine(line[hit1.val + m1.len..line.len])
+            if p.is_some() {
+                return p
+            }
+        }
+        let hit2 = text.Find(line, m2)
+        if hit2.is_some() {
+            let p = parsePortTokenLine(line[hit2.val + m2.len..line.len])
+            if p.is_some() {
+                return p
+            }
         }
     }
     return none
@@ -346,6 +408,27 @@ func ResolveLockFilePath(base_dir: []u8, app_id: []u8, mut out: []mut u8) -> usi
     n = text.Put(out, n, app_id)
     n = text.Put(out, n, b".lock")
     if n > out.len {
+        return 0
+    }
+    return n
+}
+
+// Format safe dedicated browser profile dir inside `base_dir`:
+// `<base_dir>/profile-<app_id>`.
+func ResolveProfileDirPath(base_dir: []u8, app_id: []u8, mut out: []mut u8) -> usize {
+    guard base_dir.len > 0 && base_dir.len <= 200 && !hasNullByte(base_dir) && !hasDotDotSegment(base_dir) else {
+        return 0
+    }
+    guard IsValidAppID(app_id) else {
+        return 0
+    }
+    var n = text.Put(out, 0, base_dir)
+    if base_dir[base_dir.len - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    n = text.Put(out, n, b"profile-")
+    n = text.Put(out, n, app_id)
+    if n > out.len || !IsSafeHostArg(out[0..n]) {
         return 0
     }
     return n
@@ -404,14 +487,8 @@ func DecodeLockPID(data: []u8) -> ?u64 {
     return some(parsed)
 }
 
-func IsShellControlCode(b: u64) -> bool {
-    return b <= 32u64 || b == 127u64
-}
-
-func IsShellPunctCode(b: u64) -> bool {
-    return b == 59u64 || b == 124u64 || b == 38u64 || b == 36u64 || b == 96u64 || b == 92u64
-}
-
+// Verify blocks directly target the production predicates invoked by
+// BuildPlatformLaunchCmd and IsSafeHostArg.
 verify "host launch safety requires loopback, valid port, bounded argv, and no metacharacters"(url_len: u64, port: u64, argv_count: u64, has_meta: bool, is_loopback: bool) {
     verify.invariant(!IsSafeHostLaunch(url_len, port, argv_count, has_meta, is_loopback) || is_loopback, "launch URL must be loopback")
     verify.invariant(!IsSafeHostLaunch(url_len, port, argv_count, has_meta, is_loopback) || (port >= 1u64 && port <= 65535u64), "launch port must be in 1..65535")
@@ -422,16 +499,33 @@ verify "host launch safety requires loopback, valid port, bounded argv, and no m
 
 verify "loopback port rejects zero and out-of-range ports"(port: u64) {
     verify.invariant(!IsValidLoopbackPort(0u64), "port 0 rejected")
+    verify.invariant(!IsValidLoopbackPort(65536u64), "port 65536 rejected")
     verify.invariant(!IsValidLoopbackPort(port) || (port >= 1u64 && port <= 65535u64), "valid port bounded")
 }
 
-verify "shell metacharacter filter blocks separators, quotes, expansion, and control bytes"(b: u64) {
-    verify.invariant(b > 32u64 || IsShellControlCode(b), "control and space bytes blocked")
-    verify.invariant(b != 127u64 || IsShellControlCode(b), "DEL byte blocked")
-    verify.invariant(IsShellPunctCode(59u64), "semicolon blocked")
-    verify.invariant(IsShellPunctCode(124u64), "pipe blocked")
-    verify.invariant(IsShellPunctCode(38u64), "ampersand blocked")
-    verify.invariant(IsShellPunctCode(36u64), "dollar blocked")
-    verify.invariant(IsShellPunctCode(96u64), "backtick blocked")
-    verify.invariant(IsShellPunctCode(92u64), "backslash blocked")
+verify "argv count stays strictly bounded in 1..8"(count: u64) {
+    verify.invariant(!IsSafeArgvCount(0u64), "empty argv rejected")
+    verify.invariant(!IsSafeArgvCount(9u64), "excess argv rejected")
+    verify.invariant(!IsSafeArgvCount(count) || (count >= 1u64 && count <= 8u64), "valid argv bounded")
+}
+
+verify "production shell control filter blocks all control/space/DEL bytes"(b: u8) {
+    verify.invariant(b > 32u8 || IsShellControlByte(b), "control and space bytes blocked")
+    verify.invariant(b != 127u8 || IsShellControlByte(b), "DEL byte blocked")
+    verify.invariant(IsShellControlByte(0u8), "NUL blocked")
+    verify.invariant(IsShellControlByte(10u8), "LF blocked")
+    verify.invariant(IsShellControlByte(13u8), "CR blocked")
+}
+
+verify "production shell metachar filter blocks separators, quotes, expansion, and redirects"() {
+    verify.invariant(IsShellPunctByte(34u8), "double quote blocked")
+    verify.invariant(IsShellPunctByte(36u8), "dollar blocked")
+    verify.invariant(IsShellPunctByte(38u8), "ampersand blocked")
+    verify.invariant(IsShellPunctByte(39u8), "single quote blocked")
+    verify.invariant(IsShellPunctByte(59u8), "semicolon blocked")
+    verify.invariant(IsShellPunctByte(60u8), "lt blocked")
+    verify.invariant(IsShellPunctByte(62u8), "gt blocked")
+    verify.invariant(IsShellPunctByte(92u8), "backslash blocked")
+    verify.invariant(IsShellPunctByte(96u8), "backtick blocked")
+    verify.invariant(IsShellPunctByte(124u8), "pipe blocked")
 }

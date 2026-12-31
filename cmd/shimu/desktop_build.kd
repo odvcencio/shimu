@@ -582,6 +582,8 @@ func desktopBuildPlatform(target: []u8) -> i32 uses /env:ro, /fs:rw, /io/stdout:
 // ---------------------------------------------------------------------------
 struct DesktopRunOpts {
     headless: bool,
+    platform: desktop.TargetPlatform,
+    platform_explicit: bool,
     app_bin: [256]u8,
     app_bin_len: usize,
     app_id: [96]u8,
@@ -590,18 +592,44 @@ struct DesktopRunOpts {
     state_dir_len: usize,
     health_path: [128]u8,
     health_path_len: usize,
+    health_explicit: bool,
     width: i32,
+    width_explicit: bool,
     height: i32,
+    height_explicit: bool,
+}
+
+func desktopDetectHostPlatform() -> desktop.TargetPlatform uses /env:ro, /fs:ro {
+    let ov = os.env("SHIMU_HOST_PLATFORM") ?? ""
+    if ov.len > 0 {
+        let p = desktop.ParsePlatform(str.as_bytes(ov))
+        if p.is_some() {
+            return p.val
+        }
+    }
+    if exists(b"/System/Library/CoreServices/SystemVersion.plist") {
+        return desktop.TargetPlatform.DarwinArm64
+    }
+    let osEnv = os.env("OS") ?? ""
+    if text.Equal(str.as_bytes(osEnv), b"Windows_NT") {
+        return desktop.TargetPlatform.WindowsAmd64
+    }
+    return desktop.TargetPlatform.LinuxAmd64
 }
 
 func desktopRunDefaultOpts(opts: &mut DesktopRunOpts) {
     opts.headless = false
+    opts.platform = desktop.TargetPlatform.LinuxAmd64
+    opts.platform_explicit = false
     opts.app_bin_len = text.Put(opts.app_bin[..], 0, b"./bin/app")
     opts.app_id_len = text.Put(opts.app_id[..], 0, b"dev.shimu.app")
     opts.state_dir_len = text.Put(opts.state_dir[..], 0, b".shimu-desktop")
     opts.health_path_len = text.Put(opts.health_path[..], 0, b"/healthz")
+    opts.health_explicit = false
     opts.width = desktop.DEFAULT_WINDOW_WIDTH
+    opts.width_explicit = false
     opts.height = desktop.DEFAULT_WINDOW_HEIGHT
+    opts.height_explicit = false
 }
 
 func desktopRunParseArgs(args: []str, opts: &mut DesktopRunOpts) -> bool {
@@ -615,6 +643,13 @@ func desktopRunParseArgs(args: []str, opts: &mut DesktopRunOpts) -> bool {
         i += 1
         if text.Equal(a, b"--headless") {
             opts.headless = true
+        } else if a.len > 11 && text.Equal(a[0..11], b"--platform=") {
+            let p = desktop.ParsePlatform(a[11..a.len])
+            guard p.is_some() && p.val != desktop.TargetPlatform.IosArm64 else {
+                return false
+            }
+            opts.platform = p.val
+            opts.platform_explicit = true
         } else if text.Equal(a, b"--app") {
             guard i < args.len else {
                 return false
@@ -655,6 +690,7 @@ func desktopRunParseArgs(args: []str, opts: &mut DesktopRunOpts) -> bool {
                 return false
             }
             opts.health_path_len = text.Put(opts.health_path[..], 0, v)
+            opts.health_explicit = true
         } else if text.Equal(a, b"--width") {
             guard i < args.len else {
                 return false
@@ -670,6 +706,7 @@ func desktopRunParseArgs(args: []str, opts: &mut DesktopRunOpts) -> bool {
                 return false
             }
             opts.width = v as i32
+            opts.width_explicit = true
         } else if text.Equal(a, b"--height") {
             guard i < args.len else {
                 return false
@@ -685,6 +722,7 @@ func desktopRunParseArgs(args: []str, opts: &mut DesktopRunOpts) -> bool {
                 return false
             }
             opts.height = v as i32
+            opts.height_explicit = true
         } else {
             return false
         }
@@ -692,20 +730,70 @@ func desktopRunParseArgs(args: []str, opts: &mut DesktopRunOpts) -> bool {
     return true
 }
 
-func desktopAcquireLock(lockPath: []u8, pid: u64) -> bool uses /fs:rw {
-    if exists(lockPath) {
-        return false
+func desktopReadLockPID(lockPath: []u8) -> ?u64 uses /fs:ro {
+    let f = fs.open_ro(lockPath.as_str())
+    guard f.err == 0 else {
+        return none
     }
+    defer fs.close(f.val)
+    var buf: [64]u8
+    let got = fs.pread(f.val, 0u64, buf[..])
+    guard got.err == 0 && got.val > 0 else {
+        return none
+    }
+    return desktop.DecodeLockPID(buf[0..got.val])
+}
+
+// Atomic exclusive lock creation via `fs.open_excl` (O_CREAT|O_EXCL, 0600)
+// with PID-liveness stale-lock recovery (bounded to 2 attempts).
+func desktopAcquireLock(lockPath: []u8, pid: u64) -> bool uses /fs:rw, /proc:exec {
     var buf: [32]u8
     let n = desktop.EncodeLockContent(pid, buf[..])
     guard n > 0 else {
         return false
     }
-    return desktopBuildWriteFile(lockPath, buf[0..n])
+    let pathStr = lockPath.as_str()
+    for _attempt in 0..2 {
+        let fdRes = fs.open_excl(pathStr, 384)
+        if fdRes.err == 0 {
+            let fd = fdRes.val
+            let wr = fs.write_fd(fd, buf[0..n])
+            let sy = fs.fsync(fd)
+            fs.close(fd)
+            if wr.err != 0 || wr.val != n || sy.err != 0 {
+                fs.unlink(pathStr)
+                return false
+            }
+            return true
+        }
+        guard fdRes.err == ERR_EXIST else {
+            return false
+        }
+        let ownerOpt = desktopReadLockPID(lockPath)
+        if ownerOpt.is_some() {
+            let ownerPid = ownerOpt.val
+            if ownerPid <= 2147483647u64 {
+                let alive = proc.kill(ownerPid as i32, 0)
+                // If process exists (err == 0) or permission denied (EPERM == 1),
+                // refuse to steal the lock.
+                if alive.err == 0 || alive.err == 1 {
+                    return false
+                }
+            }
+        }
+        // Existing lock belongs to a dead PID (ESRCH) or is corrupt/empty:
+        // remove it and retry atomic exclusive creation once.
+        fs.unlink(pathStr)
+    }
+    return false
 }
 
-func desktopReleaseLock(lockPath: []u8) uses /fs:rw {
-    fs.unlink(lockPath.as_str())
+// Release the lock file only if we still own the recorded PID.
+func desktopReleaseLock(lockPath: []u8, ownerPid: u64) uses /fs:rw {
+    let current = desktopReadLockPID(lockPath)
+    if current.is_some() && current.val == ownerPid {
+        fs.unlink(lockPath.as_str())
+    }
 }
 
 func desktopLoadWindowState(path: []u8) -> ?desktop.WindowState uses /fs:ro {
@@ -758,20 +846,66 @@ func desktopProbeHTTP(port: u16, path: []u8) -> bool uses /net:rw {
     return successfulResponse(resp[0..lineEnd])
 }
 
+// Read newly appended log chunks sequentially (advancing `offset` across
+// arbitrary log lengths) and only parse complete newline-terminated lines.
 func desktopRunWaitReady(child: i32, logPath: []u8, timeoutMs: u64) -> ?u16 uses /clock:ro, /fs:ro, /proc:exec {
     let deadline = clock.mono_ns() + timeoutMs * NanosPerMs
-    var logBuf: [8192]u8
+    var chunk: [4096]u8
+    var carry: [1024]u8
+    var carryLen: usize = 0
+    var offset: u64 = 0u64
     while clock.mono_ns() < deadline {
         let f = fs.open_ro(logPath.as_str())
         if f.err == 0 {
-            let got = fs.pread(f.val, 0u64, logBuf[..])
-            fs.close(f.val)
-            if got.err == 0 && got.val > 0 {
-                let portOpt = desktop.ParseReadyPort(logBuf[0..got.val])
-                if portOpt.is_some() {
-                    return portOpt
+            let fd = f.val
+            while true {
+                let got = fs.pread(fd, offset, chunk[..])
+                if got.err != 0 || got.val == 0 {
+                    break
+                }
+                offset += got.val as u64
+                var pos: usize = 0
+                while pos < got.val {
+                    let nl = text.FindByte(chunk[pos..got.val], 10u8)
+                    if nl.is_none() {
+                        let tail = chunk[pos..got.val]
+                        if tail.len <= carry.len - carryLen {
+                            carryLen = text.Put(carry[..], carryLen, tail)
+                        } else {
+                            carryLen = 0
+                        }
+                        break
+                    }
+                    let seg = chunk[pos..pos + nl.val]
+                    pos = pos + nl.val + 1
+                    if carryLen > 0 {
+                        if seg.len <= carry.len - carryLen {
+                            carryLen = text.Put(carry[..], carryLen, seg)
+                            if carryLen < carry.len {
+                                carry[carryLen] = 10u8
+                                let p = desktop.ParseReadyPort(carry[0..carryLen + 1])
+                                if p.is_some() {
+                                    fs.close(fd)
+                                    return p
+                                }
+                            }
+                        }
+                        carryLen = 0
+                    } else {
+                        var lineBuf: [1024]u8
+                        if seg.len + 1 <= lineBuf.len {
+                            let ln = text.Put(lineBuf[..], 0, seg)
+                            lineBuf[ln] = 10u8
+                            let p = desktop.ParseReadyPort(lineBuf[0..ln + 1])
+                            if p.is_some() {
+                                fs.close(fd)
+                                return p
+                            }
+                        }
+                    }
                 }
             }
+            fs.close(fd)
         }
         var status: i32
         let done = proc.wait_nb(child, &mut status)
@@ -812,8 +946,13 @@ func desktopLaunchNativeWindow(plan: &desktop.HostLaunchPlan) -> i32 uses /env:r
 func desktopRunCmd(args: []str) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdout:wo, /net:rw, /proc:exec {
     var opts: DesktopRunOpts
     guard desktopRunParseArgs(args, &mut opts) else {
-        println("usage: shimu desktop run [--headless] [--app <bin>] [--app-id <id>] [--state-dir <dir>] [--health <path>] [--width N] [--height N]")
+        println("usage: shimu desktop run [--headless] [--platform=<os/arch>] [--app <bin>] [--app-id <id>] [--state-dir <dir>] [--health <path>] [--width N] [--height N]")
         return 2
+    }
+    let hostPlatform = if opts.platform_explicit {
+        opts.platform
+    } else {
+        desktopDetectHostPlatform()
     }
     let appBin = opts.app_bin[0..opts.app_bin_len]
     let appID = opts.app_id[0..opts.app_id_len]
@@ -827,17 +966,28 @@ func desktopRunCmd(args: []str) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdo
         println("Failed to create desktop state directory: {}", stateDir.as_str())
         return 1
     }
+    let selfPid = os.pid() as u64
     var lockPath: [320]u8
     let lpn = desktop.ResolveLockFilePath(stateDir, appID, lockPath[..])
     guard lpn > 0 && lpn <= lockPath.len else {
         return 1
     }
     let lockSlice = lockPath[0..lpn]
-    guard desktopAcquireLock(lockSlice, os.pid() as u64) else {
+    guard desktopAcquireLock(lockSlice, selfPid) else {
         println("Another instance is already running (lock: {}).", lockSlice.as_str())
         return 1
     }
-    defer desktopReleaseLock(lockSlice)
+    defer desktopReleaseLock(lockSlice, selfPid)
+    var profilePath: [320]u8
+    let ppn = desktop.ResolveProfileDirPath(stateDir, appID, profilePath[..])
+    guard ppn > 0 && ppn <= profilePath.len else {
+        return 1
+    }
+    let profileSlice = profilePath[0..ppn]
+    guard fs.mkdir_all(profileSlice.as_str()).err == 0 else {
+        println("Failed to create desktop profile directory: {}", profileSlice.as_str())
+        return 1
+    }
     var statePath: [320]u8
     let spn = desktop.ResolveWindowStateFilePath(stateDir, appID, statePath[..])
     guard spn > 0 && spn <= statePath.len else {
@@ -848,14 +998,18 @@ func desktopRunCmd(args: []str) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdo
     var winHeight = opts.height
     let savedOpt = desktopLoadWindowState(stateSlice)
     if savedOpt.is_some() {
-        winWidth = savedOpt.val.placement.width
-        winHeight = savedOpt.val.placement.height
+        if !opts.width_explicit {
+            winWidth = savedOpt.val.placement.width
+        }
+        if !opts.height_explicit {
+            winHeight = savedOpt.val.placement.height
+        }
     }
     let winOptsOpt = desktop.NewWindowOptions(b"Shimu", winWidth, winHeight, b"http://127.0.0.1:8080/", b"")
     guard winOptsOpt.is_some() else {
         return 1
     }
-    let cfgOpt = desktop.NewAppConfig(appID, b"0.9.0", desktop.TargetPlatform.LinuxAmd64, winOptsOpt.val, false, opts.headless)
+    let cfgOpt = desktop.NewAppConfig(appID, b"0.9.0", hostPlatform, winOptsOpt.val, false, opts.headless)
     guard cfgOpt.is_some() else {
         return 1
     }
@@ -867,7 +1021,7 @@ func desktopRunCmd(args: []str) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdo
     }
     logN = text.Put(logPath[..], logN, b"host-")
     var pidDigits: [24]u8
-    let pds = text.FormatU64(os.pid() as u64, pidDigits[..]) ?? b""
+    let pds = text.FormatU64(selfPid, pidDigits[..]) ?? b""
     logN = text.Put(logPath[..], logN, pds)
     logN = text.Put(logPath[..], logN, b".log")
     guard logN <= logPath.len else {
@@ -899,11 +1053,12 @@ func desktopRunCmd(args: []str) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdo
     }
     let url = urlBuf[0..urlLen]
     var healthy = desktopProbeHTTP(port, healthPath)
-    if !healthy && !text.Equal(healthPath, b"/") {
+    // Fall back to `/` only when --health was NOT explicitly supplied.
+    if !healthy && !opts.health_explicit && !text.Equal(healthPath, b"/") {
         healthy = desktopProbeHTTP(port, b"/")
     }
     guard healthy else {
-        println("Desktop app server failed loopback HTTP health check at {}.", url.as_str())
+        println("Desktop app server failed loopback HTTP health check at {}{}.", url.as_str(), healthPath.as_str())
         return 1
     }
     let _ = app.Boot(1u64)
@@ -912,7 +1067,7 @@ func desktopRunCmd(args: []str) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdo
         println("DESKTOP_READY {} headless=true", url.as_str())
     } else {
         var plan: desktop.HostLaunchPlan
-        guard desktop.BuildPlatformLaunchCmd(desktop.TargetPlatform.LinuxAmd64, url, winWidth, winHeight, appID, &mut plan) else {
+        guard desktop.BuildPlatformLaunchCmd(hostPlatform, url, winWidth, winHeight, appID, profileSlice, &mut plan) else {
             println("Refusing unsafe desktop launch command.")
             return 1
         }
@@ -923,7 +1078,12 @@ func desktopRunCmd(args: []str) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdo
     let stOpt = desktop.NewWindowState(app.primary.placement)
     if stOpt.is_some() {
         let st = stOpt.val
-        let _ = desktopSaveWindowState(stateSlice, &st)
+        if !desktopSaveWindowState(stateSlice, &st) {
+            println("Failed to save desktop window state to {}", stateSlice.as_str())
+            if exitCode == 0 {
+                exitCode = 1
+            }
+        }
     }
     return exitCode
 }

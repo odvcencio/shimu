@@ -238,12 +238,14 @@ test "desktopBuild end-to-end cross-compilation emits valid ELF, Mach-O, and PE6
 
 test "desktopRunParseArgs validates flags and rejects invalid options" {
     var opts: DesktopRunOpts
-    let ok1 = ["run", "--headless", "--app", "./bin/app", "--app-id", "dev.shimu.demo", "--state-dir", "/tmp/shimu-desk", "--health", "/readyz", "--width", "1024", "--height", "768"]
+    let ok1 = ["run", "--headless", "--platform=darwin/arm64", "--app", "./bin/app", "--app-id", "dev.shimu.demo", "--state-dir", "/tmp/shimu-desk", "--health", "/readyz", "--width", "1024", "--height", "768"]
     assert(desktopRunParseArgs(ok1[..], &mut opts))
-    assert(opts.headless)
+    assert(opts.headless && opts.platform_explicit && opts.health_explicit && opts.width_explicit && opts.height_explicit)
     assert(text.Equal(opts.app_id[0..opts.app_id_len], b"dev.shimu.demo"))
     assert(text.Equal(opts.health_path[0..opts.health_path_len], b"/readyz"))
     assert(opts.width == 1024i32 && opts.height == 768i32)
+    let bad5 = ["run", "--platform=ios/arm64"]
+    assert(!desktopRunParseArgs(bad5[..], &mut opts))
     let bad1 = ["--headless"]
     assert(!desktopRunParseArgs(bad1[..], &mut opts))
     let bad2 = ["run", "--width", "100"]
@@ -256,12 +258,16 @@ test "desktopRunParseArgs validates flags and rejects invalid options" {
 
 func desktopHeadlessCleanup(root: []u8) uses /fs:rw {
     var p: [512]u8
-    let files = [b"srv.kd", b"srv", b"state/shimu-dev.shimu.smoke.lock", b"state/dev.shimu.smoke-window-state.json"]
+    let files = [b"srv.kd", b"srv", b"srv_fail.kd", b"srv_fail", b"state/shimu-dev.shimu.smoke.lock", b"state/dev.shimu.smoke-window-state.json"]
     for rel in files {
         let n = join(p[..], root, rel)
         if n <= p.len {
             fs.unlink(p[0..n].as_str())
         }
+    }
+    let pd = join(p[..], root, b"state/profile-dev.shimu.smoke")
+    if pd <= p.len {
+        fs.rmdir(p[0..pd].as_str())
     }
     let sd = join(p[..], root, b"state")
     if sd <= p.len {
@@ -333,14 +339,55 @@ func runDesktopHeadlessSmoke() -> bool uses /clock:ro, /env:ro, /fs:rw, /io/stdo
     guard loaded.is_some() && loaded.val.placement.width == 1024i32 else {
         return false
     }
-    // Second instance with pre-existing lock file must fail closed.
-    guard desktopAcquireLock(lock_path[0..lpn], 9999u64) else {
+    // Second instance with a LIVE PID lock must fail closed.
+    let selfPid = os.pid() as u64
+    guard desktopAcquireLock(lock_path[0..lpn], selfPid) else {
         return false
     }
     guard desktopRunCmd(runArgs[..]) != 0 else {
+        desktopReleaseLock(lock_path[0..lpn], selfPid)
         return false
     }
-    desktopReleaseLock(lock_path[0..lpn])
+    // Wrong owner PID must not release someone else's lock.
+    desktopReleaseLock(lock_path[0..lpn], selfPid + 1u64)
+    guard exists(lock_path[0..lpn]) else {
+        return false
+    }
+    desktopReleaseLock(lock_path[0..lpn], selfPid)
+    // Stale lock from a dead PID must be recovered cleanly.
+    guard desktopBuildWriteFile(lock_path[0..lpn], b"9999999\n") else {
+        return false
+    }
+    // Explicit --width override must win over saved window-state.json (1024).
+    var overrideArgs: [12]str = ["run", "--headless", "--app", bin_path[0..bpn].as_str(), "--app-id", "dev.shimu.smoke", "--state-dir", state_dir[0..sdn].as_str(), "--health", "/healthz", "--width", "1200"]
+    guard desktopRunCmd(overrideArgs[..]) == 0 else {
+        return false
+    }
+    let loaded2 = desktopLoadWindowState(state_path[0..stn])
+    guard loaded2.is_some() && loaded2.val.placement.width == 1200i32 else {
+        return false
+    }
+    // Explicit --health endpoint returning 503 must NOT fall back to /.
+    var fail_src_path: [320]u8
+    let fspn = join(fail_src_path[..], root, b"srv_fail.kd")
+    var fail_bin_path: [320]u8
+    let fbpn = join(fail_bin_path[..], root, b"srv_fail")
+    guard fspn <= fail_src_path.len && fbpn <= fail_bin_path.len else {
+        return false
+    }
+    let fail_srv_src = b"pkg main\nimport std.http\nfunc main() -> i32 uses /net:rw, /io/stdout:wo {\n    let l = http.Bind(\"127.0.0.1:0\")\n    if l.err != 0 { return 1 }\n    let listener = l.val\n    defer listener.Close()\n    let p = listener.LocalPort()\n    if p.err != 0 { return 1 }\n    println(\"READY {}\", p.val)\n    let c = net.accept_timeout(listener.fd, 5000)\n    if c.err != 0 { return 1 }\n    let conn = c.val\n    defer net.close(conn)\n    var req: [1024]u8\n    let _ = net.read_timeout(conn, req[..], 2000)\n    http.SendPlain(conn, 503, b\"\", b\"unavailable\")\n    return 0\n}\n"
+    guard desktopBuildWriteFile(fail_src_path[0..fspn], fail_srv_src) else {
+        return false
+    }
+    var fbArgs: [4]str = ["build", "-o", fail_bin_path[0..fbpn].as_str(), fail_src_path[0..fspn].as_str()]
+    let fb = proc.spawn(kuda_exe[0..kn].as_str(), fbArgs[..])
+    guard fb.err == 0 && fb.val == 0 else {
+        return false
+    }
+    var failRunArgs: [10]str = ["run", "--headless", "--app", fail_bin_path[0..fbpn].as_str(), "--app-id", "dev.shimu.smoke", "--state-dir", state_dir[0..sdn].as_str(), "--health", "/readyz"]
+    guard desktopRunCmd(failRunArgs[..]) != 0 else {
+        return false
+    }
     return true
 }
 
