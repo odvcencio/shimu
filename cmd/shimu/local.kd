@@ -13,6 +13,10 @@ struct DevServer {
     build: LocalBuild,
     pending: bool,
     files: WatchFiles,
+    kdmFiles: KdmWatchList,
+    kdmCapWarned: bool,
+    kdmRetryPending: bool,
+    graphSeq: u64,
     failure: [DevLogBytes]u8,
     used: usize,
     slots: [DevConnections]DevConnection,
@@ -92,7 +96,72 @@ func (d: &mut DevServer) Refresh() uses /env:ro, /fs:rw, /net:rw, /proc:exec, /c
     }
 }
 
-func (d: &mut DevServer) Changes() uses /fs:ro, /net:rw, /proc:exec, /clock:ro {
+func (d: &mut DevServer) RefreshKdmGraphs(nextKdm: &KdmWatchList, broadcast: bool) uses /fs:ro, /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    var changed: [MAX_KDM_WATCH_FILES]usize
+    var removed: [MAX_KDM_WATCH_FILES]usize
+    let remCount = DiffKdmRemoved(&d.kdmFiles, nextKdm, removed[..])
+    let count = DiffKdmWatch(&d.kdmFiles, nextKdm, changed[..])
+    // Sized for worst-case percent-encoded 256B paths in both `path` and `graphUrl`.
+    var evBuf: [2560]u8
+    // Process removals FIRST so a rename at 16-slot capacity frees its slot
+    // before the new file is allocated.
+    for ri in 0..remCount {
+        let entry = &d.kdmFiles.entries[removed[ri]]
+        let path = entry.path[0..entry.path_len]
+        if devRemoveGraphSlot(path) {
+            d.graphSeq += 1u64
+            let rn = devFormatKdmRemovedEvent(path, d.graphSeq, evBuf[..])
+            if broadcast && rn.err == 0 {
+                d.StudioPublishRaw(evBuf[0..rn.val])
+            }
+        }
+    }
+    var nextRecorded = *nextKdm
+    var retryNeeded = false
+    for ci in 0..count {
+        let entry = &nextKdm.entries[changed[ci]]
+        let path = entry.path[0..entry.path_len]
+        let hadSlot = devFindGraphSlot(path).is_some()
+        d.graphSeq += 1u64
+        let en = devSplitKdmToGraph(path, d.graphSeq, evBuf[..])
+        if en > 0 {
+            if broadcast {
+                d.StudioPublishRaw(evBuf[0..en])
+            }
+        } else {
+            // Transient read failure, symlink rejection, or slot exhaustion:
+            // revert stamp to previous (or 0) and flag retry on the next tick.
+            retryNeeded = true
+            let prevIdx = d.kdmFiles.Find(path)
+            if prevIdx.is_some() {
+                nextRecorded.entries[changed[ci]].stamp = d.kdmFiles.entries[prevIdx.val].stamp
+            } else {
+                nextRecorded.entries[changed[ci]].stamp = 0u64
+            }
+            if hadSlot && devFindGraphSlot(path).is_none() {
+                let rn = devFormatKdmRemovedEvent(path, d.graphSeq, evBuf[..])
+                if broadcast && rn.err == 0 {
+                    d.StudioPublishRaw(evBuf[0..rn.val])
+                }
+            }
+        }
+    }
+    d.kdmRetryPending = retryNeeded
+    if nextKdm.overflow_count > 0 || nextKdm.too_long_count > 0 {
+        if !d.kdmCapWarned {
+            d.kdmCapWarned = true
+            println("WARNING: .kdm watch capacity exceeded (overflow={}, path_too_long={}); some .kdm files are not tracked.", nextKdm.overflow_count, nextKdm.too_long_count)
+            if broadcast {
+                d.Publish("error", b"shimu dev .kdm watch capacity exceeded (max 16 files / 256B paths)")
+            }
+        }
+    } else {
+        d.kdmCapWarned = false
+    }
+    d.kdmFiles = nextRecorded
+}
+
+func (d: &mut DevServer) Changes() uses /fs:ro, /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
     if d.app.pid != 0 {
         var status: i32
         let done = proc.wait_nb(d.app.pid, &mut status)
@@ -102,9 +171,15 @@ func (d: &mut DevServer) Changes() uses /fs:ro, /net:rw, /proc:exec, /clock:ro {
         }
     }
     var now: WatchFiles
+    var nextKdm: KdmWatchList
     // A file may have been renamed during the walk. Retry on the next tick.
-    if now.Scan(".", 0).err != 0 {
+    if now.ScanWithKdm(".", 0, &mut nextKdm).err != 0 {
         return
+    }
+    if d.kdmRetryPending || now.kdm != d.files.kdm || nextKdm.count != d.kdmFiles.count {
+        d.RefreshKdmGraphs(&nextKdm, true)
+    } else {
+        d.kdmFiles = nextKdm
     }
     if now.sources != d.files.sources {
         d.pending = true
@@ -138,7 +213,9 @@ func (d: &mut DevServer) Serve(listener: &http.Listener, overlay: []u8, owner: i
         clock.sleep_ms(10)
         d.Refresh()
     }
-    d.files.Scan(".", 0)?
+    var initKdm: KdmWatchList
+    d.files.ScanWithKdm(".", 0, &mut initKdm)?
+    d.RefreshKdmGraphs(&initKdm, false)
     let port = listener.LocalPort()?
     println("Shimu dev http://127.0.0.1:{}", port)
     var fds: [DevConnections + 1]i32
@@ -337,7 +414,9 @@ func (d: &mut DevServer) StudioServe(listener: &http.Listener, overlay: []u8, ow
         clock.sleep_ms(10)
         d.Refresh()
     }
-    d.files.Scan(".", 0)?
+    var initKdm: KdmWatchList
+    d.files.ScanWithKdm(".", 0, &mut initKdm)?
+    d.RefreshKdmGraphs(&initKdm, false)
     let port = listener.LocalPort()?
     println("Shimu studio http://127.0.0.1:{} (Shift+D for Studio Inspector)", port)
     var fds: [DevConnections + 1]i32
