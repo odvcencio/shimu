@@ -37,9 +37,9 @@ Initial state: `total = 0`, derived `parity = "even"`, `rev = 0`.
    - Encode the frame **once per mutation** and push to all `N` subscribers.
    - Return HTTP `200` JSON `{"rev":<r>,"total":<t>,"parity":"<p>","sent":<N>}`.
 4. All `N` client goroutines concurrently read and strictly validate **every single revision** (`total`, `parity`, `rev`):
-   - **Shimu (`kdb1`)**: Decodes RFC 6455 binary frame (`0x82`), verifies `KDB1` magic (`0x3142444b`), version `1`, `KDB_FLAG_REVISION` (`0x10`), `op_count = 2`, `rev32`, `KDB_TEXT` ops for `FNV-1a-32("total")` and `FNV-1a-32("parity")`.
-   - **Go / Rust / Node (`json`)**: Decodes RFC 6455 text frame (`0x81`), unmarshals `{"rev":..,"total":..,"parity":..}`, and verifies exact equality.
-5. Verify final WAL file size equals `(warmup + mutations) * 24` bytes (`2,520 B` for 5 warmup + 100 timed mutations).
+   - **Shimu (`kdb1`)**: Decodes RFC 6455 binary frame (`0x82`, `RSV1-3 == 0`), verifies exact `KDB1` magic (`0x3142444b`), version `1`, flags `0x10` (`KDB_FLAG_REVISION` only), `op_count = 2`, `rev32`, `opFlags = 0`, empty key, and non-duplicate `KDB_TEXT` ops for `FNV-1a-32("total")` and `FNV-1a-32("parity")`. Note: `shimu_reactive` registers 1 logical wildcard subscriber (`fd = -1`) inside `ScopedHub` to verify scope matching and build the fused `KDB1` frame inside `shimu.web.graph`, while actual TCP fanout runs across `shimu.net.ws.ShardedHub`.
+   - **Go / Rust / Node (`json`)**: Decodes RFC 6455 text frame (`0x81`, `RSV1-3 == 0`), strictly parses `{"rev":..,"total":..,"parity":..}` (rejecting duplicate/unknown/case-mismatched keys, non-integers, and trailing garbage), and verifies exact equality.
+5. Verify every 24-byte `WAL1` record on disk (`magic`, sequential `rev`, `delta`, cumulative `total`, exact total byte length `2,520 B` for 5 warmup + 100 timed mutations).
 
 ## Measured Scoreboard (`WAL-parity mode`)
 
@@ -76,7 +76,7 @@ Exact artifact sizes from this build:
 
 ## Methodology & Honesty Notes
 
-- **End-to-end throughput is `fsync`-dominated:** Because mutations are sequential and each commits with a real `fsync(2)`, roughly `3.5–4.5 ms` per mutation is storage flush latency across all 4 runtimes.
+- **End-to-end throughput appears `fsync`-dominated:** `cmd/main.go` times full end-to-end mutation + WAL append/`fsync(2)` + derived recompute + N-client WS fanout + client validation without a separate `fsync`-only timer, so the ~3.5–4.5 ms per-mutation floor across all 4 runtimes is inferred to be dominated by storage `fsync(2)` latency.
 - **Wire bytes (`KDB1` vs JSON):** On this minimal 2-field scalar update, `KDB1` averages `43.5 B` on the WS wire (`41.5 B` payload + `2 B` WS header) while compact JSON averages `38.5 B` (`36.5 B` payload + `2 B` WS header). Each `KDB1` op carries a fixed 12-byte self-describing binary header (`FNV-1a-32` target ID + lengths + opcode) enabling zero-parse DOM patching on the client.
 - **Memory & binary footprint:** Shimu uses zero heap allocation inside its DAG, `ScopedHub`, `KDB1` encoder, and `ShardedHub`, holding peak RSS (`VmHWM`) flat at `0.9 MiB` across both 64 and 256 live subscribers (`3.4×` smaller than Rust, `12.4×` smaller than Go, and `80×` smaller than Node at 256 subscribers).
 - **Single-run dispersion:** Values above come from one sequential run on a shared WSL2 host; repeat across multiple trials and randomized orders before drawing fine-grained latency conclusions.

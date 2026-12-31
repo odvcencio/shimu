@@ -3,6 +3,7 @@ use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpListener;
@@ -10,6 +11,7 @@ use tokio::sync::Mutex;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const WAL_MAGIC: u32 = 0x314c_4157; // "WAL1"
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn resolve_args() -> (u16, String) {
     let mut port: u16 = env::var("PORT")
@@ -175,22 +177,32 @@ fn parse_req(raw: &[u8]) -> (String, Option<String>, usize) {
     (path, ws_key, content_len)
 }
 
-fn extract_delta(path: &str) -> i64 {
-    if let Some(pos) = path.find("delta=") {
-        let rest = &path[pos + 6..];
-        let mut end = 0usize;
-        for (i, b) in rest.bytes().enumerate() {
-            if (i == 0 && b == b'-') || b.is_ascii_digit() {
-                end = i + 1;
-            } else {
+fn extract_delta(path: &str) -> Result<i64, ()> {
+    let Some(qpos) = path.find('?') else {
+        return Ok(1);
+    };
+    let mut found = None;
+    for pair in path[qpos + 1..].split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "delta" {
+                found = Some(v);
                 break;
             }
-        }
-        if end > 0 {
-            return rest[..end].parse::<i64>().unwrap_or(1);
+        } else if pair == "delta" {
+            return Err(());
         }
     }
-    1
+    let Some(raw) = found else {
+        return Ok(1);
+    };
+    if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    let val = raw.parse::<i64>().map_err(|_| ())?;
+    if val < 1 || val > i32::MAX as i64 {
+        return Err(());
+    }
+    Ok(val)
 }
 
 fn wal_append_sync(file: &mut File, rev: u64, total: i64, delta: i64) -> std::io::Result<()> {
@@ -251,6 +263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let clients: Arc<Mutex<Vec<OwnedWriteHalf>>> = Arc::new(Mutex::new(Vec::with_capacity(1024)));
     let mut total: i64 = 0;
     let mut rev: u64 = 0;
+    let mut wal_poisoned = false;
 
     loop {
         let (stream, _) = match listener.accept().await {
@@ -324,40 +337,89 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut cur_path = path;
             loop {
                 if cur_path.starts_with("/api/mutate") {
-                    let delta = extract_delta(&cur_path);
-                    let next_total = total + delta;
-                    let next_rev = rev + 1;
-                    if wal_append_sync(&mut wal_file, next_rev, next_total, delta).is_err() {
-                        let resp = format_plain(500, "Internal Server Error", "wal fsync failed\n", false);
+                    if wal_poisoned {
+                        let resp = format_plain(500, "Internal Server Error", "wal poisoned after prior failure\n", false);
                         let _ = writer.write_all(resp.as_bytes()).await;
                         break;
                     }
-                    total = next_total;
-                    rev = next_rev;
-                    let parity = parity_of(total);
-                    let diff = format!(
-                        r#"{{"rev":{},"total":{},"parity":"{}"}}"#,
-                        rev, total, parity
-                    );
-                    let frame = encode_ws_text_frame(diff.as_bytes());
-                    let mut list = clients.lock().await;
-                    let mut sent = 0usize;
-                    let mut alive = Vec::with_capacity(list.len());
-                    for mut w in list.drain(..) {
-                        if w.write_all(&frame).await.is_ok() {
-                            sent += 1;
-                            alive.push(w);
+                    let delta_res = extract_delta(&cur_path);
+                    if delta_res.is_err() {
+                        let resp = format_plain(400, "Bad Request", "invalid delta (expected 1..2147483647)\n", true);
+                        if writer.write_all(resp.as_bytes()).await.is_err() {
+                            break;
                         }
-                    }
-                    *list = alive;
-                    drop(list);
-                    let body = format!(
-                        r#"{{"rev":{},"total":{},"parity":"{}","sent":{}}}"#,
-                        rev, total, parity, sent
-                    );
-                    let resp = format_json(&body, true);
-                    if writer.write_all(resp.as_bytes()).await.is_err() {
-                        break;
+                    } else {
+                        let delta = delta_res.unwrap();
+                        let Some(next_total) = total.checked_add(delta) else {
+                            let resp = format_plain(409, "Conflict", "total overflow\n", true);
+                            if writer.write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let next_end = loop {
+                                if let Some(e) = find_header_end(&buf) {
+                                    break Some(e);
+                                }
+                                match reader.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => break None,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            };
+                            let Some(e) = next_end else {
+                                break;
+                            };
+                            let (np, _, cl) = parse_req(&buf[..e]);
+                            buf.drain(..e);
+                            while buf.len() < cl {
+                                match reader.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            if cl > 0 && buf.len() >= cl {
+                                buf.drain(..cl);
+                            }
+                            cur_path = np;
+                            continue;
+                        };
+                        let next_rev = rev + 1;
+                        if wal_append_sync(&mut wal_file, next_rev, next_total, delta).is_err() {
+                            wal_poisoned = true;
+                            let resp = format_plain(500, "Internal Server Error", "wal fsync failed\n", false);
+                            let _ = writer.write_all(resp.as_bytes()).await;
+                            break;
+                        }
+                        total = next_total;
+                        rev = next_rev;
+                        let parity = parity_of(total);
+                        let diff = format!(
+                            r#"{{"rev":{},"total":{},"parity":"{}"}}"#,
+                            rev, total, parity
+                        );
+                        let frame = encode_ws_text_frame(diff.as_bytes());
+                        let mut list = clients.lock().await;
+                        let mut sent = 0usize;
+                        let mut alive = Vec::with_capacity(list.len());
+                        for mut w in list.drain(..) {
+                            match tokio::time::timeout(WS_WRITE_TIMEOUT, w.write_all(&frame)).await {
+                                Ok(Ok(())) => {
+                                    sent += 1;
+                                    alive.push(w);
+                                }
+                                _ => {
+                                    let _ = w.shutdown().await;
+                                }
+                            }
+                        }
+                        *list = alive;
+                        drop(list);
+                        let body = format!(
+                            r#"{{"rev":{},"total":{},"parity":"{}","sent":{}}}"#,
+                            rev, total, parity, sent
+                        );
+                        let resp = format_json(&body, true);
+                        if writer.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
                     }
                 } else if cur_path.starts_with("/count") {
                     let n = clients.lock().await.len();

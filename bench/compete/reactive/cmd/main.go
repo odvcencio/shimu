@@ -34,6 +34,7 @@ const (
 	kdb1Version    = uint8(1)
 	kdb1FlagRev    = uint8(0x10)
 	kdbOpText      = uint8(1)
+	walMagic       = uint32(0x314c4157)
 	fnvOffset32    = uint32(2166136261)
 	fnvPrime32     = uint32(16777619)
 	walRecordBytes = int64(24)
@@ -98,7 +99,7 @@ type TierResult struct {
 	WireBytesMin     int          `json:"wire_bytes_per_update_min"`
 	WireBytesMax     int          `json:"wire_bytes_per_update_max"`
 	PayloadBytesAvg  float64      `json:"payload_bytes_per_update_avg"`
-	PeakRSSKiB       int64        `json:"peak_rss_kib"`
+	PeakRSSKiB       *int64       `json:"peak_rss_kib"`
 	Error            string       `json:"error,omitempty"`
 }
 
@@ -264,13 +265,15 @@ func decodeKdb1Frame(payload []byte) (Kdb1Decoded, error) {
 	if dec.Version != kdb1Version {
 		return dec, fmt.Errorf("bad KDB1 version: %d", dec.Version)
 	}
-	if (dec.Flags & kdb1FlagRev) == 0 {
-		return dec, fmt.Errorf("missing KDB1 revision flag (flags=0x%02x)", dec.Flags)
+	if dec.Flags != kdb1FlagRev {
+		return dec, fmt.Errorf("unexpected KDB1 flags: 0x%02x (want 0x%02x)", dec.Flags, kdb1FlagRev)
 	}
 	dec.OpCount = binary.LittleEndian.Uint16(payload[6:8])
 	dec.Rev = binary.LittleEndian.Uint32(payload[8:12])
 	totalTarget := fnv1a32("total")
 	parityTarget := fnv1a32("parity")
+	sawTotal := false
+	sawParity := false
 
 	pos := 12
 	for i := uint16(0); i < dec.OpCount; i++ {
@@ -281,20 +284,34 @@ func decodeKdb1Frame(payload []byte) (Kdb1Decoded, error) {
 		valLen := int(binary.LittleEndian.Uint32(payload[pos+4 : pos+8]))
 		keyLen := int(binary.LittleEndian.Uint16(payload[pos+8 : pos+10]))
 		op := payload[pos+10]
+		opFlags := payload[pos+11]
 		pos += 12
 		if op != kdbOpText {
 			return dec, fmt.Errorf("unexpected KDB1 op %d", op)
 		}
-		if keyLen < 0 || valLen < 0 || len(payload)-pos < keyLen+valLen {
+		if opFlags != 0 {
+			return dec, fmt.Errorf("unexpected KDB1 op flags 0x%02x", opFlags)
+		}
+		if keyLen != 0 {
+			return dec, fmt.Errorf("expected empty key for KDB_TEXT op, got len=%d", keyLen)
+		}
+		if valLen < 0 || len(payload)-pos < valLen {
 			return dec, fmt.Errorf("truncated KDB1 op body %d", i)
 		}
-		pos += keyLen
 		val := string(payload[pos : pos+valLen])
 		pos += valLen
 		switch targetID {
 		case totalTarget:
+			if sawTotal {
+				return dec, fmt.Errorf("duplicate KDB1 total op")
+			}
+			sawTotal = true
 			dec.Total = val
 		case parityTarget:
+			if sawParity {
+				return dec, fmt.Errorf("duplicate KDB1 parity op")
+			}
+			sawParity = true
 			dec.Parity = val
 		default:
 			return dec, fmt.Errorf("unexpected KDB1 target_id 0x%08x", targetID)
@@ -303,7 +320,198 @@ func decodeKdb1Frame(payload []byte) (Kdb1Decoded, error) {
 	if pos != len(payload) {
 		return dec, fmt.Errorf("trailing bytes in KDB1 frame: %d", len(payload)-pos)
 	}
+	if !sawTotal || !sawParity {
+		return dec, fmt.Errorf("missing required KDB1 ops (total=%v parity=%v)", sawTotal, sawParity)
+	}
 	return dec, nil
+}
+
+func parseStrictUint64Token(tok json.Token) (uint64, error) {
+	num, ok := tok.(json.Number)
+	if !ok {
+		return 0, fmt.Errorf("expected integer number, got %T", tok)
+	}
+	return strconv.ParseUint(num.String(), 10, 64)
+}
+
+func parseStrictInt64Token(tok json.Token) (int64, error) {
+	num, ok := tok.(json.Number)
+	if !ok {
+		return 0, fmt.Errorf("expected integer number, got %T", tok)
+	}
+	return strconv.ParseInt(num.String(), 10, 64)
+}
+
+func parseStrictStringToken(tok json.Token) (string, error) {
+	s, ok := tok.(string)
+	if !ok {
+		return "", fmt.Errorf("expected string, got %T", tok)
+	}
+	return s, nil
+}
+
+func parseStrictJsonDiff(payload []byte) (JsonDiffPayload, error) {
+	var msg JsonDiffPayload
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return msg, fmt.Errorf("invalid JSON diff: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return msg, fmt.Errorf("expected JSON object start, got %v", tok)
+	}
+	var sawRev, sawTotal, sawParity bool
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return msg, err
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return msg, fmt.Errorf("expected JSON object key string, got %T", ktok)
+		}
+		vtok, err := dec.Token()
+		if err != nil {
+			return msg, err
+		}
+		switch key {
+		case "rev":
+			if sawRev {
+				return msg, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			v, err := parseStrictUint64Token(vtok)
+			if err != nil {
+				return msg, fmt.Errorf("bad rev: %w", err)
+			}
+			msg.Rev = v
+			sawRev = true
+		case "total":
+			if sawTotal {
+				return msg, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			v, err := parseStrictInt64Token(vtok)
+			if err != nil {
+				return msg, fmt.Errorf("bad total: %w", err)
+			}
+			msg.Total = v
+			sawTotal = true
+		case "parity":
+			if sawParity {
+				return msg, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			v, err := parseStrictStringToken(vtok)
+			if err != nil {
+				return msg, fmt.Errorf("bad parity: %w", err)
+			}
+			msg.Parity = v
+			sawParity = true
+		default:
+			return msg, fmt.Errorf("unexpected JSON key %q", key)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return msg, err
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return msg, fmt.Errorf("expected JSON object end, got %v", endTok)
+	}
+	if trailing, err := dec.Token(); err != io.EOF {
+		return msg, fmt.Errorf("trailing JSON token %v (err=%v)", trailing, err)
+	}
+	if !sawRev || !sawTotal || !sawParity {
+		return msg, fmt.Errorf("missing required JSON fields (rev=%v total=%v parity=%v)", sawRev, sawTotal, sawParity)
+	}
+	return msg, nil
+}
+
+func parseStrictMutateResponse(payload []byte) (MutateResponse, error) {
+	var msg MutateResponse
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return msg, fmt.Errorf("invalid mutate JSON: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return msg, fmt.Errorf("expected JSON object start, got %v", tok)
+	}
+	var sawRev, sawTotal, sawParity, sawSent bool
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return msg, err
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return msg, fmt.Errorf("expected JSON key string, got %T", ktok)
+		}
+		vtok, err := dec.Token()
+		if err != nil {
+			return msg, err
+		}
+		switch key {
+		case "rev":
+			if sawRev {
+				return msg, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			v, err := parseStrictUint64Token(vtok)
+			if err != nil {
+				return msg, fmt.Errorf("bad rev: %w", err)
+			}
+			msg.Rev = v
+			sawRev = true
+		case "total":
+			if sawTotal {
+				return msg, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			v, err := parseStrictInt64Token(vtok)
+			if err != nil {
+				return msg, fmt.Errorf("bad total: %w", err)
+			}
+			msg.Total = v
+			sawTotal = true
+		case "parity":
+			if sawParity {
+				return msg, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			v, err := parseStrictStringToken(vtok)
+			if err != nil {
+				return msg, fmt.Errorf("bad parity: %w", err)
+			}
+			msg.Parity = v
+			sawParity = true
+		case "sent":
+			if sawSent {
+				return msg, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			v, err := parseStrictInt64Token(vtok)
+			if err != nil || v < 0 {
+				return msg, fmt.Errorf("bad sent: %v", vtok)
+			}
+			msg.Sent = int(v)
+			sawSent = true
+		default:
+			return msg, fmt.Errorf("unexpected JSON key %q", key)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return msg, err
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return msg, fmt.Errorf("expected JSON object end, got %v", endTok)
+	}
+	if trailing, err := dec.Token(); err != io.EOF {
+		return msg, fmt.Errorf("trailing JSON token %v (err=%v)", trailing, err)
+	}
+	if !sawRev || !sawTotal || !sawParity || !sawSent {
+		return msg, fmt.Errorf("missing required mutate JSON fields")
+	}
+	return msg, nil
 }
 
 func validateReactiveFrame(wireMode string, opcode byte, payload []byte, wantRev uint64, wantTotal int64, wantParity string) error {
@@ -333,8 +541,8 @@ func validateReactiveFrame(wireMode string, opcode byte, payload []byte, wantRev
 	if opcode != 0x01 {
 		return fmt.Errorf("expected WS text opcode 0x01, got 0x%02x", opcode)
 	}
-	var msg JsonDiffPayload
-	if err := json.Unmarshal(payload, &msg); err != nil {
+	msg, err := parseStrictJsonDiff(payload)
+	if err != nil {
 		return fmt.Errorf("invalid JSON diff %q: %w", string(payload), err)
 	}
 	if msg.Rev != wantRev {
@@ -349,7 +557,7 @@ func validateReactiveFrame(wireMode string, opcode byte, payload []byte, wantRev
 	return nil
 }
 
-// readWsFrame reads one unmasked FIN=1 RFC 6455 frame and returns:
+// readWsFrame reads one unmasked FIN=1 RFC 6455 frame with RSV1-3 == 0 and returns:
 // (opcode, payload, totalWireBytes, error).
 func readWsFrame(br *bufio.Reader, out []byte) (byte, []byte, int, error) {
 	var hdr [2]byte
@@ -358,6 +566,9 @@ func readWsFrame(br *bufio.Reader, out []byte) (byte, []byte, int, error) {
 	}
 	if (hdr[0] & 0x80) == 0 {
 		return 0, nil, 0, fmt.Errorf("expected FIN=1 frame, got 0x%02x", hdr[0])
+	}
+	if (hdr[0] & 0x70) != 0 {
+		return 0, nil, 0, fmt.Errorf("unexpected WS reserved bits set: 0x%02x", hdr[0])
 	}
 	opcode := hdr[0] & 0x0f
 	if (hdr[1] & 0x80) != 0 {
@@ -494,10 +705,10 @@ func readHTTPResponse(br *bufio.Reader) (int, []byte, error) {
 	return code, body, nil
 }
 
-func readPeakRSSKiB(pid int) int64 {
+func readPeakRSSKiB(pid int) *int64 {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
-		return 0
+		return nil
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.HasPrefix(line, "VmHWM:") {
@@ -505,12 +716,45 @@ func readPeakRSSKiB(pid int) int64 {
 			if len(fields) >= 2 {
 				v, err := strconv.ParseInt(fields[1], 10, 64)
 				if err == nil {
-					return v
+					return &v
 				}
 			}
 		}
 	}
-	return 0
+	return nil
+}
+
+func verifyWALFile(path string, wantCount int, wantDelta int32) (int64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	wantBytes := int64(wantCount) * walRecordBytes
+	if int64(len(data)) != wantBytes {
+		return int64(len(data)), fmt.Errorf("WAL size mismatch: got %d want %d", len(data), wantBytes)
+	}
+	var wantTotal int64
+	for i := 1; i <= wantCount; i++ {
+		off := (i - 1) * int(walRecordBytes)
+		gotRev := binary.LittleEndian.Uint64(data[off : off+8])
+		gotTotal := int64(binary.LittleEndian.Uint64(data[off+8 : off+16]))
+		gotDelta := int32(binary.LittleEndian.Uint32(data[off+16 : off+20]))
+		gotMagic := binary.LittleEndian.Uint32(data[off+20 : off+24])
+		wantTotal += int64(wantDelta)
+		if gotMagic != walMagic {
+			return int64(len(data)), fmt.Errorf("WAL record %d bad magic: 0x%08x", i, gotMagic)
+		}
+		if gotRev != uint64(i) {
+			return int64(len(data)), fmt.Errorf("WAL record %d rev mismatch: got %d want %d", i, gotRev, i)
+		}
+		if gotDelta != wantDelta {
+			return int64(len(data)), fmt.Errorf("WAL record %d delta mismatch: got %d want %d", i, gotDelta, wantDelta)
+		}
+		if gotTotal != wantTotal {
+			return int64(len(data)), fmt.Errorf("WAL record %d total mismatch: got %d want %d", i, gotTotal, wantTotal)
+		}
+	}
+	return int64(len(data)), nil
 }
 
 func startServer(ctx context.Context, spec ServerSpec, root, nodeBin string, deadline time.Time) (*runningServer, error) {
@@ -796,8 +1040,8 @@ func runTier(ctx context.Context, spec ServerSpec, root, nodeBin string, clients
 			res.ExactMatch = false
 			return res
 		}
-		var mr MutateResponse
-		if err := json.Unmarshal(body, &mr); err != nil {
+		mr, err := parseStrictMutateResponse(body)
+		if err != nil {
 			closeWorkers()
 			res.Error = fmt.Sprintf("mutate bad JSON %q: %v", string(body), err)
 			res.ExactMatch = false
@@ -848,12 +1092,11 @@ func runTier(ctx context.Context, spec ServerSpec, root, nodeBin string, clients
 	closeWorkers()
 
 	res.PeakRSSKiB = readPeakRSSKiB(rs.pid)
-	if st, err := os.Stat(rs.walPath); err == nil {
-		res.WALBytes = st.Size()
-	}
-	if res.WALBytes != res.ExpectedWALBytes {
+	walSize, walErr := verifyWALFile(rs.walPath, totalRounds, 1)
+	res.WALBytes = walSize
+	if walErr != nil {
 		res.ExactMatch = false
-		res.Error = fmt.Sprintf("WAL size mismatch: got %d want %d", res.WALBytes, res.ExpectedWALBytes)
+		res.Error = walErr.Error()
 	}
 	if res.VerifiedFrames != res.ExpectedFrames {
 		res.ExactMatch = false
@@ -988,7 +1231,10 @@ func printReport(r Report) {
 			}
 			lat := fmt.Sprintf("%.0f/%.0f/%.0f", tr.Latency.P50US, tr.Latency.P95US, tr.Latency.P99US)
 			wire := fmt.Sprintf("%.1f (%d-%d)", tr.WireBytesAvg, tr.WireBytesMin, tr.WireBytesMax)
-			rss := fmt.Sprintf("%.1f MiB", float64(tr.PeakRSSKiB)/1024.0)
+			rss := "n/a"
+			if tr.PeakRSSKiB != nil {
+				rss = fmt.Sprintf("%.1f MiB", float64(*tr.PeakRSSKiB)/1024.0)
+			}
 			exact := "no"
 			if tr.ExactMatch {
 				exact = "yes"

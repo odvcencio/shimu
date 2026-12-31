@@ -6,17 +6,20 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
-	wsGUID   = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	walMagic = uint32(0x314c4157) // "WAL1"
+	wsGUID         = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	walMagic       = uint32(0x314c4157) // "WAL1"
+	wsWriteTimeout = 2 * time.Second
 )
 
 func resolveArgs() (port string, walPath string) {
@@ -67,16 +70,28 @@ func encodeWsTextFrame(payload []byte) []byte {
 	return buf
 }
 
-func extractDelta(r *http.Request) int64 {
-	if s := r.URL.Query().Get("delta"); s != "" {
-		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return v
+func extractDelta(r *http.Request) (int64, bool) {
+	if !r.URL.Query().Has("delta") {
+		return 1, true
+	}
+	s := r.URL.Query().Get("delta")
+	if s == "" || len(s) > 10 {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
 		}
 	}
-	return 1
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 1 || v > math.MaxInt32 {
+		return 0, false
+	}
+	return v, true
 }
 
 func writeAll(conn net.Conn, data []byte) bool {
+	_ = conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	sent := 0
 	for sent < len(data) {
 		n, err := conn.Write(data[sent:])
@@ -127,6 +142,7 @@ func main() {
 	var clients []net.Conn
 	var total int64
 	var rev uint64
+	var walPoisoned bool
 
 	closeClients := func() {
 		stateMu.Lock()
@@ -200,11 +216,26 @@ func main() {
 			_, _ = io.Copy(io.Discard, r.Body)
 			_ = r.Body.Close()
 		}
-		delta := extractDelta(r)
+		delta, ok := extractDelta(r)
+		if !ok {
+			http.Error(w, "invalid delta (expected 1..2147483647)\n", http.StatusBadRequest)
+			return
+		}
 		stateMu.Lock()
+		if walPoisoned {
+			stateMu.Unlock()
+			http.Error(w, "wal poisoned after prior failure\n", http.StatusInternalServerError)
+			return
+		}
+		if total > math.MaxInt64-delta {
+			stateMu.Unlock()
+			http.Error(w, "total overflow\n", http.StatusConflict)
+			return
+		}
 		nextTotal := total + delta
 		nextRev := rev + 1
 		if err := walAppendSync(walFile, nextRev, nextTotal, delta); err != nil {
+			walPoisoned = true
 			stateMu.Unlock()
 			http.Error(w, "wal fsync failed\n", http.StatusInternalServerError)
 			return

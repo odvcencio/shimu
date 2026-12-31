@@ -56,8 +56,15 @@ function walAppendSync(fd, rev, total, delta) {
 }
 
 function extractDelta(urlPath) {
-  const m = /delta=(-?\d+)/.exec(urlPath);
-  return m ? Number(m[1]) : 1;
+  const qIdx = urlPath.indexOf('?');
+  if (qIdx < 0) return 1;
+  const params = new URLSearchParams(urlPath.slice(qIdx + 1));
+  if (!params.has('delta')) return 1;
+  const raw = params.get('delta');
+  if (!/^\d{1,10}$/.test(raw)) return null;
+  const v = Number(raw);
+  if (!Number.isSafeInteger(v) || v < 1 || v > 2147483647) return null;
+  return v;
 }
 
 function parityOf(v) {
@@ -69,6 +76,12 @@ const walFd = fs.openSync(walPath, 'w+');
 const clients = [];
 let total = 0;
 let rev = 0;
+let walPoisoned = false;
+
+function removeClient(sock) {
+  const idx = clients.indexOf(sock);
+  if (idx >= 0) clients.splice(idx, 1);
+}
 
 function closeAll() {
   for (const c of clients) c.destroy();
@@ -117,12 +130,30 @@ const server = http.createServer((req, res) => {
 
   if (urlPath.startsWith('/api/mutate')) {
     drain().then(() => {
+      if (walPoisoned) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
+        res.end('wal poisoned after prior failure\n');
+        return;
+      }
       const delta = extractDelta(urlPath);
+      if (delta === null) {
+        const msg = 'invalid delta (expected 1..2147483647)\n';
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(msg), Connection: 'keep-alive' });
+        res.end(msg);
+        return;
+      }
+      if (!Number.isSafeInteger(total + delta)) {
+        const msg = 'total overflow\n';
+        res.writeHead(409, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(msg), Connection: 'keep-alive' });
+        res.end(msg);
+        return;
+      }
       const nextTotal = total + delta;
       const nextRev = rev + 1;
       try {
         walAppendSync(walFd, nextRev, nextTotal, delta);
       } catch {
+        walPoisoned = true;
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
         res.end('wal fsync failed\n');
         return;
@@ -133,11 +164,18 @@ const server = http.createServer((req, res) => {
       const diff = Buffer.from(`{"rev":${rev},"total":${total},"parity":"${parity}"}`);
       const frame = encodeWsTextFrame(diff);
       let sent = 0;
-      for (let i = 0; i < clients.length; i++) {
+      for (let i = clients.length - 1; i >= 0; i--) {
         const s = clients[i];
-        if (!s.destroyed) {
+        if (s.destroyed || !s.writable) {
+          clients.splice(i, 1);
+          continue;
+        }
+        try {
           s.write(frame);
           sent++;
+        } catch {
+          s.destroy();
+          clients.splice(i, 1);
         }
       }
       const body = `{"rev":${rev},"total":${total},"parity":"${parity}","sent":${sent}}`;
@@ -184,7 +222,12 @@ server.on('upgrade', (req, sock) => {
   sock.write(
     `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
   );
-  sock.on('error', () => {});
+  sock.on('error', () => {
+    removeClient(sock);
+  });
+  sock.on('close', () => {
+    removeClient(sock);
+  });
   clients.push(sock);
 });
 
