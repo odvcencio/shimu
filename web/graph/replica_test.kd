@@ -211,3 +211,71 @@ test "ConfirmCommitLogSeq does NOT skip unpolled disjoint keys or regress same k
     assert(text.Equal(gb.NodeValue(q1.val), b"99"))
     assert(text.Equal(gb.NodeValue(q2.val), b"7"))
 }
+
+test "Remote-only keys do not saturate per-key LWW slots and covered slots reclaim cleanly" {
+    var gb: Graph
+    var hubb: ScopedHub
+    gb.Init()
+    hubb.Init()
+    let s1 = gb.AddSourceKey(b"src_t", b"tasks_total", false)
+    assert(s1.is_some())
+    let q1 = gb.AddQueryNode(b"tasks_total", s1.val, b"tasks_total", 60000u64)
+    assert(q1.is_some())
+    let v1 = gb.AddViewSink(b"sink_t", b"tasks_total", kdb.KDB_TEXT, b"", b"", b"")
+    assert(v1.is_some() && gb.AddEdge(q1.val, v1.val))
+    assert(gb.Compile())
+    assert(hubb.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1).is_some())
+
+    var init_ops: [1]Mutation = [NewKvSet(b"tasks_total", b"99")]
+    assert(!PropagateBatchCommitted(&mut gb, &mut hubb, init_ops[..], 1u64).overflow)
+
+    var cur_b: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_b, b"replica-b"))
+
+    // Ingest 32 distinct remote-only keys (none present in gb).
+    var rem: [32]CommitLogEntry
+    var kb: [24]u8
+    var nb: [16]u8
+    for i in 0..32 {
+        var kl = text.Put(kb[..], 0, b"remote_")
+        kl = text.Put(kb[..], kl, text.FormatU64(i as u64, nb[..]) ?? b"0")
+        let er = NewCommitLogEntry((i + 1) as u64, b"replica-a", kb[0..kl], b"x")
+        assert(er.err == 0)
+        rem[i] = er.val
+    }
+    let rr = IngestCommitLogEntries(&mut cur_b, rem[..], &mut gb, &mut hubb, 10u64)
+    assert(rr.ok && rr.ingested == 32 && cur_b.last_seq == 32u64)
+    // Remote-only keys MUST NOT consume per-key LWW slots!
+    assert(cur_b.key_count == 0)
+
+    // Local commit at seq=35 on tasks_total MUST still be protected against remote seq=33!
+    var pend = PendingCommit.{ seq: 35u64, key_hash: Hash64(b"tasks_total"), active: true }
+    assert(ConfirmCommitLogSeq(&mut cur_b, &mut pend))
+    assert(cur_b.key_count == 1)
+    let older = NewCommitLogEntry(33u64, b"replica-a", b"tasks_total", b"42")
+    assert(older.err == 0)
+    var one: [1]CommitLogEntry = [older.val]
+    let res = IngestCommitLogEntries(&mut cur_b, one[..], &mut gb, &mut hubb, 11u64)
+    assert(res.ok && res.ingested == 0 && res.skipped_dup == 1)
+    assert(text.Equal(gb.NodeValue(q1.val), b"99"))
+
+    // Slot reclamation: fill 32 slots <= cur.last_seq, then verify 33rd key reclaims cleanly.
+    var cur_r: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_r, b"replica-r"))
+    cur_r.last_seq = 50u64
+    for i in 0..32 {
+        assert(cursorRecordKeySeq(&mut cur_r, (1000 + i) as u64, (i + 1) as u64))
+    }
+    assert(cur_r.key_count == 32)
+    assert(cursorRecordKeySeq(&mut cur_r, 9999u64, 51u64))
+    assert(cursorKeySeq(&cur_r, 9999u64) == 51u64)
+
+    // Fail-closed: if all 32 slots hold active seq > last_seq, adding a 33rd returns false.
+    var cur_f: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_f, b"replica-f"))
+    cur_f.last_seq = 1u64
+    for i in 0..32 {
+        assert(cursorRecordKeySeq(&mut cur_f, (2000 + i) as u64, (100 + i) as u64))
+    }
+    assert(!cursorRecordKeySeq(&mut cur_f, 8888u64, 200u64))
+}

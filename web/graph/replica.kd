@@ -135,21 +135,34 @@ func cursorKeySeq(cur: &ReplicaSyncCursor, kh: u64) -> u64 {
     return 0u64
 }
 
-func cursorRecordKeySeq(cur: &mut ReplicaSyncCursor, kh: u64, seq: u64) {
+// cursorRecordKeySeq tracks per-key sequences strictly monotonically.
+// When all 32 slots are occupied, it reclaims any slot already covered by the
+// global cursor (`key_seqs[i] <= cur.last_seq`), and returns false (fail closed)
+// only if every slot still holds an active seq strictly above `cur.last_seq`.
+func cursorRecordKeySeq(cur: &mut ReplicaSyncCursor, kh: u64, seq: u64) -> bool {
     if kh == 0u64 || seq == 0u64 {
-        return
+        return true
     }
     for i in 0..cur.key_count {
         if cur.key_hashes[i] == kh {
             cur.key_seqs[i] = AdvanceCursorSeq(cur.key_seqs[i], seq)
-            return
+            return true
         }
     }
     if cur.key_count < 32 {
         cur.key_hashes[cur.key_count] = kh
         cur.key_seqs[cur.key_count] = seq
         cur.key_count += 1
+        return true
     }
+    for i in 0..32 {
+        if cur.key_seqs[i] <= cur.last_seq {
+            cur.key_hashes[i] = kh
+            cur.key_seqs[i] = seq
+            return true
+        }
+    }
+    return false
 }
 
 func (cur: &ReplicaSyncCursor) SelfOrigin() -> []u8 {
@@ -385,10 +398,12 @@ func ConfirmCommitLogSeq(cur: &mut ReplicaSyncCursor, pending: &mut PendingCommi
     guard CanConfirmCommit(pending.active, pending.seq) else {
         return false
     }
+    if !cursorRecordKeySeq(cur, pending.key_hash, pending.seq) {
+        return false
+    }
     if pending.seq < 0xffffffffffffffffu64 {
         cur.next_local_seq = AdvanceCursorSeq(cur.next_local_seq, pending.seq + 1u64)
     }
-    cursorRecordKeySeq(cur, pending.key_hash, pending.seq)
     pending.active = false
     return true
 }
@@ -414,6 +429,8 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
     var pending_dup: usize = 0
     var pending_kh: [32]u64
     var pending_ks: [32]u64
+    var pending_is_local: [32]bool
+    var pending_kcount: usize = 0
     let self_id = cur.SelfOrigin()
     for i in 0..entries.len {
         let e = &entries[i]
@@ -427,19 +444,23 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
             pending_dup += 1
             continue
         }
+        let is_local = g.FindNode(e.NodeKey()).is_some()
         let kh = Hash64(e.NodeKey())
-        var known_kseq = cursorKeySeq(cur, kh)
-        for pi in 0..mcount {
-            if pending_kh[pi] == kh && pending_ks[pi] > known_kseq {
-                known_kseq = pending_ks[pi]
+        if is_local {
+            var known_kseq = cursorKeySeq(cur, kh)
+            for pi in 0..mcount {
+                if pending_is_local[pi] && pending_kh[pi] == kh && pending_ks[pi] > known_kseq {
+                    known_kseq = pending_ks[pi]
+                }
+            }
+            if e.seq <= known_kseq {
+                // Per-key LWW guard: never regress a local key with a newer seq.
+                pending_last_seq = AdvanceCursorSeq(pending_last_seq, e.seq)
+                pending_dup += 1
+                continue
             }
         }
         pending_last_seq = AdvanceCursorSeq(pending_last_seq, e.seq)
-        if e.seq <= known_kseq {
-            // Per-key LWW guard: never regress a key with a newer local or applied seq.
-            pending_dup += 1
-            continue
-        }
         guard mcount < MAX_SYNC_BATCH else {
             res.overflow = true
             res.ok = false
@@ -451,10 +472,56 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
         res.ingested_hashes[mcount] = kh
         pending_kh[mcount] = kh
         pending_ks[mcount] = e.seq
+        pending_is_local[mcount] = is_local
+        if is_local {
+            pending_kcount += 1
+        }
         mcount += 1
     }
     res.skipped_self = pending_self
     res.skipped_dup = pending_dup
+    // Pre-flight check: verify all distinct new local keys fit (reclaiming covered slots <= pending_last_seq).
+    if pending_kcount > 0 {
+        var extra_needed: usize = 0
+        for pi in 0..mcount {
+            if !pending_is_local[pi] {
+                continue
+            }
+            let kh = pending_kh[pi]
+            var tracked = false
+            for ci in 0..cur.key_count {
+                if cur.key_hashes[ci] == kh {
+                    tracked = true
+                    break
+                }
+            }
+            if !tracked {
+                for pj in 0..pi {
+                    if pending_is_local[pj] && pending_kh[pj] == kh {
+                        tracked = true
+                        break
+                    }
+                }
+            }
+            if !tracked {
+                extra_needed += 1
+            }
+        }
+        var avail: usize = 32 - cur.key_count
+        for ci in 0..cur.key_count {
+            if cur.key_seqs[ci] <= pending_last_seq {
+                avail += 1
+            }
+        }
+        if extra_needed > avail {
+            res.ok = false
+            res.overflow = true
+            res.ingested = 0
+            res.ingested_hash_count = 0
+            res.last_seq = cur.last_seq
+            return res
+        }
+    }
     if mcount > 0 {
         let prop = PropagateBatchCommitted(g, hub, muts[0..mcount], now_ms)
         if !ShouldAdvanceCursorOnProp(!prop.overflow, res.overflow) {
@@ -468,9 +535,6 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
             res.revision = g.revision
             return res
         }
-        for pi in 0..mcount {
-            cursorRecordKeySeq(cur, pending_kh[pi], pending_ks[pi])
-        }
         res.ingested = mcount
         res.ingested_hash_count = mcount
         res.frame_bytes = prop.frame_bytes
@@ -480,6 +544,13 @@ func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEnt
     cur.skipped_self = satAddU64(cur.skipped_self, pending_self as u64)
     cur.skipped_dup = satAddU64(cur.skipped_dup, pending_dup as u64)
     cur.last_seq = pending_last_seq
+    if mcount > 0 {
+        for pi in 0..mcount {
+            if pending_is_local[pi] {
+                let _ = cursorRecordKeySeq(cur, pending_kh[pi], pending_ks[pi])
+            }
+        }
+    }
     if cur.last_seq >= cur.next_local_seq && cur.last_seq < 0xffffffffffffffffu64 {
         cur.next_local_seq = cur.last_seq + 1u64
     }
