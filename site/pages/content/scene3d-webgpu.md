@@ -96,6 +96,46 @@ Supply 1–512 contacts from your collision detector. Rebuild when contact geome
 
 Run `node --test web/scene3d/nedo.test.mjs` for the standalone checks. Set `NEDO_MODEL_DIR` to a local directory containing both files to include the two checkpoint tests.
 
+### Run one step on WebGPU
+
+The browser modules use one shared network per device. Reuse it across fluid grids, contact batches and custom graphs. This example assumes you have a WebGPU device and loaded the model above.
+
+```js
+import { createNedoGPU, destroyNedoGPU } from './nedo_gpu.mjs'
+import { createFluidGPU, encodeFluidGPU, destroySolverGPU } from './nedo_solvers_gpu.mjs'
+
+const net = createNedoGPU(device, model)
+const grid = createFluidGPU(device, net, 16, 1 / 120, 'nedo')
+const v = new Float32Array(16 ** 3 * 4)
+v[0] = 1
+device.queue.writeBuffer(grid.velocity, 0, v)
+
+const enc = device.createCommandEncoder()
+const pass = enc.beginComputePass()
+encodeFluidGPU(grid, pass, 8)
+pass.end()
+// Copy the projected velocity forward for the next step.
+enc.copyBufferToBuffer(grid.flow, 0, grid.velocity, 0, grid.flow.size)
+device.queue.submit([enc.finish()])
+await device.queue.onSubmittedWorkDone()
+destroySolverGPU(grid)
+destroyNedoGPU(net)
+```
+
+Keep the buffers alive across frames. Consumers can read `grid.flow` from a later pass in the same submission. Each cell uses four floats (X, Y, Z, padding). The periodic cube can have 8, 16, 32 or 64 cells per side. The pressure solve starts at zero each step. Compare the same input with `null` and `'none'` for weighted Jacobi, or `null` and `'coarse'` for a conventional block correction. Both correction modes use 4³ blocks and fit the correction against full-grid divergence. Compare elapsed time at equal or lower residual error, since additional Jacobi steps may cost less than inference.
+
+For independent frictionless contact pairs, use `createContactPairsGPU(device, net, count, iterations)` and `encodeContactPairsGPU(batch, pass)` from the solver module. Supply finite inputs in `batch.pairs`. Each pair has four rows of four floats.
+
+| Row | Components |
+| --- | --- |
+| 0 | Diagonal entries A, B and shared off-diagonal C of the positive-definite matrix J M⁻¹ Jᵀ, then zero |
+| 1 | Two relative normal speeds (negative for approach), then two zeros |
+| 2 and 3 | Unit normal XYZ for each contact, then zero |
+
+Each row of `batch.solution` contains the two normal impulses, squared projected residual and a flag for an accepted correction. Pass `null` and zero iterations for the direct active-set solve. With positive iterations, the solver runs projected Gauss–Seidel, then tries one learned correction if a network is present. The caller supplies contacts and integrates the resulting impulses. Release the batch with `destroySolverGPU`.
+
+For a custom graph, call `bindNedoGPU(net, graph)` from `nedo_gpu.mjs` with a graph from `createNedoGraph`. Write three floats per node to the returned state's `gradient`, call `encodeNedo(state, pass)`, then read the same layout from `state.step` on the GPU. Release each graph with `destroyNedoGPU(state)` before releasing the shared network. To check a device against the CPU implementation, import `checkNedoGPU` from `nedo_gpu.test.mjs` and pass the device and your checkpoint ArrayBuffer.
+
 ## Pick a package
 
 | Package | Use it for |
