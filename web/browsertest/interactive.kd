@@ -1,16 +1,22 @@
 // shimu.web.browsertest — Interactive CDP session helpers with persistent
-// frame buffering, continuous console/page/protocol error tracking, strict
+// fragmented-frame reassembly, single monotonic deadlines, structural envelope
+// parsing, continuous console/page/protocol error tracking, strict
 // Runtime.evaluate value extraction, and verified key/mouse input dispatch.
 pkg shimu.web.browsertest
 
 import (
+    shimu.net.ws
     std.json
     std.text
 )
 
+// Holds a full 65535-byte server frame plus up to 10-byte RFC 6455 header.
+const CDP_RX_CAP: usize = 65548
+
 struct CdpReader {
-    rx_buf: [65536]u8,
+    rx_buf: [65548]u8,
     rx_have: usize,
+    assembler: ws.FragmentAssembler,
     console_errors: i64,
     page_errors: i64,
     protocol_errors: i64,
@@ -18,49 +24,182 @@ struct CdpReader {
 
 func CdpReaderInit(r: &mut CdpReader) {
     r.rx_have = 0
+    r.assembler = ws.NewFragmentAssembler(0)
     r.console_errors = 0
     r.page_errors = 0
     r.protocol_errors = 0
 }
 
-// recordCdpEvent inspects a CDP JSON payload and accumulates console/page errors.
-// Returns true if the message was a tracked runtime error event.
-func recordCdpEvent(msg: []u8, reader: &mut CdpReader) -> bool {
-    if text.Find(msg, b"\"method\":\"Runtime.exceptionThrown\"").is_some() {
-        reader.page_errors += 1
-        return true
+func shiftRx(mut buf: []mut u8, have: &mut usize, used: usize) {
+    let rem = *have - used
+    for i in 0..rem {
+        buf[i] = buf[i + used]
     }
-    if text.Find(msg, b"\"method\":\"Runtime.consoleAPICalled\"").is_some() && text.Find(msg, b"\"type\":\"error\"").is_some() {
-        reader.console_errors += 1
-        return true
-    }
-    return false
+    *have = rem
 }
 
-// inspectCdpFrame classifies a decoded CDP message for ReadResponse.
-// Returns 1 when it matches want_id (incrementing protocol_errors if !resp.ok),
-// 0 to keep reading (interleaved event, other id, or malformed JSON counted as a
-// protocol error).
-func inspectCdpFrame(msg: []u8, want_id: u32, reader: &mut CdpReader) -> i32 {
-    if recordCdpEvent(msg, reader) {
-        return 0
+func nextClientMaskTimed(sess: &mut HeadlessSession, mut out: []mut u8) uses /clock:ro {
+    nextClientMask(sess, out)
+    let t = clock.mono_ns() as u32
+    if out.len >= 4 {
+        out[0] = out[0] ^ ((t & 0xffu32) as u8)
+        out[1] = out[1] ^ (((t >> 8u32) & 0xffu32) as u8)
+        out[2] = out[2] ^ (((t >> 16u32) & 0xffu32) as u8)
+        out[3] = out[3] ^ (((t >> 24u32) & 0xffu32) as u8)
+        if out[0] == 0u8 && out[1] == 0u8 && out[2] == 0u8 && out[3] == 0u8 {
+            out[0] = 0xa5u8
+        }
     }
+}
+
+func invalidateSession(sess: &mut HeadlessSession, reader: &mut CdpReader) uses /net:rw {
+    reader.assembler.Reset()
+    if sess.ws_fd >= 0 {
+        net.close(sess.ws_fd)
+        sess.ws_fd = -1
+    }
+}
+
+// inspectCdpFrame parses the JSON-RPC envelope structurally before inspecting
+// event methods. Only messages without an "id" field can be counted as
+// Runtime.exceptionThrown or Runtime.consoleAPICalled error events.
+// Any response carrying an "error" field increments protocol_errors regardless
+// of whether its id matches want_id.
+// Returns 1 when it matches want_id, 0 to continue reading.
+func inspectCdpFrame(msg: []u8, want_id: u32, reader: &mut CdpReader) -> i32 {
     var resp: CdpResponse
     if !ParseResponse(msg, &mut resp) {
         reader.protocol_errors += 1
         return 0
     }
-    if resp.has_id && resp.id == want_id {
+    let hasIdField = match json.Field(msg, b"id") {
+        Result.Ok(_) => true,
+        _ => false,
+    }
+    if hasIdField && !resp.has_id {
+        reader.protocol_errors += 1
+        return 0
+    }
+    if resp.has_id {
         if !resp.ok {
             reader.protocol_errors += 1
         }
-        return 1
+        if resp.id == want_id {
+            return 1
+        }
+        return 0
+    }
+    // No "id" field: inspect top-level event "method" and "params.type".
+    var methodBuf: [64]u8
+    let mn = extractFieldStr(msg, b"method", methodBuf[..])
+    if mn == 0 {
+        return 0
+    }
+    let method = methodBuf[0..mn]
+    if text.Equal(method, b"Runtime.exceptionThrown") {
+        reader.page_errors += 1
+        return 0
+    }
+    if text.Equal(method, b"Runtime.consoleAPICalled") {
+        match json.Field(msg, b"params") {
+            Result.Ok(psp) => {
+                let paramsObj = msg[psp.start..psp.end]
+                var typeBuf: [32]u8
+                let tn = extractFieldStr(paramsObj, b"type", typeBuf[..])
+                if tn > 0 && text.Equal(typeBuf[0..tn], b"error") {
+                    reader.console_errors += 1
+                }
+            },
+            _ => {},
+        }
     }
     return 0
 }
 
-// ReadResponse reads CDP frames until want_id arrives, continuously
-// accumulating console, page, and protocol errors across interleaved events.
+// readCdpMsgDeadline reads one complete RFC 6455 message (including fragmented
+// messages) under a single monotonic deadline. Handles ping/pong control frames,
+// propagates pong write failures, and invalidates the session on framing errors
+// or buffer-full incomplete frames so reads never stall indefinitely.
+func readCdpMsgDeadline(
+    sess: &mut HeadlessSession,
+    reader: &mut CdpReader,
+    mut payload_out: []mut u8,
+    deadline_ns: u64,
+) -> usize uses /net:rw, /clock:ro {
+    guard sess.ws_fd >= 0 else {
+        return 0
+    }
+    var ctrl: [128]u8
+    while true {
+        if reader.rx_have > 0 {
+            let mr = reader.assembler.Consume(reader.rx_buf[0..reader.rx_have], false, payload_out, ctrl[..])
+            if mr.state == ws.WS_MSG_INVALID {
+                reader.protocol_errors += 1
+                invalidateSession(sess, reader)
+                return 0
+            }
+            if mr.state == ws.WS_MSG_CONTROL {
+                shiftRx(reader.rx_buf[..], &mut reader.rx_have, mr.used)
+                if mr.op == ws.WS_OP_PING {
+                    var pong: [256]u8
+                    var mask: [4]u8
+                    nextClientMaskTimed(sess, mask[..])
+                    let pn = ws.EncodeFrame(pong[..], true, ws.WS_OP_PONG, ctrl[0..mr.length], mask[..])
+                    guard pn > 0 && ws.Send(sess.ws_fd, pong[0..pn]) else {
+                        invalidateSession(sess, reader)
+                        return 0
+                    }
+                    continue
+                }
+                if mr.op == ws.WS_OP_PONG {
+                    continue
+                }
+                if mr.op == ws.WS_OP_CLOSE {
+                    invalidateSession(sess, reader)
+                    return 0
+                }
+                continue
+            }
+            if mr.state == ws.WS_MSG_COMPLETE {
+                shiftRx(reader.rx_buf[..], &mut reader.rx_have, mr.used)
+                return mr.length
+            }
+            if mr.used > 0 {
+                // Non-final fragment consumed into payload_out; keep draining.
+                shiftRx(reader.rx_buf[..], &mut reader.rx_have, mr.used)
+                continue
+            }
+        }
+        guard reader.rx_have < reader.rx_buf.len else {
+            reader.protocol_errors += 1
+            invalidateSession(sess, reader)
+            return 0
+        }
+        let now = clock.mono_ns()
+        if now >= deadline_ns {
+            return 0
+        }
+        let remNs = deadline_ns - now
+        let remMsU64 = remNs / 1000000u64
+        let remMs = if remMsU64 == 0u64 {
+            1i32
+        } else if remMsU64 > 2147483647u64 {
+            2147483647i32
+        } else {
+            remMsU64 as i32
+        }
+        let rd = net.read_timeout(sess.ws_fd, reader.rx_buf[reader.rx_have..], remMs)
+        if rd.err != 0 || rd.val == 0 {
+            return 0
+        }
+        reader.rx_have += rd.val
+    }
+    return 0
+}
+
+// ReadResponse reads CDP messages until want_id arrives or a single monotonic
+// deadline expires, continuously accumulating console, page, and protocol
+// errors across interleaved events and control frames.
 // Returns payload length written to payload_out, or 0 on timeout/IO error.
 func ReadResponse(
     sess: &mut HeadlessSession,
@@ -68,11 +207,11 @@ func ReadResponse(
     reader: &mut CdpReader,
     mut payload_out: []mut u8,
     timeout_ms: i32,
-) -> usize uses /net:rw {
-    var attempts: usize = 0
-    while attempts < 128 {
-        attempts += 1
-        let n = ReadCdpMessage(sess, reader.rx_buf[..], &mut reader.rx_have, payload_out, timeout_ms)
+) -> usize uses /net:rw, /clock:ro {
+    let effMs = if timeout_ms > 0 { timeout_ms as u64 } else { 0u64 }
+    let deadline_ns = clock.mono_ns() + effMs * 1000000u64
+    while true {
+        let n = readCdpMsgDeadline(sess, reader, payload_out, deadline_ns)
         if n == 0 {
             return 0
         }
@@ -135,7 +274,7 @@ func EvalString(
     expr: []u8,
     mut out: []mut u8,
     timeout_ms: i32,
-) -> (bool, usize) uses /net:rw {
+) -> (bool, usize) uses /net:rw, /clock:ro {
     guard sess.ws_fd >= 0 else {
         return (false, 0)
     }
@@ -143,10 +282,11 @@ func EvalString(
     var cmdBuf: [16512]u8
     var frameBuf: [16640]u8
     var payload: [65536]u8
-    let id = sess.next_id
-    sess.next_id += 1u32
+    let id = nextCdpId(sess)
     let cn = CmdEvaluateInto(id, expr, true, pbuf[..], cmdBuf[..])
-    guard cn > 0 && SendCdpFrameBuf(sess.ws_fd, cmdBuf[0..cn], b"shmu", frameBuf[..]) else {
+    var mask: [4]u8
+    nextClientMaskTimed(sess, mask[..])
+    guard cn > 0 && SendCdpFrameBuf(sess.ws_fd, cmdBuf[0..cn], mask[..], frameBuf[..]) else {
         return (false, 0)
     }
     let rn = ReadResponse(sess, id, reader, payload[..], timeout_ms)
@@ -221,22 +361,25 @@ func sendAndCheckCmd(
     id: u32,
     cmd: []u8,
     timeout_ms: i32,
-) -> bool uses /net:rw {
+) -> (bool, bool) uses /net:rw, /clock:ro {
     var frameBuf: [1024]u8
     var payload: [65536]u8
-    guard cmd.len > 0 && SendCdpFrameBuf(sess.ws_fd, cmd, b"shmu", frameBuf[..]) else {
-        return false
+    var mask: [4]u8
+    nextClientMaskTimed(sess, mask[..])
+    guard cmd.len > 0 && SendCdpFrameBuf(sess.ws_fd, cmd, mask[..], frameBuf[..]) else {
+        return (false, false)
     }
     let rn = ReadResponse(sess, id, reader, payload[..], timeout_ms)
     guard rn > 0 else {
-        return false
+        return (true, false)
     }
     var resp: CdpResponse
-    return ParseResponse(payload[0..rn], &mut resp) && resp.ok
+    return (true, ParseResponse(payload[0..rn], &mut resp) && resp.ok)
 }
 
 // DispatchKey sends Input.dispatchKeyEvent rawKeyDown followed by keyUp,
-// verifying both CDP responses via reader.
+// verifying both CDP responses via reader. Attempts a bounded best-effort keyUp
+// if rawKeyDown was transmitted but its acknowledgement failed.
 func DispatchKey(
     sess: &mut HeadlessSession,
     reader: &mut CdpReader,
@@ -244,50 +387,74 @@ func DispatchKey(
     code: []u8,
     text_bytes: []u8,
     timeout_ms: i32,
-) -> bool uses /net:rw {
+) -> bool uses /net:rw, /clock:ro {
     guard sess.ws_fd >= 0 else {
         return false
     }
     var cmdBuf: [768]u8
-    let idDown = sess.next_id
-    sess.next_id += 1u32
+    let idDown = nextCdpId(sess)
     let dn = CmdDispatchKeyEvent(idDown, b"rawKeyDown", key, code, text_bytes, cmdBuf[..])
-    guard dn > 0 && sendAndCheckCmd(sess, reader, idDown, cmdBuf[0..dn], timeout_ms) else {
+    guard dn > 0 else {
         return false
     }
-    let idUp = sess.next_id
-    sess.next_id += 1u32
+    let (sentDown, okDown) = sendAndCheckCmd(sess, reader, idDown, cmdBuf[0..dn], timeout_ms)
+    if !okDown {
+        if sentDown && sess.ws_fd >= 0 {
+            let relTimeout = if timeout_ms > 500 { 500 } else { timeout_ms }
+            let idRel = nextCdpId(sess)
+            let rn = CmdDispatchKeyEvent(idRel, b"keyUp", key, code, b"", cmdBuf[..])
+            if rn > 0 {
+                let _ = sendAndCheckCmd(sess, reader, idRel, cmdBuf[0..rn], relTimeout)
+            }
+        }
+        return false
+    }
+    let idUp = nextCdpId(sess)
     let un = CmdDispatchKeyEvent(idUp, b"keyUp", key, code, b"", cmdBuf[..])
-    guard un > 0 && sendAndCheckCmd(sess, reader, idUp, cmdBuf[0..un], timeout_ms) else {
+    guard un > 0 else {
         return false
     }
-    return true
+    let (_, okUp) = sendAndCheckCmd(sess, reader, idUp, cmdBuf[0..un], timeout_ms)
+    return okUp
 }
 
 // DispatchClick sends Input.dispatchMouseEvent mousePressed followed by
-// mouseReleased at (x, y), verifying both CDP responses via reader.
+// mouseReleased at (x, y), verifying both CDP responses via reader. Attempts a
+// bounded best-effort mouseReleased if mousePressed was transmitted but its
+// acknowledgement failed.
 func DispatchClick(
     sess: &mut HeadlessSession,
     reader: &mut CdpReader,
     x: i64,
     y: i64,
     timeout_ms: i32,
-) -> bool uses /net:rw {
+) -> bool uses /net:rw, /clock:ro {
     guard sess.ws_fd >= 0 else {
         return false
     }
     var cmdBuf: [512]u8
-    let idDown = sess.next_id
-    sess.next_id += 1u32
+    let idDown = nextCdpId(sess)
     let dn = CmdDispatchMouseEvent(idDown, b"mousePressed", x, y, b"left", 1i64, cmdBuf[..])
-    guard dn > 0 && sendAndCheckCmd(sess, reader, idDown, cmdBuf[0..dn], timeout_ms) else {
+    guard dn > 0 else {
         return false
     }
-    let idUp = sess.next_id
-    sess.next_id += 1u32
+    let (sentDown, okDown) = sendAndCheckCmd(sess, reader, idDown, cmdBuf[0..dn], timeout_ms)
+    if !okDown {
+        if sentDown && sess.ws_fd >= 0 {
+            let relTimeout = if timeout_ms > 500 { 500 } else { timeout_ms }
+            let idRel = nextCdpId(sess)
+            let rn = CmdDispatchMouseEvent(idRel, b"mouseReleased", x, y, b"left", 1i64, cmdBuf[..])
+            if rn > 0 {
+                let _ = sendAndCheckCmd(sess, reader, idRel, cmdBuf[0..rn], relTimeout)
+            }
+        }
+        return false
+    }
+    let idUp = nextCdpId(sess)
     let un = CmdDispatchMouseEvent(idUp, b"mouseReleased", x, y, b"left", 1i64, cmdBuf[..])
-    guard un > 0 && sendAndCheckCmd(sess, reader, idUp, cmdBuf[0..un], timeout_ms) else {
+    guard un > 0 else {
         return false
     }
-    return true
+    let (_, okUp) = sendAndCheckCmd(sess, reader, idUp, cmdBuf[0..un], timeout_ms)
+    return okUp
 }

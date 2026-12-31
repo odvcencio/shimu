@@ -102,11 +102,54 @@ struct HeadlessSession {
     port: u16,
     ws_fd: i32,
     next_id: u32,
+    mask_seq: u32,
     timeout_ms: i32,
     target_path: [256]u8,
     target_path_len: usize,
     chrome_path: [256]u8,
     chrome_path_len: usize,
+}
+
+func nextCdpId(sess: &mut HeadlessSession) -> u32 {
+    let id = if sess.next_id == 0u32 { 1u32 } else { sess.next_id }
+    sess.next_id = if id == 4294967295u32 { 1u32 } else { id + 1u32 }
+    return id
+}
+
+func nextClientMask(sess: &mut HeadlessSession, mut out: []mut u8) {
+    sess.mask_seq = sess.mask_seq + 1u32
+    var x = sess.mask_seq ^ (sess.next_id * 0x9e3779b1u32) ^ ((sess.pid as u32) * 0x85ebca6bu32) ^ ((sess.port as u32) * 0xc2b2ae35u32)
+    x = (x ^ (x >> 16u32)) * 0x7feb352du32
+    x = (x ^ (x >> 15u32)) * 0x846ca68bu32
+    x = x ^ (x >> 16u32)
+    if x == 0u32 {
+        x = 0x5a3c9e17u32
+    }
+    if out.len >= 4 {
+        out[0] = (x & 0xffu32) as u8
+        out[1] = ((x >> 8u32) & 0xffu32) as u8
+        out[2] = ((x >> 16u32) & 0xffu32) as u8
+        out[3] = ((x >> 24u32) & 0xffu32) as u8
+    }
+}
+
+// parseCdpId strictly parses a complete non-negative integer fitting in u32.
+func parseCdpId(raw: []u8) -> (u32, bool) {
+    let s = text.TrimAscii(raw)
+    guard s.len > 0 else {
+        return (0u32, false)
+    }
+    var acc: u64 = 0u64
+    for b in s {
+        guard b >= 48u8 && b <= 57u8 else {
+            return (0u32, false)
+        }
+        acc = acc * 10u64 + ((b - 48u8) as u64)
+        guard acc <= 4294967295u64 else {
+            return (0u32, false)
+        }
+    }
+    return (acc as u32, true)
 }
 
 struct AuditResult {
@@ -593,9 +636,9 @@ func ParseResponse(raw: []u8, out: &mut CdpResponse) -> bool {
 
     match json.Field(raw, b"id") {
         Result.Ok(sp) => {
-            let n = json.ReadI64(text.TrimAscii(raw[sp.start..sp.end]), 0)
-            if n.err == 0 && n.val.val >= 0 {
-                out.id = n.val.val as u32
+            let (idVal, idOk) = parseCdpId(raw[sp.start..sp.end])
+            if idOk {
+                out.id = idVal
                 out.has_id = true
             }
         },
@@ -1328,7 +1371,9 @@ func sendCdpRaw(sess: &mut HeadlessSession, payload: []u8) -> bool uses /net:rw 
     guard sess.ws_fd >= 0 else {
         return false
     }
-    return SendCdpFrame(sess.ws_fd, payload, b"shmu")
+    var mask: [4]u8
+    nextClientMask(sess, mask[..])
+    return SendCdpFrame(sess.ws_fd, payload, mask[..])
 }
 
 // SendCdpCommandBuf encodes and sends one CDP JSON-RPC command using caller-supplied
@@ -1343,10 +1388,11 @@ func SendCdpCommandBuf(
     guard sess.ws_fd >= 0 else {
         return 0u32
     }
-    let id = sess.next_id
-    sess.next_id += 1u32
+    let id = nextCdpId(sess)
     let n = EncodeCommand(id, method, params_json, cmd_buf)
-    guard n > 0 && SendCdpFrameBuf(sess.ws_fd, cmd_buf[0..n], b"shmu", frame_buf) else {
+    var mask: [4]u8
+    nextClientMask(sess, mask[..])
+    guard n > 0 && SendCdpFrameBuf(sess.ws_fd, cmd_buf[0..n], mask[..], frame_buf) else {
         return 0u32
     }
     return id
@@ -1385,10 +1431,15 @@ func ReadCdpMessage(
                 *rx_have = rem
                 if f.op == 9u8 { // ping -> pong
                     var pong: [256]u8
-                    let pn = web.WsEncode(pong[..], 10u8, payload_out[0..f.length], b"shmu")
-                    if pn > 0 {
-                        let _ = ws.Send(sess.ws_fd, pong[0..pn])
+                    var mask: [4]u8
+                    nextClientMask(sess, mask[..])
+                    let pn = web.WsEncode(pong[..], 10u8, payload_out[0..f.length], mask[..])
+                    guard pn > 0 && ws.Send(sess.ws_fd, pong[0..pn]) else {
+                        return 0
                     }
+                    continue
+                }
+                if f.op == 10u8 { // unsolicited pong -> skip
                     continue
                 }
                 if f.op == 8u8 { // close

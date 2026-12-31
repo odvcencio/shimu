@@ -1,6 +1,9 @@
 pkg shimu.web.browsertest
 
-import std.text
+import (
+    shimu.net.ws
+    std.text
+)
 
 test "BuildWsURL and ExtractWsPath round-trip CDP paths" {
     var url: [256]u8
@@ -150,17 +153,58 @@ test "CmdEvaluate and CmdEvaluateInto support >4 KiB expressions" {
     assert(n2 > 5000 && n2 <= out.len)
     assert(text.Find(out[0..n2], b"\"returnByValue\":false").is_some())
 
+    // Exact-cap and 1-byte-short output buffers.
+    var exactOut: [8192]u8
+    let nExact = CmdEvaluateInto(43u32, bigExpr[..], false, pbuf[..], exactOut[0..n2])
+    assert(nExact == n2)
+    assert(CmdEvaluateInto(43u32, bigExpr[..], false, pbuf[..], exactOut[0..n2 - 1]) == 0)
+
     var tiny: [64]u8
     assert(CmdEvaluateInto(44u32, bigExpr[..], true, tiny[..], out[..]) == 0)
 
-    // Large payload (>4 KiB) frames cleanly in WebSocket client frame.
+    // Large payload (>4 KiB) frames out[0..n2] cleanly and decodes back identically.
     var wire: [16512]u8
-    let wn = EncodeClientTextFrame(out[0..n], b"shmu", wire[..])
-    assert(wn > n && wn <= wire.len)
+    let wn = EncodeClientTextFrame(out[0..n2], b"shmu", wire[..])
+    assert(wn > n2 && wn <= wire.len)
     assert((wire[0] & 0x0fu8) == 1u8 && (wire[1] & 0x80u8) != 0u8)
+    var decoded: [8192]u8
+    let df = ws.DecodeFrame(wire[0..wn], true, decoded[..])
+    assert(df.state == ws.WS_MSG_COMPLETE && df.fin && df.payload_len == n2)
+    assert(text.Equal(decoded[0..df.payload_len], out[0..n2]))
+    var parsed: CdpResponse
+    assert(ParseResponse(decoded[0..df.payload_len], &mut parsed) && parsed.has_id && parsed.id == 43u32)
 }
 
-test "CdpReader accumulates console, page, and protocol errors across interleaved events" {
+test "parseCdpId rejects fractional, negative, overflow, and trailing garbage" {
+    let (id0, ok0) = parseCdpId(b"42")
+    assert(ok0 && id0 == 42u32)
+    let (idMax, okMax) = parseCdpId(b"4294967295")
+    assert(okMax && idMax == 4294967295u32)
+    let (_, okOver) = parseCdpId(b"4294967296")
+    assert(!okOver)
+    let (_, okFrac) = parseCdpId(b"7.5")
+    assert(!okFrac)
+    let (_, okNeg) = parseCdpId(b"-1")
+    assert(!okNeg)
+    let (_, okTrail) = parseCdpId(b"7abc")
+    assert(!okTrail)
+    let (_, okEmpty) = parseCdpId(b"")
+    assert(!okEmpty)
+
+    var sess: HeadlessSession
+    sess.next_id = 4294967295u32
+    assert(nextCdpId(&mut sess) == 4294967295u32)
+    assert(nextCdpId(&mut sess) == 1u32) // skips 0 sentinel on wrap
+
+    // Consecutive client masks vary.
+    var m1: [4]u8
+    var m2: [4]u8
+    nextClientMask(&mut sess, m1[..])
+    nextClientMask(&mut sess, m2[..])
+    assert(!text.Equal(m1[..], m2[..]))
+}
+
+test "CdpReader parses envelopes structurally and counts errors accurately" {
     var r: CdpReader
     r.rx_have = 99
     r.console_errors = 5
@@ -169,24 +213,31 @@ test "CdpReader accumulates console, page, and protocol errors across interleave
     CdpReaderInit(&mut r)
     assert(r.rx_have == 0 && r.console_errors == 0 && r.page_errors == 0 && r.protocol_errors == 0)
 
-    // Interleaved console error and uncaught exception are counted and skipped.
-    assert(inspectCdpFrame(b"{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[]}}", 10u32, &mut r) == 0)
-    assert(inspectCdpFrame(b"{\"method\":\"Runtime.exceptionThrown\",\"params\":{\"exceptionDetails\":{}}}", 10u32, &mut r) == 0)
+    // Interleaved console error (with JSON whitespace) and uncaught exception.
+    assert(inspectCdpFrame(b"{ \"method\" : \"Runtime.consoleAPICalled\" , \"params\" : { \"type\" : \"error\" , \"args\" : [] } }", 10u32, &mut r) == 0)
+    assert(inspectCdpFrame(b"{ \"method\" : \"Runtime.exceptionThrown\" , \"params\" : { \"exceptionDetails\" : {} } }", 10u32, &mut r) == 0)
     // Non-error console log is ignored cleanly.
     assert(inspectCdpFrame(b"{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[]}}", 10u32, &mut r) == 0)
     // Malformed non-JSON payload increments protocol_errors and keeps reading.
     assert(inspectCdpFrame(b"not-valid-json", 10u32, &mut r) == 0)
-    // Response with wrong id is ignored.
-    assert(inspectCdpFrame(b"{\"id\":9,\"result\":{}}", 10u32, &mut r) == 0)
-    assert(r.console_errors == 1 && r.page_errors == 1 && r.protocol_errors == 1)
+    // Malformed response id increments protocol_errors.
+    assert(inspectCdpFrame(b"{\"id\":4294967296,\"result\":{}}", 10u32, &mut r) == 0)
+    // Unrelated response carrying an error STILL increments protocol_errors.
+    assert(inspectCdpFrame(b"{\"id\":9,\"error\":{\"code\":-32601,\"message\":\"old err\"}}", 10u32, &mut r) == 0)
+    assert(r.console_errors == 1 && r.page_errors == 1 && r.protocol_errors == 3)
+
+    // Evaluated response payload containing event method text MUST NOT be mistaken for an event.
+    let spoofed = b"{\"id\":10,\"result\":{\"result\":{\"type\":\"object\",\"value\":{\"method\":\"Runtime.exceptionThrown\"}}}}"
+    assert(inspectCdpFrame(spoofed, 10u32, &mut r) == 1)
+    assert(r.page_errors == 1 && r.protocol_errors == 3)
 
     // Matching protocol error response increments protocol_errors and returns 1.
-    assert(inspectCdpFrame(b"{\"id\":10,\"error\":{\"code\":-32000,\"message\":\"boom\"}}", 10u32, &mut r) == 1)
-    assert(r.console_errors == 1 && r.page_errors == 1 && r.protocol_errors == 2)
+    assert(inspectCdpFrame(b"{\"id\":11,\"error\":{\"code\":-32000,\"message\":\"boom\"}}", 11u32, &mut r) == 1)
+    assert(r.console_errors == 1 && r.page_errors == 1 && r.protocol_errors == 4)
 
     // Matching ok response returns 1 without incrementing protocol_errors.
-    assert(inspectCdpFrame(b"{\"id\":11,\"result\":{\"value\":true}}", 11u32, &mut r) == 1)
-    assert(r.protocol_errors == 2)
+    assert(inspectCdpFrame(b"{\"id\":12,\"result\":{\"value\":true}}", 12u32, &mut r) == 1)
+    assert(r.protocol_errors == 4)
 }
 
 test "parseEvalResult extracts strings/values and rejects protocol errors and exceptionDetails" {
