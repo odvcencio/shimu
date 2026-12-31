@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.10.0 (2026-12-30)
+
+Built and verified on **Kuda `v0.23.0`** (`79871660`, `std.*` stdlib layout). Stays on `0.x` until Kuda reaches `v1.0.0`.
+
+### Added
+- **3-layer subsystem boundary, live dev overlay & desktop host (`#135`):** enforced boundary separating core framework, `sim/`, and `game/` (`bytes/imgdiff`, `docs/SUBSYSTEMS.md`, `sim/README.md`, `game/README.md`, CI `subsystemBoundaryCheck()`), live `shimu dev` `.kdm` graph overlay, `shimu desktop run [--headless]`, and modernized `examples/shimu-app` with zero legacy compiler gaps.
+- **High-throughput HTTP, WS `KDB1` fanout & TLS 1.3 H2 (`#138`, `#140`):** `PreparedResponse` fast path, `128w`/`256w` `--io=uring` scaling, 8-lane `par` `ShardedHub` + `AddBalanced` (4,096-slot WS `KDB1` fanout), Cold-128 median-of-5 crossbench, and TLS 1.3 + ALPN `h2` benchmarking.
+- **WebGPU HTML-in-3D, thin `web/cgi` chrome & live Vulkan `gpuworker` (`#137`, `#142`):** WebGPU HTML-in-3D (depth pass, zero-RTT client raycast, scroll parity, keyboard/focus forwarding, state-preserving `device.lost` recovery), thin `web/cgi` chrome over `std.render` (SVGF denoiser, Physical Sky, SSE farm streaming), glTF 2.0 OpenPBR bridge (`web/cgi/gltf_bridge.kd`), 3D Transform Gizmo (`/api/cgi/transform`, `web/cgi/json_strict.kd`), live Vulkan `gpuworker` (`trace_main.spv`, `SSIM=0.999948` against reference), and live `site/` frontier routes (`/cgi`, `/html-in-3d`, `/kdb`) certified in Chrome 156 (`25/25`, 0 console/page errors).
+- **Relational `@schema` reactivity, cross-replica fanout & wasm32 reducer (`#136`):** multi-table `@schema` with inferred invalidations and schema-aware SQL, cross-replica DeltaDB commit-log fanout (`last_seq`/`next_local_seq`, per-key LWW scoped to local graph nodes), and `--target=wasm32` checked `i64` `@optimistic` reducer.
+- **Embedded DeltaDB + BM25 search (`#141`):** `web/store/embedded` adapter over `deltadb/embed` with BM25 search + highlighting, `atomic.cas_i64` single-active-store lock, symlink containment, `@store embedded` in `web/split`, `examples/embedded_reactive` (`308 KiB` single binary), and `shimu new --template embedded`.
+- **Full-stack reactive `WAL-parity` benchmark (`#139`):** `bench/compete/reactive/` comparing Shimu against Go, Rust, and Node under strict wire/JSON/WAL parity.
+
+### Verification
+- Clean-env `scripts/ci.kd`: `CI PASSED: all (0 failures, 0 KD7018, 0 KD3002)` (`verify=37 protocols=16 tests=188 apps=15`).
+- `cmd/browser -- --check`: clean | Node suites: `21/21` | `gpuworker`: `1/1` (`SSIM=0.999948`) | Chrome 156 `web/browsertest`: `25/25`.
+
 ## v0.9.0 (2026-12-30)
 
 Built and verified on **Kuda `v0.23.0`** (`79871660`, `std.*` stdlib layout) with zero `.go`, `.sh`, or `Makefile` files in the framework.
