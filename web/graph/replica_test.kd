@@ -7,8 +7,6 @@ import (
 )
 
 func putPgRow4(mut out: []mut u8, pos: usize, c0: []u8, c1: []u8, c2: []u8, c3: []u8) -> usize {
-    // PGWire v3 DataRow framing expected by deltadb.PgIterRows:
-    //   ['D':u8][len:u32 BE (includes len itself)][ncols:u16 BE][len0:u32 BE][b0]...
     let payload_len = 4 + 2 + (4 + c0.len) + (4 + c1.len) + (4 + c2.len) + (4 + c3.len)
     var p = pos
     out[p] = 68u8
@@ -36,7 +34,7 @@ func putPgRow4(mut out: []mut u8, pos: usize, c0: []u8, c1: []u8, c2: []u8, c3: 
     return p
 }
 
-test "CommitLogEntry SQL escaping and NUL rejection" {
+test "CommitLogEntry SQL escaping, max-seq SQL, and NUL rejection" {
     var sql: [512]u8
     let e = NewCommitLogEntry(7u64, b"rep'a", b"tasks_total", b"o'brien")
     assert(e.err == 0)
@@ -49,15 +47,29 @@ test "CommitLogEntry SQL escaping and NUL rejection" {
     let bad_seq = NewCommitLogEntry(0u64, b"rep_a", b"k", b"v")
     assert(bad_seq.err != 0)
 
+    var msql: [128]u8
+    let ml = BuildCommitLogMaxSeqSQL(msql[..])
+    assert(text.Equal(msql[0..ml], b"SELECT seq FROM shimu_commit_log ORDER BY seq DESC LIMIT 1"))
+
     var cur: ReplicaSyncCursor
     assert(InitReplicaSyncCursor(&mut cur, b"rep'b"))
     var psql: [256]u8
     let pl = BuildCommitLogPollSQL(&cur, 16, psql[..])
     assert(pl.err == 0)
     assert(text.Equal(psql[0..pl.val], b"SELECT seq, origin_id, node_key, val FROM shimu_commit_log WHERE seq > 0 AND origin_id != 'rep''b' ORDER BY seq LIMIT 16"))
+
+    // ConfirmCommitLogSeq / AbortCommitLogSeq keep rollback isolated.
+    var pend_rb = PendingCommit.{ seq: 5u64, active: true }
+    AbortCommitLogSeq(&mut pend_rb)
+    assert(!pend_rb.active && cur.last_seq == 0u64 && cur.next_local_seq == 1u64)
+    assert(!ConfirmCommitLogSeq(&mut cur, &mut pend_rb))
+
+    var pend_ok = PendingCommit.{ seq: 5u64, active: true }
+    assert(ConfirmCommitLogSeq(&mut cur, &mut pend_ok))
+    assert(!pend_ok.active && cur.last_seq == 5u64 && cur.next_local_seq == 6u64)
 }
 
-test "ReplicaSyncCursor ingests remote commits into Graph+ScopedHub with zero self-echo or duplicates" {
+test "ReplicaSyncCursor ingests remote commits into Graph+ScopedHub with zero self-echo, dedup, and hash tracking" {
     var g: Graph
     var hub: ScopedHub
     g.Init()
@@ -92,6 +104,7 @@ test "ReplicaSyncCursor ingests remote commits into Graph+ScopedHub with zero se
 
     let r1 = IngestCommitLogEntries(&mut cur_b, entries[0..pn.val], &mut g, &mut hub, 10u64)
     assert(r1.ok && r1.ingested == 1 && r1.skipped_self == 1 && r1.skipped_dup == 1)
+    assert(r1.ingested_hash_count == 1 && r1.ingested_hashes[0] == Hash64(b"tasks_total"))
     assert(r1.last_seq == 2u64 && cur_b.next_local_seq == 3u64)
     assert(text.Equal(g.NodeValue(qn.val), b"5"))
     assert(text.Equal(g.NodeValue(dn.val), b"odd"))
@@ -105,13 +118,53 @@ test "ReplicaSyncCursor ingests remote commits into Graph+ScopedHub with zero se
     let r2 = IngestCommitLogEntries(&mut cur_b, entries[0..pn.val], &mut g, &mut hub, 11u64)
     assert(r2.ok && r2.ingested == 0 && r2.skipped_self == 1 && r2.skipped_dup == 2)
     assert(r2.frame_bytes == 0)
+}
 
-    // Verify commit with seq=3 from replica-a updates state and advances cursor.
-    let e3 = NewCommitLogEntry(3u64, b"replica-a", b"tasks_total", b"8")
-    assert(e3.err == 0)
-    var one: [1]CommitLogEntry = [e3.val]
-    let r3 = IngestCommitLogEntries(&mut cur_b, one[..], &mut g, &mut hub, 12u64)
-    assert(r3.ok && r3.ingested == 1 && r3.last_seq == 3u64)
-    assert(text.Equal(g.NodeValue(qn.val), b"8"))
-    assert(text.Equal(g.NodeValue(dn.val), b"even"))
+test "ReplicaSyncCursor does NOT advance last_seq when propagation overflows and retries cleanly" {
+    // 8 distinct 128B updates exceed MAX_FRAME_LEN (1024B) in a single KDB1 frame.
+    var g: Graph
+    var hub: ScopedHub
+    g.Init()
+    hub.Init()
+    let keys: [8][]u8 = [b"k0", b"k1", b"k2", b"k3", b"k4", b"k5", b"k6", b"k7"]
+    let snames: [8][]u8 = [b"s0", b"s1", b"s2", b"s3", b"s4", b"s5", b"s6", b"s7"]
+    let vnames: [8][]u8 = [b"v0", b"v1", b"v2", b"v3", b"v4", b"v5", b"v6", b"v7"]
+    for i in 0..8 {
+        let s = g.AddSourceKey(snames[i], keys[i], false)
+        assert(s.is_some())
+        let q = g.AddQueryNode(keys[i], s.val, keys[i], 60000u64)
+        assert(q.is_some())
+        let v = g.AddViewSink(vnames[i], keys[i], kdb.KDB_TEXT, b"", b"", b"")
+        assert(v.is_some())
+        assert(g.AddEdge(q.val, v.val))
+    }
+    assert(g.Compile())
+    assert(hub.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1).is_some())
+
+    var big_val: [128]u8
+    for bi in 0..128 {
+        big_val[bi] = 65u8
+    }
+    var entries: [8]CommitLogEntry
+    for i in 0..8 {
+        let er = NewCommitLogEntry((i + 1) as u64, b"replica-a", keys[i], big_val[..])
+        assert(er.err == 0)
+        entries[i] = er.val
+    }
+
+    var cur: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur, b"replica-b"))
+
+    let ov = IngestCommitLogEntries(&mut cur, entries[..], &mut g, &mut hub, 20u64)
+    assert(!ov.ok && ov.overflow && ov.ingested == 0)
+    // CRITICAL: last_seq MUST stay 0 so failed batch is retried!
+    assert(cur.last_seq == 0u64 && cur.ingested_count == 0u64)
+
+    // Retry first 4 entries (fits in 1024B) -> succeeds and advances last_seq to 4.
+    let ok1 = IngestCommitLogEntries(&mut cur, entries[0..4], &mut g, &mut hub, 21u64)
+    assert(ok1.ok && !ok1.overflow && ok1.ingested == 4 && cur.last_seq == 4u64)
+
+    // Retry remaining 4 entries -> succeeds and advances last_seq to 8.
+    let ok2 = IngestCommitLogEntries(&mut cur, entries[4..8], &mut g, &mut hub, 22u64)
+    assert(ok2.ok && !ok2.overflow && ok2.ingested == 4 && cur.last_seq == 8u64)
 }

@@ -290,7 +290,7 @@ function b64ToBytes(b64) {
   }
 }
 
-// 12. Real freestanding wasm32 @optimistic reducer instantiation & deterministic JS fallback.
+// 12. Real freestanding wasm32 checked i64 @optimistic reducer instantiation & deterministic BigInt JS fallback.
 {
   const { root, get } = makeDom(["2", "2", "even"]);
   const cFallback = mod.createReactiveClient({
@@ -301,8 +301,15 @@ function b64ToBytes(b64) {
   if (cFallback.state().wasmActive !== false) {
     throw new Error("expected wasmActive=false before loading wasm");
   }
-  if (cFallback.applyWasmReducer(5, 1, 3) !== 8 || cFallback.applyWasmReducer(2, 2, 5) !== 0 || cFallback.applyWasmReducer(2, 0, 9) !== 9) {
-    throw new Error("deterministic JS fallback mismatch");
+  if (
+    cFallback.applyWasmReducer("5", 1, "3") !== "8" ||
+    cFallback.applyWasmReducer("2147483647", 1, "1") !== "2147483648" ||
+    cFallback.applyWasmReducer("0", 2, "1") !== "-1" ||
+    cFallback.applyWasmReducer("9223372036854775807", 1, "1") !== "" ||
+    cFallback.applyWasmReducer("-9223372036854775808", 2, "1") !== "" ||
+    cFallback.applyWasmReducer("2", 0, "9") !== "9"
+  ) {
+    throw new Error("deterministic BigInt JS fallback mismatch");
   }
   if (wasmPath) {
     const wasmBytes = fs.readFileSync(wasmPath);
@@ -311,31 +318,49 @@ function b64ToBytes(b64) {
       throw new Error("wasm_gen.wasm must have zero imports");
     }
     const instance = await WebAssembly.instantiate(compiled, {});
-    if (typeof instance.exports.optimistic_reduce !== "function" || typeof instance.exports.shimu_dispatch !== "function") {
+    if (
+      typeof instance.exports.optimistic_reduce !== "function" ||
+      typeof instance.exports.optimistic_reduce_ok !== "function" ||
+      typeof instance.exports.shimu_dispatch !== "function"
+    ) {
       throw new Error("wasm_gen.wasm missing expected exports");
     }
     const loaded = await cFallback.loadWasm(wasmBytes);
     if (!loaded || cFallback.state().wasmActive !== true) {
       throw new Error("loadWasm failed to activate wasm reducer");
     }
-    if (cFallback.applyWasmReducer(5, 1, 3) !== 8 || cFallback.applyWasmReducer(2, 2, 5) !== 0 || cFallback.applyWasmReducer(2, 0, 42) !== 42) {
-      throw new Error("wasm optimistic_reduce mismatch");
+    if (
+      cFallback.applyWasmReducer("5", 1, "3") !== "8" ||
+      cFallback.applyWasmReducer("2147483647", 1, "1") !== "2147483648" ||
+      cFallback.applyWasmReducer("0", 2, "1") !== "-1" ||
+      cFallback.applyWasmReducer("9223372036854775807", 1, "1") !== "" ||
+      cFallback.applyWasmReducer("-9223372036854775808", 2, "1") !== "" ||
+      cFallback.applyWasmReducer("2", 0, "42") !== "42"
+    ) {
+      throw new Error("wasm i64 optimistic_reduce mismatch");
     }
-    // Verify submitAction(..., "", { op: "inc" }) uses Wasm reducer for preview and rolls back on 409.
+    // Verify submitAction(..., "", { op: "inc" }) and { op: "dec" } use Wasm reducer and roll back on 409.
     let sawIncPreview = false;
+    let sawDecPreview = false;
     const cWasm = mod.createReactiveClient({
       root,
       csrf: "t",
       wasm: instance,
-      fetch: async () => {
-        sawIncPreview = get("tasks_total") === "3";
+      fetch: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        if (body.op === "inc") sawIncPreview = get("tasks_total") === "3";
+        if (body.op === "dec") sawDecPreview = get("tasks_total") === "1";
         return { ok: false, status: 409, json: async () => ({ ok: false }) };
       },
     });
     if (cWasm.state().wasmActive !== true) throw new Error("expected wasmActive=true with pre-instantiated wasm");
-    const rw = await cWasm.submitAction("create_task", "", { op: "inc" });
-    if (!sawIncPreview || !rw.rolledBack || get("tasks_total") !== "2") {
+    const rInc = await cWasm.submitAction("create_task", "", { op: "inc" });
+    if (!sawIncPreview || !rInc.rolledBack || get("tasks_total") !== "2") {
       throw new Error("wasm optimistic inc preview/rollback failed: saw=" + sawIncPreview + " dom=" + get("tasks_total"));
+    }
+    const rDec = await cWasm.submitAction("create_task", "", { op: "dec" });
+    if (!sawDecPreview || !rDec.rolledBack || get("tasks_total") !== "2") {
+      throw new Error("wasm optimistic dec preview/rollback failed: saw=" + sawDecPreview + " dom=" + get("tasks_total"));
     }
   }
 }
