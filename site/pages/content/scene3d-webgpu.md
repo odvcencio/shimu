@@ -1,6 +1,6 @@
 # 3D scenes and games
 
-Open [Shimu's Selena demo](/selena.html) in a browser with WebGPU. Drag to turn the camera and scroll to zoom. Watch how the highlights move across the metal as you turn.
+Open [Shimu's Selena demo](/selena.html), [CGI Studio](/cgi), or [HTML-in-3D Playground](/html-in-3d) in a browser with WebGPU. Drag to turn the camera, manipulate the 3D transform gizmo, switch between the Studio and parsed glTF 2.0 PBR scenes, and watch highlights move across the metal as you turn.
 
 ## Draw eight instances with Selena
 

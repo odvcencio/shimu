@@ -48,13 +48,24 @@ struct StudioApp {
     inst: [4]selena.TlasInstance,
     tlasNodes: [8]selena.BVHNode,
     tlasOrder: [4]u32,
+    baseXforms: [4]selena.TlasMat4,
+    transforms: [4]cgi.InstanceTransform,
     mats: [4]render.StudioMaterial,
     lights: [1]selena.LightPrim,
     lightNodes: [4]selena.LightTreeNode,
     lightOrder: [1]u32,
     scene: render.StudioScene,
     cam: render.StudioCamera,
+    gltfCam: render.StudioCamera,
     cfg: render.CgiConfig,
+    // glTF 2.0 scene state (0 = studio, 1 = gltf)
+    activeScene: u8,
+    gltfLoaded: cgi.GltfLoadedScene,
+    gltfStaging: cgi.GltfLoadedScene,
+    gltfScratch: cgi.GltfDecodeScratch,
+    gltfBuf: [65536]u8,
+    gltfLen: usize,
+    gltfTransforms: [16]cgi.InstanceTransform,
     opinionsBase: [2]stage.AttrOpinion,
     opinionsOver: [1]stage.AttrOpinion,
     layers: [2]stage.StageLayer,
@@ -120,12 +131,12 @@ struct StudioApp {
     skyRowWeights: [16]f64,
     skyTotalWeight: f64,
     skyMeanLum: f64,
-    // Packed GPU std430 buffers
+    // Packed GPU std430 buffers (sized for showcase + multi-primitive glTF scenes)
     metaBuf: [128]u8,
-    bvhBuf: [4096]u8,
-    triBuf: [4096]u8,
-    matBuf: [1024]u8,
-    lightBuf: [512]u8,
+    bvhBuf: [16384]u8,
+    triBuf: [16384]u8,
+    matBuf: [2048]u8,
+    lightBuf: [1024]u8,
     envDummy: [4]u8,
     gpuSizes: cgi.GpuBundleSizes,
     initialized: bool,
@@ -197,6 +208,24 @@ func buildStudioApp(mut app: &mut StudioApp) -> bool {
             return false
         }
         app.inst[q] = io.val
+        app.baseXforms[q] = id
+        app.transforms[q] = cgi.IdentityInstanceTransform(q)
+    }
+    for i in 0..16 {
+        app.gltfTransforms[i] = cgi.IdentityInstanceTransform(i)
+    }
+    app.activeScene = 0u8
+    app.gltfCam = render.StudioCamera.{
+        pos: selena.Vec3.{ x: 0.0, y: 0.75, z: 3.1 },
+        target: selena.Vec3.{ x: 0.0, y: -0.2, z: -0.6 },
+        up: selena.Vec3.{ x: 0.0, y: 1.0, z: 0.0 },
+        fovYDeg: 46.0,
+        aperture: 0.0,
+        focusDist: 3.8,
+        shutterOpen: 0.0,
+        shutterClose: 1.0,
+        width: StudioW,
+        height: StudioH,
     }
     let tlasCount = selena.BuildTlas(app.inst[..], app.tlasNodes[..], app.tlasOrder[..])
     guard tlasCount > 0 else {
@@ -360,6 +389,70 @@ func writeF32LE(mut out: []mut u8, off: usize, v: f32) {
     out[off + 3] = ((bits >> 24u32) & 255u32) as u8
 }
 
+func activeEnvOpt(app: &StudioApp, envView: &render.CgiEnvView) -> ?&render.CgiEnvView {
+    if app.session.sky.enabled {
+        return some(envView)
+    }
+    return none
+}
+
+func makeSkyEnvView(app: &StudioApp) -> render.CgiEnvView {
+    return render.CgiEnvView.{
+        rgb: app.skyRgb[..],
+        width: StudioSkyW,
+        height: StudioSkyH,
+        marginalCdf: app.skyMargCdf[..],
+        conditionalCdf: app.skyCondCdf[..],
+        rowWeights: app.skyRowWeights[..],
+        totalWeight: app.skyTotalWeight,
+    }
+}
+
+func renderActiveScene(mut app: &mut StudioApp) -> cgi.CgiError {
+    let envView = makeSkyEnvView(app)
+    let envOpt = activeEnvOpt(app, &envView)
+    let envW = if app.session.sky.enabled { StudioSkyW } else { 0 }
+    let envH = if app.session.sky.enabled { StudioSkyH } else { 0 }
+    var aovs = studioAovs(app)
+    var rScratch = render.CgiScratch.{ bloomScratch: app.bloom[..] }
+    var rErr = cgi.CgiError.Ok
+    if app.activeScene == 1u8 && app.gltfLoaded.valid {
+        rErr = cgi.ExecuteRenderPipeline(&mut app.session, &app.gltfLoaded.scene, &app.gltfCam, &app.cfg, envOpt, none, &mut aovs, &mut rScratch, app.rgba[..])
+        guard rErr == cgi.CgiError.Ok else { return rErr }
+        let (sizes, gErr) = cgi.PackGpuScene(&app.gltfLoaded.scene, &app.gltfCam, &app.cfg.base, envW, envH, app.metaBuf[..], app.bvhBuf[..], app.triBuf[..], app.matBuf[..], app.lightBuf[..])
+        guard gErr == cgi.CgiError.Ok else { return gErr }
+        app.gpuSizes = sizes
+    } else {
+        rErr = cgi.ExecuteRenderPipeline(&mut app.session, &app.scene, &app.cam, &app.cfg, envOpt, none, &mut aovs, &mut rScratch, app.rgba[..])
+        guard rErr == cgi.CgiError.Ok else { return rErr }
+        let (sizes, gErr) = cgi.PackGpuScene(&app.scene, &app.cam, &app.cfg.base, envW, envH, app.metaBuf[..], app.bvhBuf[..], app.triBuf[..], app.matBuf[..], app.lightBuf[..])
+        guard gErr == cgi.CgiError.Ok else { return gErr }
+        app.gpuSizes = sizes
+    }
+    var svgfReset = studioSvgfBuffers(app)
+    cgi.ResetSvgfHistory(&mut svgfReset)
+    app.svgfDirty = true
+    return cgi.CgiError.Ok
+}
+
+func ensureShowcaseGltfLoaded(mut app: &mut StudioApp) -> cgi.GltfLoadError {
+    if app.gltfLoaded.valid {
+        return cgi.GltfLoadError.Ok
+    }
+    let glbLen = cgi.BuildShowcaseGltfGlb(app.gltfBuf[..], &mut app.gltfScratch)
+    guard glbLen > 0 else {
+        return cgi.GltfLoadError.BuildFailed
+    }
+    app.gltfLen = glbLen
+    let err = cgi.LoadGlbIntoStudioScene(app.gltfBuf[0..glbLen], &mut app.gltfLoaded, &mut app.gltfScratch)
+    if err == cgi.GltfLoadError.Ok {
+        for i in 0..app.gltfLoaded.primCount {
+            app.gltfTransforms[i] = cgi.IdentityInstanceTransform(i)
+        }
+    }
+    return err
+}
+
 func applyStudioSky(mut app: &mut StudioApp, elev: f64, azim: f64, turb: f64) -> cgi.CgiError {
     let view = cgi.ClampSkyView(elev, azim, turb)
     let err = app.session.BakeSkyEnv(&view, StudioSkyW, StudioSkyH, app.skyRgb[..], app.skyMargCdf[..], app.skyCondCdf[..], app.skyRowWeights[..], &mut app.skyTotalWeight)
@@ -377,31 +470,8 @@ func applyStudioSky(mut app: &mut StudioApp, elev: f64, azim: f64, turb: f64) ->
         writeF32LE(app.skyEnvBytes[..], i * 12 + 8, b)
     }
     app.skyMeanLum = sumLum / ((StudioSkyW * StudioSkyH) as f64)
-    let envView = render.CgiEnvView.{
-        rgb: app.skyRgb[..],
-        width: StudioSkyW,
-        height: StudioSkyH,
-        marginalCdf: app.skyMargCdf[..],
-        conditionalCdf: app.skyCondCdf[..],
-        rowWeights: app.skyRowWeights[..],
-        totalWeight: app.skyTotalWeight,
-    }
     app.cfg.hasEnv = true
-    var aovs = studioAovs(app)
-    var rScratch = render.CgiScratch.{ bloomScratch: app.bloom[..] }
-    let rErr = cgi.ExecuteRenderPipeline(&mut app.session, &app.scene, &app.cam, &app.cfg, some(&envView), none, &mut aovs, &mut rScratch, app.rgba[..])
-    guard rErr == cgi.CgiError.Ok else {
-        return rErr
-    }
-    let (sizes, gErr) = cgi.PackGpuScene(&app.scene, &app.cam, &app.cfg.base, StudioSkyW, StudioSkyH, app.metaBuf[..], app.bvhBuf[..], app.triBuf[..], app.matBuf[..], app.lightBuf[..])
-    guard gErr == cgi.CgiError.Ok else {
-        return gErr
-    }
-    app.gpuSizes = sizes
-    var svgfReset = studioSvgfBuffers(app)
-    cgi.ResetSvgfHistory(&mut svgfReset)
-    app.svgfDirty = true
-    return cgi.CgiError.Ok
+    return renderActiveScene(app)
 }
 
 func findQueryParam(target: []u8, key: []u8) -> ?[]u8 {
@@ -451,55 +521,7 @@ func parseEvF64(s: []u8) -> f64 {
 }
 
 func parseStrictF64(s: []u8) -> ?f64 {
-    guard s.len > 0 && s.len <= 32 else {
-        return none
-    }
-    var i: usize = 0
-    var neg = false
-    if s[0] == 45u8 {
-        neg = true
-        i = 1
-    } else if s[0] == 43u8 {
-        i = 1
-    }
-    var whole: f64 = 0.0
-    var frac: f64 = 0.0
-    var scale: f64 = 0.1
-    var inFrac = false
-    var saw = false
-    while i < s.len {
-        let b = s[i]
-        if b == 46u8 && !inFrac {
-            inFrac = true
-        } else if b >= 48u8 && b <= 57u8 {
-            saw = true
-            let d = (b - 48u8) as f64
-            if inFrac {
-                frac += d * scale
-                scale *= 0.1
-            } else {
-                whole = whole * 10.0 + d
-                guard whole <= 1000000.0 else {
-                    return none
-                }
-            }
-        } else {
-            return none
-        }
-        i += 1
-    }
-    guard saw else {
-        return none
-    }
-    let v = whole + frac
-    guard v <= 1000000.0 else {
-        return none
-    }
-    return some(if neg {
-        -v
-    } else {
-        v
-    })
+    return cgi.ParseStrictF64(s)
 }
 
 func putU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
@@ -536,7 +558,8 @@ func renderStudioHtml(mut out: []mut u8) -> usize {
     var p = text.Put(out, 0, b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"/><title>Shimu CGI Studio</title><style>body{margin:0;background:#101216;color:#e8ecf2;font:14px system-ui}header,main,footer{padding:12px 16px}.vp{position:relative;width:512px;height:512px;border:1px solid #2b313c}canvas{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated}canvas[data-cgi-compare]{pointer-events:none}label{margin-right:12px}button{margin-right:8px}</style></head><body>")
     p = text.Put(out, p, b"<header><h1>Shimu CGI Studio</h1><p>std.render path tracer &middot; WebGPU std430 &middot; SVGF &middot; Physical Sky &middot; Farm Stream &middot; OpenEXR 2.0+</p></header>")
     p = text.Put(out, p, b"<main data-cgi-root data-cgi-target=\"0,0,-1\"><div class=\"vp\"><canvas data-cgi-canvas></canvas><canvas data-cgi-canvas-gpu style=\"display:none\"></canvas><canvas data-cgi-compare></canvas></div>")
-    p = text.Put(out, p, b"<p><label>AOV <select data-cgi-aov><option value=\"beauty\">Beauty</option><option value=\"albedo\">Albedo</option><option value=\"normal\">Normal</option><option value=\"depth\">Depth</option><option value=\"direct_diffuse\">Direct Diffuse</option><option value=\"indirect_diffuse\">Indirect Diffuse</option><option value=\"direct_glossy\">Direct Glossy</option><option value=\"indirect_glossy\">Indirect Glossy</option><option value=\"transmission\">Transmission</option><option value=\"cryptomatte\">Cryptomatte</option></select></label>")
+    p = text.Put(out, p, b"<p><label>Scene <select data-cgi-scene><option value=\"studio\">Studio</option><option value=\"gltf\">glTF PBR</option></select></label>")
+    p = text.Put(out, p, b"<label>AOV <select data-cgi-aov><option value=\"beauty\">Beauty</option><option value=\"albedo\">Albedo</option><option value=\"normal\">Normal</option><option value=\"depth\">Depth</option><option value=\"direct_diffuse\">Direct Diffuse</option><option value=\"indirect_diffuse\">Indirect Diffuse</option><option value=\"direct_glossy\">Direct Glossy</option><option value=\"indirect_glossy\">Indirect Glossy</option><option value=\"transmission\">Transmission</option><option value=\"cryptomatte\">Cryptomatte</option></select></label>")
     p = text.Put(out, p, b"<label>Compare <select data-cgi-compare-aov><option value=\"albedo\">Albedo</option><option value=\"normal\">Normal</option><option value=\"depth\">Depth</option><option value=\"cryptomatte\">Cryptomatte</option></select></label>")
     p = text.Put(out, p, b"<label>ToneMap <select data-cgi-tonemap><option value=\"aces2\">ACES 2.0</option><option value=\"agx\">AgX</option><option value=\"pbr_neutral\">PBR Neutral</option></select></label>")
     p = text.Put(out, p, b"<label>EV <input data-cgi-ev type=\"range\" min=\"-4\" max=\"4\" step=\"0.5\" value=\"0\"/><span data-cgi-ev-out>0.0 EV</span></label>")
@@ -548,6 +571,12 @@ func renderStudioHtml(mut out: []mut u8) -> usize {
     p = text.Put(out, p, b"<label>Turbidity <input data-cgi-sky-turb type=\"range\" min=\"1\" max=\"12\" step=\"0.5\" value=\"2\"/></label>")
     p = text.Put(out, p, b"<button type=\"button\" data-cgi-sky-apply>Apply Sky</button>")
     p = text.Put(out, p, b"<button type=\"button\" data-cgi-stream-btn>Stream Tiles</button><code data-cgi-stream-hud>idle</code></p>")
+    p = text.Put(out, p, b"<p data-cgi-gizmo>Gizmo: <select data-cgi-instance><option value=\"0\">0</option><option value=\"1\" selected>1</option><option value=\"2\">2</option><option value=\"3\">3</option></select> ")
+    p = text.Put(out, p, b"<button type=\"button\" data-cgi-gizmo-mode=\"translate\" aria-pressed=\"true\">Translate</button>")
+    p = text.Put(out, p, b"<button type=\"button\" data-cgi-gizmo-mode=\"rotate\" aria-pressed=\"false\">Rotate</button>")
+    p = text.Put(out, p, b"<button type=\"button\" data-cgi-gizmo-mode=\"scale\" aria-pressed=\"false\">Scale</button>")
+    p = text.Put(out, p, b"<button type=\"button\" data-cgi-axis=\"x\">X</button><button type=\"button\" data-cgi-axis=\"y\">Y</button><button type=\"button\" data-cgi-axis=\"z\">Z</button>")
+    p = text.Put(out, p, b"<button type=\"button\" data-cgi-transform-reset>Reset Pose</button> <code data-cgi-texture-hud>textureSampling: factor-modulated-average</code></p>")
     p = text.Put(out, p, b"<p>Backend: <code data-cgi-backend-hud>canvas2d</code> &middot; Pick HUD: <code data-cgi-pick-hud>click viewport to inspect std.stage provenance</code></p>")
     p = text.Put(out, p, b"<p><a href=\"/api/render/exr\">Download 6-part OpenEXR</a> &middot; <a href=\"/api/gpu/descriptor\">GPU std430 Descriptor</a> &middot; <a href=\"/api/gpu/wgsl\">WGSL Kernel</a> &middot; <a href=\"/api/cgi/stream\">SSE Tile Stream</a></p></main>")
     p = text.Put(out, p, b"<script type=\"module\">import { mountCgiViewport } from '/cgi_viewport.js'; window.__shimuCgi = mountCgiViewport(document.querySelector('[data-cgi-root]'), { apiBase: '/api' });</script></body></html>")
@@ -575,42 +604,23 @@ func formatSkyJson(app: &StudioApp, mut out: []mut u8) -> usize {
     return p
 }
 
+func stripQuotes(k: []u8) -> []u8 {
+    if k.len >= 2 && k[0] == 34u8 && k[k.len - 1] == 34u8 {
+        return k[1..k.len - 1]
+    }
+    return k
+}
+
 func findJsonNumber(body: []u8, key: []u8) -> (bool, bool, f64) {
-    let kpos = text.Find(body, key)
-    guard kpos.has_val else {
-        return (false, false, 0.0)
-    }
-    var i = kpos.val + key.len
-    while i < body.len && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) {
-        i += 1
-    }
-    if i >= body.len || body[i] != 58u8 {
-        return (true, false, 0.0)
-    }
-    i += 1
-    while i < body.len && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) {
-        i += 1
-    }
-    let start = i
-    while i < body.len && ((body[i] >= 48u8 && body[i] <= 57u8) || body[i] == 46u8 || body[i] == 45u8 || body[i] == 43u8) {
-        i += 1
-    }
-    if i == start {
-        return (true, false, 0.0)
-    }
-    if i < body.len && body[i] != 44u8 && body[i] != 125u8 && body[i] != 32u8 && body[i] != 9u8 && body[i] != 10u8 && body[i] != 13u8 {
-        return (true, false, 0.0)
-    }
-    let p = parseStrictF64(body[start..i])
-    guard p.has_val else {
-        return (true, false, 0.0)
-    }
-    return (true, true, p.val)
+    return cgi.ExtractTopLevelJsonNumber(body, stripQuotes(key))
 }
 
 func isCompleteJsonObject(body: []u8) -> bool {
-    let tr = text.TrimAscii(body)
-    return tr.len >= 2 && tr[0] == 123u8 && tr[tr.len - 1] == 125u8
+    return cgi.IsStrictJsonObject(body)
+}
+
+func findJsonBool(body: []u8, key: []u8) -> (bool, bool, bool) {
+    return cgi.ExtractTopLevelJsonBool(body, stripQuotes(key))
 }
 
 func formatStatusJson(app: &StudioApp, mut out: []mut u8) -> usize {
@@ -630,6 +640,8 @@ func formatStatusJson(app: &StudioApp, mut out: []mut u8) -> usize {
     p = text.Put(out, p, str.as_bytes(cgi.AovName(app.session.activeAov)))
     p = text.Put(out, p, b"\",\"toneMap\":\"")
     p = text.Put(out, p, str.as_bytes(cgi.ToneMapName(app.session.toneMap)))
+    p = text.Put(out, p, b"\",\"scene\":\"")
+    p = text.Put(out, p, if app.activeScene == 1u8 { b"gltf" } else { b"studio" })
     p = text.Put(out, p, b"\",\"lastExrBytes\":")
     p = putU64(out, p, app.session.lastExrBytes as u64)
     p = text.Put(out, p, b"}")
@@ -711,7 +723,195 @@ func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, 
         let n = formatStatusJson(app, js[..])
         return (200, writeHttpResp(respOut, b"200 OK", b"application/json", b"", js[0..n]))
     }
-    if text.Equal(path, b"/api/render/frame") {
+    if text.Equal(path, b"/api/cgi/gltf") {
+        let trimmed = text.TrimAscii(body)
+        if trimmed.len > 0 {
+            let (envOk, envStatus) = cgi.ValidateGlbEnvelope(body)
+            guard envOk else {
+                if envStatus == 413 {
+                    return (413, writeHttpResp(respOut, b"413 Payload Too Large", b"text/plain", b"", b"glb exceeds 65536 bytes"))
+                }
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid glb envelope"))
+            }
+            let sErr = cgi.LoadGlbIntoStudioScene(body, &mut app.gltfStaging, &mut app.gltfScratch)
+            guard sErr == cgi.GltfLoadError.Ok else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid glb payload"))
+            }
+            guard cgi.PreflightPackGltfForGpu(&app.gltfStaging, &app.gltfCam, &app.cfg.base, app.metaBuf.len, app.bvhBuf.len, app.triBuf.len, app.matBuf.len, app.lightBuf.len) else {
+                app.gltfStaging.valid = false
+                return (422, writeHttpResp(respOut, b"422 Unprocessable Entity", b"text/plain", b"", b"glb exceeds gpu packing buffers"))
+            }
+            let lErr = cgi.LoadGlbIntoStudioScene(body, &mut app.gltfLoaded, &mut app.gltfScratch)
+            guard lErr == cgi.GltfLoadError.Ok else {
+                app.gltfLoaded.valid = false
+                return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"glb commit failed"))
+            }
+            for i in 0..app.gltfLoaded.primCount {
+                app.gltfTransforms[i] = cgi.IdentityInstanceTransform(i)
+            }
+            if body.len <= app.gltfBuf.len {
+                for i in 0..body.len {
+                    app.gltfBuf[i] = body[i]
+                }
+                app.gltfLen = body.len
+            }
+            app.activeScene = 1u8
+        } else {
+            let lErr = ensureShowcaseGltfLoaded(app)
+            guard lErr == cgi.GltfLoadError.Ok else {
+                return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"gltf showcase load failed"))
+            }
+            app.activeScene = 1u8
+        }
+        let rErr = renderActiveScene(app)
+        guard rErr == cgi.CgiError.Ok else {
+            return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"gltf render failed"))
+        }
+        var gj: [512]u8
+        let gn = cgi.FormatGltfInfoJson(&app.gltfLoaded, gj[..])
+        guard gn.has_val else {
+            return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"gltf json failed"))
+        }
+        return (200, writeHttpResp(respOut, b"200 OK", b"application/json", b"", gj[0..gn.val]))
+    }
+    if text.Equal(path, b"/api/cgi/transform") {
+        let trimmed = text.TrimAscii(body)
+        if trimmed.len > 0 {
+            guard isCompleteJsonObject(trimmed) else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid json object"))
+            }
+            var didReset = false
+            let (hasReset, okReset, valReset) = findJsonBool(trimmed, b"\"reset\"")
+            if hasReset {
+                guard okReset else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid reset"))
+                }
+                if valReset {
+                    didReset = true
+                    var svgfR = studioSvgfBuffers(app)
+                    if app.activeScene == 1u8 && app.gltfLoaded.valid {
+                        let pc = app.gltfLoaded.primCount
+                        let _ = cgi.ResetInstanceTransforms(&mut app.gltfLoaded.scene, app.gltfLoaded.inst[0..pc], app.gltfLoaded.baseXforms[0..pc], app.gltfLoaded.tlasNodes[..], app.gltfLoaded.tlasOrder[0..pc], some(&mut svgfR))
+                        for i in 0..pc {
+                            app.gltfTransforms[i] = cgi.IdentityInstanceTransform(i)
+                        }
+                    } else {
+                        let _ = cgi.ResetInstanceTransforms(&mut app.scene, app.inst[..], app.baseXforms[..], app.tlasNodes[..], app.tlasOrder[..], some(&mut svgfR))
+                        for i in 0..4 {
+                            app.transforms[i] = cgi.IdentityInstanceTransform(i)
+                        }
+                    }
+                    guard renderActiveScene(app) == cgi.CgiError.Ok else {
+                        return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"reset render failed"))
+                    }
+                }
+            }
+            if !didReset {
+                let instCount: usize = if app.activeScene == 1u8 && app.gltfLoaded.valid { app.gltfLoaded.primCount } else { 4 }
+                let (hasIdx, okIdx, valIdx) = findJsonNumber(trimmed, b"\"instanceIdx\"")
+                var instIdx: usize = if app.activeScene == 1u8 { 1 } else { 0 }
+                if hasIdx {
+                    guard okIdx && valIdx >= 0.0 && math.floor(valIdx) == valIdx && (valIdx as usize) < instCount else {
+                        return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid instanceIdx"))
+                    }
+                    instIdx = valIdx as usize
+                }
+                var xf = if app.activeScene == 1u8 && app.gltfLoaded.valid { app.gltfTransforms[instIdx] } else { app.transforms[instIdx] }
+                let (hTx, oTx, vTx) = findJsonNumber(trimmed, b"\"tx\"")
+                if hTx {
+                    guard oTx else { return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid tx")) }
+                    xf.tx = vTx
+                }
+                let (hTy, oTy, vTy) = findJsonNumber(trimmed, b"\"ty\"")
+                if hTy {
+                    guard oTy else { return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid ty")) }
+                    xf.ty = vTy
+                }
+                let (hTz, oTz, vTz) = findJsonNumber(trimmed, b"\"tz\"")
+                if hTz {
+                    guard oTz else { return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid tz")) }
+                    xf.tz = vTz
+                }
+                let (hRx, oRx, vRx) = findJsonNumber(trimmed, b"\"rxDeg\"")
+                if hRx {
+                    guard oRx else { return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid rxDeg")) }
+                    xf.rxDeg = vRx
+                }
+                let (hRy, oRy, vRy) = findJsonNumber(trimmed, b"\"ryDeg\"")
+                if hRy {
+                    guard oRy else { return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid ryDeg")) }
+                    xf.ryDeg = vRy
+                }
+                let (hRz, oRz, vRz) = findJsonNumber(trimmed, b"\"rzDeg\"")
+                if hRz {
+                    guard oRz else { return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid rzDeg")) }
+                    xf.rzDeg = vRz
+                }
+                let (hSc, oSc, vSc) = findJsonNumber(trimmed, b"\"scale\"")
+                if hSc {
+                    guard oSc else { return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid scale")) }
+                    xf.scale = vSc
+                }
+                guard cgi.ValidInstanceTransformFinite(&xf, instCount) else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"transform out of range"))
+                }
+                var svgfT = studioSvgfBuffers(app)
+                var tErr = cgi.CgiError.Ok
+                if app.activeScene == 1u8 && app.gltfLoaded.valid {
+                    let pc = app.gltfLoaded.primCount
+                    tErr = cgi.ApplyInstanceTransform(&mut app.gltfLoaded.scene, app.gltfLoaded.inst[0..pc], app.gltfLoaded.baseXforms[0..pc], &xf, app.gltfLoaded.tlasNodes[..], app.gltfLoaded.tlasOrder[0..pc], some(&mut svgfT))
+                    if tErr == cgi.CgiError.Ok {
+                        app.gltfTransforms[instIdx] = xf
+                    }
+                } else {
+                    tErr = cgi.ApplyInstanceTransform(&mut app.scene, app.inst[..], app.baseXforms[..], &xf, app.tlasNodes[..], app.tlasOrder[..], some(&mut svgfT))
+                    if tErr == cgi.CgiError.Ok {
+                        app.transforms[instIdx] = xf
+                    }
+                }
+                guard tErr == cgi.CgiError.Ok else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"transform apply failed"))
+                }
+                guard renderActiveScene(app) == cgi.CgiError.Ok else {
+                    return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"transform render failed"))
+                }
+            }
+        }
+        var tj: [2048]u8
+        let tn = if app.activeScene == 1u8 && app.gltfLoaded.valid {
+            cgi.FormatInstanceTransformsJson(app.gltfTransforms[0..app.gltfLoaded.primCount], tj[..])
+        } else {
+            cgi.FormatInstanceTransformsJson(app.transforms[..], tj[..])
+        }
+        guard tn.has_val else {
+            return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"transform json failed"))
+        }
+        return (200, writeHttpResp(respOut, b"200 OK", b"application/json", b"", tj[0..tn.val]))
+    }
+    if text.Equal(path, b"/api/render/frame") || text.Equal(path, b"/api/cgi/frame") {
+        let scQ = findQueryParam(target, b"scene")
+        if scQ.has_val {
+            if text.Equal(scQ.val, b"gltf") {
+                if app.activeScene != 1u8 || !app.gltfLoaded.valid {
+                    guard ensureShowcaseGltfLoaded(app) == cgi.GltfLoadError.Ok else {
+                        return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"gltf load failed"))
+                    }
+                    app.activeScene = 1u8
+                    guard renderActiveScene(app) == cgi.CgiError.Ok else {
+                        return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"gltf render failed"))
+                    }
+                }
+            } else if text.Equal(scQ.val, b"studio") {
+                if app.activeScene != 0u8 {
+                    app.activeScene = 0u8
+                    guard renderActiveScene(app) == cgi.CgiError.Ok else {
+                        return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"studio render failed"))
+                    }
+                }
+            } else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid scene"))
+            }
+        }
         var aov = cgi.AovChannel.Beauty
         let aovQ = findQueryParam(target, b"aov")
         if aovQ.has_val {
@@ -940,7 +1140,7 @@ func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, 
         }
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"Content-Disposition: attachment; filename=\"cgi_studio.exr\"", app.exr[0..n]))
     }
-    if text.Equal(path, b"/api/gpu/descriptor") {
+    if text.Equal(path, b"/api/gpu/descriptor") || text.Equal(path, b"/api/cgi/gpu") {
         var dBuf: [1024]u8
         let n = cgi.FormatGpuDescriptorJson(&app.gpuSizes, dBuf[..])
         guard n.has_val else {
@@ -952,43 +1152,43 @@ func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, 
         let wgsl = cgi.GpuKernelWgsl()
         return (200, writeHttpResp(respOut, b"200 OK", b"text/plain; charset=utf-8", b"", str.as_bytes(wgsl)))
     }
-    if text.Equal(path, b"/api/gpu/buf/meta") {
+    if text.Equal(path, b"/api/gpu/buf/meta") || text.Equal(path, b"/api/cgi/buf/meta") {
         guard app.gpuSizes.metaBytes <= app.metaBuf.len else {
             return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"meta buffer overflow"))
         }
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.metaBuf[0..app.gpuSizes.metaBytes]))
     }
-    if text.Equal(path, b"/api/gpu/buf/bvh") {
+    if text.Equal(path, b"/api/gpu/buf/bvh") || text.Equal(path, b"/api/cgi/buf/bvh") {
         guard app.gpuSizes.bvhBytes <= app.bvhBuf.len else {
             return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"bvh buffer overflow"))
         }
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.bvhBuf[0..app.gpuSizes.bvhBytes]))
     }
-    if text.Equal(path, b"/api/gpu/buf/tri") {
+    if text.Equal(path, b"/api/gpu/buf/tri") || text.Equal(path, b"/api/cgi/buf/tri") {
         guard app.gpuSizes.triBytes <= app.triBuf.len else {
             return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"tri buffer overflow"))
         }
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.triBuf[0..app.gpuSizes.triBytes]))
     }
-    if text.Equal(path, b"/api/gpu/buf/mat") {
+    if text.Equal(path, b"/api/gpu/buf/mat") || text.Equal(path, b"/api/cgi/buf/mat") {
         guard app.gpuSizes.matBytes <= app.matBuf.len else {
             return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"mat buffer overflow"))
         }
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.matBuf[0..app.gpuSizes.matBytes]))
     }
-    if text.Equal(path, b"/api/gpu/buf/light") {
+    if text.Equal(path, b"/api/gpu/buf/light") || text.Equal(path, b"/api/cgi/buf/light") {
         guard app.gpuSizes.lightBytes <= app.lightBuf.len else {
             return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"light buffer overflow"))
         }
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.lightBuf[0..app.gpuSizes.lightBytes]))
     }
-    if text.Equal(path, b"/api/gpu/buf/env") {
+    if text.Equal(path, b"/api/gpu/buf/env") || text.Equal(path, b"/api/cgi/buf/env") {
         if app.session.sky.enabled {
             return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.skyEnvBytes[0..StudioSkyEnvBytes]))
         }
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.envDummy[0..cgi.GpuEnvDummyBytes]))
     }
-    if text.Equal(path, b"/api/pick") {
+    if text.Equal(path, b"/api/pick") || text.Equal(path, b"/api/cgi/pick") {
         let xQ = findQueryParam(target, b"x")
         let yQ = findQueryParam(target, b"y")
         let pxOpt = if xQ.has_val { parseUsizeDec(xQ.val) } else { some(StudioW / 2) }
@@ -996,7 +1196,7 @@ func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, 
         guard pxOpt.has_val && pyOpt.has_val else {
             return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid pixel coords"))
         }
-        var effCam = app.cam
+        var effCam = if app.activeScene == 1u8 && app.gltfLoaded.valid { app.gltfCam } else { app.cam }
         let cxQ = findQueryParam(target, b"cx")
         let cyQ = findQueryParam(target, b"cy")
         let czQ = findQueryParam(target, b"cz")
@@ -1032,7 +1232,11 @@ func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, 
             attr = attrQ.val.as_str()
         }
         var pickBuf: [1024]u8
-        let (n, err) = cgi.PickProvenanceJson(&app.scene, &effCam, &app.cfg.base, &app.flat, pxOpt.val, pyOpt.val, attr, pickBuf[..])
+        let (n, err) = if app.activeScene == 1u8 && app.gltfLoaded.valid {
+            cgi.PickProvenanceJson(&app.gltfLoaded.scene, &effCam, &app.cfg.base, &app.flat, pxOpt.val, pyOpt.val, attr, pickBuf[..])
+        } else {
+            cgi.PickProvenanceJson(&app.scene, &effCam, &app.cfg.base, &app.flat, pxOpt.val, pyOpt.val, attr, pickBuf[..])
+        }
         guard err == cgi.CgiError.Ok && n > 0 else {
             return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"pick failed"))
         }
@@ -1367,13 +1571,15 @@ func streamSseLive(fd: i32, mut app: &mut StudioApp, target: []u8) uses /net:rw 
     var aovs = studioStreamAovs(app)
     var totalSamples: u64 = 0u64
     var failed = false
+    let scRef: &render.StudioScene = if app.activeScene == 1u8 && app.gltfLoaded.valid { &app.gltfLoaded.scene } else { &app.scene }
+    let camRef: &render.StudioCamera = if app.activeScene == 1u8 && app.gltfLoaded.valid { &app.gltfCam } else { &app.cam }
     for idx in 0..taskCount {
         let t = if filterShard { shardTasks[idx] } else { allTasks[idx] }
         let tx = (t.tileX as usize) * 16
         let ty = (t.tileY as usize) * 16
         let cw: usize = if tx + 16 <= StudioW { 16usize } else { StudioW - tx }
         let ch: usize = if ty + 16 <= StudioH { 16usize } else { StudioH - ty }
-        let (taken, tErr) = streamSess.StepTaskTile(&app.scene, &app.cam, &app.cfg, envOpt, none, &t, none, none, &mut aovs)
+        let (taken, tErr) = streamSess.StepTaskTile(scRef, camRef, &app.cfg, envOpt, none, &t, none, none, &mut aovs)
         if tErr != cgi.CgiError.Ok || taken == 0u32 {
             failed = true
             break
@@ -1426,7 +1632,7 @@ func runServe(port: u16) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
     defer ln.Close()
     println("CGI_STUDIO_SERVING http://{}", addrBuf[0..alen].as_str())
     let pol = kserver.DefaultConnectionPolicy()
-    var reqBuf: [8192]u8
+    var reqBuf: [73728]u8
     var respBuf: [163840]u8
     while true {
         let fdRes = ln.AcceptClient(1000)
@@ -1434,9 +1640,9 @@ func runServe(port: u16) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
             continue
         }
         let fd = fdRes.val
-        let reqOpt = kserver.Receive(fd, reqBuf[..], pol.idle_timeout_ms)
-        if reqOpt.is_some() {
-            let req = reqOpt.val
+        let reqRes = http.ReceiveLimit(fd, reqBuf[..], pol.idle_timeout_ms, 73728)
+        if reqRes.err == 0 {
+            let req = reqRes.val
             if text.Equal(targetPath(req.target), b"/api/cgi/stream") {
                 streamSseLive(fd, &mut gApp, req.target)
             } else {
@@ -1444,6 +1650,14 @@ func runServe(port: u16) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
                 if rLen > 0 {
                     let _ = writeAll(fd, respBuf[0..rLen])
                 }
+            }
+        } else {
+            let code = match reqRes {
+                http.ReceiveErr.TooLarge => 413,
+                _ => 400,
+            }
+            if code == 413 {
+                let _ = writeAll(fd, b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large")
             }
         }
         net.close(fd)

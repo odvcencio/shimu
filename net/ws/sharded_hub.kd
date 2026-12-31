@@ -11,6 +11,9 @@ const (
     SHARDED_HUB_SHARDS: usize = 64
     SHARD_SLOTS: usize = 64
     SHARDED_HUB_MAX_CLIENTS: usize = SHARDED_HUB_SHARDS * SHARD_SLOTS
+    SHARDED_HUB_LANES: usize = 8
+    SHARDED_HUB_SHARDS_PER_LANE: usize = 8
+    SHARDED_HUB_LANE_FAILED_CAP: usize = SHARDED_HUB_SHARDS_PER_LANE * SHARD_SLOTS
     SHARDED_HUB_FRAME_SIZE: usize = 4096
     SHARDED_HUB_FULL_MASK: u64 = 0xffffffffffffffffu64
 )
@@ -30,6 +33,7 @@ struct ShardedHub {
     shards: [SHARDED_HUB_SHARDS]HubShard,
     full_shards: u64,
     total: usize,
+    next_lane: usize,
 }
 
 // EncodedFrame stores a single pre-encoded unmasked RFC 6455 server frame so
@@ -125,6 +129,48 @@ func (hub: &mut ShardedHub) Add(fd: i32, room_id: u32) -> ?usize {
         return none
     }
     return hub.AddInShard(shard, fd, room_id)
+}
+
+// AddBalanced inserts fd round-robin across the 8 disjoint 8-shard lanes
+// (0..8, 8..16, ..., 56..64) so concurrent fanout exercises all 8 par lanes
+// even at low client counts (e.g. 64/256/1,024). Existing Add() is preserved.
+func (hub: &mut ShardedHub) AddBalanced(fd: i32, room_id: u32) -> ?usize {
+    guard fd >= 0 && hub.full_shards != SHARDED_HUB_FULL_MASK else {
+        return none
+    }
+    let start_lane = hub.next_lane & 7
+    var off: usize = 0
+    while off < SHARDED_HUB_LANES {
+        let lane = (start_lane + off) & 7
+        let base = lane * SHARDED_HUB_SHARDS_PER_LANE
+        var s: usize = 0
+        while s < SHARDED_HUB_SHARDS_PER_LANE {
+            let shard = base + s
+            if (hub.full_shards & (1u64 << (shard as u64))) == 0u64 {
+                let h = hub.AddInShard(shard, fd, room_id)
+                if h.is_some() {
+                    hub.next_lane = (lane + 1) & 7
+                    return h
+                }
+            }
+            s += 1
+        }
+        off += 1
+    }
+    return none
+}
+
+// LaneCount returns the number of active clients in one 8-shard parallel lane (0..7).
+func (hub: &ShardedHub) LaneCount(lane: usize) -> usize {
+    guard lane < SHARDED_HUB_LANES else {
+        return 0
+    }
+    let base = lane * SHARDED_HUB_SHARDS_PER_LANE
+    var sum: usize = 0
+    for s in 0..SHARDED_HUB_SHARDS_PER_LANE {
+        sum += hub.ShardCount(base + s)
+    }
+    return sum
 }
 
 // AddInShard inserts fd into a specific shard in O(1) time.
@@ -390,6 +436,201 @@ func (hub: &ShardedHub) BroadcastEncoded(frame: &EncodedFrame) -> BroadcastStats
 func (hub: &ShardedHub) BroadcastRoomEncoded(room_id: u32, frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
     var empty: [0]usize
     return hub.BroadcastRoomCollectFailed(room_id, frame, timeout_ms, empty[..])
+}
+
+func broadcastShardRange(hub: &ShardedHub, start_shard: usize, end_shard: usize, room_id: u32, filter_room: bool, frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
+    guard frame.IsValid() else {
+        return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
+    }
+    var limit = end_shard
+    if limit > SHARDED_HUB_SHARDS {
+        limit = SHARDED_HUB_SHARDS
+    }
+    guard ShardedLaneRangeValid(start_shard as u64, limit as u64, SHARDED_HUB_SHARDS as u64, SHARDED_HUB_LANE_FAILED_CAP as u64) else {
+        return BroadcastStats.{ encode_ok: true, sent: 0, failed: 0 }
+    }
+    let packet = frame.buf[0..frame.len]
+    var sent: usize = 0
+    var failed: usize = 0
+    var s = start_shard
+    while s < limit {
+        var mask = hub.shards[s].active
+        while mask != 0u64 {
+            let slot = ctzU64(mask)
+            if !filter_room || hub.shards[s].room_id[slot] == room_id {
+                let fd = hub.shards[s].fds[slot]
+                if writeFrameAll(fd, packet, timeout_ms) {
+                    sent += 1
+                } else {
+                    if failed < failed_out.len {
+                        failed_out[failed] = makeHandle(s, slot)
+                    }
+                    failed += 1
+                }
+            }
+            mask &= mask - 1u64
+        }
+        s += 1
+    }
+    return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
+}
+
+func copyFailedLane(mut dst: []mut usize, dst_pos: usize, src: []usize, count: usize) -> usize {
+    var limit = count
+    if limit > src.len {
+        limit = src.len
+    }
+    var out = dst_pos
+    for i in 0..limit {
+        if out >= dst.len {
+            break
+        }
+        dst[out] = src[i]
+        out += 1
+    }
+    return out
+}
+
+func broadcastParallel8Impl(hub: &ShardedHub, room_id: u32, filter_room: bool, frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
+    guard frame.IsValid() else {
+        return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
+    }
+    var f0: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f1: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f2: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f3: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f4: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f5: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f6: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f7: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var s0: BroadcastStats
+    var s1: BroadcastStats
+    var s2: BroadcastStats
+    var s3: BroadcastStats
+    var s4: BroadcastStats
+    var s5: BroadcastStats
+    var s6: BroadcastStats
+    var s7: BroadcastStats
+    par {
+        { s0 = broadcastShardRange(hub, 0, 8, room_id, filter_room, frame, timeout_ms, f0[..]) }
+        { s1 = broadcastShardRange(hub, 8, 16, room_id, filter_room, frame, timeout_ms, f1[..]) }
+        { s2 = broadcastShardRange(hub, 16, 24, room_id, filter_room, frame, timeout_ms, f2[..]) }
+        { s3 = broadcastShardRange(hub, 24, 32, room_id, filter_room, frame, timeout_ms, f3[..]) }
+        { s4 = broadcastShardRange(hub, 32, 40, room_id, filter_room, frame, timeout_ms, f4[..]) }
+        { s5 = broadcastShardRange(hub, 40, 48, room_id, filter_room, frame, timeout_ms, f5[..]) }
+        { s6 = broadcastShardRange(hub, 48, 56, room_id, filter_room, frame, timeout_ms, f6[..]) }
+        { s7 = broadcastShardRange(hub, 56, 64, room_id, filter_room, frame, timeout_ms, f7[..]) }
+    }
+    var pos: usize = 0
+    pos = copyFailedLane(failed_out, pos, f0[..], s0.failed)
+    pos = copyFailedLane(failed_out, pos, f1[..], s1.failed)
+    pos = copyFailedLane(failed_out, pos, f2[..], s2.failed)
+    pos = copyFailedLane(failed_out, pos, f3[..], s3.failed)
+    pos = copyFailedLane(failed_out, pos, f4[..], s4.failed)
+    pos = copyFailedLane(failed_out, pos, f5[..], s5.failed)
+    pos = copyFailedLane(failed_out, pos, f6[..], s6.failed)
+    let _end = copyFailedLane(failed_out, pos, f7[..], s7.failed)
+    let sent = s0.sent + s1.sent + s2.sent + s3.sent + s4.sent + s5.sent + s6.sent + s7.sent
+    let failed = s0.failed + s1.failed + s2.failed + s3.failed + s4.failed + s5.failed + s6.failed + s7.failed
+    return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
+}
+
+// BroadcastAllParallel8 fans out a single pre-encoded frame across 8 disjoint
+// 8-shard lanes (0..8, 8..16, ..., 56..64) using Kuda's par with zero shared
+// mutable state during fanout. Failed handles are collected into 8 disjoint
+// [512]usize lane buffers and copied into failed_out after the par barrier.
+func (hub: &ShardedHub) BroadcastAllParallel8(frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
+    return broadcastParallel8Impl(hub, 0u32, false, frame, timeout_ms, failed_out)
+}
+
+// BroadcastRoomParallel8 fans out a single pre-encoded frame to active clients
+// in room_id across 8 disjoint 8-shard lanes, collecting failed handles after
+// the par barrier.
+func (hub: &ShardedHub) BroadcastRoomParallel8(room_id: u32, frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
+    return broadcastParallel8Impl(hub, room_id, true, frame, timeout_ms, failed_out)
+}
+
+func broadcastParallel8AndClose(ro_hub: &ShardedHub, frame: &EncodedFrame, timeout_ms: i32, mut f0: []mut usize, mut f1: []mut usize, mut f2: []mut usize, mut f3: []mut usize, mut f4: []mut usize, mut f5: []mut usize, mut f6: []mut usize, mut f7: []mut usize, out_stats: &mut [8]BroadcastStats) uses /net:rw {
+    var s0: BroadcastStats
+    var s1: BroadcastStats
+    var s2: BroadcastStats
+    var s3: BroadcastStats
+    var s4: BroadcastStats
+    var s5: BroadcastStats
+    var s6: BroadcastStats
+    var s7: BroadcastStats
+    par {
+        { s0 = broadcastShardRange(ro_hub, 0, 8, 0u32, false, frame, timeout_ms, f0) }
+        { s1 = broadcastShardRange(ro_hub, 8, 16, 0u32, false, frame, timeout_ms, f1) }
+        { s2 = broadcastShardRange(ro_hub, 16, 24, 0u32, false, frame, timeout_ms, f2) }
+        { s3 = broadcastShardRange(ro_hub, 24, 32, 0u32, false, frame, timeout_ms, f3) }
+        { s4 = broadcastShardRange(ro_hub, 32, 40, 0u32, false, frame, timeout_ms, f4) }
+        { s5 = broadcastShardRange(ro_hub, 40, 48, 0u32, false, frame, timeout_ms, f5) }
+        { s6 = broadcastShardRange(ro_hub, 48, 56, 0u32, false, frame, timeout_ms, f6) }
+        { s7 = broadcastShardRange(ro_hub, 56, 64, 0u32, false, frame, timeout_ms, f7) }
+    }
+    out_stats[0] = s0
+    out_stats[1] = s1
+    out_stats[2] = s2
+    out_stats[3] = s3
+    out_stats[4] = s4
+    out_stats[5] = s5
+    out_stats[6] = s6
+    out_stats[7] = s7
+}
+
+// BroadcastEncodedParallel8DropFailed fans out a single pre-encoded frame
+// across 8 disjoint 8-shard lanes using par, writing failed handles into 8
+// disjoint [512]usize lane buffers, then merges stats and closes/removes all
+// failed sockets strictly after the par barrier.
+func (hub: &mut ShardedHub) BroadcastEncodedParallel8DropFailed(frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+    guard frame.IsValid() else {
+        return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
+    }
+    var f0: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f1: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f2: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f3: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f4: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f5: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f6: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var f7: [SHARDED_HUB_LANE_FAILED_CAP]usize
+    var stats: [8]BroadcastStats
+    broadcastParallel8AndClose(hub, frame, timeout_ms, f0[..], f1[..], f2[..], f3[..], f4[..], f5[..], f6[..], f7[..], &mut stats)
+    if stats[0].failed > 0 { hub.RemoveAndCloseFailed(f0[..], stats[0].failed) }
+    if stats[1].failed > 0 { hub.RemoveAndCloseFailed(f1[..], stats[1].failed) }
+    if stats[2].failed > 0 { hub.RemoveAndCloseFailed(f2[..], stats[2].failed) }
+    if stats[3].failed > 0 { hub.RemoveAndCloseFailed(f3[..], stats[3].failed) }
+    if stats[4].failed > 0 { hub.RemoveAndCloseFailed(f4[..], stats[4].failed) }
+    if stats[5].failed > 0 { hub.RemoveAndCloseFailed(f5[..], stats[5].failed) }
+    if stats[6].failed > 0 { hub.RemoveAndCloseFailed(f6[..], stats[6].failed) }
+    if stats[7].failed > 0 { hub.RemoveAndCloseFailed(f7[..], stats[7].failed) }
+    var sent: usize = 0
+    var failed: usize = 0
+    for i in 0..SHARDED_HUB_LANES {
+        sent += stats[i].sent
+        failed += stats[i].failed
+    }
+    return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
+}
+
+func ShardedLaneRangeValid(start_shard: u64, end_shard: u64, total_shards: u64, lane_cap: u64) -> bool {
+    return total_shards == 64u64 && lane_cap == 512u64 && ((start_shard == 0u64 && end_shard == 8u64) || (start_shard == 8u64 && end_shard == 16u64) || (start_shard == 16u64 && end_shard == 24u64) || (start_shard == 24u64 && end_shard == 32u64) || (start_shard == 32u64 && end_shard == 40u64) || (start_shard == 40u64 && end_shard == 48u64) || (start_shard == 48u64 && end_shard == 56u64) || (start_shard == 56u64 && end_shard == 64u64))
+}
+
+func ShardedLanesDisjoint(s1: u64, e1: u64, s2: u64, e2: u64) -> bool {
+    return e1 <= s2 || e2 <= s1
+}
+
+// Disjoint 8-lane ranges (0..8, 8..16, ..., 56..64) and 512-slot lane buffers
+// are enforced at call sites in broadcastParallel8Impl / broadcastParallel8AndClose;
+// ShardedLaneRangeValid proves exact 8-shard width, lane alignment, upper bound,
+// and pairwise disjointness across distinct lane starts.
+verify "ShardedHub 8-lane partition covers 64 shards in disjoint 8-shard aligned spans"(s1: u64, e1: u64, s2: u64, e2: u64) {
+    verify.invariant(!ShardedLaneRangeValid(s1, e1, 64u64, 512u64) || e1 <= 64u64, "lane end stays within 64 shards")
+    verify.invariant(!ShardedLaneRangeValid(s1, e1, 64u64, 512u64) || s1 < e1, "lane span is strictly non-empty")
+    verify.invariant(!ShardedLaneRangeValid(s1, e1, 64u64, 512u64) || s1 < 64u64, "lane start strictly below 64")
+    verify.invariant(!ShardedLaneRangeValid(s1, e1, 64u64, 512u64) || !ShardedLaneRangeValid(s2, e2, 64u64, 512u64) || s1 == s2 || ShardedLanesDisjoint(s1, e1, s2, e2), "distinct aligned 8-shard lanes are strictly disjoint")
 }
 
 func ShardedFrameBoundsValid(hdr_len: u64, payload_len: u64, total_len: u64, max_cap: u64) -> bool {

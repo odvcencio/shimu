@@ -1,0 +1,109 @@
+pkg server
+
+import (
+    std.http
+    std.text
+    "github.com/odvcencio/shimu/web/graph"
+    "github.com/odvcencio/shimu/web/kdb"
+)
+
+struct SiteKdbState {
+    rev: u32,
+    counter: i64,
+    lastFrame: [512]u8,
+    lastFrameLen: usize,
+    g: graph.Graph,
+    hub: graph.ScopedHub,
+    initialized: bool,
+}
+
+var gSiteKdb: SiteKdbState
+
+func siteHexByte(v: u8, mut out: []mut u8, pos: usize) -> usize {
+    let hex = b"0123456789abcdef"
+    out[pos] = hex[(v >> 4u8) as usize]
+    out[pos + 1] = hex[(v & 15u8) as usize]
+    return pos + 2
+}
+
+func encodeSiteKdbFrame() {
+    var w: kdb.Writer
+    guard w.Init(gSiteKdb.lastFrame[..]) else { return }
+    let _ = w.SetRevision(gSiteKdb.rev)
+    var numBuf: [24]u8
+    let numBytes = if gSiteKdb.counter >= 0 {
+        text.FormatU64(gSiteKdb.counter as u64, numBuf[..]) ?? b"0"
+    } else {
+        b"0"
+    }
+    let parity: []u8 = if (gSiteKdb.counter & 1) == 0 { b"even" } else { b"odd" }
+    let _ = w.Text(kdb.HashID(b"counter"), numBytes)
+    let _ = w.Text(kdb.HashID(b"status"), parity)
+    let _ = w.Attr(kdb.HashID(b"banner"), b"data-state", parity)
+    gSiteKdb.lastFrameLen = w.Finish()
+}
+
+func ensureSiteKdbInit() {
+    if !gSiteKdb.initialized {
+        gSiteKdb.rev = 1u32
+        gSiteKdb.counter = 0
+        gSiteKdb.initialized = true
+        encodeSiteKdbFrame()
+    }
+}
+
+func formatSiteKdbJson(mut out: []mut u8) -> usize {
+    let parity: []u8 = if (gSiteKdb.counter & 1) == 0 { b"even" } else { b"odd" }
+    var p = text.Put(out, 0, b"{\"ok\":true,\"rev\":")
+    p = sitePutU64(out, p, gSiteKdb.rev as u64)
+    p = text.Put(out, p, b",\"counter\":")
+    p = sitePutU64(out, p, if gSiteKdb.counter >= 0 { gSiteKdb.counter as u64 } else { 0u64 })
+    p = text.Put(out, p, b",\"parity\":\"")
+    p = text.Put(out, p, parity)
+    p = text.Put(out, p, b"\",\"frameBytes\":")
+    p = sitePutU64(out, p, gSiteKdb.lastFrameLen as u64)
+    p = text.Put(out, p, b",\"magic\":\"KDB1\",\"frameHex\":\"")
+    for i in 0..gSiteKdb.lastFrameLen {
+        if i > 0 { out[p] = 32u8
+p += 1 }
+        p = siteHexByte(gSiteKdb.lastFrame[i], out, p)
+    }
+    return text.Put(out, p, b"\"}")
+}
+
+func siteTryKdbRoutes(res: &http.Response, req: &http.Request) -> bool uses /net:rw {
+    let target = req.target
+    let qPos = text.Find(target, b"?")
+    let path = if qPos.has_val { target[0..qPos.val] } else { target }
+    if !text.Equal(path, b"/api/kdb/state") && !text.Equal(path, b"/api/kdb/mutate") {
+        return false
+    }
+    ensureSiteKdbInit()
+    if text.Equal(path, b"/api/kdb/mutate") {
+        var delta: i64 = 1
+        let dQ = siteQueryParam(target, b"delta")
+        if dQ.has_val {
+            if text.Equal(dQ.val, b"-1") { delta = -1 }
+            else if text.Equal(dQ.val, b"0") { delta = 0 }
+        }
+        let nextVal = gSiteKdb.counter + delta
+        if nextVal >= 0 && nextVal <= 1000000 {
+            gSiteKdb.counter = nextVal
+        }
+        gSiteKdb.rev += 1u32
+        var keyBuf: [24]u8
+        let valBytes = text.FormatU64(gSiteKdb.counter as u64, keyBuf[..]) ?? b"0"
+        let mutOp = graph.NewKvSet(b"kdb:counter", valBytes)
+        let _ = graph.PropagateCommitted(&mut gSiteKdb.g, &mut gSiteKdb.hub, &mutOp, gSiteKdb.rev as u64)
+        encodeSiteKdbFrame()
+    }
+    let fmtQ = siteQueryParam(target, b"format")
+    if fmtQ.has_val && text.Equal(fmtQ.val, b"kdb") {
+        siteSendBin(res.fd, b"application/octet-stream", b"X-KDB-Magic: KDB1", gSiteKdb.lastFrame[0..gSiteKdb.lastFrameLen])
+        return true
+    }
+    var j: [2048]u8
+    let jn = formatSiteKdbJson(j[..])
+    siteSendBin(res.fd, b"application/json", b"X-KDB-Magic: KDB1", j[0..jn])
+    return true
+}
