@@ -1064,7 +1064,9 @@ test "Multi-table @schema DDL, from/writes inference, deduplication, RBAC, and f
     assert(gn.err == 0)
     assert(text.Find(gbuf[0..gn.val], b"func SchemaSQL()").is_some())
     assert(text.Find(gbuf[0..gn.val], b"func PollReplicaUpdates(").is_some())
-    assert(text.Find(gbuf[0..gn.val], b"graph.PollAndIngestCommitLog(").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"graph.PollAndIngestAdaptive(").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"isRetryableSeqConflict(").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"guard graph.SeedReplicaCursorFromDb(").is_some())
     assert(text.Find(gbuf[0..gn.val], b"graph.RecordCommitLogEntry(").is_some())
     assert(text.Find(gbuf[0..gn.val], b"graph.ConfirmCommitLogSeq(").is_some())
     // Schema-aware SQL uses declared PK and value columns (not hardcoded k/v).
@@ -1072,6 +1074,35 @@ test "Multi-table @schema DDL, from/writes inference, deduplication, RBAC, and f
     assert(text.Find(gbuf[0..gn.val], b"buildSchemaUpdateSQL(b\"tasks\", b\"id\", b\"title\"").is_some())
     assert(text.Find(gbuf[0..gn.val], b"buildSchemaInsertSQL(b\"tasks\", b\"id\", b\"title\"").is_some())
     assert(text.Find(gbuf[0..gn.val], b"hydrateQueryFromSchemaDb(cfg, b\"users\", b\"id\", b\"name\"").is_some())
+
+    // Reordering queries MUST preserve each query's stable deterministic integer PK.
+    let ord1 = b"@schema tasks { id: int pk, title: text }\n@query alpha from(tasks) { initial: \"0\" }\n@query beta from(tasks) { initial: \"0\" }\n@action save writes(tasks) role(editor) {}\n"
+    let ord2 = b"@schema tasks { id: int pk, title: text }\n@query beta from(tasks) { initial: \"0\" }\n@query alpha from(tasks) { initial: \"0\" }\n@action save writes(tasks) role(editor) {}\n"
+    var g1: [49152]u8
+    var g2: [49152]u8
+    var p1: SplitPlan
+    var p2: SplitPlan
+    assert(SplitSource(b"pages/ord1.kdm", ord1, &mut p1) && SplitSource(b"pages/ord2.kdm", ord2, &mut p2))
+    let n1 = EmitGraphGen(&p1, ord1, g1[..])
+    let n2 = EmitGraphGen(&p2, ord2, g2[..])
+    assert(n1.err == 0 && n2.err == 0)
+    var pk_a_buf: [32]u8
+    let pk_a_len = putU64(pk_a_buf[..], 0, stableQueryIntPk(b"alpha"))
+    var needle_a: [96]u8
+    var na = text.Put(needle_a[..], 0, b"b\"alpha\", b\"")
+    // Search for the stable PK literal in both emitted graphs (order-independent!).
+    var pk_needle: [32]u8
+    var pn = text.Put(pk_needle[..], 0, b"b\"")
+    pn = text.Put(pk_needle[..], pn, pk_a_buf[0..pk_a_len])
+    pn = text.Put(pk_needle[..], pn, b"\", true")
+    assert(text.Find(g1[0..n1.val], pk_needle[0..pn]).is_some() && text.Find(g2[0..n2.val], pk_needle[0..pn]).is_some())
+    let _ = na
+
+    // 1-column @schema and reserved DDL keyword `check` fail closed.
+    let one_col = b"@schema single { id: int pk }\n"
+    assert(!SplitSource(b"pages/one_col.kdm", one_col, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
+    let kw_check = b"@schema check { id: int pk, v: text }\n"
+    assert(!SplitSource(b"pages/kw_check.kdm", kw_check, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
 
     // Inference-only program (no explicit invalidates(), no @derive, no @live) activates reactivity.
     let infer_only = b"@schema tasks { id: int pk, title: text }\n@query tasks_list from(tasks) { initial: \"0\" }\n@action save_task writes(tasks) role(editor) {}\n"
@@ -1086,23 +1117,23 @@ test "Multi-table @schema DDL, from/writes inference, deduplication, RBAC, and f
     assert(!SplitSource(b"pages/schema_key.kdm", schema_key, &mut plan) && plan.has_schema_error)
 
     // Undeclared table in from() and writes() fails closed.
-    let bad_from = b"@schema tasks { id: int pk }\n@query q from(missing) { initial: \"0\" }\n"
+    let bad_from = b"@schema tasks { id: int pk, title: text }\n@query q from(missing) { initial: \"0\" }\n"
     assert(!SplitSource(b"pages/bad_from.kdm", bad_from, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
-    let bad_writes = b"@schema tasks { id: int pk }\n@query q from(tasks) { initial: \"0\" }\n@action a writes(ghost) role(editor) {}\n"
+    let bad_writes = b"@schema tasks { id: int pk, title: text }\n@query q from(tasks) { initial: \"0\" }\n@action a writes(ghost) role(editor) {}\n"
     assert(!SplitSource(b"pages/bad_writes.kdm", bad_writes, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
 
     // Cross-table write without role(...) fails closed with ERR_SPLIT_RBAC.
-    let no_role = b"@schema users { id: int pk }\n@schema tasks { id: int pk }\n@query q from(tasks) { initial: \"0\" }\n@action a writes(tasks) {}\n"
+    let no_role = b"@schema users { id: int pk, name: text }\n@schema tasks { id: int pk, title: text }\n@query q from(tasks) { initial: \"0\" }\n@action a writes(tasks) {}\n"
     assert(!SplitSource(b"pages/no_role.kdm", no_role, &mut plan) && plan.has_cross_table_rbac_violation && plan.error_code == ERR_SPLIT_RBAC)
 
     // Reserved table names (shimu_commit_log, select), empty table, duplicate table/col, multiple PKs rejected.
-    let res_log = b"@schema shimu_commit_log { seq: int pk }\n"
+    let res_log = b"@schema shimu_commit_log { seq: int pk, v: text }\n"
     assert(!SplitSource(b"pages/res_log.kdm", res_log, &mut plan) && plan.has_schema_error)
-    let res_sel = b"@schema select { id: int pk }\n"
+    let res_sel = b"@schema select { id: int pk, v: text }\n"
     assert(!SplitSource(b"pages/res_sel.kdm", res_sel, &mut plan) && plan.has_schema_error)
     let empty_tbl = b"@schema tasks {}\n"
     assert(!SplitSource(b"pages/empty_tbl.kdm", empty_tbl, &mut plan) && plan.has_schema_error)
-    let dup_tbl = b"@schema tasks { id: int pk }\n@schema tasks { x: int }\n"
+    let dup_tbl = b"@schema tasks { id: int pk, title: text }\n@schema tasks { x: int, y: text }\n"
     assert(!SplitSource(b"pages/dup_tbl.kdm", dup_tbl, &mut plan) && plan.has_schema_error)
     let dup_col = b"@schema tasks { id: int pk, id: text }\n"
     assert(!SplitSource(b"pages/dup_col.kdm", dup_col, &mut plan) && plan.has_schema_error)
@@ -1116,7 +1147,7 @@ test "Multi-table @schema DDL, from/writes inference, deduplication, RBAC, and f
     assert(!SplitSource(b"pages/too_long.kdm", too_long, &mut plan) && plan.has_schema_error)
 
     // SPLIT_MAX_TABLES (8) and SPLIT_MAX_COLS (16) overflow rejected.
-    let nine_tbl = b"@schema t1 { id: int }\n@schema t2 { id: int }\n@schema t3 { id: int }\n@schema t4 { id: int }\n@schema t5 { id: int }\n@schema t6 { id: int }\n@schema t7 { id: int }\n@schema t8 { id: int }\n@schema t9 { id: int }\n"
+    let nine_tbl = b"@schema t1 { id: int pk, v: text }\n@schema t2 { id: int pk, v: text }\n@schema t3 { id: int pk, v: text }\n@schema t4 { id: int pk, v: text }\n@schema t5 { id: int pk, v: text }\n@schema t6 { id: int pk, v: text }\n@schema t7 { id: int pk, v: text }\n@schema t8 { id: int pk, v: text }\n@schema t9 { id: int pk, v: text }\n"
     assert(!SplitSource(b"pages/nine.kdm", nine_tbl, &mut plan) && plan.has_schema_error && plan.truncated)
     let seventeen_cols = b"@schema wide { c1: int, c2: int, c3: int, c4: int, c5: int, c6: int, c7: int, c8: int, c9: int, c10: int, c11: int, c12: int, c13: int, c14: int, c15: int, c16: int, c17: int }\n"
     assert(!SplitSource(b"pages/wide.kdm", seventeen_cols, &mut plan) && plan.has_schema_error && plan.truncated)

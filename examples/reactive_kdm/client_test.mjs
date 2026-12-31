@@ -307,6 +307,8 @@ function b64ToBytes(b64) {
     cFallback.applyWasmReducer("0", 2, "1") !== "-1" ||
     cFallback.applyWasmReducer("9223372036854775807", 1, "1") !== "" ||
     cFallback.applyWasmReducer("-9223372036854775808", 2, "1") !== "" ||
+    cFallback.applyWasmReducer("9223372036854775808", 1, "1") !== "" ||
+    cFallback.applyWasmReducer("-9223372036854775809", 2, "1") !== "" ||
     cFallback.applyWasmReducer("2", 0, "9") !== "9"
   ) {
     throw new Error("deterministic BigInt JS fallback mismatch");
@@ -335,6 +337,8 @@ function b64ToBytes(b64) {
       cFallback.applyWasmReducer("0", 2, "1") !== "-1" ||
       cFallback.applyWasmReducer("9223372036854775807", 1, "1") !== "" ||
       cFallback.applyWasmReducer("-9223372036854775808", 2, "1") !== "" ||
+      cFallback.applyWasmReducer("9223372036854775808", 1, "1") !== "" ||
+      cFallback.applyWasmReducer("-9223372036854775809", 2, "1") !== "" ||
       cFallback.applyWasmReducer("2", 0, "42") !== "42"
     ) {
       throw new Error("wasm i64 optimistic_reduce mismatch");

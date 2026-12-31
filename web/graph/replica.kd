@@ -50,8 +50,12 @@ func AdvanceCursorSeq(last_seq: u64, entry_seq: u64) -> u64 {
     return last_seq
 }
 
+func CanStageCommitLogEntry(seq: u64, origin_len: u64, key_len: u64) -> bool {
+    return seq > 0u64 && origin_len > 0u64 && origin_len <= 32u64 && key_len > 0u64 && key_len <= 96u64
+}
+
 func ShouldRecordCommitLog(db_committed: bool, seq: u64, origin_len: u64, key_len: u64) -> bool {
-    return db_committed && seq > 0u64 && origin_len > 0u64 && origin_len <= 32u64 && key_len > 0u64 && key_len <= 96u64
+    return db_committed && CanStageCommitLogEntry(seq, origin_len, key_len)
 }
 
 struct CommitLogEntry {
@@ -158,7 +162,7 @@ func BuildCommitLogInsertSQL(entry: &CommitLogEntry, mut out: []mut u8) -> usize
     let origin = entry.Origin()
     let key = entry.NodeKey()
     let val = entry.Value()
-    guard ShouldRecordCommitLog(true, entry.seq, origin.len as u64, key.len as u64) else {
+    guard CanStageCommitLogEntry(entry.seq, origin.len as u64, key.len as u64) else {
         fail deltadb.ClientErr.BadArgument
     }
     guard val.len <= MAX_VAL_LEN && text.FindByte(origin, 0u8).is_none() && text.FindByte(key, 0u8).is_none() && text.FindByte(val, 0u8).is_none() else {
@@ -338,15 +342,16 @@ func SeedReplicaCursorFromDb(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor) 
     return true
 }
 
-// ConfirmCommitLogSeq advances the durable cursor state ONLY after COMMIT succeeds.
+// ConfirmCommitLogSeq advances ONLY the local write-allocation hint
+// (`next_local_seq`) after COMMIT succeeds. It MUST NOT advance `last_seq`
+// (the remote ingestion cursor), otherwise a local write at seq=2 would
+// permanently skip an unpolled remote commit at seq=1.
 func ConfirmCommitLogSeq(cur: &mut ReplicaSyncCursor, pending: &mut PendingCommit) -> bool {
     guard CanConfirmCommit(pending.active, pending.seq) else {
         return false
     }
-    let next = AdvanceCursorSeq(cur.last_seq, pending.seq)
-    cur.last_seq = next
-    if cur.last_seq < 0xffffffffffffffffu64 && cur.next_local_seq <= cur.last_seq {
-        cur.next_local_seq = cur.last_seq + 1u64
+    if pending.seq < 0xffffffffffffffffu64 {
+        cur.next_local_seq = AdvanceCursorSeq(cur.next_local_seq, pending.seq + 1u64)
     }
     pending.active = false
     return true
@@ -486,6 +491,26 @@ func PollAndIngestCommitLog(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor, m
     return IngestCommitLogEntries(cur, entries[0..pr.val], g, hub, now_ms)
 }
 
+// PollAndIngestAdaptive adaptively halves the batch limit (32 -> 16 -> ... -> 1)
+// whenever propagation overflows, guaranteeing forward progress even when
+// consecutive large updates exceed MAX_FRAME_LEN.
+func PollAndIngestAdaptive(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor, mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> ReplicaPollResult uses /net:rw, /clock:ro {
+    var limit = MAX_SYNC_BATCH
+    var last_res = emptyReplicaPollResult(cur.last_seq, g.revision)
+    while limit >= 1 {
+        let r = PollAndIngestCommitLog(cfg, cur, g, hub, limit, now_ms)
+        if r.ok {
+            return r
+        }
+        if !r.overflow || limit == 1 {
+            return r
+        }
+        last_res = r
+        limit = limit / 2
+    }
+    return last_res
+}
+
 verify "CanIngestCommit rejects self-echo and stale or duplicate sequences"(last_seq: u64, entry_seq: u64, is_self: bool) {
     verify.invariant(!is_self || !CanIngestCommit(last_seq, entry_seq, is_self), "self-origin commit is never ingested")
     verify.invariant(!CanIngestCommit(last_seq, entry_seq, is_self) || entry_seq > last_seq, "only strictly newer seq is ingested")
@@ -501,6 +526,8 @@ verify "ShouldAdvanceCursorOnProp and CanConfirmCommit guard cursor updates"(pro
 }
 
 verify "CursorSeqValid and ShouldRecordCommitLog enforce monotonicity and bounds"(last_seq: u64, entry_seq: u64, next_seq: u64, committed: bool, seq: u64, origin_len: u64, key_len: u64) {
+    verify.invariant(entry_seq > last_seq || CursorSeqValid(last_seq, entry_seq, last_seq), "holding last_seq satisfies CursorSeqValid")
+    verify.invariant(!(entry_seq > last_seq) || CursorSeqValid(last_seq, entry_seq, entry_seq), "advancing to entry_seq satisfies CursorSeqValid")
     verify.invariant(!CursorSeqValid(last_seq, entry_seq, next_seq) || next_seq >= last_seq, "cursor never regresses")
     verify.invariant(!CursorSeqValid(last_seq, entry_seq, next_seq) || next_seq >= entry_seq, "cursor covers observed seq")
     verify.invariant(committed || !ShouldRecordCommitLog(committed, seq, origin_len, key_len), "uncommitted write never logs")
