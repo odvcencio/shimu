@@ -2,7 +2,9 @@
 
 Build Nightwatch, a small observing log. You’ll save a sighting, add an HTML page and load data from a Kuda function. If you already have a project, jump to [the API reference](/docs/api) or [find a guide](/docs/search).
 
-You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) on your path and a checkout of [Shimu](https://github.com/odvcencio/shimu). Use the compiler revision pinned in [Shimu’s CI workflow](https://github.com/odvcencio/shimu/blob/main/.github/workflows/ci.yml) to reproduce its build.
+You need Linux on x86-64, [Kuda](https://github.com/odvcencio/kuda) (`v0.23.0`, zero legacy compiler gaps) on your path and a checkout of [Shimu](https://github.com/odvcencio/shimu). Use the compiler revision pinned in [Shimu’s CI workflow](https://github.com/odvcencio/shimu/blob/main/.github/workflows/ci.yml) to reproduce its build.
+
+Shimu enforces a strict **3-layer boundary** in CI: Layer 1 (`web/`, `net/`, `ui/`, `slides/`, `desktop/`, `bytes/`) may import Layer 2 (`scene3d/`, `assetpipe/`, `det/`, `field/`, `bytes/imgdiff/`) but never Layer 3 (`game/`, `sim/`, `physics/`, `netplay/`, `animation/`, `audio/`). Privileged capabilities stay isolated in dedicated leaf packages (`input/sender` for `/window:rw`, `web/cgi/gpuworker` for `/gpu:rw`).
 
 ## Start the app
 
