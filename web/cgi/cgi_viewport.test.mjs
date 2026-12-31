@@ -1214,6 +1214,7 @@ test('glTF PBR scene switch, 3D transform gizmo drag/reset, and transform 400 er
   const calls = [];
   let rejectTransform = false;
   let serverTransforms = [];
+  let holdTransform = null;
   globalThis.fetch = async (url, opts) => {
     calls.push({ url, method: opts?.method || 'GET', body: opts?.body || '' });
     if (url.includes('/cgi/gltf')) {
@@ -1225,6 +1226,11 @@ test('glTF PBR scene switch, 3D transform gizmo drag/reset, and transform 400 er
     if (url.includes('/cgi/transform')) {
       if (rejectTransform) {
         return { ok: false, status: 400, json: async () => ({ ok: false }) };
+      }
+      if (holdTransform && (opts?.method || 'GET') === 'GET') {
+        const snap = holdTransform;
+        holdTransform = null;
+        return snap.promise;
       }
       return { ok: true, json: async () => ({ ok: true, transforms: serverTransforms }) };
     }
@@ -1289,6 +1295,20 @@ test('glTF PBR scene switch, 3D transform gizmo drag/reset, and transform 400 er
     assert.equal(vp.state.poses['1'].tx, 1.75);
     assert.equal(vp.state.poses['1'].ryDeg, 15);
     assert.equal(vp.state.poses['1'].scale, 1.1);
+
+    // Delayed glTF pose response must NOT overwrite Studio state after switching scenes.
+    let resolveStale = null;
+    holdTransform = { promise: new Promise((r) => { resolveStale = r; }) };
+    const gltfPending = vp.setScene('gltf');
+    await new Promise((r) => setTimeout(r, 5));
+    serverTransforms = [];
+    await vp.setScene('studio');
+    resolveStale({ ok: true, json: async () => ({ ok: true, transforms: [{ instanceIdx: 1, tx: 9.5, ty: 0, tz: 0, rxDeg: 0, ryDeg: 0, rzDeg: 0, scale: 1 }, { instanceIdx: 2, tx: 8.5, ty: 0, tz: 0, rxDeg: 0, ryDeg: 0, rzDeg: 0, scale: 1 }] }) });
+    await gltfPending;
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(vp.state.scene, 'studio');
+    assert.equal(vp.state.tx, 0);
+    assert.equal(vp.state.poses['1'], undefined);
     serverTransforms = [];
 
     // Mode switch to rotate updates attribute & aria-pressed.
