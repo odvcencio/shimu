@@ -235,3 +235,116 @@ test "desktopBuild end-to-end cross-compilation emits valid ELF, Mach-O, and PE6
         fs.unlink(spec.BinPath().as_str())
     }
 }
+
+test "desktopRunParseArgs validates flags and rejects invalid options" {
+    var opts: DesktopRunOpts
+    let ok1 = ["run", "--headless", "--app", "./bin/app", "--app-id", "dev.shimu.demo", "--state-dir", "/tmp/shimu-desk", "--health", "/readyz", "--width", "1024", "--height", "768"]
+    assert(desktopRunParseArgs(ok1[..], &mut opts))
+    assert(opts.headless)
+    assert(text.Equal(opts.app_id[0..opts.app_id_len], b"dev.shimu.demo"))
+    assert(text.Equal(opts.health_path[0..opts.health_path_len], b"/readyz"))
+    assert(opts.width == 1024i32 && opts.height == 768i32)
+    let bad1 = ["--headless"]
+    assert(!desktopRunParseArgs(bad1[..], &mut opts))
+    let bad2 = ["run", "--width", "100"]
+    assert(!desktopRunParseArgs(bad2[..], &mut opts))
+    let bad3 = ["run", "--app-id", "bad/id"]
+    assert(!desktopRunParseArgs(bad3[..], &mut opts))
+    let bad4 = ["run", "--health", "no-slash"]
+    assert(!desktopRunParseArgs(bad4[..], &mut opts))
+}
+
+func desktopHeadlessCleanup(root: []u8) uses /fs:rw {
+    var p: [512]u8
+    let files = [b"srv.kd", b"srv", b"state/shimu-dev.shimu.smoke.lock", b"state/dev.shimu.smoke-window-state.json"]
+    for rel in files {
+        let n = join(p[..], root, rel)
+        if n <= p.len {
+            fs.unlink(p[0..n].as_str())
+        }
+    }
+    let sd = join(p[..], root, b"state")
+    if sd <= p.len {
+        fs.rmdir(p[0..sd].as_str())
+    }
+    fs.rmdir(root.as_str())
+}
+
+func runDesktopHeadlessSmoke() -> bool uses /clock:ro, /env:ro, /fs:rw, /io/stdout:wo, /net:rw, /proc:exec, /rand:ro {
+    var kuda_exe: [4096]u8
+    let kn = binary(kuda_exe[..], b"kuda")
+    guard kn > 0 && kn <= kuda_exe.len else {
+        return false
+    }
+    var rnd: [8]u8
+    guard os.random(rnd[..]).err == 0 else {
+        return false
+    }
+    var hex: [16]u8
+    let hn = formatHexBytes(rnd[..], hex[..])
+    var root_buf: [256]u8
+    var rn = text.Put(root_buf[..], 0, b"/tmp/shimu-desk-smoke-")
+    rn = text.Put(root_buf[..], rn, hex[0..hn])
+    guard rn <= 180 else {
+        return false
+    }
+    let root = root_buf[0..rn]
+    guard fs.mkdir_all(root.as_str()).err == 0 else {
+        return false
+    }
+    defer desktopHeadlessCleanup(root)
+    var src_path: [320]u8
+    let spn = join(src_path[..], root, b"srv.kd")
+    var bin_path: [320]u8
+    let bpn = join(bin_path[..], root, b"srv")
+    var state_dir: [320]u8
+    let sdn = join(state_dir[..], root, b"state")
+    guard spn <= src_path.len && bpn <= bin_path.len && sdn <= state_dir.len else {
+        return false
+    }
+    let srv_src = b"pkg main\nimport std.http\nfunc main() -> i32 uses /net:rw, /io/stdout:wo {\n    let l = http.Bind(\"127.0.0.1:0\")\n    if l.err != 0 { return 1 }\n    let listener = l.val\n    defer listener.Close()\n    let p = listener.LocalPort()\n    if p.err != 0 { return 1 }\n    println(\"READY {}\", p.val)\n    let c = net.accept_timeout(listener.fd, 5000)\n    if c.err != 0 { return 1 }\n    let conn = c.val\n    defer net.close(conn)\n    var req: [1024]u8\n    let _ = net.read_timeout(conn, req[..], 2000)\n    http.SendPlain(conn, 200, b\"\", b\"ok\")\n    return 0\n}\n"
+    guard desktopBuildWriteFile(src_path[0..spn], srv_src) else {
+        return false
+    }
+    var buildArgs: [4]str = ["build", "-o", bin_path[0..bpn].as_str(), src_path[0..spn].as_str()]
+    let built = proc.spawn(kuda_exe[0..kn].as_str(), buildArgs[..])
+    guard built.err == 0 && built.val == 0 else {
+        return false
+    }
+    // Run headless desktop host launcher.
+    var runArgs: [12]str = ["run", "--headless", "--app", bin_path[0..bpn].as_str(), "--app-id", "dev.shimu.smoke", "--state-dir", state_dir[0..sdn].as_str(), "--health", "/healthz", "--width", "1024"]
+    let rc = desktopRunCmd(runArgs[..])
+    guard rc == 0 else {
+        return false
+    }
+    // Lock file must be released on exit.
+    var lock_path: [384]u8
+    let lpn = join(lock_path[..], state_dir[0..sdn], b"shimu-dev.shimu.smoke.lock")
+    guard lpn <= lock_path.len && !exists(lock_path[0..lpn]) else {
+        return false
+    }
+    // Window state must be saved with requested width.
+    var state_path: [384]u8
+    let stn = join(state_path[..], state_dir[0..sdn], b"dev.shimu.smoke-window-state.json")
+    guard stn <= state_path.len && exists(state_path[0..stn]) else {
+        return false
+    }
+    let loaded = desktopLoadWindowState(state_path[0..stn])
+    guard loaded.is_some() && loaded.val.placement.width == 1024i32 else {
+        return false
+    }
+    // Second instance with pre-existing lock file must fail closed.
+    guard desktopAcquireLock(lock_path[0..lpn], 9999u64) else {
+        return false
+    }
+    guard desktopRunCmd(runArgs[..]) != 0 else {
+        return false
+    }
+    desktopReleaseLock(lock_path[0..lpn])
+    return true
+}
+
+test "desktopRunCmd headless smoke boots server, verifies HTTP, saves state, and enforces single-instance lock" uses /clock:ro, /env:ro, /fs:rw, /io/stdout:wo, /net:rw, /proc:exec, /rand:ro {
+    let ok = runDesktopHeadlessSmoke()
+    assert(ok)
+}

@@ -3,11 +3,14 @@ pkg main
 import (
     shimu.web.devtools
     shimu.web.placement
+    shimu.web.split
     shimu.web.studio
     std.http
     std.json
     std.text
 )
+
+const DEV_GRAPH_JSON_PATH: []u8 = b"/_shimu/dev/graph.json"
 
 var gDevPlanManifest: placement.PlacementManifest
 
@@ -16,6 +19,18 @@ var gDevPlanReport: placement.PlacementReport
 var gDevPlanJson: [32768]u8
 
 var gDevPlanJs: [devtools.PLACEMENT_OVERLAY_MAX_BYTES]u8
+
+var gDevGraphPlan: split.SplitPlan
+
+var gDevGraphSrc: [split.SPLIT_MAX_OUT_BYTES]u8
+
+var gDevGraphManifest: [split.SPLIT_MAX_OUT_BYTES]u8
+
+var gDevGraphJson: [65536]u8
+
+var gDevGraphLen: usize = 0
+
+var gDevGraphSeq: u64 = 0u64
 
 const (
     DevScript = "<script defer src=\"/_shimu/dev/client.js\"></script>"
@@ -126,6 +141,270 @@ func localHost(value: []u8) -> bool {
     return true
 }
 
+func devPutBool(mut out: []mut u8, pos: usize, v: bool) -> usize {
+    if v {
+        return text.Put(out, pos, b"true")
+    }
+    return text.Put(out, pos, b"false")
+}
+
+func devPutU64(mut out: []mut u8, pos: usize, v: u64) -> usize {
+    var digits: [24]u8
+    let s = text.FormatU64(v, digits[..]) ?? b"0"
+    return text.Put(out, pos, s)
+}
+
+func devGraphHasTable(names: &[32][48]u8, lens: &[32]usize, count: usize, candidate: []u8) -> bool {
+    for i in 0..count {
+        if text.Equal(names[i][0..lens[i]], candidate) {
+            return true
+        }
+    }
+    return false
+}
+
+func devCollectGraphTables(plan: &split.SplitPlan, names: &mut [32][48]u8, lens: &mut [32]usize) -> usize {
+    var count: usize = 0
+    if plan.default_table_len > 0 && count < 32 {
+        let tn = plan.default_table[0..plan.default_table_len]
+        if !devGraphHasTable(names, lens, count, tn) {
+            lens[count] = text.Put(names[count][..], 0, tn)
+            count += 1
+        }
+    }
+    for i in 0..plan.block_count {
+        let bl = &plan.blocks[i]
+        if bl.table_name_len > 0 && count < 32 {
+            let tn = bl.table_name[0..bl.table_name_len]
+            if !devGraphHasTable(names, lens, count, tn) {
+                lens[count] = text.Put(names[count][..], 0, tn)
+                count += 1
+            }
+        }
+    }
+    return count
+}
+
+func devPutCapArray(mut out: []mut u8, mut n: usize, caps: &placement.CapFlags) -> usize {
+    n = text.Byte(out, n, 91u8)
+    var first = true
+    let flags: [10]bool = [caps.cap_fs, caps.cap_net, caps.cap_env, caps.cap_proc, caps.cap_clock, caps.cap_rand, caps.cap_gpu, caps.cap_db_query, caps.cap_db_write, caps.cap_db_secret]
+    let labels: [10][]u8 = [b"fs", b"net", b"env", b"proc", b"clock", b"rand", b"gpu", b"db:query", b"db:write", b"db:secret"]
+    for i in 0..10 {
+        if flags[i] {
+            if !first {
+                n = text.Byte(out, n, 44u8)
+            }
+            n = splitCmdPutJsonStr(out, n, labels[i])
+            first = false
+        }
+    }
+    return text.Byte(out, n, 93u8)
+}
+
+// Formats the `/_shimu/dev/graph.json` payload exposing reactive nodes,
+// edges, referenced tables, capability flags, island byte budgets, and the
+// embedded `FormatSplitManifestJSON` output.
+func devFormatGraphJSON(
+    plan: &split.SplitPlan,
+    path: []u8,
+    seq: u64,
+    manifestJson: []u8,
+    mut out: []mut u8,
+) -> !usize {
+    var tableNames: [32][48]u8
+    var tableLens: [32]usize
+    let tableCount = devCollectGraphTables(plan, &mut tableNames, &mut tableLens)
+
+    var n: usize = 0
+    n = text.Put(out, n, b"{\"ok\":")
+    n = devPutBool(out, n, plan.safe)
+    n = text.Put(out, n, b",\"seq\":")
+    n = devPutU64(out, n, seq)
+    n = text.Put(out, n, b",\"path\":")
+    n = splitCmdPutJsonStr(out, n, path)
+    n = text.Put(out, n, b",\"component\":")
+    n = splitCmdPutJsonStr(out, n, plan.component_name[0..plan.component_name_len])
+    n = text.Put(out, n, b",\"is_reactive\":")
+    n = devPutBool(out, n, plan.is_reactive)
+    n = text.Put(out, n, b",\"safe\":")
+    n = devPutBool(out, n, plan.safe)
+    n = text.Put(out, n, b",\"error_code\":")
+    n = devPutU64(out, n, (if plan.error_code < 0 { 0 } else { plan.error_code }) as u64)
+    n = text.Put(out, n, b",\"error\":")
+    n = splitCmdPutJsonStr(out, n, plan.error_msg[0..plan.error_msg_len])
+
+    n = text.Put(out, n, b",\"nodes\":[")
+    for i in 0..plan.block_count {
+        if i > 0 {
+            n = text.Byte(out, n, 44u8)
+        }
+        let bl = &plan.blocks[i]
+        n = text.Put(out, n, b"{\"symbol\":")
+        n = splitCmdPutJsonStr(out, n, bl.symbol[0..bl.symbol_len])
+        n = text.Put(out, n, b",\"kind\":")
+        n = splitCmdPutJsonStr(out, n, split.BlockKindName(bl.kind))
+        n = text.Put(out, n, b",\"tier\":")
+        n = splitCmdPutJsonStr(out, n, placement.TierName(bl.tier))
+        n = text.Put(out, n, b",\"caps\":")
+        n = devPutCapArray(out, n, &bl.caps)
+        n = text.Put(out, n, b",\"cap_escape\":")
+        n = devPutBool(out, n, bl.cap_escape)
+        n = text.Put(out, n, b",\"leaked_symbol\":")
+        n = splitCmdPutJsonStr(out, n, bl.leaked_symbol[0..bl.leaked_symbol_len])
+        n = text.Put(out, n, b",\"role\":")
+        n = splitCmdPutJsonStr(out, n, bl.role[0..bl.role_len])
+        n = text.Put(out, n, b",\"table\":")
+        n = splitCmdPutJsonStr(out, n, bl.table_name[0..bl.table_name_len])
+        n = text.Byte(out, n, 125u8)
+    }
+    n = text.Put(out, n, b"],\"edges\":[")
+    for ei in 0..plan.dep_edge_count {
+        if ei > 0 {
+            n = text.Byte(out, n, 44u8)
+        }
+        let e = &plan.dep_edges[ei]
+        let from_b = &plan.blocks[e.from_block]
+        n = text.Put(out, n, b"{\"kind\":")
+        n = splitCmdPutJsonStr(out, n, split.EdgeKindName(e.kind))
+        n = text.Put(out, n, b",\"from\":")
+        n = splitCmdPutJsonStr(out, n, from_b.symbol[0..from_b.symbol_len])
+        n = text.Put(out, n, b",\"to\":")
+        n = splitCmdPutJsonStr(out, n, e.target_name[0..e.target_name_len])
+        n = text.Put(out, n, b",\"resolved\":")
+        n = devPutBool(out, n, e.resolved)
+        n = text.Byte(out, n, 125u8)
+    }
+    n = text.Put(out, n, b"],\"tables\":[")
+    for ti in 0..tableCount {
+        if ti > 0 {
+            n = text.Byte(out, n, 44u8)
+        }
+        n = splitCmdPutJsonStr(out, n, tableNames[ti][0..tableLens[ti]])
+    }
+    n = text.Put(out, n, b"],\"capabilities\":{\"has_cap_escape\":")
+    n = devPutBool(out, n, plan.has_cap_escape)
+    n = text.Put(out, n, b",\"has_leaked_symbol\":")
+    n = devPutBool(out, n, plan.has_leaked_symbol)
+    n = text.Put(out, n, b",\"has_dangling_invalidation\":")
+    n = devPutBool(out, n, plan.has_dangling_invalidation)
+    n = text.Put(out, n, b",\"has_dangling_optimistic\":")
+    n = devPutBool(out, n, plan.has_dangling_optimistic)
+    n = text.Put(out, n, b",\"has_dangling_read\":")
+    n = devPutBool(out, n, plan.has_dangling_read)
+    n = text.Put(out, n, b",\"placement_ok\":")
+    n = devPutBool(out, n, plan.placement_report.ok)
+    n = text.Put(out, n, b",\"errors\":")
+    n = devPutU64(out, n, plan.placement_report.error_count as u64)
+    n = text.Put(out, n, b",\"warnings\":")
+    n = devPutU64(out, n, plan.placement_report.warning_count as u64)
+    n = text.Put(out, n, b"},\"budgets\":{\"js_bytes\":")
+    n = devPutU64(out, n, plan.total_js_bytes)
+    n = text.Put(out, n, b",\"wasm_bytes\":")
+    n = devPutU64(out, n, plan.total_wasm_bytes)
+    n = text.Put(out, n, b",\"blocks\":")
+    n = devPutU64(out, n, plan.block_count as u64)
+    n = text.Put(out, n, b",\"static\":")
+    n = devPutU64(out, n, plan.static_count as u64)
+    n = text.Put(out, n, b",\"server\":")
+    n = devPutU64(out, n, plan.server_count as u64)
+    n = text.Put(out, n, b",\"island\":")
+    n = devPutU64(out, n, plan.island_count as u64)
+    n = text.Put(out, n, b",\"optimistic\":")
+    n = devPutU64(out, n, plan.optimistic_count as u64)
+    n = text.Put(out, n, b",\"wasm\":")
+    n = devPutU64(out, n, plan.wasm_count as u64)
+    n = text.Put(out, n, b",\"stage\":")
+    n = devPutU64(out, n, plan.stage_count as u64)
+    n = text.Put(out, n, b",\"edges\":")
+    n = devPutU64(out, n, plan.dep_edge_count as u64)
+    n = text.Put(out, n, b"}")
+    if manifestJson.len > 0 && n + manifestJson.len + 16 < out.len {
+        n = text.Put(out, n, b",\"manifest\":")
+        n = text.Put(out, n, manifestJson)
+    }
+    n = text.Byte(out, n, 125u8)
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func devFormatKdmGraphEvent(
+    plan: &split.SplitPlan,
+    path: []u8,
+    seq: u64,
+    mut out: []mut u8,
+) -> !usize {
+    var tableNames: [32][48]u8
+    var tableLens: [32]usize
+    let tableCount = devCollectGraphTables(plan, &mut tableNames, &mut tableLens)
+
+    var n: usize = 0
+    n = text.Put(out, n, b"{\"mode\":\"kdm_graph\",\"seq\":")
+    n = devPutU64(out, n, seq)
+    n = text.Put(out, n, b",\"path\":")
+    n = splitCmdPutJsonStr(out, n, path)
+    n = text.Put(out, n, b",\"component\":")
+    n = splitCmdPutJsonStr(out, n, plan.component_name[0..plan.component_name_len])
+    n = text.Put(out, n, b",\"safe\":")
+    n = devPutBool(out, n, plan.safe)
+    n = text.Put(out, n, b",\"is_reactive\":")
+    n = devPutBool(out, n, plan.is_reactive)
+    n = text.Put(out, n, b",\"nodes\":")
+    n = devPutU64(out, n, plan.block_count as u64)
+    n = text.Put(out, n, b",\"edges\":")
+    n = devPutU64(out, n, plan.dep_edge_count as u64)
+    n = text.Put(out, n, b",\"tables\":")
+    n = devPutU64(out, n, tableCount as u64)
+    n = text.Put(out, n, b",\"has_cap_escape\":")
+    n = devPutBool(out, n, plan.has_cap_escape)
+    n = text.Put(out, n, b",\"js_bytes\":")
+    n = devPutU64(out, n, plan.total_js_bytes)
+    n = text.Put(out, n, b",\"wasm_bytes\":")
+    n = devPutU64(out, n, plan.total_wasm_bytes)
+    n = text.Put(out, n, b",\"graphUrl\":\"/_shimu/dev/graph.json\"}")
+    guard n <= out.len else {
+        fail ERR_NOSPC
+    }
+    return n
+}
+
+func devSplitKdmToGraph(path: []u8, seq: u64, mut evOut: []mut u8) -> usize uses /fs:ro {
+    guard studio.RejectSymlinkPath(b".", path) else {
+        return 0
+    }
+    let rd = splitCmdReadFile(path, gDevGraphSrc[..])
+    if rd.err != 0 {
+        return 0
+    }
+    let src = gDevGraphSrc[0..rd.val]
+    let _ = split.SplitSource(path, src, &mut gDevGraphPlan)
+    let manRes = split.FormatSplitManifestJSON(&gDevGraphPlan, gDevGraphManifest[..])
+    var manifestSlice: []u8 = b""
+    if manRes.err == 0 {
+        manifestSlice = gDevGraphManifest[0..manRes.val]
+    }
+    let gn = devFormatGraphJSON(&gDevGraphPlan, path, seq, manifestSlice, gDevGraphJson[..])
+    if gn.err == 0 {
+        gDevGraphLen = gn.val
+        gDevGraphSeq = seq
+    }
+    let en = devFormatKdmGraphEvent(&gDevGraphPlan, path, seq, evOut)
+    if en.err != 0 {
+        return 0
+    }
+    return en.val
+}
+
+func devHandleGraphJSON(fd: i32) uses /net:rw {
+    if gDevGraphLen == 0 {
+        http.SendBytes(fd, 200, b"application/json; charset=utf-8", DevCache.bytes(), b"{\"ok\":true,\"seq\":0,\"path\":\"\",\"component\":\"\",\"is_reactive\":false,\"safe\":true,\"nodes\":[],\"edges\":[],\"tables\":[],\"capabilities\":{\"has_cap_escape\":false,\"has_leaked_symbol\":false,\"has_dangling_invalidation\":false,\"has_dangling_optimistic\":false,\"has_dangling_read\":false,\"placement_ok\":true,\"errors\":0,\"warnings\":0},\"budgets\":{\"js_bytes\":0,\"wasm_bytes\":0,\"blocks\":0,\"static\":0,\"server\":0,\"island\":0,\"optimistic\":0,\"wasm\":0,\"stage\":0,\"edges\":0}}")
+        return
+    }
+    http.SendBytes(fd, 200, b"application/json; charset=utf-8", DevCache.bytes(), gDevGraphJson[0..gDevGraphLen])
+}
+
 func devHandlePlanJSON(fd: i32) uses /fs:ro, /net:rw {
     var badges: devtools.PlacementBadges
     let res = devtools.BuildPlanOverlayPayloadWith(b".", false, &mut gDevPlanManifest, &mut gDevPlanReport, gDevPlanJson[..], &mut badges)
@@ -181,6 +460,10 @@ func (c: &mut DevConnection) Request(app: LocalApp, overlay: []u8, failure: []u8
     }
     if text.Equal(req.target, devtools.PLACEMENT_PLAN_JSON_PATH) {
         devHandlePlanJSON(fd)
+        return false
+    }
+    if text.Equal(req.target, DEV_GRAPH_JSON_PATH) {
+        devHandleGraphJSON(fd)
         return false
     }
     if text.Equal(req.target, devtools.PLACEMENT_OVERLAY_JS_PATH) {
@@ -599,6 +882,10 @@ func (c: &mut DevConnection) StudioRequest(
     }
     if text.Equal(req.target, devtools.PLACEMENT_PLAN_JSON_PATH) {
         devHandlePlanJSON(fd)
+        return false
+    }
+    if text.Equal(req.target, DEV_GRAPH_JSON_PATH) {
+        devHandleGraphJSON(fd)
         return false
     }
     if text.Equal(req.target, devtools.PLACEMENT_OVERLAY_JS_PATH) {

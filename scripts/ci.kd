@@ -562,10 +562,354 @@ func runVerifyShard(lane: usize) -> usize uses /proc:exec, /io/stdout:wo {
     return fails
 }
 
+// Subsystem boundary enforcement (Layer 1 MUST NOT import Layer 3) and
+// capability isolation verification across kuda.toml manifests.
+func isIdentChar(b: u8) -> bool {
+    return (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8 || b == 47u8 || b == 45u8
+}
+
+func isSpaceByte(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 13u8
+}
+
+func matchesForbiddenPrefix(spec: []u8, prefix: []u8) -> bool {
+    if spec.len < prefix.len || !text.Equal(spec[0..prefix.len], prefix) {
+        return false
+    }
+    return spec.len == prefix.len || spec[prefix.len] == BYTE_DOT || spec[prefix.len] == BYTE_SLASH
+}
+
+func isForbiddenLayer3Import(rawSpec: []u8) -> bool {
+    let spec = text.TrimAscii(rawSpec)
+    if spec.len == 0 {
+        return false
+    }
+    if matchesForbiddenPrefix(spec, b"shimu.web.audio") || matchesForbiddenPrefix(spec, b"shimu/web/audio") {
+        return false
+    }
+    return matchesForbiddenPrefix(spec, b"shimu.game") || matchesForbiddenPrefix(spec, b"shimu.sim") || matchesForbiddenPrefix(spec, b"shimu.physics") || matchesForbiddenPrefix(spec, b"shimu.netplay") || matchesForbiddenPrefix(spec, b"shimu.animation") || matchesForbiddenPrefix(spec, b"shimu.audio") || matchesForbiddenPrefix(spec, b"shimu/game") || matchesForbiddenPrefix(spec, b"shimu/sim") || matchesForbiddenPrefix(spec, b"shimu/physics") || matchesForbiddenPrefix(spec, b"shimu/netplay") || matchesForbiddenPrefix(spec, b"shimu/animation") || matchesForbiddenPrefix(spec, b"shimu/audio")
+}
+
+// Strip comments and string literals into `out`, preserving line boundaries
+// and updating `inBlockComment` across lines.
+func stripCodeLine(raw: []u8, inBlockComment: &mut bool, mut out: []mut u8) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    var quote: u8 = 0u8
+    while i < raw.len {
+        let c = raw[i]
+        if *inBlockComment {
+            if c == 42u8 && i + 1 < raw.len && raw[i + 1] == BYTE_SLASH {
+                *inBlockComment = false
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if quote != 0u8 {
+            if c == 92u8 && i + 1 < raw.len {
+                i += 2
+                continue
+            }
+            if c == quote {
+                quote = 0u8
+            }
+            i += 1
+            continue
+        }
+        if c == BYTE_SLASH && i + 1 < raw.len && raw[i + 1] == BYTE_SLASH {
+            break
+        }
+        if c == BYTE_SLASH && i + 1 < raw.len && raw[i + 1] == 42u8 {
+            *inBlockComment = true
+            i += 2
+            continue
+        }
+        if c == BYTE_QUOTE || c == 39u8 {
+            quote = c
+            i += 1
+            continue
+        }
+        if n < out.len && c != BYTE_CR {
+            out[n] = c
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+func scanImportSpec(raw: []u8) -> []u8 {
+    var s = text.TrimAscii(raw)
+    if s.len == 0 {
+        return b""
+    }
+    var end: usize = 0
+    while end < s.len && isIdentChar(s[end]) {
+        end += 1
+    }
+    return s[0..end]
+}
+
+// Check one stripped code line for forbidden Layer 3 imports, updating
+// `inImportGroup` for grouped `import ( ... )` blocks.
+func checkBoundaryLine(raw: []u8, inBlockComment: &mut bool, inImportGroup: &mut bool) -> bool {
+    var cleanBuf: [4096]u8
+    let cn = stripCodeLine(raw, inBlockComment, cleanBuf[..])
+    let clean = text.TrimAscii(cleanBuf[0..cn])
+    if clean.len == 0 {
+        return true
+    }
+    if *inImportGroup {
+        let close = findByte(clean, 0, 41u8)
+        let part = text.TrimAscii(clean[0..close])
+        if part.len > 0 && isForbiddenLayer3Import(scanImportSpec(part)) {
+            return false
+        }
+        if close < clean.len {
+            *inImportGroup = false
+        }
+        return true
+    }
+    if clean.len >= 7 && text.Equal(clean[0..6], b"import") && isSpaceByte(clean[6]) {
+        let rest = text.TrimAscii(clean[6..clean.len])
+        if rest.len > 0 && rest[0] == 40u8 {
+            let inner = rest[1..rest.len]
+            let close = findByte(inner, 0, 41u8)
+            let part = text.TrimAscii(inner[0..close])
+            if part.len > 0 && isForbiddenLayer3Import(scanImportSpec(part)) {
+                return false
+            }
+            if close == inner.len {
+                *inImportGroup = true
+            }
+            return true
+        }
+        if isForbiddenLayer3Import(scanImportSpec(rest)) {
+            return false
+        }
+    } else if clean.len >= 7 && text.Equal(clean[0..7], b"import(") {
+        let inner = clean[7..clean.len]
+        let close = findByte(inner, 0, 41u8)
+        let part = text.TrimAscii(inner[0..close])
+        if part.len > 0 && isForbiddenLayer3Import(scanImportSpec(part)) {
+            return false
+        }
+        if close == inner.len {
+            *inImportGroup = true
+        }
+    }
+    return true
+}
+
+func fileViolatesBoundary(path: []u8) -> bool uses /fs:ro, /io/stdout:wo {
+    let fd = fs.open_ro(path.as_str())
+    guard fd.err == 0 else {
+        return false
+    }
+    defer fs.close(fd.val)
+    let sz_res = fs.fsize(fd.val)
+    guard sz_res.err == 0 else {
+        return false
+    }
+    var inBlock = false
+    var inGroup = false
+    var carry: [4096]u8
+    var carryLen: usize = 0
+    var offset: u64 = 0u64
+    let limit = sz_res.val
+    while offset < limit {
+        let got = fs.pread(fd.val, offset, gScanBuf[..])
+        if got.err != 0 || got.val == 0 {
+            break
+        }
+        let chunk = gScanBuf[0..got.val]
+        var pos: usize = 0
+        while pos < chunk.len {
+            let end = findByte(chunk, pos, BYTE_NL)
+            let seg = chunk[pos..end]
+            if end >= chunk.len && offset + (got.val as u64) < limit {
+                if seg.len <= carry.len - carryLen {
+                    carryLen = text.Put(carry[..], carryLen, seg)
+                }
+                break
+            }
+            var ok = true
+            if carryLen > 0 {
+                if seg.len <= carry.len - carryLen {
+                    carryLen = text.Put(carry[..], carryLen, seg)
+                }
+                ok = checkBoundaryLine(carry[0..carryLen], &mut inBlock, &mut inGroup)
+                carryLen = 0
+            } else {
+                ok = checkBoundaryLine(seg, &mut inBlock, &mut inGroup)
+            }
+            if !ok {
+                println("BOUNDARY_VIOLATION: {} imports forbidden Layer 3 package", path.as_str())
+                return true
+            }
+            if end >= chunk.len {
+                break
+            }
+            pos = end + 1
+        }
+        offset += got.val as u64
+    }
+    if carryLen > 0 && !checkBoundaryLine(carry[0..carryLen], &mut inBlock, &mut inGroup) {
+        println("BOUNDARY_VIOLATION: {} imports forbidden Layer 3 package", path.as_str())
+        return true
+    }
+    return false
+}
+
+func walkBoundaryDir(dir: []u8, depth: usize, checkManifestCap: bool) -> bool uses /fs:ro, /io/stdout:wo {
+    guard depth <= MAX_DEPTH else {
+        return true
+    }
+    var buf: [16384]u8
+    let size_res = fs.list(dir.as_str(), buf)
+    if size_res.err != 0 {
+        return true
+    }
+    let size = size_res.val
+    if size >= buf.len - 280 {
+        println("BOUNDARY_FAIL: directory listing overflow at {}", dir.as_str())
+        return false
+    }
+    var ok = true
+    var i: usize = 0
+    while i < size {
+        guard size - i >= 20 else {
+            return false
+        }
+        let width = (buf[i + 16] as usize) + (buf[i + 17] as usize) * 256
+        guard width >= 20 && width <= size - i else {
+            return false
+        }
+        let kind = buf[i + 18]
+        let start = i + 19
+        let next = i + width
+        let end = findByte(buf[0..next], start, 0u8)
+        let name = buf[start..end]
+        i = next
+        if name.len == 0 || name[0] == BYTE_DOT {
+            continue
+        }
+        var child: [512]u8
+        let cn = joinPath(child[..], dir, name)
+        if cn > child.len {
+            return false
+        }
+        let rel = child[0..cn]
+        if kind == 4 {
+            if !text.Equal(name, b"dist") && !text.Equal(name, b"node_modules") && !text.Equal(name, b"tmp") && !text.Equal(name, b"testdata") {
+                if !walkBoundaryDir(rel, depth + 1, checkManifestCap) {
+                    ok = false
+                }
+            }
+        } else if kind == 8 {
+            if !checkManifestCap && hasSuffix(name, b".kd") {
+                if fileViolatesBoundary(rel) {
+                    ok = false
+                }
+            } else if checkManifestCap && text.Equal(name, b"kuda.toml") {
+                if manifestGrantsCap(rel, b"/window:") {
+                    println("CAP_ISOLATION_VIOLATION: {} grants /window: outside input/sender", rel.as_str())
+                    ok = false
+                }
+            }
+        }
+    }
+    return ok
+}
+
+func manifestGrantsCap(path: []u8, capPrefix: []u8) -> bool uses /fs:ro {
+    let fd = fs.open_ro(path.as_str())
+    guard fd.err == 0 else {
+        return false
+    }
+    defer fs.close(fd.val)
+    let sz_res = fs.fsize(fd.val)
+    guard sz_res.err == 0 else {
+        return false
+    }
+    let got = fs.pread(fd.val, 0u64, gScanBuf[..])
+    if got.err != 0 || got.val == 0 {
+        return false
+    }
+    return text.Find(gScanBuf[0..got.val], capPrefix).is_some()
+}
+
+func subsystemBoundaryCheck() -> bool uses /fs:ro, /io/stdout:wo {
+    var ok = true
+    let layer1: [6][]u8 = [b"web", b"net", b"ui", b"slides", b"desktop", b"bytes"]
+    for d in layer1 {
+        if !walkBoundaryDir(d, 0, false) {
+            ok = false
+        }
+        if !walkBoundaryDir(d, 0, true) {
+            ok = false
+        }
+    }
+    let layer2: [4][]u8 = [b"scene3d", b"assetpipe", b"det", b"field"]
+    for d in layer2 {
+        if !walkBoundaryDir(d, 0, true) {
+            ok = false
+        }
+    }
+    // Root manifest must never grant /window: or /gpu:.
+    if manifestGrantsCap(b"kuda.toml", b"/window:") || manifestGrantsCap(b"kuda.toml", b"/gpu:") {
+        println("CAP_ISOLATION_VIOLATION: root kuda.toml must not grant /window: or /gpu:")
+        ok = false
+    }
+    // Privileged window capture capability must remain explicitly isolated in input/sender/kuda.toml.
+    if !exists(b"input/sender/kuda.toml") || !manifestGrantsCap(b"input/sender/kuda.toml", b"/window:rw") || !manifestGrantsCap(b"input/sender/kuda.toml", b"[capabilities]") {
+        println("CAP_ISOLATION_VIOLATION: input/sender/kuda.toml missing or missing explicit /window:rw isolation")
+        ok = false
+    }
+    if ok {
+        println("PASS [subsystem boundary and capability isolation]")
+    }
+    return ok
+}
+
+test "subsystem boundary checker distinguishes real imports from comments and strings" {
+    var blk = false
+    var grp = false
+    assert(checkBoundaryLine(b"// import shimu.game.prove", &mut blk, &mut grp))
+    assert(checkBoundaryLine(b"let s = \"import shimu.sim\"", &mut blk, &mut grp))
+    assert(checkBoundaryLine(b"/* import shimu.physics */", &mut blk, &mut grp))
+    assert(!blk && !grp)
+    assert(checkBoundaryLine(b"/* start block comment", &mut blk, &mut grp))
+    assert(blk)
+    assert(checkBoundaryLine(b"import shimu.game.runtime", &mut blk, &mut grp))
+    assert(checkBoundaryLine(b"end block comment */", &mut blk, &mut grp))
+    assert(!blk)
+    // Allowed Layer 1 imports including shimu.web.audio and shimu.bytes.imgdiff.
+    assert(checkBoundaryLine(b"import shimu.web.audio", &mut blk, &mut grp))
+    assert(checkBoundaryLine(b"import shimu.bytes.imgdiff", &mut blk, &mut grp))
+    // Forbidden Layer 3 single-line imports.
+    assert(!checkBoundaryLine(b"import shimu.game.prove", &mut blk, &mut grp))
+    assert(!checkBoundaryLine(b"import shimu.sim", &mut blk, &mut grp))
+    assert(!checkBoundaryLine(b"import shimu.physics.cloth", &mut blk, &mut grp))
+    assert(!checkBoundaryLine(b"import shimu.netplay", &mut blk, &mut grp))
+    assert(!checkBoundaryLine(b"import shimu.animation", &mut blk, &mut grp))
+    assert(!checkBoundaryLine(b"import shimu.audio.mixer", &mut blk, &mut grp))
+    // Grouped import block.
+    assert(checkBoundaryLine(b"import (", &mut blk, &mut grp))
+    assert(grp)
+    assert(checkBoundaryLine(b"    shimu.web.audio", &mut blk, &mut grp))
+    assert(checkBoundaryLine(b"    std.text", &mut blk, &mut grp))
+    assert(!checkBoundaryLine(b"    shimu.game.prove", &mut blk, &mut grp))
+    assert(checkBoundaryLine(b")", &mut blk, &mut grp))
+    assert(!grp)
+}
+
 func sourceChecks(kuda: str) -> usize uses /fs:ro, /proc:exec, /io/stdout:wo {
     var failed: usize = 0
     // Format check on desktop/CI Kuda sources.
-    var fmt_files: [11]str = ["desktop/platform.kd", "desktop/window.kd", "desktop/lifecycle.kd", "desktop/bridge.kd", "desktop/desktop.kd", "desktop/slides_presenter.kd", "desktop/desktop_test.kd", "cmd/shimu/desktop_build.kd", "cmd/shimu/desktop_build_test.kd", "cmd/browser/main.kd", "scripts/ci.kd"]
+    var fmt_files: [12]str = ["desktop/platform.kd", "desktop/window.kd", "desktop/lifecycle.kd", "desktop/bridge.kd", "desktop/host.kd", "desktop/desktop.kd", "desktop/slides_presenter.kd", "desktop/desktop_test.kd", "cmd/shimu/desktop_build.kd", "cmd/shimu/desktop_build_test.kd", "cmd/browser/main.kd", "scripts/ci.kd"]
     for f in fmt_files {
         var args: [3]str = ["fmt", "--check", f]
         if !runStep(kuda, f, args[..]) {
@@ -596,6 +940,9 @@ func sourceChecks(kuda: str) -> usize uses /fs:ro, /proc:exec, /io/stdout:wo {
     }
     var a_browser: [4]str = ["run", "cmd/browser", "--", "--check"]
     if !runStep(kuda, "kuda run cmd/browser -- --check", a_browser[..]) {
+        failed += 1
+    }
+    if !subsystemBoundaryCheck() {
         failed += 1
     }
     if !browserRegistration(kuda) {

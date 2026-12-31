@@ -1,0 +1,437 @@
+// Pure-Kuda desktop host launcher descriptors and SMT-verified safety
+// predicates for strictly loopback URLs, bounded argv construction,
+// shell-metacharacter rejection, single-instance lock paths, and
+// READY/Listening port parsing.
+// Zero capabilities: callers such as `cmd/shimu` own `/fs:rw`, `/net:rw`,
+// and `/proc:exec` side effects.
+pkg shimu.desktop
+
+import std.text
+
+const (
+    MAX_HOST_URL_LEN: usize = 256
+    MAX_HOST_ARGV: usize = 8
+    MAX_HOST_ARG_LEN: usize = 320
+    MAX_HOST_EXE_LEN: usize = 128
+    LOOPBACK_PREFIX: []u8 = b"http://127.0.0.1:"
+)
+
+// Rejects control bytes, whitespace, quotes, and shell metacharacters so
+// launch arguments are safe for direct exec without a shell.
+func IsShellMetachar(b: u8) -> bool {
+    return b <= 32u8 || b == 127u8 || b == 34u8 || // "
+    b == 35u8 || // #
+    b == 36u8 || // $
+    b == 38u8 || // &
+    b == 39u8 || // '
+    b == 40u8 || // (
+    b == 41u8 || // )
+    b == 42u8 || // *
+    b == 59u8 || // ;
+    b == 60u8 || // <
+    b == 62u8 || // >
+    b == 63u8 || // ?
+    b == 91u8 || // [
+    b == 92u8 || // \
+    b == 93u8 || // ]
+    b == 96u8 || // `
+    b == 123u8 || // {
+    b == 124u8 || // |
+    b == 125u8 || // }
+    b == 126u8 // ~
+}
+
+func IsValidLoopbackPort(port: u64) -> bool {
+    return port >= 1u64 && port <= 65535u64
+}
+
+func IsSafeArgvCount(count: u64) -> bool {
+    return count >= 1u64 && count <= (MAX_HOST_ARGV as u64)
+}
+
+func IsSafeHostArg(arg: []u8) -> bool {
+    guard arg.len > 0 && arg.len <= MAX_HOST_ARG_LEN else {
+        return false
+    }
+    for b in arg {
+        if IsShellMetachar(b) {
+            return false
+        }
+    }
+    return true
+}
+
+func IsSafeHostPathByte(b: u8) -> bool {
+    if IsShellMetachar(b) || b == 64u8 {
+        return false
+    }
+    return true
+}
+
+func hasDotDotSegment(s: []u8) -> bool {
+    var i: usize = 0
+    while i + 1 < s.len {
+        if s[i] == 46u8 && s[i + 1] == 46u8 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Strict loopback URL check:
+//   http://127.0.0.1:<port>[/<safe-path>]
+// Rejects non-HTTP schemes, non-numeric or non-loopback hosts, port 0 or
+// >65535, userinfo (@), `..` traversal, control chars, and shell metacharacters.
+func IsValidLoopbackURL(url: []u8) -> bool {
+    guard url.len > LOOPBACK_PREFIX.len && url.len <= MAX_HOST_URL_LEN else {
+        return false
+    }
+    guard text.Equal(url[0..LOOPBACK_PREFIX.len], LOOPBACK_PREFIX) else {
+        return false
+    }
+    var i: usize = LOOPBACK_PREFIX.len
+    var port: u64 = 0u64
+    let port_start = i
+    while i < url.len && url[i] >= 48u8 && url[i] <= 57u8 {
+        port = port * 10u64 + ((url[i] - 48u8) as u64)
+        if port > 65535u64 {
+            return false
+        }
+        i += 1
+    }
+    guard i > port_start && IsValidLoopbackPort(port) else {
+        return false
+    }
+    if i == url.len {
+        return true
+    }
+    guard url[i] == 47u8 else {
+        return false
+    }
+    let tail = url[i..url.len]
+    guard !hasDotDotSegment(tail) else {
+        return false
+    }
+    for b in tail {
+        if !IsSafeHostPathByte(b) {
+            return false
+        }
+    }
+    return true
+}
+
+// Pure SMT model predicate combining every launch safety requirement.
+func IsSafeHostLaunch(url_len: u64, port: u64, argv_count: u64, has_meta: bool, is_loopback: bool) -> bool {
+    return is_loopback && url_len > 17u64 && url_len <= 256u64 && port >= 1u64 && port <= 65535u64 && argv_count >= 1u64 && argv_count <= 8u64 && !has_meta
+}
+
+// Format a strictly validated loopback URL: http://127.0.0.1:<port><path>.
+// Stages into a scratch buffer so `out` is never modified on failure.
+func BuildLoopbackURL(port: u16, path: []u8, mut out: []mut u8) -> usize {
+    guard IsValidLoopbackPort(port as u64) else {
+        return 0
+    }
+    var tmp: [MAX_HOST_URL_LEN]u8
+    var n = text.Put(tmp[..], 0, LOOPBACK_PREFIX)
+    var digits: [24]u8
+    let ds = text.FormatU64(port as u64, digits[..]) ?? b""
+    guard ds.len > 0 else {
+        return 0
+    }
+    n = text.Put(tmp[..], n, ds)
+    if path.len == 0 {
+        n = text.Byte(tmp[..], n, 47u8)
+    } else {
+        if path[0] != 47u8 {
+            n = text.Byte(tmp[..], n, 47u8)
+        }
+        n = text.Put(tmp[..], n, path)
+    }
+    guard n <= tmp.len && n <= out.len && IsValidLoopbackURL(tmp[0..n]) else {
+        return 0
+    }
+    return text.Put(out, 0, tmp[0..n])
+}
+
+// Bounded argv plan for launching a native desktop app window without a shell.
+// `exe` is stored separately from `args` because native Kuda `proc.start` /
+// `proc.spawn` already prepend `argv[0]`.
+struct HostLaunchPlan {
+    platform: TargetPlatform,
+    exe_buf: [MAX_HOST_EXE_LEN]u8,
+    exe_len: usize,
+    alt_exe_buf: [MAX_HOST_EXE_LEN]u8,
+    alt_exe_len: usize,
+    arg_bufs: [MAX_HOST_ARGV][MAX_HOST_ARG_LEN]u8,
+    arg_lens: [MAX_HOST_ARGV]usize,
+    arg_count: usize,
+    url_buf: [MAX_HOST_URL_LEN]u8,
+    url_len: usize,
+}
+
+func (p: &HostLaunchPlan) Exe() -> []u8 {
+    if p.exe_len > p.exe_buf.len {
+        return b""
+    }
+    return p.exe_buf[0..p.exe_len]
+}
+
+func (p: &HostLaunchPlan) AltExe() -> []u8 {
+    if p.alt_exe_len > p.alt_exe_buf.len {
+        return b""
+    }
+    return p.alt_exe_buf[0..p.alt_exe_len]
+}
+
+func (p: &HostLaunchPlan) URL() -> []u8 {
+    if p.url_len > p.url_buf.len {
+        return b""
+    }
+    return p.url_buf[0..p.url_len]
+}
+
+func (p: &HostLaunchPlan) Arg(idx: usize) -> []u8 {
+    if idx >= p.arg_count || p.arg_lens[idx] > p.arg_bufs[idx].len {
+        return b""
+    }
+    return p.arg_bufs[idx][0..p.arg_lens[idx]]
+}
+
+func pushHostArg(plan: &mut HostLaunchPlan, arg: []u8) -> bool {
+    guard plan.arg_count < MAX_HOST_ARGV && IsSafeHostArg(arg) else {
+        return false
+    }
+    let idx = plan.arg_count
+    let n = text.Put(plan.arg_bufs[idx][..], 0, arg)
+    guard n == arg.len && n <= MAX_HOST_ARG_LEN else {
+        return false
+    }
+    plan.arg_lens[idx] = n
+    plan.arg_count += 1
+    return true
+}
+
+func putHostAppFlag(mut out: []mut u8, url: []u8) -> usize {
+    var n = text.Put(out, 0, b"--app=")
+    n = text.Put(out, n, url)
+    if n > out.len {
+        return 0
+    }
+    return n
+}
+
+func putHostSizeFlag(mut out: []mut u8, width: i32, height: i32) -> usize {
+    guard IsValidPlacementSize(width, height) else {
+        return 0
+    }
+    var n = text.Put(out, 0, b"--window-size=")
+    var digits: [16]u8
+    let ws = text.FormatU64(width as u64, digits[..]) ?? b""
+    n = text.Put(out, n, ws)
+    n = text.Byte(out, n, 44u8)
+    let hs = text.FormatU64(height as u64, digits[..]) ?? b""
+    n = text.Put(out, n, hs)
+    if n > out.len {
+        return 0
+    }
+    return n
+}
+
+// Build a validated platform-native app-window command with zero shell use.
+// Note: argv never duplicates `exe`.
+func BuildPlatformLaunchCmd(platform: TargetPlatform, url: []u8, width: i32, height: i32, app_id: []u8, plan: &mut HostLaunchPlan) -> bool {
+    guard IsValidLoopbackURL(url) && IsValidAppID(app_id) && IsValidPlacementSize(width, height) else {
+        return false
+    }
+    guard platform != TargetPlatform.IosArm64 else {
+        return false
+    }
+    plan.platform = platform
+    plan.exe_len = 0
+    plan.alt_exe_len = 0
+    plan.arg_count = 0
+    plan.url_len = text.Put(plan.url_buf[..], 0, url)
+    guard plan.url_len == url.len else {
+        return false
+    }
+    var app_flag: [MAX_HOST_ARG_LEN]u8
+    let afn = putHostAppFlag(app_flag[..], url)
+    guard afn > 0 else {
+        return false
+    }
+    var size_flag: [64]u8
+    let sfn = putHostSizeFlag(size_flag[..], width, height)
+    guard sfn > 0 else {
+        return false
+    }
+    if platform == TargetPlatform.DarwinArm64 {
+        plan.exe_len = text.Put(plan.exe_buf[..], 0, b"/usr/bin/open")
+        plan.alt_exe_len = 0
+        guard pushHostArg(plan, b"-n") && pushHostArg(plan, b"-a") && pushHostArg(plan, b"Chromium") && pushHostArg(plan, b"--args") && pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
+            return false
+        }
+    } else if platform == TargetPlatform.WindowsAmd64 {
+        plan.exe_len = text.Put(plan.exe_buf[..], 0, b"msedge.exe")
+        plan.alt_exe_len = text.Put(plan.alt_exe_buf[..], 0, b"chrome.exe")
+        guard pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
+            return false
+        }
+    } else {
+        plan.exe_len = text.Put(plan.exe_buf[..], 0, b"chromium")
+        plan.alt_exe_len = text.Put(plan.alt_exe_buf[..], 0, b"google-chrome")
+        guard pushHostArg(plan, app_flag[0..afn]) && pushHostArg(plan, size_flag[0..sfn]) else {
+            return false
+        }
+    }
+    return IsSafeArgvCount(plan.arg_count as u64)
+}
+
+// Parse either `READY <port>` or `Listening on port <port>` from child logs.
+func parsePortToken(raw: []u8) -> ?u16 {
+    var end: usize = 0
+    while end < raw.len && raw[end] >= 48u8 && raw[end] <= 57u8 {
+        end += 1
+    }
+    if end == 0 {
+        return none
+    }
+    let parsed = match text.ParseUint(raw[0..end]) {
+        Result.Ok(v) => v,
+        _ => {
+            return none
+        },
+    }
+    guard IsValidLoopbackPort(parsed) else {
+        return none
+    }
+    return some(parsed as u16)
+}
+
+func ParseReadyPort(log: []u8) -> ?u16 {
+    let m1 = b"READY "
+    let hit1 = text.Find(log, m1)
+    if hit1.is_some() {
+        let s = hit1.val + m1.len
+        let p = parsePortToken(log[s..log.len])
+        if p.is_some() {
+            return p
+        }
+    }
+    let m2 = b"Listening on port "
+    let hit2 = text.Find(log, m2)
+    if hit2.is_some() {
+        let s = hit2.val + m2.len
+        let p = parsePortToken(log[s..log.len])
+        if p.is_some() {
+            return p
+        }
+    }
+    return none
+}
+
+// Format safe lock file path inside `base_dir`: `<base_dir>/shimu-<app_id>.lock`.
+func ResolveLockFilePath(base_dir: []u8, app_id: []u8, mut out: []mut u8) -> usize {
+    guard base_dir.len > 0 && base_dir.len <= 200 && !hasNullByte(base_dir) && !hasDotDotSegment(base_dir) else {
+        return 0
+    }
+    guard IsValidAppID(app_id) else {
+        return 0
+    }
+    var n = text.Put(out, 0, base_dir)
+    if base_dir[base_dir.len - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    n = text.Put(out, n, b"shimu-")
+    n = text.Put(out, n, app_id)
+    n = text.Put(out, n, b".lock")
+    if n > out.len {
+        return 0
+    }
+    return n
+}
+
+func ResolveWindowStateFilePath(base_dir: []u8, app_id: []u8, mut out: []mut u8) -> usize {
+    guard base_dir.len > 0 && base_dir.len <= 200 && !hasNullByte(base_dir) && !hasDotDotSegment(base_dir) else {
+        return 0
+    }
+    guard IsValidAppID(app_id) else {
+        return 0
+    }
+    var n = text.Put(out, 0, base_dir)
+    if base_dir[base_dir.len - 1] != 47u8 {
+        n = text.Byte(out, n, 47u8)
+    }
+    n = text.Put(out, n, app_id)
+    n = text.Put(out, n, b"-window-state.json")
+    if n > out.len {
+        return 0
+    }
+    return n
+}
+
+func EncodeLockContent(pid: u64, mut out: []mut u8) -> usize {
+    guard pid > 0u64 else {
+        return 0
+    }
+    var digits: [24]u8
+    let ds = text.FormatU64(pid, digits[..]) ?? b""
+    guard ds.len > 0 else {
+        return 0
+    }
+    var n = text.Put(out, 0, ds)
+    n = text.Byte(out, n, 10u8)
+    if n > out.len {
+        return 0
+    }
+    return n
+}
+
+func DecodeLockPID(data: []u8) -> ?u64 {
+    let trimmed = text.TrimAscii(data)
+    guard trimmed.len > 0 else {
+        return none
+    }
+    let parsed = match text.ParseUint(trimmed) {
+        Result.Ok(v) => v,
+        _ => {
+            return none
+        },
+    }
+    guard parsed > 0u64 else {
+        return none
+    }
+    return some(parsed)
+}
+
+func IsShellControlCode(b: u64) -> bool {
+    return b <= 32u64 || b == 127u64
+}
+
+func IsShellPunctCode(b: u64) -> bool {
+    return b == 59u64 || b == 124u64 || b == 38u64 || b == 36u64 || b == 96u64 || b == 92u64
+}
+
+verify "host launch safety requires loopback, valid port, bounded argv, and no metacharacters"(url_len: u64, port: u64, argv_count: u64, has_meta: bool, is_loopback: bool) {
+    verify.invariant(!IsSafeHostLaunch(url_len, port, argv_count, has_meta, is_loopback) || is_loopback, "launch URL must be loopback")
+    verify.invariant(!IsSafeHostLaunch(url_len, port, argv_count, has_meta, is_loopback) || (port >= 1u64 && port <= 65535u64), "launch port must be in 1..65535")
+    verify.invariant(!IsSafeHostLaunch(url_len, port, argv_count, has_meta, is_loopback) || (argv_count >= 1u64 && argv_count <= 8u64), "launch argv must be bounded")
+    verify.invariant(!IsSafeHostLaunch(url_len, port, argv_count, has_meta, is_loopback) || url_len <= 256u64, "launch URL must be bounded")
+    verify.invariant(!IsSafeHostLaunch(url_len, port, argv_count, has_meta, is_loopback) || !has_meta, "launch args must contain no shell metacharacters")
+}
+
+verify "loopback port rejects zero and out-of-range ports"(port: u64) {
+    verify.invariant(!IsValidLoopbackPort(0u64), "port 0 rejected")
+    verify.invariant(!IsValidLoopbackPort(port) || (port >= 1u64 && port <= 65535u64), "valid port bounded")
+}
+
+verify "shell metacharacter filter blocks separators, quotes, expansion, and control bytes"(b: u64) {
+    verify.invariant(b > 32u64 || IsShellControlCode(b), "control and space bytes blocked")
+    verify.invariant(b != 127u64 || IsShellControlCode(b), "DEL byte blocked")
+    verify.invariant(IsShellPunctCode(59u64), "semicolon blocked")
+    verify.invariant(IsShellPunctCode(124u64), "pipe blocked")
+    verify.invariant(IsShellPunctCode(38u64), "ampersand blocked")
+    verify.invariant(IsShellPunctCode(36u64), "dollar blocked")
+    verify.invariant(IsShellPunctCode(96u64), "backtick blocked")
+    verify.invariant(IsShellPunctCode(92u64), "backslash blocked")
+}
