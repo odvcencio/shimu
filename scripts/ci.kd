@@ -18,7 +18,8 @@ const (
     MAX_VERIFY_PKGS: usize = 128
     MAX_PROTOS: usize = 64
     MAX_APP_DIRS: usize = 64
-    MAX_ARENA: usize = 65536
+    MAX_LINT_FILES: usize = 1024
+    MAX_ARENA: usize = 131072
     MAX_SCAN_BYTES: usize = 65536
     SHARDS: usize = 4
 )
@@ -52,6 +53,10 @@ var gProtoCount: usize
 var gAppDirs: [MAX_APP_DIRS]Span
 
 var gAppCount: usize
+
+var gLintFiles: [MAX_LINT_FILES]Span
+
+var gLintCount: usize
 
 var gKudaBinBuf: [4096]u8
 
@@ -88,7 +93,7 @@ func hasSuffix(s: []u8, suf: []u8) -> bool {
 }
 
 func lessBytes(a: []u8, b: []u8) -> bool {
-    var i: usize = 0
+    var i: usize
     while i < a.len && i < b.len {
         if a[i] != b[i] {
             return a[i] < b[i]
@@ -154,9 +159,9 @@ func lineHasVerifyTrigger(raw: []u8) -> bool {
         line = line[0..line.len - 1]
     }
     // Strip // line comments outside quotes so prose comments do not trigger false positives.
-    var quote: u8 = 0u8
+    var quote: u8
     var codeEnd = line.len
-    var i: usize = 0
+    var i: usize
     while i < line.len {
         let c = line[i]
         if quote != 0u8 {
@@ -207,7 +212,7 @@ func fileNeedsVerify(path: []u8) -> bool uses /fs:ro {
     guard sz_res.err == 0 else {
         return false
     }
-    var offset: u64 = 0u64
+    var offset: u64
     let limit = sz_res.val
     while offset < limit {
         let got = fs.pread(fd.val, offset, gScanBuf[..])
@@ -215,7 +220,7 @@ func fileNeedsVerify(path: []u8) -> bool uses /fs:ro {
             break
         }
         let chunk = gScanBuf[0..got.val]
-        var pos: usize = 0
+        var pos: usize
         while pos < chunk.len {
             let end = findByte(chunk, pos, BYTE_NL)
             if lineHasVerifyTrigger(chunk[pos..end]) {
@@ -265,6 +270,14 @@ func addAppDir(dir: []u8) -> !void {
     gAppCount += 1
 }
 
+func addLintFile(path: []u8) -> !void {
+    guard gLintCount < MAX_LINT_FILES else {
+        fail 28
+    }
+    gLintFiles[gLintCount] = storeSpan(path)?
+    gLintCount += 1
+}
+
 func isDirectExampleDir(rel: []u8) -> bool {
     guard rel.len > 9 && text.Equal(rel[0..9], b"examples/") else {
         return false
@@ -284,7 +297,7 @@ func walkRepo(dir: []u8, depth: usize) -> !void uses /fs:ro {
     var hasTests = false
     var hasVerify = false
     var hasManifest = false
-    var i: usize = 0
+    var i: usize
     while i < size {
         guard size - i >= 20 else {
             fail 5
@@ -380,7 +393,7 @@ func findKuda(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
     }
     let path_env = os.env("PATH") ?? ""
     let path = str.as_bytes(path_env)
-    var start: usize = 0
+    var start: usize
     while start < path.len {
         var end = start
         while end < path.len && path[end] != BYTE_COLON {
@@ -398,7 +411,7 @@ func findKuda(mut out: []mut u8) -> usize uses /env:ro, /fs:ro {
 }
 
 func captureStep(bin: str, label: str, args: []str, mut out_buf: []mut u8) -> !usize uses /proc:exec, /io/stdout:wo {
-    var written: usize = 0
+    var written: usize
     let res = proc.run(bin, args, b"", out_buf, &mut written, 180000)
     let len = if written <= out_buf.len {
         written
@@ -446,7 +459,7 @@ func sameFile(copy: str, source: str) -> !bool uses /fs:ro {
     }
     var left: [8192]u8
     var right: [8192]u8
-    var offset: u64 = 0
+    var offset: u64
     while offset < size {
         let n = fs.pread(a, offset, left[..])?
         if n == 0 || fs.pread(b, offset, right[..n])? != n || !text.Equal(left[..n], right[..n]) {
@@ -458,7 +471,7 @@ func sameFile(copy: str, source: str) -> !bool uses /fs:ro {
 }
 
 func registered(manifest: []u8, file: []u8) -> bool {
-    var start: usize = 0
+    var start: usize
     while start < manifest.len {
         let end = findByte(manifest, start, BYTE_NL)
         if text.Equal(manifest[start..end], file) {
@@ -503,7 +516,7 @@ func browserRegistration(kuda: str) -> bool uses /fs:ro, /proc:exec, /io/stdout:
         return false
     }
     var ok = true
-    var pos: usize = 0
+    var pos: usize
     while pos < tracked.val {
         let end = findByte(paths[..tracked.val], pos, 0)
         let file = paths[pos..end]
@@ -542,9 +555,224 @@ func browserRegistration(kuda: str) -> bool uses /fs:ro, /proc:exec, /io/stdout:
     return ok
 }
 
+func runLintShard(lane: usize) -> usize uses /proc:exec, /io/stdout:wo {
+    let kuda = gKudaBinBuf[0..gKudaBinLen].as_str()
+    var fails: usize
+    var i = lane
+    while i < gLintCount {
+        let path = spanSlice(gLintFiles[i]).as_str()
+        var args: [2]str = ["lint", path]
+        var buf: [256]u8
+        let label = format(buf[..], "lint {}", path) ?? path
+        var out_buf: [65536]u8
+        let res = captureStep(kuda, label, args[..], out_buf[..])
+        if res.err != 0 {
+            fails += 1
+        }
+        i += SHARDS
+    }
+    return fails
+}
+
+func isLintSkipDir(name: []u8) -> bool {
+    if name.len == 0 || name[0] == BYTE_DOT {
+        return true
+    }
+    return text.Equal(name, b"dist") || text.Equal(name, b"node_modules") || text.Equal(name, b"tmp") || text.Equal(name, b"testdata")
+}
+
+// Separate lint discovery from native build/test exclusions so templates/,
+// web/audio/, input/sender/, and scripts/ are all linted.
+func walkLintFiles(dir: []u8, depth: usize) -> !void uses /fs:ro {
+    guard depth <= MAX_DEPTH else {
+        fail 36
+    }
+    var buf: [16384]u8
+    let size = fs.list(dir.as_str(), buf)?
+    guard size < buf.len - 280 else {
+        fail 28
+    }
+    var i: usize
+    while i < size {
+        guard size - i >= 20 else {
+            fail 5
+        }
+        let width = (buf[i + 16] as usize) + (buf[i + 17] as usize) * 256
+        guard width >= 20 && width <= size - i else {
+            fail 5
+        }
+        let kind = buf[i + 18]
+        let start = i + 19
+        let next = i + width
+        let end = findByte(buf[0..next], start, 0u8)
+        let name = buf[start..end]
+        i = next
+        if name.len == 0 || name[0] == BYTE_DOT {
+            continue
+        }
+        var child: [512]u8
+        let cn = joinPath(child[..], dir, name)
+        guard cn <= child.len else {
+            fail 28
+        }
+        let rel = child[0..cn]
+        if kind == 4 {
+            if !isLintSkipDir(name) {
+                walkLintFiles(rel, depth + 1)?
+            }
+        } else if kind == 8 && hasSuffix(name, b".kd") && !hasSuffix(name, b"_test.kd") {
+            addLintFile(rel)?
+        }
+    }
+}
+
+func isLegacyTestDispatcher(relPath: []u8) -> bool {
+    guard hasSuffix(relPath, b"/main.kd") || text.Equal(relPath, b"tests/main.kd") else {
+        return false
+    }
+    return text.Find(relPath, b"/tests/").is_some() || hasPrefix(relPath, b"tests/")
+}
+
+func isExcludedFromLegacyTestCheck(relPath: []u8) -> bool {
+    return text.Equal(relPath, b"net/server") || text.Equal(relPath, b"net/ws") || text.Equal(relPath, b"web/kdb") || text.Equal(relPath, b"web/graph")
+}
+
+func walkLegacyTestsDir(dir: []u8, depth: usize, prefix: []u8) -> bool uses /fs:ro, /io/stdout:wo {
+    guard depth <= MAX_DEPTH else {
+        println("LEGACY_TEST_FAIL: max depth exceeded at {}", dir.as_str())
+        return false
+    }
+    var buf: [16384]u8
+    let size_res = fs.list(dir.as_str(), buf)
+    if size_res.err != 0 {
+        println("LEGACY_TEST_FAIL: fs.list failed (err={}) at {}", size_res.err, dir.as_str())
+        return false
+    }
+    let size = size_res.val
+    if size >= buf.len - 280 {
+        println("LEGACY_TEST_FAIL: directory listing overflow at {}", dir.as_str())
+        return false
+    }
+    var ok = true
+    var i: usize
+    while i < size {
+        guard size - i >= 20 else {
+            return false
+        }
+        let width = (buf[i + 16] as usize) + (buf[i + 17] as usize) * 256
+        guard width >= 20 && width <= size - i else {
+            return false
+        }
+        let kind = buf[i + 18]
+        let start = i + 19
+        let next = i + width
+        let end = findByte(buf[0..next], start, 0u8)
+        let name = buf[start..end]
+        i = next
+        if name.len == 0 || name[0] == BYTE_DOT {
+            continue
+        }
+        var child: [512]u8
+        let cn = joinPath(child[..], dir, name)
+        if cn > child.len {
+            println("LEGACY_TEST_FAIL: path overflow under {}", dir.as_str())
+            return false
+        }
+        let full = child[0..cn]
+        var relBuf: [512]u8
+        let rn = if prefix.len == 0 {
+            text.Put(relBuf[..], 0, full)
+        } else {
+            joinPath(relBuf[..], prefix, name)
+        }
+        if rn > relBuf.len {
+            println("LEGACY_TEST_FAIL: relative path overflow under {}", dir.as_str())
+            return false
+        }
+        let rel = relBuf[0..rn]
+        if kind == 4 {
+            if !text.Equal(name, b"dist") && !text.Equal(name, b"node_modules") && !text.Equal(name, b"tmp") && !text.Equal(name, b"testdata") && !isExcludedFromLegacyTestCheck(rel) {
+                if !walkLegacyTestsDir(full, depth + 1, rel) {
+                    ok = false
+                }
+            }
+        } else if kind == 8 && isLegacyTestDispatcher(rel) {
+            println("LEGACY_TEST_DISPATCHER: {} (convert to colocated *_test.kd or harness/)", rel.as_str())
+            ok = false
+        }
+    }
+    return ok
+}
+
+func legacyTestsCheck() -> bool uses /fs:ro, /io/stdout:wo {
+    var ok = true
+    let roots: [15][]u8 = [b"animation", b"assetpipe", b"cmd", b"desktop", b"det", b"field", b"game", b"input", b"net", b"netplay", b"physics", b"site", b"slides", b"ui", b"web"]
+    for d in roots {
+        if !walkLegacyTestsDir(d, 0, b"") {
+            ok = false
+        }
+    }
+    if ok {
+        println("PASS [no legacy */tests/main.kd dispatchers in owned subtrees]")
+    }
+    return ok
+}
+
+test "legacy test dispatcher detection matches */tests/main.kd and nested */tests/*/main.kd" {
+    assert(isLegacyTestDispatcher(b"tests/main.kd"))
+    assert(isLegacyTestDispatcher(b"physics/cloth/tests/main.kd"))
+    assert(isLegacyTestDispatcher(b"net/tests/ranges/main.kd"))
+    assert(isLegacyTestDispatcher(b"web/audio/harness/embed_check/main.kd") == false)
+    assert(isLegacyTestDispatcher(b"physics/cloth/cloth_test.kd") == false)
+    assert(isExcludedFromLegacyTestCheck(b"net/server"))
+    assert(isExcludedFromLegacyTestCheck(b"net/ws"))
+    assert(isExcludedFromLegacyTestCheck(b"web/kdb"))
+    assert(isExcludedFromLegacyTestCheck(b"web/graph"))
+    assert(isExcludedFromLegacyTestCheck(b"net/roomstore") == false)
+    assert(isExcludedFromLegacyTestCheck(b"web/audio") == false)
+    assert(isLintSkipDir(b"templates") == false)
+    assert(isLintSkipDir(b"dist"))
+    assert(isLintSkipDir(b"testdata"))
+}
+
+test "walkLegacyTestsDir traverses real repo subtrees and fails closed on missing dir or max depth" uses /fs:ro, /io/stdout:wo {
+    // Missing directory must fail closed (not silently return true).
+    assert(walkLegacyTestsDir(b"/tmp/shimu_nonexistent_legacy_dir_check", 0, b"") == false)
+    // Max depth overflow must fail closed.
+    assert(walkLegacyTestsDir(b".", MAX_DEPTH + 1, b"") == false)
+    // Real owned roots (including relocated web/audio/harness and excluded web/kdb, web/graph, net/server, net/ws) pass.
+    assert(walkLegacyTestsDir(b"web", 0, b""))
+    assert(walkLegacyTestsDir(b"net", 0, b""))
+    assert(walkLegacyTestsDir(b"animation", 0, b""))
+    assert(walkLegacyTestsDir(b"assetpipe", 0, b""))
+    // Passing a real directory containing main.kd with a synthetic "/tests" prefix fails closed.
+    assert(walkLegacyTestsDir(b"web/audio/harness/embed_check", 0, b"animation/clip/tests") == false)
+    // Same directory under an excluded ownership prefix must be skipped at the parent check,
+    // while under harness/ prefix it passes.
+    assert(walkLegacyTestsDir(b"web/audio/harness/embed_check", 0, b"web/audio/harness/embed_check"))
+}
+
+func lintAllNonTest() -> usize uses /proc:exec, /io/stdout:wo {
+    var lf0: usize
+    var lf1: usize
+    var lf2: usize
+    var lf3: usize
+    par {
+        lf0 = runLintShard(0)
+        lf1 = runLintShard(1)
+        lf2 = runLintShard(2)
+        lf3 = runLintShard(3)
+    }
+    let fails = lf0 + lf1 + lf2 + lf3
+    if fails == 0 {
+        println("PASS [lint: {} non-test .kd files]", gLintCount)
+    }
+    return fails
+}
+
 func runTestShard(lane: usize) -> usize uses /proc:exec, /io/stdout:wo {
     let kuda = gKudaBinBuf[0..gKudaBinLen].as_str()
-    var fails: usize = 0
+    var fails: usize
     var i = lane
     while i < gTestCount {
         let pkg_dir = spanSlice(gTestPkgs[i]).as_str()
@@ -559,7 +787,7 @@ func runTestShard(lane: usize) -> usize uses /proc:exec, /io/stdout:wo {
 
 func runVerifyShard(lane: usize) -> usize uses /proc:exec, /io/stdout:wo {
     let kuda = gKudaBinBuf[0..gKudaBinLen].as_str()
-    var fails: usize = 0
+    var fails: usize
     var i = lane
     while i < gVerifyCount {
         let pkg_dir = spanSlice(gVerifyPkgs[i]).as_str()
@@ -606,9 +834,9 @@ func isForbiddenLayer3Import(rawSpec: []u8) -> bool {
 // `let s = "import shimu.sim"`) are ignored because checkBoundaryLine only
 // checks lines starting with `import` or inside `import ( ... )`.
 func stripCodeLine(raw: []u8, inBlockComment: &mut bool, quoteState: &mut u8, mut out: []mut u8) -> usize {
-    var n: usize = 0
-    var i: usize = 0
-    var lineQuote: u8 = 0u8
+    var n: usize
+    var i: usize
+    var lineQuote: u8
     while i < raw.len {
         let c = raw[i]
         if *inBlockComment {
@@ -685,7 +913,7 @@ func scanImportSpec(raw: []u8) -> []u8 {
     if s[0] == BYTE_QUOTE {
         s = s[1..s.len]
     }
-    var end: usize = 0
+    var end: usize
     while end < s.len && isIdentChar(s[end]) {
         end += 1
     }
@@ -754,11 +982,11 @@ func fileViolatesBoundary(path: []u8) -> bool uses /fs:ro, /io/stdout:wo {
         return false
     }
     var inBlock = false
-    var quoteState: u8 = 0u8
+    var quoteState: u8
     var inGroup = false
     var carry: [4096]u8
-    var carryLen: usize = 0
-    var offset: u64 = 0u64
+    var carryLen: usize
+    var offset: u64
     let limit = sz_res.val
     while offset < limit {
         let got = fs.pread(fd.val, offset, gScanBuf[..])
@@ -766,7 +994,7 @@ func fileViolatesBoundary(path: []u8) -> bool uses /fs:ro, /io/stdout:wo {
             break
         }
         let chunk = gScanBuf[0..got.val]
-        var pos: usize = 0
+        var pos: usize
         while pos < chunk.len {
             let end = findByte(chunk, pos, BYTE_NL)
             let seg = chunk[pos..end]
@@ -819,7 +1047,7 @@ func walkBoundaryDir(dir: []u8, depth: usize, checkManifestCap: bool) -> bool us
         return false
     }
     var ok = true
-    var i: usize = 0
+    var i: usize
     while i < size {
         guard size - i >= 20 else {
             return false
@@ -932,7 +1160,7 @@ func subsystemBoundaryCheck() -> bool uses /fs:ro, /io/stdout:wo {
 
 test "subsystem boundary checker distinguishes real imports from comments and strings" {
     var blk = false
-    var qs: u8 = 0u8
+    var qs: u8
     var grp = false
     assert(checkBoundaryLine(b"// import shimu.game.prove", &mut blk, &mut qs, &mut grp))
     assert(checkBoundaryLine(b"let s = \"import shimu.sim\"", &mut blk, &mut qs, &mut grp))
@@ -979,7 +1207,7 @@ test "subsystem boundary checker distinguishes real imports from comments and st
 }
 
 func sourceChecks(kuda: str) -> usize uses /fs:ro, /proc:exec, /io/stdout:wo {
-    var failed: usize = 0
+    var failed: usize
     // Format check on desktop/CI Kuda sources.
     var fmt_files: [12]str = ["desktop/platform.kd", "desktop/window.kd", "desktop/lifecycle.kd", "desktop/bridge.kd", "desktop/host.kd", "desktop/desktop.kd", "desktop/slides_presenter.kd", "desktop/desktop_test.kd", "cmd/shimu/desktop_build.kd", "cmd/shimu/desktop_build_test.kd", "cmd/browser/main.kd", "scripts/ci.kd"]
     for f in fmt_files {
@@ -988,17 +1216,12 @@ func sourceChecks(kuda: str) -> usize uses /fs:ro, /proc:exec, /io/stdout:wo {
             failed += 1
         }
     }
-    let tools = ["scripts/ci.kd", "cmd/browser/main.kd"]
-    for f in tools {
-        let args = ["lint", f]
-        var buf: [128]u8
-        let label = format(buf[..], "lint {}", f) ?? f
-        if !runStep(kuda, label, args[..]) {
-            failed += 1
-        }
-    }
+    failed += lintAllNonTest()
     let ciTests = ["test", "scripts/ci.kd"]
     if !runStep(kuda, "browser registration tests", ciTests[..]) {
+        failed += 1
+    }
+    if !legacyTestsCheck() {
         failed += 1
     }
     // Root check, selftest, and browser module freshness check.
@@ -1032,12 +1255,12 @@ func sourceChecks(kuda: str) -> usize uses /fs:ro, /proc:exec, /io/stdout:wo {
 }
 
 func verifyChecks(kuda: str) -> usize uses /proc:exec, /io/stdout:wo {
-    var failed: usize = 0
+    var failed: usize
     // Auto-discovered SMT / @fsm / @constant_time verification (4-way parallel).
-    var vf0: usize = 0
-    var vf1: usize = 0
-    var vf2: usize = 0
-    var vf3: usize = 0
+    var vf0: usize
+    var vf1: usize
+    var vf2: usize
+    var vf3: usize
     par {
         vf0 = runVerifyShard(0)
         vf1 = runVerifyShard(1)
@@ -1059,10 +1282,10 @@ func verifyChecks(kuda: str) -> usize uses /proc:exec, /io/stdout:wo {
 
 func testChecks() -> usize uses /proc:exec, /io/stdout:wo {
     // Auto-discovered native unit tests across every package (4-way parallel).
-    var tf0: usize = 0
-    var tf1: usize = 0
-    var tf2: usize = 0
-    var tf3: usize = 0
+    var tf0: usize
+    var tf1: usize
+    var tf2: usize
+    var tf3: usize
     par {
         tf0 = runTestShard(0)
         tf1 = runTestShard(1)
@@ -1094,12 +1317,18 @@ func main() -> i32 uses /env:ro, /fs:ro, /proc:exec, /io/stdout:wo {
         println("FAIL: repository discovery error {}", walked.err)
         return 1
     }
+    let lintWalked = walkLintFiles(b".", 0)
+    if lintWalked.err != 0 {
+        println("FAIL: lint discovery error {}", lintWalked.err)
+        return 1
+    }
     sortSpans(gTestPkgs[..], gTestCount)
     sortSpans(gVerifyPkgs[..], gVerifyCount)
     sortProtos()
     sortSpans(gAppDirs[..], gAppCount)
-    println("DISCOVERED: verify={} protocols={} tests={} apps={}", gVerifyCount, gProtoCount, gTestCount, gAppCount)
-    var failed: usize = 0
+    sortSpans(gLintFiles[..], gLintCount)
+    println("DISCOVERED: lint={} verify={} protocols={} tests={} apps={}", gLintCount, gVerifyCount, gProtoCount, gTestCount, gAppCount)
+    var failed: usize
     if all || mode == "--source" {
         failed += sourceChecks(kuda)
     }

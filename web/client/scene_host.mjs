@@ -10,7 +10,6 @@ const kd_root=(kd_options.root??null);
 const kd_renderer=(kd_options.renderer??null);
 const kd_modules=(kd_options.modules??null);
 const kd_audioSink=(kd_options.audioSink??null);
-const kd_storage=(kd_options.storage??null);
 const kd_wsUrl=((kd_options.wsUrl===(void 0))?"":kd_options.wsUrl);
 const kd_fixedHz=((kd_options.fixedHz===(void 0))?60:kd_options.fixedHz);
 const kd_maxDtSec=((kd_options.maxDtSec===(void 0))?0.05:kd_options.maxDtSec);

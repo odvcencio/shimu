@@ -50,7 +50,7 @@ if((kd_el?.["animate"])){
 const kd_startTf=(((((((("translate("+kd_dx)+"px,")+kd_dy)+"px) scale(")+kd_sx)+",")+kd_sy)+")");
 const kd_frames=[({transform:kd_startTf,}),({transform:"none",})];
 kd_el.animate(kd_frames,({duration:kd_durationMs,easing:"cubic-bezier(0.22,1,0.36,1)",}));
-kd_count=(kd_count+1);
+kd_count+=1;
 }
 }
 }
