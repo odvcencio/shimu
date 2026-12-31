@@ -251,3 +251,215 @@ test "EmbeddedStore persists KV, BM25 search, and highlight across Checkpoint/Cl
     let r = runDiskPersistenceRoundTrip(dirBuf[0..dn])
     assert(r.err == 0)
 }
+
+func runLargeValAndDocRoundTrip() -> !void uses /fs:rw {
+    var s = OpenMemory()?
+    defer s.Close()
+
+    // Exact 32 KiB value (EMBEDDED_MAX_VAL_LEN) round-trips; +1 fails closed.
+    var bigVal: [32769]u8
+    for i in 0..bigVal.len {
+        bigVal[i] = (65u8 + ((i % 26) as u8))
+    }
+    s.Put(b"big_kv", bigVal[0..EMBEDDED_MAX_VAL_LEN])?
+    let overVal = s.Put(b"too_big_kv", bigVal[..])
+    guard overVal.err == ERR_EMB_BAD_INPUT else { fail 401 }
+
+    var outVal: [32768]u8
+    let vn = s.Get(b"big_kv", outVal[..])?
+    guard vn == EMBEDDED_MAX_VAL_LEN && text.Equal(outVal[0..vn], bigVal[0..EMBEDDED_MAX_VAL_LEN]) else {
+        fail 402
+    }
+    // Reading a 32 KiB value through a 4 KiB buffer MUST report ERR_EMB_FULL (not ERR_EMB_NOT_FOUND).
+    var shortBuf: [4096]u8
+    let shortRes = s.Get(b"big_kv", shortBuf[..])
+    guard shortRes.err == ERR_EMB_FULL else { fail 407 }
+
+    // Empty value round-trips with length 0 instead of ERR_EMB_NOT_FOUND.
+    s.Put(b"empty_kv", b"")?
+    let emptyLen = s.Get(b"empty_kv", shortBuf[..])?
+    guard emptyLen == 0 else { fail 408 }
+
+    // Exact EMBEDDED_MAX_DOC_LEN (4096) high-diversity doc indexes cleanly; +1 fails closed.
+    var bigDoc: [4097]u8
+    var p: usize = 0
+    while p < bigDoc.len {
+        let g = p / 4
+        let c0 = 97u8 + ((g % 26) as u8)
+        let c1 = 97u8 + (((g / 26) % 26) as u8)
+        let c2 = 97u8 + (((g / 676) % 26) as u8)
+        let slot = p % 4
+        if slot == 0 {
+            bigDoc[p] = c0
+        } else if slot == 1 {
+            bigDoc[p] = c1
+        } else if slot == 2 {
+            bigDoc[p] = c2
+        } else {
+            bigDoc[p] = 32u8
+        }
+        p += 1
+    }
+    // Insert unique searchable words at head and tail.
+    let head = b"aurora shimu embedded "
+    for i in 0..head.len {
+        bigDoc[i] = head[i]
+    }
+    let tailOff: usize = 4060
+    let tail = b" zephyrmarker deltadb "
+    bigDoc[tailOff - 1] = 32u8
+    for i in 0..tail.len {
+        bigDoc[tailOff + i] = tail[i]
+    }
+    bigDoc[tailOff + tail.len] = 32u8
+    let _ = s.IndexDoc(77u64, bigDoc[0..EMBEDDED_MAX_DOC_LEN])?
+    let overDoc = s.IndexDoc(78u64, bigDoc[..])
+    guard overDoc.err == ERR_EMB_BAD_INPUT else { fail 403 }
+
+    var ids: [8]u64
+    var scores: [8]f32
+    let hits = s.SearchBM25(b"zephyrmarker", 5, ids[..], scores[..])?
+    guard hits >= 1 && ids[0] == 77u64 else { fail 404 }
+    let subHits = s.SearchSubstring(b"zephyrmarker", true, 5, ids[..], scores[..])?
+    guard subHits >= 1 && ids[0] == 77u64 else { fail 405 }
+    var hbuf: [512]u8
+    let hl = s.Highlight(77u64, b"zephyrmarker", b"<m>", b"</m>", hbuf.len, hbuf[..])?
+    guard hl > 0 && text.Find(hbuf[0..hl], b"<m>zephyrmarker</m>").is_some() else { fail 406 }
+}
+
+func runHighDiversityPersistentDocs(dir: []u8) -> !void uses /fs:rw {
+    cleanupDirTree(dir)
+    defer cleanupDirTree(dir)
+
+    var s = Open(dir)?
+    defer s.Close()
+
+    // Index 4 high-diversity 4 KiB docs through the persistent store.
+    var doc: [4096]u8
+    for docIdx in 0..4 {
+        var p: usize = 0
+        while p < doc.len {
+            let g = docIdx * 1100 + p / 4
+            let slot = p % 4
+            if slot == 0 {
+                doc[p] = 97u8 + ((g % 26) as u8)
+            } else if slot == 1 {
+                doc[p] = 97u8 + (((g / 26) % 26) as u8)
+            } else if slot == 2 {
+                doc[p] = 97u8 + (((g / 676) % 26) as u8)
+            } else {
+                doc[p] = 32u8
+            }
+            p += 1
+        }
+        let marker = if docIdx == 0 {
+            b" uniqdoczero "
+        } else if docIdx == 1 {
+            b" uniqdoconee "
+        } else if docIdx == 2 {
+            b" uniqdoctwoo "
+        } else {
+            b" uniqdocthre "
+        }
+        let tailOff: usize = 4060
+        for i in 0..marker.len {
+            doc[tailOff + i] = marker[i]
+        }
+        let _ = s.IndexDoc((100 + docIdx) as u64, doc[..])?
+    }
+    var ids: [8]u64
+    var scores: [8]f32
+    let h0 = s.SearchSubstring(b"uniqdoczero", true, 5, ids[..], scores[..])?
+    guard h0 >= 1 && ids[0] == 100u64 else { fail 601 }
+    let h1 = s.SearchSubstring(b"uniqdoconee", true, 5, ids[..], scores[..])?
+    guard h1 >= 1 && ids[0] == 101u64 else { fail 602 }
+    let h2 = s.SearchSubstring(b"uniqdoctwoo", true, 5, ids[..], scores[..])?
+    guard h2 >= 1 && ids[0] == 102u64 else { fail 603 }
+    let h3 = s.SearchSubstring(b"uniqdocthre", true, 5, ids[..], scores[..])?
+    guard h3 >= 1 && ids[0] == 103u64 else { fail 604 }
+    let late = doc[4000..4003]
+    let hLate = s.SearchSubstring(late, true, 16, ids[..], scores[..])?
+    guard hLate >= 1 else { fail 605 }
+}
+
+func runCloseAndCheckpointDurabilityAndError(dir: []u8, errDir: []u8) -> !void uses /fs:rw {
+    cleanupDirTree(dir)
+    cleanupDirTree(errDir)
+    defer {
+        cleanupDirTree(dir)
+        cleanupDirTree(errDir)
+    }
+
+    // 1. In-memory CloseAndCheckpoint succeeds and releases gStoreActive.
+    var sm = OpenMemory()?
+    defer sm.Close()
+    sm.Put(b"m", b"1")?
+    sm.CloseAndCheckpoint()?
+    let reopenMem = sm.CloseAndCheckpoint()
+    guard reopenMem.err == ERR_EMB_NOT_OPEN else { fail 501 }
+
+    // 2. Persistent CloseAndCheckpoint persists large >4 KiB KV + BM25 doc.
+    var bigVal: [16384]u8
+    for i in 0..bigVal.len {
+        bigVal[i] = (48u8 + ((i % 10) as u8))
+    }
+    var s1 = Open(dir)?
+    defer s1.Close()
+    s1.Put(b"k16k", bigVal[..])?
+    let _ = s1.IndexDoc(91u64, b"checkpoint durable closeandcheckpoint verification token")?
+    s1.CloseAndCheckpoint()?
+
+    var s2 = Open(dir)?
+    defer s2.Close()
+    var outVal: [16384]u8
+    let vn = s2.Get(b"k16k", outVal[..])?
+    guard vn == bigVal.len && text.Equal(outVal[0..vn], bigVal[..]) else {
+        fail 502
+    }
+    var ids: [8]u64
+    var scores: [8]f32
+    let hits = s2.SearchBM25(b"closeandcheckpoint", 5, ids[..], scores[..])?
+    guard hits >= 1 && ids[0] == 91u64 else {
+        fail 503
+    }
+    s2.Close()
+
+    // 3. On checkpoint failure (directory removed before CloseAndCheckpoint),
+    //    returns ERR_EMB_IO, marks store closed, AND releases gStoreActive so a
+    //    subsequent OpenMemory() succeeds instead of failing with ERR_EMB_BUSY.
+    var sErr = Open(errDir)?
+    defer sErr.Close()
+    sErr.Put(b"lost", b"boom")?
+    cleanupDirTree(errDir)
+    let cpRes = sErr.CloseAndCheckpoint()
+    guard cpRes.err == ERR_EMB_IO else { fail 504 }
+    var probe: [16]u8
+    let closedGet = sErr.Get(b"lost", probe[..])
+    guard closedGet.err == ERR_EMB_NOT_OPEN else { fail 505 }
+    var sAfter = OpenMemory()?
+    defer sAfter.Close()
+    sAfter.Close()
+}
+
+test "EmbeddedStore handles 32 KiB values and 4 KiB BM25 documents and rejects oversize" uses /fs:rw {
+    let r = runLargeValAndDocRoundTrip()
+    assert(r.err == 0)
+}
+
+test "EmbeddedStore retains substring matches across multiple high-diversity persistent docs" uses /fs:rw {
+    var d: [64]u8
+    let n = makeRelTmpDir(b"tmp_emb_hd_", d[..])
+    assert(n > 0)
+    let r = runHighDiversityPersistentDocs(d[0..n])
+    assert(r.err == 0)
+}
+
+test "CloseAndCheckpoint persists durably and releases lock on checkpoint error" uses /fs:rw {
+    var d1: [64]u8
+    let n1 = makeRelTmpDir(b"tmp_emb_cc_", d1[..])
+    var d2: [64]u8
+    let n2 = makeRelTmpDir(b"tmp_emb_ce_", d2[..])
+    assert(n1 > 0 && n2 > 0)
+    let r = runCloseAndCheckpointDurabilityAndError(d1[0..n1], d2[0..n2])
+    assert(r.err == 0)
+}

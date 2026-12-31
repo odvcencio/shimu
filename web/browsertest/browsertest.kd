@@ -102,11 +102,54 @@ struct HeadlessSession {
     port: u16,
     ws_fd: i32,
     next_id: u32,
+    mask_seq: u32,
     timeout_ms: i32,
     target_path: [256]u8,
     target_path_len: usize,
     chrome_path: [256]u8,
     chrome_path_len: usize,
+}
+
+func nextCdpId(sess: &mut HeadlessSession) -> u32 {
+    let id = if sess.next_id == 0u32 { 1u32 } else { sess.next_id }
+    sess.next_id = if id == 4294967295u32 { 1u32 } else { id + 1u32 }
+    return id
+}
+
+func nextClientMask(sess: &mut HeadlessSession, mut out: []mut u8) {
+    sess.mask_seq = sess.mask_seq + 1u32
+    var x = sess.mask_seq ^ (sess.next_id * 0x9e3779b1u32) ^ ((sess.pid as u32) * 0x85ebca6bu32) ^ ((sess.port as u32) * 0xc2b2ae35u32)
+    x = (x ^ (x >> 16u32)) * 0x7feb352du32
+    x = (x ^ (x >> 15u32)) * 0x846ca68bu32
+    x = x ^ (x >> 16u32)
+    if x == 0u32 {
+        x = 0x5a3c9e17u32
+    }
+    if out.len >= 4 {
+        out[0] = (x & 0xffu32) as u8
+        out[1] = ((x >> 8u32) & 0xffu32) as u8
+        out[2] = ((x >> 16u32) & 0xffu32) as u8
+        out[3] = ((x >> 24u32) & 0xffu32) as u8
+    }
+}
+
+// parseCdpId strictly parses a complete non-negative integer fitting in u32.
+func parseCdpId(raw: []u8) -> (u32, bool) {
+    let s = text.TrimAscii(raw)
+    guard s.len > 0 else {
+        return (0u32, false)
+    }
+    var acc: u64 = 0u64
+    for b in s {
+        guard b >= 48u8 && b <= 57u8 else {
+            return (0u32, false)
+        }
+        acc = acc * 10u64 + ((b - 48u8) as u64)
+        guard acc <= 4294967295u64 else {
+            return (0u32, false)
+        }
+    }
+    return (acc as u32, true)
 }
 
 struct AuditResult {
@@ -492,19 +535,24 @@ func CmdNavigate(id: u32, url: []u8, mut out: []mut u8) -> usize {
     return EncodeCommand(id, b"Page.navigate", pbuf[0..pw.pos], out)
 }
 
-func CmdEvaluate(id: u32, expr: []u8, return_by_value: bool, mut out: []mut u8) -> usize {
-    var pbuf: [1024]u8
-    var pw = json.JsonInit(pbuf.len)
-    json.ObjBegin(&mut pw, pbuf[..])
-    json.Key(&mut pw, pbuf[..], b"expression")
-    json.StrVal(&mut pw, pbuf[..], expr)
-    json.Key(&mut pw, pbuf[..], b"returnByValue")
-    json.BoolVal(&mut pw, pbuf[..], return_by_value)
-    json.ObjEnd(&mut pw, pbuf[..])
+// CmdEvaluateInto encodes Runtime.evaluate using a caller-supplied params buffer.
+func CmdEvaluateInto(id: u32, expr: []u8, return_by_value: bool, mut params_buf: []mut u8, mut out: []mut u8) -> usize {
+    var pw = json.JsonInit(params_buf.len)
+    json.ObjBegin(&mut pw, params_buf)
+    json.Key(&mut pw, params_buf, b"expression")
+    json.StrVal(&mut pw, params_buf, expr)
+    json.Key(&mut pw, params_buf, b"returnByValue")
+    json.BoolVal(&mut pw, params_buf, return_by_value)
+    json.ObjEnd(&mut pw, params_buf)
     guard !pw.overflow else {
         return 0
     }
-    return EncodeCommand(id, b"Runtime.evaluate", pbuf[0..pw.pos], out)
+    return EncodeCommand(id, b"Runtime.evaluate", params_buf[0..pw.pos], out)
+}
+
+func CmdEvaluate(id: u32, expr: []u8, return_by_value: bool, mut out: []mut u8) -> usize {
+    var pbuf: [16384]u8
+    return CmdEvaluateInto(id, expr, return_by_value, pbuf[..], out)
 }
 
 func CmdCaptureScreenshot(id: u32, format: []u8, mut out: []mut u8) -> usize {
@@ -588,9 +636,9 @@ func ParseResponse(raw: []u8, out: &mut CdpResponse) -> bool {
 
     match json.Field(raw, b"id") {
         Result.Ok(sp) => {
-            let n = json.ReadI64(text.TrimAscii(raw[sp.start..sp.end]), 0)
-            if n.err == 0 && n.val.val >= 0 {
-                out.id = n.val.val as u32
+            let (idVal, idOk) = parseCdpId(raw[sp.start..sp.end])
+            if idOk {
+                out.id = idVal
                 out.has_id = true
             }
         },
@@ -669,14 +717,19 @@ func DecodeServerFrame(raw: []u8, mut payload_out: []mut u8) -> WsFrame {
     return WsFrame.{ state: f.state, op: f.op, used: f.used, length: f.length }
 }
 
-// SendCdpFrame encodes a masked RFC 6455 text frame and writes it over fd via shimu.net.ws.Send.
-func SendCdpFrame(fd: i32, payload: []u8, mask: []u8) -> bool uses /net:rw {
-    var frame: [2112]u8
-    let wn = EncodeClientTextFrame(payload, mask, frame[..])
-    guard wn > 0 && wn <= frame.len else {
+// SendCdpFrameBuf encodes a masked RFC 6455 text frame into frame_buf and writes it over fd via shimu.net.ws.Send.
+func SendCdpFrameBuf(fd: i32, payload: []u8, mask: []u8, mut frame_buf: []mut u8) -> bool uses /net:rw {
+    let wn = EncodeClientTextFrame(payload, mask, frame_buf)
+    guard wn > 0 && wn <= frame_buf.len else {
         return false
     }
-    return ws.Send(fd, frame[0..wn])
+    return ws.Send(fd, frame_buf[0..wn])
+}
+
+// SendCdpFrame encodes a masked RFC 6455 text frame and writes it over fd via shimu.net.ws.Send.
+func SendCdpFrame(fd: i32, payload: []u8, mask: []u8) -> bool uses /net:rw {
+    var frame: [16512]u8
+    return SendCdpFrameBuf(fd, payload, mask, frame[..])
 }
 
 // FetchTargetsHTTP queries http://<host>:<port>/json/list and writes the body
@@ -1318,19 +1371,38 @@ func sendCdpRaw(sess: &mut HeadlessSession, payload: []u8) -> bool uses /net:rw 
     guard sess.ws_fd >= 0 else {
         return false
     }
-    return SendCdpFrame(sess.ws_fd, payload, b"shmu")
+    var mask: [4]u8
+    nextClientMask(sess, mask[..])
+    return SendCdpFrame(sess.ws_fd, payload, mask[..])
+}
+
+// SendCdpCommandBuf encodes and sends one CDP JSON-RPC command using caller-supplied
+// command and WebSocket frame buffers, returning its assigned id (or 0 on error).
+func SendCdpCommandBuf(
+    sess: &mut HeadlessSession,
+    method: []u8,
+    params_json: []u8,
+    mut cmd_buf: []mut u8,
+    mut frame_buf: []mut u8,
+) -> u32 uses /net:rw {
+    guard sess.ws_fd >= 0 else {
+        return 0u32
+    }
+    let id = nextCdpId(sess)
+    let n = EncodeCommand(id, method, params_json, cmd_buf)
+    var mask: [4]u8
+    nextClientMask(sess, mask[..])
+    guard n > 0 && SendCdpFrameBuf(sess.ws_fd, cmd_buf[0..n], mask[..], frame_buf) else {
+        return 0u32
+    }
+    return id
 }
 
 // SendCdpCommand encodes and sends one CDP JSON-RPC command, returning its assigned id (or 0 on error).
 func SendCdpCommand(sess: &mut HeadlessSession, method: []u8, params_json: []u8) -> u32 uses /net:rw {
-    var buf: [2048]u8
-    let id = sess.next_id
-    sess.next_id += 1u32
-    let n = EncodeCommand(id, method, params_json, buf[..])
-    guard n > 0 && sendCdpRaw(sess, buf[0..n]) else {
-        return 0u32
-    }
-    return id
+    var buf: [16384]u8
+    var frame: [16512]u8
+    return SendCdpCommandBuf(sess, method, params_json, buf[..], frame[..])
 }
 
 // ReadCdpMessage reads one complete unmasked RFC 6455 message from the CDP socket,
@@ -1359,10 +1431,15 @@ func ReadCdpMessage(
                 *rx_have = rem
                 if f.op == 9u8 { // ping -> pong
                     var pong: [256]u8
-                    let pn = web.WsEncode(pong[..], 10u8, payload_out[0..f.length], b"shmu")
-                    if pn > 0 {
-                        let _ = ws.Send(sess.ws_fd, pong[0..pn])
+                    var mask: [4]u8
+                    nextClientMask(sess, mask[..])
+                    let pn = web.WsEncode(pong[..], 10u8, payload_out[0..f.length], mask[..])
+                    guard pn > 0 && ws.Send(sess.ws_fd, pong[0..pn]) else {
+                        return 0
                     }
+                    continue
+                }
+                if f.op == 10u8 { // unsolicited pong -> skip
                     continue
                 }
                 if f.op == 8u8 { // close
@@ -1479,8 +1556,7 @@ func NavigateAndAudit(
     var payload: [65536]u8
     var cmdBuf: [2048]u8
 
-    let idVp = sess.next_id
-    sess.next_id += 1u32
+    let idVp = nextCdpId(sess)
     let vpLen = CmdSetViewport(idVp, width, height, 1u32, mobile, cmdBuf[..])
     guard vpLen > 0 && sendCdpRaw(sess, cmdBuf[0..vpLen]) else {
         out.error_msg_len = copyBytes(out.error_msg[..], b"failed to send viewport command")
@@ -1493,8 +1569,7 @@ func NavigateAndAudit(
     let idRt = SendCdpCommand(sess, b"Runtime.enable", b"")
     let _ = readUntilId(sess, idRt, rx_buf[..], &mut rx_have, payload[..], &mut out.console_errors, &mut out.page_errors, 2000)
 
-    let idNav = sess.next_id
-    sess.next_id += 1u32
+    let idNav = nextCdpId(sess)
     let navLen = CmdNavigate(idNav, url, cmdBuf[..])
     guard navLen > 0 && sendCdpRaw(sess, cmdBuf[0..navLen]) else {
         out.error_msg_len = copyBytes(out.error_msg[..], b"failed to send navigate command")
@@ -1509,8 +1584,7 @@ func NavigateAndAudit(
     clock.sleep_ms(600)
 
     let probeExpr = b"JSON.stringify({title:document.title||'',scrollWidth:document.documentElement.scrollWidth||0,innerWidth:window.innerWidth||0,scripts:document.querySelectorAll('script').length})"
-    let idEval = sess.next_id
-    sess.next_id += 1u32
+    let idEval = nextCdpId(sess)
     let evalLen = CmdEvaluate(idEval, probeExpr, true, cmdBuf[..])
     guard evalLen > 0 && sendCdpRaw(sess, cmdBuf[0..evalLen]) else {
         out.error_msg_len = copyBytes(out.error_msg[..], b"failed to send evaluate probe")
@@ -1559,8 +1633,7 @@ func CaptureScreenshotPNGInto(
         return (0, false)
     }
     var cmdBuf: [256]u8
-    let idShot = sess.next_id
-    sess.next_id += 1u32
+    let idShot = nextCdpId(sess)
     let sn = CmdCaptureScreenshot(idShot, b"png", cmdBuf[..])
     guard sn > 0 && sendCdpRaw(sess, cmdBuf[0..sn]) else {
         return (0, false)
@@ -1614,8 +1687,7 @@ func CaptureScreenshotPNG(
         return 0
     }
     var cmdBuf: [256]u8
-    let idShot = sess.next_id
-    sess.next_id += 1u32
+    let idShot = nextCdpId(sess)
     let sn = CmdCaptureScreenshot(idShot, b"png", cmdBuf[..])
     guard sn > 0 && sendCdpRaw(sess, cmdBuf[0..sn]) else {
         return 0

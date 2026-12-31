@@ -1,6 +1,9 @@
 pkg shimu.web.browsertest
 
-import std.text
+import (
+    shimu.net.ws
+    std.text
+)
 
 test "BuildWsURL and ExtractWsPath round-trip CDP paths" {
     var url: [256]u8
@@ -130,4 +133,171 @@ test "FindChrome discovers a runnable headless browser binary" {
     }
     assert(n > 0 && n <= path.len)
     assert(isExecutableChrome(path[0..n]))
+}
+
+test "CmdEvaluate and CmdEvaluateInto support >4 KiB expressions" {
+    var bigExpr: [5000]u8
+    for i in 0..bigExpr.len {
+        bigExpr[i] = 97u8 // 'a'
+    }
+    var out: [8192]u8
+    let n = CmdEvaluate(42u32, bigExpr[..], true, out[..])
+    assert(n > 5000 && n <= out.len)
+    assert(text.Find(out[0..n], b"\"id\":42").is_some())
+    assert(text.Find(out[0..n], b"\"method\":\"Runtime.evaluate\"").is_some())
+    assert(text.Find(out[0..n], b"\"returnByValue\":true").is_some())
+
+    // Caller-supplied params buffer works for >4 KiB and rejects undersized buffers.
+    var pbuf: [6144]u8
+    let n2 = CmdEvaluateInto(43u32, bigExpr[..], false, pbuf[..], out[..])
+    assert(n2 > 5000 && n2 <= out.len)
+    assert(text.Find(out[0..n2], b"\"returnByValue\":false").is_some())
+
+    // Exact-cap and 1-byte-short output buffers.
+    var exactOut: [8192]u8
+    let nExact = CmdEvaluateInto(43u32, bigExpr[..], false, pbuf[..], exactOut[0..n2])
+    assert(nExact == n2)
+    assert(CmdEvaluateInto(43u32, bigExpr[..], false, pbuf[..], exactOut[0..n2 - 1]) == 0)
+
+    var tiny: [64]u8
+    assert(CmdEvaluateInto(44u32, bigExpr[..], true, tiny[..], out[..]) == 0)
+
+    // Large payload (>4 KiB) frames out[0..n2] cleanly and decodes back identically.
+    var wire: [16512]u8
+    let wn = EncodeClientTextFrame(out[0..n2], b"shmu", wire[..])
+    assert(wn > n2 && wn <= wire.len)
+    assert((wire[0] & 0x0fu8) == 1u8 && (wire[1] & 0x80u8) != 0u8)
+    var decoded: [8192]u8
+    let df = ws.DecodeFrame(wire[0..wn], true, decoded[..])
+    assert(df.state == ws.WS_MSG_COMPLETE && df.fin && df.payload_len == n2)
+    assert(text.Equal(decoded[0..df.payload_len], out[0..n2]))
+    var parsed: CdpResponse
+    assert(ParseResponse(decoded[0..df.payload_len], &mut parsed) && parsed.has_id && parsed.id == 43u32)
+}
+
+test "parseCdpId rejects fractional, negative, overflow, and trailing garbage" {
+    let (id0, ok0) = parseCdpId(b"42")
+    assert(ok0 && id0 == 42u32)
+    let (idMax, okMax) = parseCdpId(b"4294967295")
+    assert(okMax && idMax == 4294967295u32)
+    let (_, okOver) = parseCdpId(b"4294967296")
+    assert(!okOver)
+    let (_, okFrac) = parseCdpId(b"7.5")
+    assert(!okFrac)
+    let (_, okNeg) = parseCdpId(b"-1")
+    assert(!okNeg)
+    let (_, okTrail) = parseCdpId(b"7abc")
+    assert(!okTrail)
+    let (_, okEmpty) = parseCdpId(b"")
+    assert(!okEmpty)
+
+    var sess: HeadlessSession
+    sess.next_id = 4294967295u32
+    assert(nextCdpId(&mut sess) == 4294967295u32)
+    assert(nextCdpId(&mut sess) == 1u32) // skips 0 sentinel on wrap
+
+    // Consecutive client masks vary.
+    var m1: [4]u8
+    var m2: [4]u8
+    nextClientMask(&mut sess, m1[..])
+    nextClientMask(&mut sess, m2[..])
+    assert(!text.Equal(m1[..], m2[..]))
+}
+
+test "CdpReader parses envelopes structurally and counts errors accurately" {
+    var r: CdpReader
+    r.rx_have = 99
+    r.console_errors = 5
+    r.page_errors = 6
+    r.protocol_errors = 7
+    CdpReaderInit(&mut r)
+    assert(r.rx_have == 0 && r.console_errors == 0 && r.page_errors == 0 && r.protocol_errors == 0)
+
+    // Interleaved console error (with JSON whitespace) and uncaught exception.
+    assert(inspectCdpFrame(b"{ \"method\" : \"Runtime.consoleAPICalled\" , \"params\" : { \"type\" : \"error\" , \"args\" : [] } }", 10u32, &mut r) == 0)
+    assert(inspectCdpFrame(b"{ \"method\" : \"Runtime.exceptionThrown\" , \"params\" : { \"exceptionDetails\" : {} } }", 10u32, &mut r) == 0)
+    // Non-error console log is ignored cleanly.
+    assert(inspectCdpFrame(b"{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[]}}", 10u32, &mut r) == 0)
+    // Malformed non-JSON payload increments protocol_errors and keeps reading.
+    assert(inspectCdpFrame(b"not-valid-json", 10u32, &mut r) == 0)
+    // Malformed response id increments protocol_errors.
+    assert(inspectCdpFrame(b"{\"id\":4294967296,\"result\":{}}", 10u32, &mut r) == 0)
+    // Unrelated response carrying an error STILL increments protocol_errors.
+    assert(inspectCdpFrame(b"{\"id\":9,\"error\":{\"code\":-32601,\"message\":\"old err\"}}", 10u32, &mut r) == 0)
+    assert(r.console_errors == 1 && r.page_errors == 1 && r.protocol_errors == 3)
+
+    // Evaluated response payload containing event method text MUST NOT be mistaken for an event.
+    let spoofed = b"{\"id\":10,\"result\":{\"result\":{\"type\":\"object\",\"value\":{\"method\":\"Runtime.exceptionThrown\"}}}}"
+    assert(inspectCdpFrame(spoofed, 10u32, &mut r) == 1)
+    assert(r.page_errors == 1 && r.protocol_errors == 3)
+
+    // Matching protocol error response increments protocol_errors and returns 1.
+    assert(inspectCdpFrame(b"{\"id\":11,\"error\":{\"code\":-32000,\"message\":\"boom\"}}", 11u32, &mut r) == 1)
+    assert(r.console_errors == 1 && r.page_errors == 1 && r.protocol_errors == 4)
+
+    // Matching ok response returns 1 without incrementing protocol_errors.
+    assert(inspectCdpFrame(b"{\"id\":12,\"result\":{\"value\":true}}", 12u32, &mut r) == 1)
+    assert(r.protocol_errors == 4)
+}
+
+test "parseEvalResult extracts strings/values and rejects protocol errors and exceptionDetails" {
+    var out: [256]u8
+
+    // String value with escape sequence.
+    let (ok1, n1) = parseEvalResult(b"{\"id\":1,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"hi\\nshimu\"}}}", out[..])
+    assert(ok1 && text.Equal(out[0..n1], b"hi\nshimu"))
+
+    // Empty string succeeds with length 0.
+    let (okEmpty, nEmpty) = parseEvalResult(b"{\"id\":2,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"\"}}}", out[..])
+    assert(okEmpty && nEmpty == 0)
+
+    // Numeric and boolean JSON values copy raw representation.
+    let (okNum, nNum) = parseEvalResult(b"{\"id\":3,\"result\":{\"result\":{\"type\":\"number\",\"value\":42}}}", out[..])
+    assert(okNum && text.Equal(out[0..nNum], b"42"))
+    let (okBool, nBool) = parseEvalResult(b"{\"id\":4,\"result\":{\"result\":{\"type\":\"boolean\",\"value\":true}}}", out[..])
+    assert(okBool && text.Equal(out[0..nBool], b"true"))
+
+    // undefined succeeds cleanly with length 0.
+    let (okUndef, nUndef) = parseEvalResult(b"{\"id\":5,\"result\":{\"result\":{\"type\":\"undefined\"}}}", out[..])
+    assert(okUndef && nUndef == 0)
+
+    // JS exceptionDetails MUST be rejected even when CDP envelope ok == true.
+    let (okExc, _) = parseEvalResult(b"{\"id\":6,\"result\":{\"result\":{\"type\":\"object\",\"subtype\":\"error\"},\"exceptionDetails\":{\"text\":\"ReferenceError\"}}}", out[..])
+    assert(!okExc)
+
+    // Protocol error MUST be rejected.
+    let (okProto, _) = parseEvalResult(b"{\"id\":7,\"error\":{\"code\":-32602,\"message\":\"bad params\"}}", out[..])
+    assert(!okProto)
+
+    // Truncated output buffer MUST fail closed.
+    var small: [2]u8
+    let (okSmall, _) = parseEvalResult(b"{\"id\":8,\"result\":{\"result\":{\"type\":\"number\",\"value\":12345}}}", small[..])
+    assert(!okSmall)
+}
+
+test "CmdDispatchKeyEvent and CmdDispatchMouseEvent emit valid CDP input framing" {
+    var out: [1024]u8
+    let kn = CmdDispatchKeyEvent(20u32, b"rawKeyDown", b"Enter", b"Enter", b"\r", out[..])
+    assert(kn > 0)
+    assert(text.Find(out[0..kn], b"\"id\":20").is_some())
+    assert(text.Find(out[0..kn], b"\"method\":\"Input.dispatchKeyEvent\"").is_some())
+    assert(text.Find(out[0..kn], b"\"type\":\"rawKeyDown\"").is_some())
+    assert(text.Find(out[0..kn], b"\"key\":\"Enter\"").is_some())
+    assert(text.Find(out[0..kn], b"\"code\":\"Enter\"").is_some())
+    assert(text.Find(out[0..kn], b"\"text\":\"\\r\"").is_some())
+
+    let kun = CmdDispatchKeyEvent(21u32, b"keyUp", b"a", b"KeyA", b"", out[..])
+    assert(kun > 0)
+    assert(text.Find(out[0..kun], b"\"type\":\"keyUp\"").is_some())
+    assert(text.Find(out[0..kun], b"\"text\":").is_none())
+
+    let mn = CmdDispatchMouseEvent(22u32, b"mousePressed", 320i64, 240i64, b"left", 1i64, out[..])
+    assert(mn > 0)
+    assert(text.Find(out[0..mn], b"\"id\":22").is_some())
+    assert(text.Find(out[0..mn], b"\"method\":\"Input.dispatchMouseEvent\"").is_some())
+    assert(text.Find(out[0..mn], b"\"type\":\"mousePressed\"").is_some())
+    assert(text.Find(out[0..mn], b"\"x\":320").is_some())
+    assert(text.Find(out[0..mn], b"\"y\":240").is_some())
+    assert(text.Find(out[0..mn], b"\"button\":\"left\"").is_some())
+    assert(text.Find(out[0..mn], b"\"clickCount\":1").is_some())
 }
