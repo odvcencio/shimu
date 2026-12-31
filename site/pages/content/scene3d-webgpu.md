@@ -50,6 +50,92 @@ The arguments of `WriteInstance` after `row` are the position, the size on each 
 
 `WriteTransform` writes only the matrix, 16 numbers, and also takes a roll. `WriteUpright` is for many objects that share one turn around the vertical axis, with colors from 0 to 255. All three return `false` and write nothing when the row is too short.
 
+## Refine a fluid or rigid contact step with NeDO
+
+Use `web/scene3d/nedo_fluid.mjs` to move a periodic velocity field and remove divergence. Start with the conventional solver by passing `null` for the model. Pass an Eos NeDO v4 model to try one extra pressure direction after the final iteration.
+
+```js
+import { loadNedo } from './nedo.mjs'
+import { createFluid, stepFluid } from './nedo_fluid.mjs'
+
+const response = await fetch('/models/eos-nedo-v4-32-q8.mll')
+if (!response.ok) throw new Error('Missing NeDO model')
+const model = await loadNedo(await response.arrayBuffer())
+const fluid = createFluid(model, 16, 16, 16, 4)
+const velocity = new Float32Array(16 * 16 * 16 * 3)
+velocity[0] = 1
+const report = stepFluid(fluid, velocity, 1 / 120, 8)
+```
+
+Serve the modules together on localhost or HTTPS. Supply your own `eos-nedo-v4-32-q8.mll` or `eos-nedo-v4-96-q8.mll`. The loader verifies each supported file by SHA-256. Shimu ships no weights and makes no network requests for them. Both widths run on the CPU. More conventional iterations can be faster and more accurate. Measure your workload before enabling inference.
+
+The example uses a 16³ grid. Each cell stores the velocities at its positive X, Y and Z faces in that order, with X varying fastest. Use depth 1 for planar flow. Velocity is in cells per second. A step backtraces the faces, interpolates velocity, and projects it in place. Set the time step to zero to project without advection. The grid supports up to 65,536 cells with periodic boundaries.
+
+The optional fifth argument to `createFluid` is the block width. It must tile the active axes and leave at least two cells in X and Y. A width of 4 here averages the residual onto a 4³ graph for inference. The solver interpolates the prediction back to the original grid and accepts it only when it reduces squared divergence. The default width is 1. The report gives RMS divergence before and after projection and the fraction of remaining squared error removed by the learned direction.
+
+### Resolve off-center contacts
+
+```js
+import { createContacts, solveContacts } from './nedo_contacts.mjs'
+
+// Two bodies with unit inverse mass and inverse inertia.
+const contacts = createContacts(model, [1, 1, 1, 1], [
+  0, 1,  0, 1, 0,  1, 0, 0,  -1, 0, 0
+])
+const velocities = Float32Array.of(0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0)
+solveContacts(contacts, velocities, 4)
+```
+
+Each 11-number contact row holds two body indices, a unit normal from the first to the second, and two XYZ world-space offsets from the centers of mass to the contact. Supply pairs of inverse mass and scalar inverse inertia. Zero fixes that degree of freedom. Provide linear XYZ followed by angular XYZ per body. The solver applies impulses in place and reports the projected impulse residual before and after refinement.
+
+Supply 1–512 contacts from your collision detector. Rebuild when contact geometry or masses change. This frictionless, inelastic solver assumes isotropic inertia. It couples contacts that share a dynamic body. The optional learned impulse must preserve nonnegative normal impulses and improve both kinetic energy and the projected residual. Pass `null` for projected Gauss–Seidel alone.
+
+### Use your own graph
+
+`createNedoGraph(model, offsets, neighbors, pins)` takes compressed sparse rows. Node `i` receives neighbors in `[offsets[i], offsets[i + 1])`. Give one pin per node, 1 for fixed and 0 for free. `predictNedo(graph, gradient)` takes a Float32Array of XYZ gradients and returns graph-owned scratch space. Consume or copy the prediction before the next call. This is a cold start with unit diagonal curvature, equal edge weights and zero history. Check the predicted direction against your constraints. `offsetInstances(rows, delta, amount)` adds scaled XYZ offsets to the translations in Shimu’s 20-float instance rows.
+
+Run `node --test web/scene3d/nedo.test.mjs` for the standalone checks. Set `NEDO_MODEL_DIR` to a local directory containing both files to include the two checkpoint tests.
+
+### Run one step on WebGPU
+
+The browser modules use one shared network per device. Reuse it across fluid grids, contact batches and custom graphs. This example assumes you have a WebGPU device and loaded the model above.
+
+```js
+import { createNedoGPU, destroyNedoGPU } from './nedo_gpu.mjs'
+import { createFluidGPU, encodeFluidGPU, destroySolverGPU } from './nedo_solvers_gpu.mjs'
+
+const net = createNedoGPU(device, model)
+const grid = createFluidGPU(device, net, 16, 1 / 120, 'nedo')
+const v = new Float32Array(16 ** 3 * 4)
+v[0] = 1
+device.queue.writeBuffer(grid.velocity, 0, v)
+
+const enc = device.createCommandEncoder()
+const pass = enc.beginComputePass()
+encodeFluidGPU(grid, pass, 8)
+pass.end()
+// Copy the projected velocity forward for the next step.
+enc.copyBufferToBuffer(grid.flow, 0, grid.velocity, 0, grid.flow.size)
+device.queue.submit([enc.finish()])
+await device.queue.onSubmittedWorkDone()
+destroySolverGPU(grid)
+destroyNedoGPU(net)
+```
+
+Keep the buffers alive across frames. Consumers can read `grid.flow` from a later pass in the same submission. Each cell uses four floats (X, Y, Z, padding). The periodic cube can have 8, 16, 32 or 64 cells per side. The pressure solve starts at zero each step. Compare the same input with `null` and `'none'` for weighted Jacobi, or `null` and `'coarse'` for a conventional block correction. Both correction modes use 4³ blocks and fit the correction against full-grid divergence. Compare elapsed time at equal or lower residual error, since additional Jacobi steps may cost less than inference.
+
+For independent frictionless contact pairs, use `createContactPairsGPU(device, net, count, iterations)` and `encodeContactPairsGPU(batch, pass)` from the solver module. Supply finite inputs in `batch.pairs`. Each pair has four rows of four floats.
+
+| Row | Components |
+| --- | --- |
+| 0 | Diagonal entries A, B and shared off-diagonal C of the positive-definite matrix J M⁻¹ Jᵀ, then zero |
+| 1 | Two relative normal speeds (negative for approach), then two zeros |
+| 2 and 3 | Unit normal XYZ for each contact, then zero |
+
+Each row of `batch.solution` contains the two normal impulses, squared projected residual and a flag for an accepted correction. Pass `null` and zero iterations for the direct active-set solve. With positive iterations, the solver runs projected Gauss–Seidel, then tries one learned correction if a network is present. The caller supplies contacts and integrates the resulting impulses. Release the batch with `destroySolverGPU`.
+
+For a custom graph, call `bindNedoGPU(net, graph)` from `nedo_gpu.mjs` with a graph from `createNedoGraph`. Write three floats per node to the returned state's `gradient`, call `encodeNedo(state, pass)`, then read the same layout from `state.step` on the GPU. Release each graph with `destroyNedoGPU(state)` before releasing the shared network. To check a device against the CPU implementation, import `checkNedoGPU` from `nedo_gpu.test.mjs` and pass the device and your checkpoint ArrayBuffer.
+
 ## Pick a package
 
 | Package | Use it for |

@@ -1,0 +1,201 @@
+// shimu:browser out=web/scene3d/nedo_solvers_gpu.mjs
+// shimu:browser-embed fluid=web/scene3d/shaders/nedo_fluid.wgsl
+// shimu:browser-embed pairs=web/scene3d/shaders/nedo_pairs.wgsl
+pkg nedoSolversGPU
+
+import (
+    x.browser
+    "./nedo_gpu.mjs" as gpu
+)
+
+const FLUID: str = @embed_str("fluid")
+
+const PAIRS: str = @embed_str("pairs")
+
+func require(ok: bool, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func storage(s: browser.Value, bytes: f64) -> browser.Value {
+    let u = browser.Global().GPUBufferUsage
+    let b = s.device.createBuffer(browser.Object.{ size: bytes, usage: u.STORAGE + u.COPY_DST + u.COPY_SRC })
+    s.owned.push(b)
+    return b
+}
+
+func program(device: browser.Value, code: str, names: browser.Value, count: f64, params: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let entries = browser.Array()
+    for i in 0..count {
+        var kind = "storage"
+        if i == 0 {
+            kind = "uniform"
+        }
+        entries.push(browser.Object.{ binding: i, visibility: env.GPUShaderStage.COMPUTE, buffer: browser.Object.{ type: kind } })
+    }
+    let bgl = device.createBindGroupLayout(browser.Object.{ entries: entries })
+    let layout = device.createPipelineLayout(browser.Object.{ bindGroupLayouts: [bgl] })
+    let shader = device.createShaderModule(browser.Object.{ code: code })
+    let kernels = browser.Object.{  }
+    for name in names {
+        kernels[name] = device.createComputePipeline(browser.Object.{ layout: layout, compute: browser.Object.{ module: shader, entryPoint: name } })
+    }
+    let u = env.GPUBufferUsage
+    let cfg = device.createBuffer(browser.Object.{ size: 16, usage: u.UNIFORM + u.COPY_DST })
+    device.queue.writeBuffer(cfg, 0, params)
+    return browser.Object.{ device: device, kernels: kernels, layout: bgl, cfg: cfg, owned: [cfg] }
+}
+
+func bind(s: browser.Value, buffers: browser.Value) -> browser.Value {
+    let entries = browser.Array()
+    for i in 0..buffers.length {
+        entries.push(browser.Object.{ binding: i, resource: browser.Object.{ buffer: buffers[i] } })
+    }
+    return s.device.createBindGroup(browser.Object.{ layout: s.layout, entries: entries })
+}
+
+@export("destroySolverGPU")
+func destroy(s: browser.Value) {
+    if s.graph {
+        gpu.destroyNedoGPU(s.graph)
+    }
+    for b in s.owned {
+        b.destroy()
+    }
+    s.owned.length = 0
+    s.closed = true
+}
+
+// The coarse grid has six periodic neighbors per node. Each contact
+// sees only the other contact in its island during local aggregation.
+// The global mean and RMS are shared by the whole batch.
+func network(s: browser.Value, host: browser.Value, n: f64, side: f64) {
+    let env = browser.Global()
+    if !host {
+        s.gradient = storage(s, n * 12)
+        s.step = storage(s, n * 12)
+        return
+    }
+    require(host.device == s.device, "NeDO device mismatch")
+    let rows = browser.New(env.Uint32Array, n + 1)
+    let edges = browser.Array()
+    for i in 0..n {
+        if side == 0 {
+            edges.push(i + 1 - 2 * (i % 2))
+        } else {
+            var stride = 1
+            for axis in 0..3 {
+                let x = env.Math.floor(i / stride) % side
+                edges.push(i + ((x + side - 1) % side - x) * stride, i + ((x + 1) % side - x) * stride)
+                stride *= side
+            }
+        }
+        rows[i + 1] = edges.length
+    }
+    s.graph = gpu.bindNedoGPU(host, browser.Object.{ model: host.model, count: n, rows: rows, neighbors: edges, fixed: browser.New(env.Uint8Array, n) })
+    s.gradient = s.graph.gradient
+    s.step = s.graph.step
+}
+
+// Supply zero for dt to project an existing velocity field.
+@export("createFluidGPU")
+func createFluid(device: browser.Value, host: browser.Value, side: f64, dt: f64, correction: str) -> browser.Value {
+    let env = browser.Global()
+    require(side == 8 || side == 16 || side == 32 || side == 64, "expected a power of two from 8 to 64")
+    require(env.Number.isFinite(env.Math.fround(dt)) && dt >= 0, "invalid time step")
+    let mode = ["none", "coarse", "nedo"].indexOf(correction)
+    require(mode >= 0 && ((mode == 2) == env.Boolean(host)), "supply the network only for nedo correction")
+    let params = browser.New(env.Uint32Array, [side, 0, mode, 0])
+    let words = browser.New(env.Float32Array, params.buffer)
+    words[1] = dt
+    let s = program(device, FLUID, ["advect", "divergence", "jacobi", "restrictGrid", "prolong", "fit", "project"], 8, params)
+    browser.Try(|start: browser.Value| {
+        let n = side * side * side
+        s.mode = mode
+        s.cells = n
+        network(s, host, n / 64, side / 4)
+        s.velocity = storage(s, n * 16)
+        s.flow = storage(s, n * 16)
+        let rhs = storage(s, n * 4)
+        let a = storage(s, n * 4)
+        let b = storage(s, n * 4)
+        s.groups = [bind(s, [s.cfg, s.velocity, s.flow, rhs, a, b, s.gradient, s.step]), bind(s, [s.cfg, s.velocity, s.flow, rhs, b, a, s.gradient, s.step])]
+    }, |error: browser.Value| {
+        destroy(s)
+        browser.Throw(error)
+    })
+    return s
+}
+
+func dispatch(pass: browser.Value, kernel: browser.Value, groups: f64) {
+    pass.setPipeline(kernel)
+    pass.dispatchWorkgroups(groups)
+}
+
+@export("encodeFluidGPU")
+func fluid(s: browser.Value, pass: browser.Value, iterations: f64) {
+    require(!s.closed && browser.Global().Number.isSafeInteger(iterations) && iterations > 0 && iterations <= 1024, "invalid pressure solve")
+    let k = s.kernels
+    let count = s.cells / 128
+    pass.setBindGroup(0, s.groups[0])
+    dispatch(pass, k.advect, count)
+    dispatch(pass, k.divergence, count)
+    for i in 0..iterations {
+        pass.setBindGroup(0, s.groups[i % 2])
+        dispatch(pass, k.jacobi, count)
+    }
+    let last = s.groups[iterations % 2]
+    pass.setBindGroup(0, last)
+    if s.mode != 0 {
+        dispatch(pass, k.restrictGrid, s.cells / 64)
+        if s.graph {
+            gpu.encodeNedo(s.graph, pass)
+            pass.setBindGroup(0, last)
+        }
+        dispatch(pass, k.prolong, count)
+        dispatch(pass, k.fit, 1)
+    }
+    dispatch(pass, k.project, count)
+}
+
+@export("createContactPairsGPU")
+func createContacts(device: browser.Value, host: browser.Value, count: f64, iterations: f64) -> browser.Value {
+    let env = browser.Global()
+    require(env.Number.isSafeInteger(count) && count > 0 && count <= 32767, "invalid pair count")
+    require(env.Number.isSafeInteger(iterations) && iterations >= 0 && iterations <= 1024, "invalid iterations")
+    var mode = 1
+    if iterations == 0 {
+        require(!host, "direct solve needs no model")
+        mode = 0
+    } else if host {
+        mode = 2
+    }
+    let params = browser.New(env.Uint32Array, [count, iterations, mode, 0])
+    let s = program(device, PAIRS, ["solve", "refine"], 5, params)
+    browser.Try(|start: browser.Value| {
+        network(s, host, 2 * count, 0)
+        s.pairs = storage(s, count * 64)
+        s.solution = storage(s, count * 16)
+        s.count = count
+        s.group = bind(s, [s.cfg, s.pairs, s.solution, s.gradient, s.step])
+    }, |error: browser.Value| {
+        destroy(s)
+        browser.Throw(error)
+    })
+    return s
+}
+
+@export("encodeContactPairsGPU")
+func contacts(s: browser.Value, pass: browser.Value) {
+    require(!s.closed, "closed contact solver")
+    let n = browser.Global().Math.ceil(s.count / 64)
+    pass.setBindGroup(0, s.group)
+    dispatch(pass, s.kernels.solve, n)
+    if s.graph {
+        gpu.encodeNedo(s.graph, pass)
+        pass.setBindGroup(0, s.group)
+        dispatch(pass, s.kernels.refine, n)
+    }
+}

@@ -1,0 +1,201 @@
+// shimu:browser out=web/scene3d/nedo_contacts.mjs
+// Frictionless 3D velocity contacts with scalar inverse inertia.
+// Each row supplies body indices A/B, normal from A to B and the two
+// world-space moment arms from the centers of mass to the contact.
+pkg nedoContacts
+
+import (
+    x.browser
+    "./nedo.mjs" as nedo
+)
+
+func require(ok: bool, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func vector(n: f64) -> browser.Value {
+    return browser.New(browser.Global().Float64Array, n)
+}
+
+func finite(data: browser.Value) {
+    let env = browser.Global()
+    for value in data {
+        require(env.Number.isFinite(value), "nonfinite contact data")
+    }
+}
+
+// Store J and inverseMass * transpose(J) as pairs of six-vectors.
+func body(s: browser.Value, i: f64, side: f64, rows: browser.Value) -> f64 {
+    let row = i * 11
+    let id = rows[row + side]
+    require(browser.Global().Number.isSafeInteger(id) && id >= 0 && 2 * id < s.mass.length, "invalid body")
+    s.ids[2 * i + side] = id
+    let at = 12 * i + 6 * side
+    let arm = row + 5 + 3 * side
+    let sign = 2 * side - 1
+    var diagonal = 0.0
+    for k in 0..3 {
+        let y = (k + 1) % 3
+        let z = (k + 2) % 3
+        let n = sign * rows[row + 2 + k]
+        let torque = sign * (rows[arm + y] * rows[row + 2 + z] - rows[arm + z] * rows[row + 2 + y])
+        s.j[at + k] = n
+        s.j[at + k + 3] = torque
+        s.response[at + k] = n * s.mass[2 * id]
+        s.response[at + k + 3] = torque * s.mass[2 * id + 1]
+        diagonal += n * s.response[at + k] + torque * s.response[at + k + 3]
+    }
+    return diagonal
+}
+
+func coupled(s: browser.Value, i: f64, j: f64) -> bool {
+    for side in 0..2 {
+        let id = s.ids[2 * i + side]
+        if (s.mass[2 * id] > 0 || s.mass[2 * id + 1] > 0) && (s.ids[2 * j] == id || s.ids[2 * j + 1] == id) {
+            return true
+        }
+    }
+    return false
+}
+
+@export("createContacts")
+func createContacts(model: browser.Value, inverse: browser.Value, contacts: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    finite(inverse)
+    finite(contacts)
+    let n = contacts.length / 11
+    require(inverse.length % 2 == 0 && env.Number.isSafeInteger(n) && n > 0 && n <= 512, "invalid contact dimensions")
+    for x in inverse {
+        require(x >= 0, "negative inverse mass or inertia")
+    }
+    let size = inverse.length * 3
+    let s = browser.Object.{ n: n, mass: browser.New(env.Float64Array, inverse), ids: vector(2 * n), j: vector(12 * n), response: vector(12 * n), diag: vector(n), v: vector(size), impulse: vector(n), trial: vector(size), direction: vector(n), gradient: browser.New(env.Float32Array, 3 * n) }
+    for i in 0..n {
+        let p = 11 * i
+        require(contacts[p] != contacts[p + 1] && m.abs(m.hypot(contacts[p + 2], contacts[p + 3], contacts[p + 4]) - 1) < 0.00001, "invalid contact normal or pair")
+        s.diag[i] = body(s, i, 0, contacts) + body(s, i, 1, contacts)
+        require(env.Number.isFinite(s.diag[i]) && s.diag[i] > 0, "contact has no finite response")
+    }
+    if model {
+        let offsets = [0]
+        let neighbors = browser.Array()
+        for i in 0..n {
+            for j in 0..n {
+                if i != j && coupled(s, i, j) {
+                    neighbors.push(j)
+                }
+            }
+            offsets.push(neighbors.length)
+        }
+        s.graph = nedo.createNedoGraph(model, offsets, neighbors, browser.New(env.Uint8Array, n))
+    }
+    return s
+}
+
+func speed(s: browser.Value, v: browser.Value, i: f64) -> f64 {
+    var total = 0.0
+    for side in 0..2 {
+        let p = s.ids[2 * i + side] * 6
+        let row = 12 * i + 6 * side
+        for k in 0..6 {
+            total += s.j[row + k] * v[p + k]
+        }
+    }
+    return total
+}
+
+func apply(s: browser.Value, v: browser.Value, i: f64, delta: f64) {
+    for side in 0..2 {
+        let p = s.ids[2 * i + side] * 6
+        let row = 12 * i + 6 * side
+        for k in 0..6 {
+            v[p + k] += delta * s.response[row + k]
+        }
+    }
+}
+
+// Projected impulse residual. Separating contacts with zero impulse
+// already satisfy the unilateral constraint.
+func errorSquared(s: browser.Value, v: browser.Value, rate: f64) -> f64 {
+    let m = browser.Global().Math
+    var norm = 0.0
+    for i in 0..s.n {
+        let impulse = s.impulse[i] + rate * s.direction[i]
+        let r = m.min(impulse, speed(s, v, i) / s.diag[i])
+        norm += r * r
+        for j in 0..3 {
+            s.gradient[3 * i + j] = r * s.j[12 * i + 6 + j]
+        }
+    }
+    return norm
+}
+
+func refine(s: browser.Value, base: f64) -> f64 {
+    let m = browser.Global().Math
+    let step = nedo.predictNedo(s.graph, s.gradient)
+    s.trial.fill(0)
+    var slope = 0.0
+    for i in 0..s.n {
+        var d = 0.0
+        for j in 0..3 {
+            d += step[3 * i + j] * s.j[12 * i + 6 + j]
+        }
+        d = m.max(-s.impulse[i], d)
+        s.direction[i] = d
+        slope += speed(s, s.v, i) * d
+        apply(s, s.trial, i, d)
+    }
+    var curvature = 0.0
+    for i in 0..s.n {
+        curvature += speed(s, s.trial, i) * s.direction[i]
+    }
+    // A bounded line search keeps impulses nonnegative and decreases
+    // kinetic energy. Also require a smaller projected residual.
+    if slope < 0 && curvature > 0 {
+        let rate = m.min(1, -slope / curvature)
+        for i in 0..s.v.length {
+            s.trial[i] = s.v[i] + rate * s.trial[i]
+        }
+        let err = errorSquared(s, s.trial, rate)
+        if err < base {
+            s.v.set(s.trial)
+            for i in 0..s.n {
+                s.impulse[i] += rate * s.direction[i]
+            }
+            return err
+        }
+    }
+    return base
+}
+
+@export("solveContacts")
+func solveContacts(s: browser.Value, velocity: browser.Value, iterations: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    require(velocity.constructor == env.Float32Array && velocity.length == s.v.length, "expected linear and angular velocities")
+    require(env.Number.isSafeInteger(iterations) && iterations > 0 && iterations <= 1024, "invalid contact iterations")
+    finite(velocity)
+    s.v.set(velocity)
+    s.impulse.fill(0)
+    s.direction.fill(0)
+    for pass in 0..iterations {
+        for i in 0..s.n {
+            let delta = m.max(-s.impulse[i], -speed(s, s.v, i) / s.diag[i])
+            s.impulse[i] += delta
+            apply(s, s.v, i, delta)
+        }
+    }
+    let base = errorSquared(s, s.v, 0)
+    var residual = base
+    if s.graph && base > 0.0000000000000001 {
+        residual = refine(s, base)
+    }
+    for x in s.v {
+        require(env.Number.isFinite(m.fround(x)), "contact overflow")
+    }
+    velocity.set(s.v)
+    return browser.Object.{ baseline: m.sqrt(base), residual: m.sqrt(residual), learned: residual < base }
+}

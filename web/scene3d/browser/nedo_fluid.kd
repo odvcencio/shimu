@@ -1,0 +1,274 @@
+// shimu:browser out=web/scene3d/nedo_fluid.mjs
+// Periodic, unit-spaced staggered grid. Each cell stores its positive
+// X, Y and Z face velocities. A single Z layer gives planar flow.
+pkg nedoFluid
+
+import (
+    x.browser
+    "./nedo.mjs" as nedo
+)
+
+func require(ok: bool, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func scratch(n: f64) -> browser.Value {
+    return browser.New(browser.Global().Float64Array, n)
+}
+
+@export("createFluid")
+func createFluid(model: browser.Value, width: f64, height: f64, depth: f64, blockSize: f64) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    for dim in [width, height, depth] {
+        require(env.Number.isSafeInteger(dim) && dim > 0, "invalid grid extent")
+    }
+    let n = width * height * depth
+    require(width >= 2 && height >= 2 && n <= 65536, "unsupported grid size")
+    var axes = 3
+    if depth == 1 {
+        axes = 2
+    }
+    let offsets = browser.New(env.Uint32Array, n + 1)
+    let adj = browser.New(env.Uint32Array, n * axes * 2)
+    let strides = [1, width, width * height]
+    let dims = [width, height, depth]
+    for i in 0..n {
+        offsets[i] = i * axes * 2
+        for j in 0..axes {
+            let step = strides[j]
+            let x = m.floor(i / step) % dims[j]
+            let p = offsets[i] + 2 * j
+            adj[p] = i - step
+            adj[p + 1] = i + step
+            if x == 0 {
+                adj[p] = i + (dims[j] - 1) * step
+            }
+            if x == dims[j] - 1 {
+                adj[p + 1] = i - (dims[j] - 1) * step
+            }
+        }
+    }
+    offsets[n] = adj.length
+    var graph = false
+    var coarse = false
+    var block = 1
+    if browser.Type(blockSize) != "undefined" {
+        block = blockSize
+    }
+    require(env.Number.isSafeInteger(block) && block >= 1, "invalid restriction block")
+    var points = n
+    if model && block > 1 {
+        require(width % block == 0 && height % block == 0 && (depth == 1 || depth % block == 0), "block must tile the grid")
+        coarse = createFluid(model, width / block, height / block, m.max(1, depth / block), 1)
+        graph = coarse.graph
+        points = coarse.n
+    } else if model {
+        graph = nedo.createNedoGraph(model, offsets, adj, browser.New(env.Uint8Array, n))
+    }
+    return browser.Object.{ coarse: coarse, block: block, n: n, axes: axes, dims: dims, adj: adj, graph: graph, flow: scratch(3 * n), pressure: scratch(n), residual: scratch(n), gradient: browser.New(env.Float32Array, 3 * points), d: scratch(n), ld: scratch(n), q: scratch(n), lq: scratch(n), sample: scratch(3) }
+}
+
+func laplace(s: browser.Value, x: browser.Value, dst: browser.Value) {
+    let degree = 2 * s.axes
+    for i in 0..s.n {
+        var r = degree * x[i]
+        for j in 0..degree {
+            r -= x[s.adj[i * degree + j]]
+        }
+        dst[i] = r
+    }
+}
+
+func dot(x: browser.Value, y: browser.Value) -> f64 {
+    var sum = 0.0
+    for i in 0..x.length {
+        sum += x[i] * y[i]
+    }
+    return sum
+}
+
+func divergence(s: browser.Value, v: browser.Value) -> f64 {
+    for i in 0..s.n {
+        var r = 0.0
+        for j in 0..s.axes {
+            let left = s.adj[2 * (s.axes * i + j)]
+            r += v[3 * i + j] - v[3 * left + j]
+        }
+        s.residual[i] = r
+    }
+    return dot(s.residual, s.residual)
+}
+
+// Minimize ||div + L p|| along d. The learned direction can only
+// supplement the conventional residual step. It never replaces it.
+func minimize(s: browser.Value, d: browser.Value, ld: browser.Value) -> bool {
+    let den = dot(ld, ld)
+    if den <= 0.000000000000000000000001 {
+        return false
+    }
+    let step = -dot(s.residual, ld) / den
+    let before = dot(s.residual, s.residual)
+    var after = 0.0
+    for i in 0..s.n {
+        let r = s.residual[i] + step * ld[i]
+        after += r * r
+    }
+    if !(after < before) {
+        return false
+    }
+    for i in 0..s.n {
+        s.pressure[i] += step * d[i]
+        s.residual[i] += step * ld[i]
+    }
+    return true
+}
+
+// Average the pressure residual over blocks. Interpolate the learned
+// scalar at fine cell centers. The line search still uses the full grid.
+func pressureDirection(s: browser.Value) {
+    let m = browser.Global().Math
+    let b = s.block
+    let w = s.dims[0]
+    let h = s.dims[1]
+    s.gradient.fill(0)
+    let scale = s.graph.count / (s.n * 2 * s.axes)
+    for i in 0..s.n {
+        var p = i
+        if s.coarse {
+            let x = m.floor((i % w) / b)
+            let y = m.floor((m.floor(i / w) % h) / b)
+            let z = m.floor(i / (w * h * b))
+            p = x + s.coarse.dims[0] * (y + s.coarse.dims[1] * z)
+        }
+        s.gradient[3 * p] += scale * s.d[i]
+    }
+    let dx = nedo.predictNedo(s.graph, s.gradient)
+    for i in 0..s.n {
+        if s.coarse {
+            let c = s.coarse
+            c.sample[0] = ((i % w) + 0.5) / b - 0.5
+            c.sample[1] = ((m.floor(i / w) % h) + 0.5) / b - 0.5
+            let z = wrap((m.floor(i / (w * h)) + 0.5) / b - 0.5, c.dims[2])
+            let iz = m.floor(z)
+            let lo = bilinear(c, dx, 0, iz)
+            s.q[i] = lo + (z - iz) * (bilinear(c, dx, 0, (iz + 1) % c.dims[2]) - lo)
+        } else {
+            s.q[i] = dx[3 * i]
+        }
+    }
+}
+
+func project(s: browser.Value, iterations: f64) -> browser.Value {
+    let m = browser.Global().Math
+    let before = divergence(s, s.flow)
+    s.pressure.fill(0)
+    var gain = 0.0
+    for k in 0..iterations {
+        if dot(s.residual, s.residual) <= before * 0.00000000000001 {
+            break
+        }
+        s.d.set(s.residual)
+        laplace(s, s.d, s.ld)
+        minimize(s, s.d, s.ld)
+        // Refine only the final iteration. Orthogonalize in residual space so
+        // both coefficients are optimal for the two-dimensional span.
+        if k == iterations - 1 && s.graph && dot(s.residual, s.residual) > before * 0.00000000000001 {
+            pressureDirection(s)
+            laplace(s, s.q, s.lq)
+            let amount = dot(s.lq, s.ld) / m.max(dot(s.ld, s.ld), 0.000000000000000000000001)
+            for i in 0..s.n {
+                s.q[i] -= amount * s.d[i]
+                s.lq[i] -= amount * s.ld[i]
+            }
+            let base = dot(s.residual, s.residual)
+            if minimize(s, s.q, s.lq) {
+                gain = (base - dot(s.residual, s.residual)) / base
+            }
+        }
+    }
+    for i in 0..s.n {
+        for j in 0..s.axes {
+            let right = s.adj[2 * (s.axes * i + j) + 1]
+            s.flow[3 * i + j] -= s.pressure[right] - s.pressure[i]
+        }
+    }
+    let after = divergence(s, s.flow)
+    require(after <= before * 1.000001 + 0.00000000000000000001, "projection failed")
+    return browser.Object.{ before: m.sqrt(before / s.n), after: m.sqrt(after / s.n), learnedReduction: gain }
+}
+
+func wrap(x: f64, n: f64) -> f64 {
+    return ((x % n) + n) % n
+}
+
+func bilinear(s: browser.Value, v: browser.Value, j: f64, z: f64) -> f64 {
+    let m = browser.Global().Math
+    let w = s.dims[0]
+    let h = s.dims[1]
+    let x = wrap(s.sample[0], w)
+    let y = wrap(s.sample[1], h)
+    let ix = m.floor(x)
+    let iy = m.floor(y)
+    let u = x - ix
+    let t = y - iy
+    let row = w * (iy + z * h)
+    let next = w * ((iy + 1) % h + z * h)
+    let nx = (ix + 1) % w
+    let a = v[3 * (row + ix) + j] * (1 - u) + v[3 * (row + nx) + j] * u
+    let b = v[3 * (next + ix) + j] * (1 - u) + v[3 * (next + nx) + j] * u
+    return a * (1 - t) + b * t
+}
+
+// Semi-Lagrangian backtrace. Average transverse velocities from the
+// four surrounding staggered faces before interpolating each component.
+func advect(s: browser.Value, v: browser.Value, dt: f64) {
+    let m = browser.Global().Math
+    for i in 0..s.n {
+        for j in 0..s.axes {
+            let right = s.adj[2 * (s.axes * i + j) + 1]
+            var stride = 1
+            for k in 0..s.axes {
+                var speed = v[3 * i + k]
+                if j != k {
+                    let lo = s.adj[2 * (s.axes * i + k)]
+                    let hi = s.adj[2 * (s.axes * right + k)]
+                    speed = 0.25 * (speed + v[3 * right + k] + v[3 * lo + k] + v[3 * hi + k])
+                }
+                s.sample[k] = m.floor(i / stride) % s.dims[k] - speed * dt
+                stride *= s.dims[k]
+            }
+            let z = wrap(s.sample[2], s.dims[2])
+            let iz = m.floor(z)
+            let f = z - iz
+            var value = bilinear(s, v, j, iz)
+            if f > 0 {
+                value += f * (bilinear(s, v, j, (iz + 1) % s.dims[2]) - value)
+            }
+            s.flow[3 * i + j] = value
+        }
+    }
+}
+
+@export("stepFluid")
+func stepFluid(s: browser.Value, velocity: browser.Value, dt: f64, iterations: f64) -> browser.Value {
+    let env = browser.Global()
+    require(velocity.constructor == env.Float32Array && velocity.length == 3 * s.n, "invalid face buffer")
+    require(env.Number.isFinite(dt) && dt >= 0 && env.Number.isSafeInteger(iterations) && iterations > 0 && iterations <= 1024, "invalid fluid step")
+    for x in velocity {
+        require(env.Number.isFinite(x), "invalid velocity")
+    }
+    s.flow.set(velocity)
+    if dt > 0 {
+        advect(s, velocity, dt)
+    }
+    let report = project(s, iterations)
+    for x in s.flow {
+        require(env.Number.isFinite(env.Math.fround(x)), "fluid overflow")
+    }
+    velocity.set(s.flow)
+    report.after = env.Math.sqrt(divergence(s, velocity) / s.n)
+    return report
+}

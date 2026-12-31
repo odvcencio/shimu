@@ -1,0 +1,178 @@
+// shimu:browser out=web/scene3d/nedo_gpu.mjs
+// shimu:browser-embed network=web/scene3d/shaders/nedo.wgsl
+pkg nedoGPU
+
+import x.browser
+
+const NETWORK: str = @embed_str("network")
+
+func require(ok: bool, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+// Undo the CPU eight-row packing while transposing into lane order.
+// Small head matrices have ordinary row-major storage.
+func transposeInto(data: browser.Value, mat: browser.Value, rows: f64) {
+    let cols = mat.length / rows
+    for k in 0..cols {
+        for j in 0..rows {
+            var p = j * cols + k
+            if rows % 8 == 0 {
+                p = (j - j % 8) * cols + k * 8 + j % 8
+            }
+            data.push(mat[p])
+        }
+    }
+}
+
+func appendNet(data: browser.Value, net: browser.Value) -> f64 {
+    let offset = data.length
+    if net.gain {
+        for x in net.gain {
+            data.push(x)
+        }
+        for x in net.shift {
+            data.push(x)
+        }
+    }
+    transposeInto(data, net.w, net.b.length)
+    for x in net.b {
+        data.push(x)
+    }
+    transposeInto(data, net.out, net.bias.length)
+    for x in net.bias {
+        data.push(x)
+    }
+    return offset
+}
+
+func buffer(s: browser.Value, bytes: f64, usage: f64) -> browser.Value {
+    let b = s.device.createBuffer(browser.Object.{ size: bytes, usage: usage })
+    s.owned.push(b)
+    return b
+}
+
+func upload(s: browser.Value, data: browser.Value, usage: f64) -> browser.Value {
+    let b = buffer(s, data.byteLength, usage + browser.Global().GPUBufferUsage.COPY_DST)
+    s.device.queue.writeBuffer(b, 0, data)
+    return b
+}
+
+@export("destroyNedoGPU")
+func destroy(s: browser.Value) {
+    for b in s.owned {
+        b.destroy()
+    }
+    s.owned.length = 0
+    s.closed = true
+}
+
+// Share immutable weights and compute pipelines between graph instances.
+@export("createNedoGPU")
+func create(device: browser.Value, model: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    require((model.width == 32 || model.width == 96) && model.layers.length == 4, "expected Eos NeDO v4")
+    let s = browser.Object.{ device: device, model: model, owned: browser.Array(), layers: browser.Array(), kernels: browser.Object.{  } }
+    let data = browser.Array()
+    s.encoder = appendNet(data, model.encoder)
+    for net in model.layers {
+        s.layers.push(appendNet(data, net))
+    }
+    s.direction = appendNet(data, model.direction)
+    s.scale = appendNet(data, model.scale)
+    let entries = browser.Array()
+    for i in 0..8 {
+        var kind = "storage"
+        if i == 0 {
+            kind = "uniform"
+        } else if i < 3 {
+            kind = "read-only-storage"
+        }
+        entries.push(browser.Object.{ binding: i, visibility: env.GPUShaderStage.COMPUTE, buffer: browser.Object.{ type: kind } })
+    }
+    s.layout = device.createBindGroupLayout(browser.Object.{ entries: entries })
+    let layout = device.createPipelineLayout(browser.Object.{ bindGroupLayouts: [s.layout] })
+    let shader = device.createShaderModule(browser.Object.{ code: NETWORK, label: "NeDO v4" })
+    for name in ["norm", "encode", "pool", "aggregate", "heads", "applyStep"] {
+        s.kernels[name] = device.createComputePipeline(browser.Object.{ layout: layout, compute: browser.Object.{ module: shader, entryPoint: name } })
+    }
+    s.weights = upload(s, browser.New(env.Float32Array, data), env.GPUBufferUsage.STORAGE)
+    return s
+}
+
+func bind(s: browser.Value, items: browser.Value) -> browser.Value {
+    let entries = browser.Array()
+    for i in 0..items.length {
+        entries.push(browser.Object.{ binding: i, resource: browser.Object.{ buffer: items[i] } })
+    }
+    return s.device.createBindGroup(browser.Object.{ layout: s.host.layout, entries: entries })
+}
+
+@export("bindNedoGPU")
+func bindGraph(host: browser.Value, graph: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let usage = env.GPUBufferUsage
+    let h = host.model.width
+    let n = graph.count
+    let edges = graph.neighbors.length
+    require(!host.closed && graph.model == host.model && n > 0 && n + 1 <= host.device.limits.maxComputeWorkgroupsPerDimension, "unsupported NeDO graph")
+    let limit = host.device.limits.maxStorageBufferBindingSize
+    require(4 * (2 * n + edges + 1) <= limit && 4 * n * h <= limit, "NeDO graph exceeds device limits")
+    let csr = browser.New(env.Uint32Array, 2 * n + edges + 1)
+    csr.set(graph.rows)
+    csr.set(graph.neighbors, n + 1)
+    csr.set(graph.fixed, n + 1 + edges)
+    let s = browser.Object.{ host: host, count: n, device: host.device, owned: browser.Array(), groups: browser.Array() }
+    browser.Try(|start: browser.Value| {
+        let links = upload(s, csr, usage.STORAGE)
+        let io = usage.STORAGE + usage.COPY_SRC + usage.COPY_DST
+        s.gradient = buffer(s, n * 12, io)
+        s.step = buffer(s, n * 12, io)
+        var a = buffer(s, n * h * 4, usage.STORAGE)
+        var b = buffer(s, n * h * 4, usage.STORAGE)
+        let aux = buffer(s, (2 + h + 5 * n) * 4, usage.STORAGE)
+        for offset in host.layers {
+            let cfg = browser.New(env.Uint32Array, [n, h, edges, 0, host.encoder, offset, host.direction, host.scale])
+            let words = browser.New(env.Float32Array, cfg.buffer)
+            words[3] = host.model.limit
+            let plan = upload(s, cfg, usage.UNIFORM)
+            s.groups.push(bind(s, [plan, host.weights, links, s.gradient, a, b, aux, s.step]))
+            let tmp = a
+            a = b
+            b = tmp
+        }
+    }, |error: browser.Value| {
+        destroy(s)
+        browser.Throw(error)
+    })
+    return s
+}
+
+// The caller owns the compute pass and the submission. Other kernels
+// can produce gradient and consume step without CPU synchronization.
+@export("encodeNedo")
+func encode(s: browser.Value, pass: browser.Value) {
+    require(!s.closed && !s.host.closed, "closed NeDO graph")
+    let k = s.host.kernels
+    pass.setBindGroup(0, s.groups[0])
+    pass.setPipeline(k.norm)
+    pass.dispatchWorkgroups(1)
+    pass.setPipeline(k.encode)
+    pass.dispatchWorkgroups(s.count)
+    for group in s.groups {
+        pass.setBindGroup(0, group)
+        pass.setPipeline(k.pool)
+        pass.dispatchWorkgroups(1)
+        pass.setPipeline(k.aggregate)
+        pass.dispatchWorkgroups(s.count)
+    }
+    pass.setBindGroup(0, s.groups[0])
+    pass.setPipeline(k.pool)
+    pass.dispatchWorkgroups(1)
+    pass.setPipeline(k.heads)
+    pass.dispatchWorkgroups(s.count + 1)
+    pass.setPipeline(k.applyStep)
+    pass.dispatchWorkgroups(browser.Global().Math.ceil(s.count / 128))
+}
