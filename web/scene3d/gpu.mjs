@@ -639,10 +639,6 @@ kd_idxBuf=kd_createBuf(kd_idxView.byteLength,(kd_BUF_USAGE.INDEX|kd_BUF_USAGE.CO
 kd_uploadBuf(kd_idxBuf,kd_idxView);
 }
 const kd_uBuf=kd_createBuf((((((kd_kind==="surgeVortex")||(kd_kind==="surgeRing"))||(kd_kind==="furnaceShaft"))||(kd_kind==="contactShadow"))?kd_SHADER_STRIDES.SURGE_UNIFORM_BYTES:kd_SHADER_STRIDES.MODEL_UNIFORM_BYTES),(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),(((("mesh-"+kd_env.String(kd_idHash))+"-")+kd_env.String(kd_idxSuffix))+"-u"));
-const kd_baseTex=kd_resolveTex(kd_mat.baseTex,kd_fallbackWhite);
-const kd_mrTex=kd_resolveTex(kd_mat.mrTex,kd_fallbackWhite);
-const kd_nrmTex=kd_resolveTex(kd_mat.normalTex,kd_fallbackNormal);
-const kd_emisTex=kd_resolveTex(kd_mat.emissiveTex,kd_fallbackBlack);
 let kd_texFlags=0;
 if(kd_mat.baseTex){
 kd_texFlags|=1;
