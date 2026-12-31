@@ -25,7 +25,7 @@ The same language also reaches the browser as WebAssembly, so games, 3D scenes a
 
 ### Platform highlights
 
-Built and verified on **Kuda `v0.23.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.8.0`**.
+Built and verified on **Kuda `v0.24.2`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.9.0`**.
 
 - **WebGPU CGI viewport chrome ([`web/cgi`](web/cgi/README.md), [`examples/cgi_studio`](examples/cgi_studio/README.md), `--template cgi`):** Thin web delivery layer over Kuda `std.render` serving `/`, `/cgi_viewport.js`, `/api/render/frame` (RGBA8 AOVs, ACES 2.0 / AgX / PBR Neutral, EV), `/api/render/exr` (6-part OpenEXR 2.0+), `/api/gpu/descriptor`, `/api/gpu/wgsl`, binary `std430` buffers (`/api/gpu/buf/{meta,bvh,tri,mat,light,env}`), and pose-aware `std.stage` provenance picks (`/api/pick`).
 - **Zero-glue reactive `.kdm` ([`web/split`](web/split/README.md), [`examples/reactive_kdm`](examples/reactive_kdm/README.md), `--template reactive`):** `shimu split` compiles single-file `.kdm` components (`@query`, `@derive`, `@action`, `@live`, `@optimistic`) into 7 capability-gated artifacts (`static_gen.kd`, `server_gen.kd`, `browser/island_gen.kd`, `wasm_gen.kd`, `stage_manifest_gen.kd`, `split_manifest.json`, `graph_gen.kd`) with SMT-proved capability-escape, symbol-leak, and reactive-binding guards.
@@ -33,14 +33,14 @@ Built and verified on **Kuda `v0.23.0`** (`std.*` stdlib layout; `x.browser` rem
 - **Cross-framework HTTP/1.1 loopback benchmark ([`bench/compete/cross`](bench/compete/cross/README.md)):** Equal-body Go load driver comparing native Shimu (`shimu.net.server` + `std.http`), Rust Axum (`axum 0.8` + `tokio`), Go `net/http`, and Node `node:http`. In the committed run (`linux/amd64` 20-CPU WSL2, `kuda 0.22.0`, `rustc 1.90.0`, `go1.25.1`, `node v26.12.1`; 32,128 ok / 0 fail / exact byte match): Shimu `50.4 KiB` binary, `384 µs` cold start p50, `147,021 req/s` `/` (p50 `51 µs`, p95 `95 µs`, p99 `152 µs`), and `148,358 req/s` `/api/json` (p50 `49 µs`, p95 `92 µs`, p99 `166 µs`); Rust Axum `1.37 MiB`, `1,816 µs` cold start, `107,189` / `115,088 req/s`; Go `net/http` `7.74 MiB`, `3,642 µs` cold start, `88,230` / `86,723 req/s`; Node `node:http` `2.6 KiB` (+`143.36 MiB` runtime), `47,024 µs` cold start, `59,326` / `74,003 req/s`. Cold-128 burst results vary across shared-host runs; see [`bench/compete/cross/README.md`](bench/compete/cross/README.md) for methodology and raw counters.
 - **Reactive DAG, verification & unified stage (Cycles 1–4):** `pages/graph_gen.kd` (`web/graph`, atomic PGWire v3 group-commit `6,133 mut/s` vs `312 mut/s` single-op), `shimu verify --app` with `--facts` zero-alloc enforcement, `shimu plan` placement analyzer, `shimu release` reproducible receipts + CycloneDX SBOM, `optimistic.js` (**2,501 / 2,560 B**), native TLS 1.3/mTLS + ALPN + HTTP/2 (`net/tls_server`), PQ mesh hub (`web/mesh_hub`), `SHRP` deterministic replay (`web/replay`, `shimu replay`), and W3C HTML-in-3D-Canvas (`web/canvas_html`, `canvas_html.js` **8,126 / 8,192 B**).
 
-## Day-1 Quick Start (Kuda `v0.23.0`)
+## Day-1 Quick Start (Kuda `v0.24.2`)
 
-You need Linux on x86-64, [Kuda `v0.23.0`](https://github.com/odvcencio/kuda) (via `KUDA_BIN` or `PATH`), and a checkout of this repository.
+You need Linux on x86-64, [Kuda `v0.24.2`](https://github.com/odvcencio/kuda) (via `KUDA_BIN` or `PATH`), and a checkout of this repository.
 
 1. Fetch the DeltaDB client dependency and build the `shimu` CLI.
 
    ```sh
-   export KUDA_BIN=/path/to/kuda   # Kuda v0.23.0
+   export KUDA_BIN=/path/to/kuda   # Kuda v0.24.2
    "$KUDA_BIN" get
    mkdir -p dist
    "$KUDA_BIN" build -o dist/shimu cmd/shimu
@@ -52,7 +52,7 @@ You need Linux on x86-64, [Kuda `v0.23.0`](https://github.com/odvcencio/kuda) (v
 
    ```text
    $ shimu doctor
-   Found kuda at /path/to/kuda (kuda 0.23.0 (pure-Kuda native compiler, linux/amd64))
+   Found kuda at /path/to/kuda (kuda 0.24.2 (pure-Kuda native compiler, linux/amd64))
    Shimu checkout at /path/to/shimu
    Missing deltadbd
    DeltaDB is optional for local development.
@@ -63,7 +63,7 @@ You need Linux on x86-64, [Kuda `v0.23.0`](https://github.com/odvcencio/kuda) (v
    ```sh
    cd /path/to/your/projects
    shimu new nightwatch --template dashboard --name nightwatch
-   # Or try the Kuda v0.23.0 zero-glue reactive or CGI viewport starters:
+   # Or try the Kuda v0.24.2 zero-glue reactive or CGI viewport starters:
    shimu new taskboard --template reactive --name taskboard
    shimu new studio --template cgi --name studio
    ```
@@ -197,7 +197,7 @@ Everything a template does comes from ordinary Kuda packages, and you can use ea
 
 ```toml
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.10.0"
+shimu = "github.com/odvcencio/shimu@v0.11.0"
 
 [replace]
 "github.com/odvcencio/shimu" = "../shimu"

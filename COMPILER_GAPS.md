@@ -1,8 +1,17 @@
 # Compiler gaps
 
-Status verified against **Kuda `v0.23.0`** (`79871660`, including PRs `#427–#430`, `#473`, `#484`, `#494`, `#497–#500`, `#502`, `#503`, `#510`, `#511`, `#515`, and `#517`) on Linux amd64.
+Status verified against **Kuda `v0.24.2`** (`e9e8c9af`, including PRs `#548`, `#552`, `#553`, `#554`, `#555`) and **DeltaDB `v0.9.0`** (`5934d02`) on Linux amd64.
 
-**0 legacy compiler gaps remain open on Kuda `v0.23.0`.**
+**0 legacy compiler gaps remain open on Kuda `v0.24.2`.**
+
+Recent resolutions in **Kuda `v0.24.0`–`v0.24.2`** and **DeltaDB `v0.9.0`**:
+- **Kuda Style Guide & `kuda style` CLI (`kuda#552`):** `docs/KUDA_STYLE_GUIDE.md` + offline `kuda style [--json] [section]`.
+- **Go-style recursive `kuda test ./...` (`kuda#552`):** multi-package discovery, nested `kuda.toml` boundaries, symlink checks, `--list`/`--json`/`--fn`/`--changed`/`--require-tests`, plus `KD7020`/`KD7021` strict-lint rules.
+- **Zero-arg lambdas `|| expr` / `|| { ... }` (`kuda#552`):** native, browser ESM, formatter, and tuple capture preservation.
+- **Native builtins (`kuda#552`):** `net.local_addr`, descriptor-relative no-follow `fs.remove_all`, and `os.arg`.
+- **`kuda verify` signed integer params & guarded arithmetic (`kuda#552`, `kuda#554`, `kuda#555`):** `i8`..`i64`/`isize`, sound subgraph isolation, `vb_new`/`vb_same` guarded-interning soundness (matching `guarded` state while keeping literal constants unguarded), and `vb_finite` compound bounds fix.
+- **`PKG_CAP_GPU_RW` & `scan_package` queue `2048` (`kuda#548`):** unblocked explicit `[capabilities]` with `/gpu:rw` in `web/cgi/gpuworker/kuda.toml` and eliminated `KD5012` on large packages.
+- **DeltaDB `v0.9.0` (`deltadb#37`):** broke `SearchFlush` ↔ `SearchCompact` recursion, added fail-closed capacity-checked indexing with rollback and `IndexDocChecked`, isolated `cmd/deltadbd/kuda.toml`, and enabled `EMBEDDED_MAX_DOC_LEN = 32768` in `web/store/embedded`.
 
 The [documentation site](site/README.md), `examples/kdm_app`, `examples/markup`, `examples/shimu-app`, and Shimu's Cycle 1–4 packages all build, verify, and test cleanly with native Kuda.
 
