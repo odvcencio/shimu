@@ -779,10 +779,41 @@ func desktopReadLockPID(lockPath: []u8) -> ?u64 uses /fs:ro {
     return desktop.DecodeLockPID(buf[0..got.val])
 }
 
+func desktopTryRecoverStaleLock(lockPath: []u8, pid: u64, pidStr: str) -> bool uses /fs:rw, /proc:exec {
+    var guardBuf: [340]u8
+    var gn = text.Put(guardBuf[..], 0, lockPath)
+    gn = text.Put(guardBuf[..], gn, b".recover")
+    guard gn <= guardBuf.len else {
+        return false
+    }
+    let guardSlice = guardBuf[0..gn]
+    let guardStr = guardSlice.as_str()
+    let gsy = fs.symlink(pidStr, guardStr)
+    if gsy.err != 0 {
+        // Another recoverer already owns the recovery guard: fail closed cleanly.
+        return false
+    }
+    defer desktopReleaseLock(guardSlice, pid)
+    // Re-read the lock entry under the recovery guard so two contenders can
+    // never race to unlink a freshly created live lock.
+    let recheck = desktopReadLockPID(lockPath)
+    if recheck.is_some() {
+        let rpid = recheck.val
+        if rpid <= 2147483647u64 {
+            let alive = proc.kill(rpid as i32, 0)
+            if alive.err == 0 || alive.err == 1 {
+                return false
+            }
+        }
+    }
+    fs.unlink(lockPath.as_str())
+    return fs.symlink(pidStr, lockPath.as_str()).err == 0
+}
+
 // Atomic single-instance lock creation via POSIX `fs.symlink(pid, lockPath)`:
 // the lock path NEVER exists empty (the owner PID is published in the single
-// atomic symlink syscall). Handles live-PID refusal (incl. EPERM) and bounded
-// stale-lock recovery for dead (ESRCH) or corrupt/legacy lock entries.
+// atomic symlink syscall). Live-PID refusal (incl. EPERM) returns immediately;
+// stale-lock recovery is serialized by `<lockPath>.recover`.
 func desktopAcquireLock(lockPath: []u8, pid: u64) -> bool uses /fs:rw, /proc:exec {
     guard pid > 0u64 else {
         return false
@@ -794,34 +825,26 @@ func desktopAcquireLock(lockPath: []u8, pid: u64) -> bool uses /fs:rw, /proc:exe
     }
     let pidStr = ds.as_str()
     let pathStr = lockPath.as_str()
-    for _attempt in 0..2 {
-        let sy = fs.symlink(pidStr, pathStr)
-        if sy.err == 0 {
-            return true
-        }
-        guard sy.err == ERR_EXIST else {
-            return false
-        }
-        let ownerOpt = desktopReadLockPID(lockPath)
-        if ownerOpt.is_some() {
-            let ownerPid = ownerOpt.val
-            if ownerPid <= 2147483647u64 {
-                let alive = proc.kill(ownerPid as i32, 0)
-                // If process exists (err == 0) or permission denied (EPERM == 1),
-                // refuse to steal the lock.
-                if alive.err == 0 || alive.err == 1 {
-                    return false
-                }
+    let sy = fs.symlink(pidStr, pathStr)
+    if sy.err == 0 {
+        return true
+    }
+    guard sy.err == ERR_EXIST else {
+        return false
+    }
+    let ownerOpt = desktopReadLockPID(lockPath)
+    if ownerOpt.is_some() {
+        let ownerPid = ownerOpt.val
+        if ownerPid <= 2147483647u64 {
+            let alive = proc.kill(ownerPid as i32, 0)
+            // If process exists (err == 0) or permission denied (EPERM == 1),
+            // refuse to steal the lock.
+            if alive.err == 0 || alive.err == 1 {
+                return false
             }
         }
-        // Only recover when the lock entry still holds the exact dead/corrupt PID.
-        let check = desktopReadLockPID(lockPath)
-        if check.is_some() && ownerOpt.is_some() && check.val != ownerOpt.val {
-            return false
-        }
-        fs.unlink(pathStr)
     }
-    return false
+    return desktopTryRecoverStaleLock(lockPath, pid, pidStr)
 }
 
 // Release the lock file only if we still own the recorded PID.
@@ -884,11 +907,31 @@ func desktopProbeHTTP(port: u16, path: []u8, requireExact200: bool) -> bool uses
         return false
     }
     var resp: [256]u8
-    let r = net.read_timeout(fd.val, resp[..], 2000)
-    guard r.err == 0 && r.val >= 12 else {
+    var used: usize = 0
+    while used < resp.len {
+        let r = net.read_timeout(fd.val, resp[used..resp.len], 2000)
+        guard r.err == 0 else {
+            return false
+        }
+        if r.val == 0 {
+            break
+        }
+        used += r.val
+        if text.FindByte(resp[0..used], 10u8).is_some() {
+            break
+        }
+    }
+    guard used >= 12 else {
         return false
     }
-    let lineEnd = text.Find(resp[0..r.val], b"\r\n") ?? r.val
+    var lineEnd = used
+    let nl = text.FindByte(resp[0..used], 10u8)
+    if nl.is_some() {
+        lineEnd = nl.val
+        if lineEnd > 0 && resp[lineEnd - 1] == 13u8 {
+            lineEnd -= 1
+        }
+    }
     if requireExact200 {
         return desktopHTTP200Response(resp[0..lineEnd])
     }
@@ -904,6 +947,7 @@ func desktopRunWaitReady(child: i32, logPath: []u8, timeoutMs: u64) -> ?u16 uses
     var chunk: [4096]u8
     var carry: [1024]u8
     var carryLen: usize = 0
+    var skipUntilNewline = false
     var offset: u64 = 0u64
     while clock.mono_ns() < deadline {
         let f = fs.open_ro(logPath.as_str())
@@ -919,16 +963,24 @@ func desktopRunWaitReady(child: i32, logPath: []u8, timeoutMs: u64) -> ?u16 uses
                 while pos < got.val {
                     let nl = text.FindByte(chunk[pos..got.val], 10u8)
                     if nl.is_none() {
-                        let tail = chunk[pos..got.val]
-                        if tail.len <= carry.len - carryLen {
-                            carryLen = text.Put(carry[..], carryLen, tail)
-                        } else {
-                            carryLen = 0
+                        if !skipUntilNewline {
+                            let tail = chunk[pos..got.val]
+                            if tail.len <= carry.len - carryLen {
+                                carryLen = text.Put(carry[..], carryLen, tail)
+                            } else {
+                                carryLen = 0
+                                skipUntilNewline = true
+                            }
                         }
                         break
                     }
                     let seg = chunk[pos..pos + nl.val]
                     pos = pos + nl.val + 1
+                    if skipUntilNewline {
+                        skipUntilNewline = false
+                        carryLen = 0
+                        continue
+                    }
                     if carryLen > 0 {
                         if seg.len <= carry.len - carryLen {
                             carryLen = text.Put(carry[..], carryLen, seg)
