@@ -245,6 +245,14 @@ func TestWsFanoutHelpers(t *testing.T) {
 	if err := validateWsUpgradeResponse(bufio.NewReader(strings.NewReader(noConn)), wantAccept); err == nil {
 		t.Fatalf("expected error for missing Connection header")
 	}
+	badStatus := "HTTP/1.1 1010 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wantAccept + "\r\n\r\n"
+	if err := validateWsUpgradeResponse(bufio.NewReader(strings.NewReader(badStatus)), wantAccept); err == nil {
+		t.Fatalf("expected error for status 1010")
+	}
+	dupAccept := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wantAccept + "\r\nSec-WebSocket-Accept: " + wantAccept + "\r\n\r\n"
+	if err := validateWsUpgradeResponse(bufio.NewReader(strings.NewReader(dupAccept)), wantAccept); err == nil {
+		t.Fatalf("expected error for duplicate Sec-WebSocket-Accept")
+	}
 	tiers, err := parseClientTiers("64,256,1024")
 	if err != nil || len(tiers) != 3 || tiers[0] != 64 || tiers[2] != 1024 {
 		t.Fatalf("parseClientTiers: %v %v", tiers, err)

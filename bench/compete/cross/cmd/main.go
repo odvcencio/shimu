@@ -1178,7 +1178,7 @@ func main() {
 	quickFlag := flag.Bool("quick", false, "run quick smoke benchmark")
 	jsonFlag := flag.Bool("json", false, "emit JSON report")
 	modeFlag := flag.String("mode", "http", "benchmark mode: http | ws-fanout | all")
-	minimalHeadersFlag := flag.Bool("minimal-headers", false, "pass --minimal-headers to shimu_srv for equal-header comparison")
+	minimalHeadersFlag := flag.Bool("minimal-headers", false, "pass --minimal-headers to shimu_srv for minimal-header comparison")
 	shimuWorkersFlag := flag.Int("shimu-workers", 0, "shimu_srv worker count (64 or 128; 0 = auto from build manifest)")
 	wsClientsFlag := flag.String("ws-clients", "64,256,1024", "comma-separated concurrent WS client tiers")
 	wsRoundsFlag := flag.Int("ws-rounds", 0, "broadcast rounds per WS tier (0 = default 20 full / 5 quick)")

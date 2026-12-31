@@ -141,9 +141,11 @@ func validateWsUpgradeResponse(br *bufio.Reader, wantAccept string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(strings.TrimSpace(status), "HTTP/1.1 101") {
+	statusTrim := strings.TrimSuffix(status, "\r\n")
+	if statusTrim != "HTTP/1.1 101" && !strings.HasPrefix(statusTrim, "HTTP/1.1 101 ") {
 		return fmt.Errorf("bad ws upgrade status: %q", strings.TrimSpace(status))
 	}
+	seenAccept := false
 	gotAccept := ""
 	gotUpgrade := false
 	gotConnection := false
@@ -161,6 +163,10 @@ func validateWsUpgradeResponse(br *bufio.Reader, wantAccept string) error {
 			v := strings.TrimSpace(trimmed[colon+1:])
 			switch {
 			case strings.EqualFold(k, "sec-websocket-accept"):
+				if seenAccept {
+					return fmt.Errorf("duplicate Sec-WebSocket-Accept header")
+				}
+				seenAccept = true
 				gotAccept = v
 			case strings.EqualFold(k, "upgrade"):
 				gotUpgrade = strings.EqualFold(v, "websocket")

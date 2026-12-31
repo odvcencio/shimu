@@ -22,8 +22,10 @@ enum HeaderMode : u8 {
 struct PreparedResponse {
     keep_buf: [KEEPALIVE_BUF_CAP]u8,
     keep_len: usize,
+    keep_hdr_len: usize,
     close_buf: [KEEPALIVE_BUF_CAP]u8,
     close_len: usize,
+    close_hdr_len: usize,
     valid: bool,
 }
 
@@ -250,13 +252,20 @@ func FormatKeepAliveResponse(status: usize, mime: []u8, extraHeaders: []u8, body
 // CRLF injection, or overflow.
 func PrepareKeepAliveResponseWithMode(status: usize, mime: []u8, extraHeaders: []u8, body: []u8, mode: HeaderMode) -> PreparedResponse {
     var resp: PreparedResponse
+    let keepHdrLen = FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, true, mode, resp.keep_buf[..], false)
     let keepLen = FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, true, mode, resp.keep_buf[..], true)
+    let closeHdrLen = FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, false, mode, resp.close_buf[..], false)
     let closeLen = FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, false, mode, resp.close_buf[..], true)
     guard PreparedBoundsValid(keepLen as u64, closeLen as u64, KEEPALIVE_BUF_CAP as u64) else {
         return resp
     }
+    guard keepHdrLen > 0 && keepHdrLen <= keepLen && closeHdrLen > 0 && closeHdrLen <= closeLen else {
+        return resp
+    }
     resp.keep_len = keepLen
+    resp.keep_hdr_len = keepHdrLen
     resp.close_len = closeLen
+    resp.close_hdr_len = closeHdrLen
     resp.valid = true
     return resp
 }
@@ -292,6 +301,24 @@ func SendPrepared(fd: i32, resp: &PreparedResponse, keep_alive: bool) -> bool us
         return writeAllTimeout(fd, resp.keep_buf[0..resp.keep_len], KEEPALIVE_WRITE_TIMEOUT_MS)
     }
     return writeAllTimeout(fd, resp.close_buf[0..resp.close_len], KEEPALIVE_WRITE_TIMEOUT_MS)
+}
+
+// SendPreparedHead writes only the pre-encoded HTTP/1.1 header section
+// (preserving Content-Length) with zero body bytes for HEAD requests.
+func SendPreparedHead(fd: i32, resp: &PreparedResponse, keep_alive: bool) -> bool uses /net:rw {
+    guard resp.IsValid() else {
+        return false
+    }
+    if keep_alive {
+        guard resp.keep_hdr_len > 0 && resp.keep_hdr_len <= resp.keep_len else {
+            return false
+        }
+        return writeAllTimeout(fd, resp.keep_buf[0..resp.keep_hdr_len], KEEPALIVE_WRITE_TIMEOUT_MS)
+    }
+    guard resp.close_hdr_len > 0 && resp.close_hdr_len <= resp.close_len else {
+        return false
+    }
+    return writeAllTimeout(fd, resp.close_buf[0..resp.close_hdr_len], KEEPALIVE_WRITE_TIMEOUT_MS)
 }
 
 // SendKeepAliveBytes writes a complete HTTP/1.1 response with exact
@@ -453,7 +480,7 @@ func ServeKeepAlive(fd: i32, mut buf: []mut u8, policy: &ConnectionPolicy, handl
 // Fails closed on invalid status, unsafe mime, CR/LF injection in extraHeaders,
 // or buffer overflow. Returns written byte count, or 0 on rejection.
 func FormatChunkedHeaders(status: usize, mime: []u8, extraHeaders: []u8, keep_alive: bool, mut out: []mut u8) -> usize {
-    guard status >= 100 && status <= 999 else {
+    guard status >= 100 && status <= 999 && !isBodylessStatus(status) else {
         return 0
     }
     guard isSafeMime(mime) && validateExtraHeaders(extraHeaders) else {
@@ -581,7 +608,13 @@ func (c: &mut KeepAliveConn) SendPrepared(req: &http.Request, resp: &PreparedRes
         return false
     }
     let keep = c.WillKeepAlive(req)
-    if !SendPrepared(c.fd, resp, keep) {
+    var ok = false
+    if req.method == .Head {
+        ok = SendPreparedHead(c.fd, resp, keep)
+    } else {
+        ok = SendPrepared(c.fd, resp, keep)
+    }
+    if !ok {
         c.closed = true
         return false
     }
