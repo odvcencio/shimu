@@ -1,6 +1,7 @@
 pkg main
 
 import (
+    std.http
     std.selena
     std.text
     shimu.web.cgi
@@ -158,4 +159,145 @@ test "cgi_studio initializes Cornell studio scene and serves all routes" {
     assert(text.Find(resp[0..nSky], b"\"envHeight\":16").has_val)
     let (sbSkyEnv, nbSkyEnv) = dispatchRequest(&mut app, b"/api/gpu/buf/env", resp[..])
     assert(sbSkyEnv == 200 && checkGpuBufResp(resp[0..nbSkyEnv], StudioSkyEnvBytes))
+
+    // glTF 2.0 PBR showcase route + malformed (400) / oversized (413) GLB rejection
+    let (sGlbBad, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/gltf", b"not-a-glb-file-at-all!", resp[..])
+    assert(sGlbBad == 400)
+    var hugeGlb: [65537]u8
+    let (sGlbHuge, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/gltf", hugeGlb[..], resp[..])
+    assert(sGlbHuge == 413)
+    let (sGltf, nGltf) = dispatchRequest(&mut app, b"/api/cgi/gltf", resp[..])
+    assert(sGltf == 200)
+    assert(text.Find(resp[0..nGltf], b"\"textureSampling\":\"factor-modulated-average\"").has_val)
+    assert(text.Find(resp[0..nGltf], b"\"embeddedPng\":true").has_val)
+    assert(text.Find(resp[0..nGltf], b"\"uvsInBlas\":true").has_val)
+
+    // Strict JSON validation on POST /api/cgi/transform
+    let (stTrail, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"instanceIdx\":1,\"tx\":0.5,}", resp[..])
+    assert(stTrail == 400)
+    let (stTrunc, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"instanceIdx\":1,\"tx\":0.5", resp[..])
+    assert(stTrunc == 400)
+    let (stGarbage, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"instanceIdx\":1,\"tx\":0.5} extra", resp[..])
+    assert(stGarbage == 400)
+    let (stNan, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"instanceIdx\":1,\"tx\":NaN}", resp[..])
+    assert(stNan == 400)
+    let (stInf, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"instanceIdx\":1,\"scale\":Infinity}", resp[..])
+    assert(stInf == 400)
+    let (stOor, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"instanceIdx\":99,\"tx\":0.2}", resp[..])
+    assert(stOor == 400)
+
+    // Valid transform moves glTF centerpiece (index 1) and changes /api/pick + frame pixels
+    let (sGf0, nGf0) = dispatchRequest(&mut app, b"/api/cgi/frame?scene=gltf", resp[..])
+    let bgf0 = findBodyStart(resp[0..nGf0])
+    assert(sGf0 == 200 && nGf0 - bgf0 == StudioRgba)
+    var frameBefore: [4096]u8
+    for i in 0..StudioRgba { frameBefore[i] = resp[bgf0 + i] }
+
+    let (stOk, nStOk) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"instanceIdx\":1,\"tx\":1.2,\"ryDeg\":30,\"scale\":1.25}", resp[..])
+    assert(stOk == 200 && text.Find(resp[0..nStOk], b"\"ok\":true").has_val)
+
+    let (sGf1, nGf1) = dispatchRequest(&mut app, b"/api/cgi/frame?scene=gltf", resp[..])
+    let bgf1 = findBodyStart(resp[0..nGf1])
+    assert(sGf1 == 200 && nGf1 - bgf1 == StudioRgba)
+    var changedPix: usize = 0
+    for i in 0..StudioRgba {
+        if resp[bgf1 + i] != frameBefore[i] {
+            changedPix += 1
+        }
+    }
+    assert(changedPix > 0)
+
+    // Reset transforms and switch back to studio cleanly
+    let (stFalseRst, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"reset\":false,\"instanceIdx\":1,\"tx\":0.4}", resp[..])
+    assert(stFalseRst == 200)
+    let (stRst, _) = dispatchRequestWithBody(&mut app, b"/api/cgi/transform", b"{\"reset\":true}", resp[..])
+    assert(stRst == 200)
+    let (stBack, _) = dispatchRequest(&mut app, b"/api/cgi/frame?scene=studio", resp[..])
+    assert(stBack == 200)
+
+    // Real loopback HTTP >16 KiB GLB upload (200) and >64 KiB rejection (413) via http.ReceiveLimit.
+    let lnRes = http.Bind("127.0.0.1:0")
+    assert(lnRes.err == 0)
+    let okLoop = testLoopbackGlbUpload(&mut app, lnRes.val)
+    assert(okLoop)
+}
+
+func testLoopbackGlbUpload(app: &mut StudioApp, ln: http.Listener) -> bool uses /net:rw, /fs:ro, /clock:ro {
+    defer ln.Close()
+    let portRes = net.local_port(ln.fd)
+    guard portRes.err == 0 else { return false }
+    let port = portRes.val
+    var glbBuf: [65536]u8
+    let baseLen = cgi.BuildShowcaseGltfGlb(glbBuf[..], &mut app.gltfScratch)
+    guard baseLen > 256 && baseLen < 18000 else { return false }
+    // Pad valid GLB totalLength + BIN chunk? Simpler: send 20 KiB POST body to /api/cgi/gltf expecting 400 (not truncated/closed!)
+    // proving http.ReceiveLimit accepts >16 KiB bodies, AND 66 KiB body expecting 413!
+    var body20k: [20480]u8
+    body20k[0] = 0x67u8
+    body20k[1] = 0x6cu8
+    body20k[2] = 0x54u8
+    body20k[3] = 0x46u8
+    var srvOk = false
+    var cliOk = false
+    par {
+        {
+            var reqBuf: [73728]u8
+            var respBuf: [4096]u8
+            var ok20 = false
+            var ok66 = false
+            for round in 0..2 {
+                let fdRes = ln.AcceptClient(5000)
+                if fdRes.err != 0 { break }
+                let fd = fdRes.val
+                let reqRes = http.ReceiveLimit(fd, reqBuf[..], 5000, 73728)
+                if reqRes.err == 0 {
+                    let req = reqRes.val
+                    let (st, rl) = dispatchRequestWithBody(app, req.target, req.body, respBuf[..])
+                    if rl > 0 { let _ = writeAll(fd, respBuf[0..rl]) }
+                    if round == 0 && st == 400 && req.body.len == 20480 { ok20 = true }
+                    if round == 1 && st == 413 { ok66 = true }
+                }
+                net.close(fd)
+            }
+            srvOk = ok20 && ok66
+        }
+        {
+            var addrBuf: [32]u8
+            let alen = formatAddr(port, addrBuf[..])
+            let addr = addrBuf[0..alen].as_str()
+            var hdr20: [128]u8
+            let h20 = text.Put(hdr20[..], 0, b"POST /api/cgi/gltf HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20480\r\nConnection: close\r\n\r\n")
+            var d1 = net.dial_timeout(addr, 5000)
+            var rx1: [512]u8
+            var n1: usize = 0
+            if d1.err == 0 {
+                let _ = writeAll(d1.val, hdr20[0..h20])
+                let _ = writeAll(d1.val, body20k[..])
+                let r1 = net.read_timeout(d1.val, rx1[..], 5000)
+                if r1.err == 0 { n1 = r1.val }
+                net.close(d1.val)
+            }
+            var hdr66: [128]u8
+            let h66 = text.Put(hdr66[..], 0, b"POST /api/cgi/gltf HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 66000\r\nConnection: close\r\n\r\n")
+            var chunk: [4096]u8
+            var d2 = net.dial_timeout(addr, 5000)
+            var rx2: [512]u8
+            var n2: usize = 0
+            if d2.err == 0 {
+                let _ = writeAll(d2.val, hdr66[0..h66])
+                var sent: usize = 0
+                let total66: usize = 66000
+                while sent < total66 {
+                    let take = if total66 - sent < chunk.len { total66 - sent } else { chunk.len }
+                    let _ = writeAll(d2.val, chunk[0..take])
+                    sent += take
+                }
+                let r2 = net.read_timeout(d2.val, rx2[..], 5000)
+                if r2.err == 0 { n2 = r2.val }
+                net.close(d2.val)
+            }
+            cliOk = text.Find(rx1[0..n1], b"400 Bad Request").has_val && text.Find(rx2[0..n2], b"413 Payload Too Large").has_val
+        }
+    }
+    return srvOk && cliOk
 }

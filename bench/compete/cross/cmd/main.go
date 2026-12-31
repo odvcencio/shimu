@@ -83,12 +83,17 @@ type EndpointResult struct {
 type ColdBurstResult struct {
 	Path            string       `json:"path"`
 	Connections     int          `json:"connections"`
+	Rounds          int          `json:"rounds"`
 	Attempted       int          `json:"attempted"`
 	Completed       int          `json:"completed"`
 	Failed          int          `json:"failed"`
 	Skipped         int          `json:"skipped"`
 	HeaderBytes     int          `json:"header_bytes"`
 	LaunchSkewMaxUS float64      `json:"launch_skew_max_us"`
+	MedianSkewUS    float64      `json:"median_skew_us"`
+	MedianP99US     float64      `json:"median_p99_us"`
+	MinReqPerSec    float64      `json:"min_req_per_sec"`
+	MaxReqPerSec    float64      `json:"max_req_per_sec"`
 	PayloadMatch    bool         `json:"payload_match"`
 	Complete        bool         `json:"complete"`
 	ElapsedMS       float64      `json:"elapsed_ms"`
@@ -150,6 +155,7 @@ type Report struct {
 	ReqsPerWorker  int            `json:"reqs_per_worker"`
 	WarmupReqs     int            `json:"warmup_reqs"`
 	ColdBurstConn  int            `json:"cold_burst_conns"`
+	ColdBurstRuns  int            `json:"cold_burst_runs"`
 	Host           HostInfo       `json:"host"`
 	PayloadBytes   map[string]int `json:"payload_bytes"`
 	Results        []ServerResult `json:"results"`
@@ -158,6 +164,7 @@ type Report struct {
 type CombinedReport struct {
 	HTTP     Report         `json:"http"`
 	WsFanout WsFanoutReport `json:"ws_fanout"`
+	TLS      TlsReport      `json:"tls"`
 }
 
 type Payloads struct {
@@ -846,10 +853,11 @@ func runKeepAliveBench(rs *runningServer, path, expectedCT string, expectedBody 
 	return res
 }
 
-func runColdBurst(rs *runningServer, healthBody []byte, conns int) ColdBurstResult {
+func runColdBurstOnce(rs *runningServer, healthBody []byte, conns int) ColdBurstResult {
 	res := ColdBurstResult{
 		Path:         "/health",
 		Connections:  conns,
+		Rounds:       1,
 		PayloadMatch: true,
 	}
 	req := []byte("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -951,11 +959,102 @@ func runColdBurst(rs *runningServer, healthBody []byte, conns int) ColdBurstResu
 			res.ReqPerSec = float64(res.Completed) / elapsed.Seconds()
 		}
 		res.Latency = computeStats(okSamples)
+		res.MedianP99US = res.Latency.P99US
+		res.MedianSkewUS = res.LaunchSkewMaxUS
+		res.MinReqPerSec = res.ReqPerSec
+		res.MaxReqPerSec = res.ReqPerSec
 	}
 	return res
 }
 
-func runServerBench(ctx context.Context, spec ServerSpec, root, nodeBin string, p Payloads, coldRuns, workers, reqsPerWorker, warmupReqs, coldBurst int, extraArgs ...string) ServerResult {
+func aggregateColdBursts(rounds []ColdBurstResult) ColdBurstResult {
+	if len(rounds) == 0 {
+		return ColdBurstResult{}
+	}
+	if len(rounds) == 1 {
+		return rounds[0]
+	}
+	agg := ColdBurstResult{
+		Path:         rounds[0].Path,
+		Connections:  rounds[0].Connections,
+		Rounds:       len(rounds),
+		PayloadMatch: true,
+		Complete:     true,
+	}
+	rpsVals := make([]float64, 0, len(rounds))
+	p99Vals := make([]float64, 0, len(rounds))
+	skewVals := make([]float64, 0, len(rounds))
+	elapsedVals := make([]float64, 0, len(rounds))
+	for _, r := range rounds {
+		agg.Attempted += r.Attempted
+		agg.Completed += r.Completed
+		agg.Failed += r.Failed
+		agg.Skipped += r.Skipped
+		if r.HeaderBytes > 0 && agg.HeaderBytes == 0 {
+			agg.HeaderBytes = r.HeaderBytes
+		}
+		if !r.PayloadMatch {
+			agg.PayloadMatch = false
+		}
+		if !r.Complete {
+			agg.Complete = false
+		}
+		if r.FirstError != "" && agg.FirstError == "" {
+			agg.FirstError = r.FirstError
+		}
+		if r.ChildError != "" && agg.ChildError == "" {
+			agg.ChildError = r.ChildError
+		}
+		if r.Complete {
+			rpsVals = append(rpsVals, r.ReqPerSec)
+			p99Vals = append(p99Vals, r.Latency.P99US)
+			skewVals = append(skewVals, r.LaunchSkewMaxUS)
+			elapsedVals = append(elapsedVals, r.ElapsedMS)
+		}
+	}
+	if agg.Complete && len(rpsVals) == len(rounds) {
+		order := make([]int, len(rounds))
+		for i := range rounds {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			if rounds[a].ReqPerSec < rounds[b].ReqPerSec {
+				return -1
+			}
+			if rounds[a].ReqPerSec > rounds[b].ReqPerSec {
+				return 1
+			}
+			return 0
+		})
+		medRound := rounds[order[len(order)/2]]
+		slices.Sort(rpsVals)
+		slices.Sort(p99Vals)
+		slices.Sort(skewVals)
+		slices.Sort(elapsedVals)
+		agg.ReqPerSec = medRound.ReqPerSec
+		agg.MinReqPerSec = rpsVals[0]
+		agg.MaxReqPerSec = rpsVals[len(rpsVals)-1]
+		agg.MedianP99US = medRound.Latency.P99US
+		agg.MedianSkewUS = medRound.LaunchSkewMaxUS
+		agg.LaunchSkewMaxUS = medRound.LaunchSkewMaxUS
+		agg.ElapsedMS = medRound.ElapsedMS
+		agg.Latency = medRound.Latency
+	}
+	return agg
+}
+
+func runColdBurst(rs *runningServer, healthBody []byte, conns, runs int) ColdBurstResult {
+	if runs < 1 {
+		runs = 1
+	}
+	results := make([]ColdBurstResult, 0, runs)
+	for i := 0; i < runs; i++ {
+		results = append(results, runColdBurstOnce(rs, healthBody, conns))
+	}
+	return aggregateColdBursts(results)
+}
+
+func runServerBench(ctx context.Context, spec ServerSpec, root, nodeBin string, p Payloads, coldRuns, workers, reqsPerWorker, warmupReqs, coldBurst, coldBurstRuns int, extraArgs ...string) ServerResult {
 	sr := ServerResult{
 		ID:    spec.ID,
 		Label: spec.Label,
@@ -1016,7 +1115,7 @@ func runServerBench(ctx context.Context, spec ServerSpec, root, nodeBin string, 
 
 	sr.RootKeepAlive = runKeepAliveBench(rs, "/", "text/html; charset=utf-8", p.IndexHTML, workers, reqsPerWorker, warmupReqs)
 	sr.JSONKeepAlive = runKeepAliveBench(rs, "/api/json", "application/json", p.APIJSON, workers, reqsPerWorker, warmupReqs)
-	sr.ColdBurst = runColdBurst(rs, p.HealthTxt, coldBurst)
+	sr.ColdBurst = runColdBurst(rs, p.HealthTxt, coldBurst, coldBurstRuns)
 
 	sr.TotalAttempted = sr.RootKeepAlive.Attempted + sr.JSONKeepAlive.Attempted + sr.ColdBurst.Attempted
 	sr.TotalCompleted = sr.RootKeepAlive.Completed + sr.JSONKeepAlive.Completed + sr.ColdBurst.Completed
@@ -1141,8 +1240,8 @@ func formatMarkdown(rep Report) string {
 	if rep.ShimuWorkers > 0 {
 		fmt.Fprintf(&b, "- **Shimu Workers**: %d\n", rep.ShimuWorkers)
 	}
-	fmt.Fprintf(&b, "- **Workload**: %d cold starts (READY handshake + 1 `/health`, median) | keep-alive %dw x %d reqs (%d total/endpoint, per-conn warmed %d reqs) | cold burst %d conns (barrier release)\n\n",
-		rep.ColdStartRuns, rep.Workers, rep.ReqsPerWorker, rep.Workers*rep.ReqsPerWorker, rep.WarmupReqs, rep.ColdBurstConn)
+	fmt.Fprintf(&b, "- **Workload**: %d cold starts (READY handshake + 1 `/health`, median) | keep-alive %dw x %d reqs (%d total/endpoint, per-conn warmed %d reqs) | cold burst %d conns (median of %d bursts, barrier release)\n\n",
+		rep.ColdStartRuns, rep.Workers, rep.ReqsPerWorker, rep.Workers*rep.ReqsPerWorker, rep.WarmupReqs, rep.ColdBurstConn, rep.ColdBurstRuns)
 
 	fmt.Fprintf(&b, "| Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold %d req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |\n", rep.ColdBurstConn)
 	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |\n")
@@ -1177,9 +1276,9 @@ func main() {
 	rootFlag := flag.String("root", ".", "path to bench/compete/cross directory")
 	quickFlag := flag.Bool("quick", false, "run quick smoke benchmark")
 	jsonFlag := flag.Bool("json", false, "emit JSON report")
-	modeFlag := flag.String("mode", "http", "benchmark mode: http | ws-fanout | all")
+	modeFlag := flag.String("mode", "http", "benchmark mode: http | ws-fanout | tls | all")
 	minimalHeadersFlag := flag.Bool("minimal-headers", false, "pass --minimal-headers to shimu_srv for minimal-header comparison")
-	shimuWorkersFlag := flag.Int("shimu-workers", 0, "shimu_srv worker count (64 or 128; 0 = auto from build manifest)")
+	shimuWorkersFlag := flag.Int("shimu-workers", 0, "shimu_srv worker count (64, 128, or 256; 0 = auto from build manifest)")
 	wsClientsFlag := flag.String("ws-clients", "64,256,1024", "comma-separated concurrent WS client tiers")
 	wsRoundsFlag := flag.Int("ws-rounds", 0, "broadcast rounds per WS tier (0 = default 20 full / 5 quick)")
 	flag.Parse()
@@ -1203,6 +1302,7 @@ func main() {
 	reqsPerWorker := 2000
 	warmupReqs := 20
 	coldBurst := 128
+	coldBurstRuns := 5
 	wsRounds := 20
 	if *quickFlag {
 		coldRuns = 2
@@ -1210,6 +1310,7 @@ func main() {
 		reqsPerWorker = 100
 		warmupReqs = 5
 		coldBurst = 32
+		coldBurstRuns = 3
 		wsRounds = 5
 	}
 	if *wsRoundsFlag != 0 {
@@ -1265,9 +1366,27 @@ func main() {
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(*modeFlag))
-	if mode != "http" && mode != "ws-fanout" && mode != "all" {
-		fmt.Fprintf(os.Stderr, "crossbench: invalid --mode %q (want http|ws-fanout|all)\n", *modeFlag)
+	if mode != "http" && mode != "ws-fanout" && mode != "tls" && mode != "all" {
+		fmt.Fprintf(os.Stderr, "crossbench: invalid --mode %q (want http|ws-fanout|tls|all)\n", *modeFlag)
 		os.Exit(2)
+	}
+
+	if mode == "tls" {
+		tlsRep, tlsFailed := runTlsSuite(ctx, root, nodeBin, payloads, hostInfo, *quickFlag)
+		if *jsonFlag {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(tlsRep); err != nil {
+				fmt.Fprintf(os.Stderr, "crossbench: encode json: %v\n", err)
+				os.Exit(2)
+			}
+		} else {
+			fmt.Print(formatTlsMarkdown(tlsRep))
+		}
+		if tlsFailed {
+			os.Exit(1)
+		}
+		return
 	}
 
 	if mode == "ws-fanout" {
@@ -1301,8 +1420,8 @@ func main() {
 			shimuWorkers = 64
 		}
 	}
-	if shimuWorkers != 64 && shimuWorkers != 128 {
-		fmt.Fprintf(os.Stderr, "crossbench: invalid --shimu-workers %d (must be 64 or 128)\n", shimuWorkers)
+	if shimuWorkers != 64 && shimuWorkers != 128 && shimuWorkers != 256 {
+		fmt.Fprintf(os.Stderr, "crossbench: invalid --shimu-workers %d (must be 64, 128, or 256)\n", shimuWorkers)
 		os.Exit(2)
 	}
 	if manifestOK && shimuIOMode == "poll" && shimuWorkers > 64 {
@@ -1357,6 +1476,7 @@ func main() {
 		ReqsPerWorker:  reqsPerWorker,
 		WarmupReqs:     warmupReqs,
 		ColdBurstConn:  coldBurst,
+		ColdBurstRuns:  coldBurstRuns,
 		Host:           hostInfo,
 		PayloadBytes: map[string]int{
 			"/":         len(payloads.IndexHTML),
@@ -1378,7 +1498,7 @@ func main() {
 		if spec.ID == "shimu" {
 			extra = shimuArgs
 		}
-		res := runServerBench(ctx, spec, root, nodeBin, payloads, coldRuns, workers, reqsPerWorker, warmupReqs, coldBurst, extra...)
+		res := runServerBench(ctx, spec, root, nodeBin, payloads, coldRuns, workers, reqsPerWorker, warmupReqs, coldBurst, coldBurstRuns, extra...)
 		if res.Status == "failed" {
 			anyFailed = true
 		}
@@ -1395,10 +1515,14 @@ func main() {
 		if wsFailed {
 			anyFailed = true
 		}
+		tlsRep, tlsFailed := runTlsSuite(ctx, root, nodeBin, payloads, hostInfo, *quickFlag)
+		if tlsFailed {
+			anyFailed = true
+		}
 		if *jsonFlag {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
-			if err := enc.Encode(CombinedReport{HTTP: rep, WsFanout: wsRep}); err != nil {
+			if err := enc.Encode(CombinedReport{HTTP: rep, WsFanout: wsRep, TLS: tlsRep}); err != nil {
 				fmt.Fprintf(os.Stderr, "crossbench: encode json: %v\n", err)
 				os.Exit(2)
 			}
@@ -1406,6 +1530,8 @@ func main() {
 			fmt.Print(formatMarkdown(rep))
 			fmt.Println()
 			fmt.Print(formatWsFanoutMarkdown(wsRep))
+			fmt.Println()
+			fmt.Print(formatTlsMarkdown(tlsRep))
 		}
 	} else if *jsonFlag {
 		enc := json.NewEncoder(os.Stdout)

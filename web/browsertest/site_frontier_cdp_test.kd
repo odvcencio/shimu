@@ -1,0 +1,207 @@
+// Live Chrome 156 CDP certification for shimu-site v1.0 frontier routes:
+//   - /            (links to /cgi, /html-in-3d, /kdb, /docs, /ui, /slides)
+//   - /cgi         (Studio render, glTF 2.0 PBR switch, 3D gizmo transform, SVGF, Physical Sky, SSE tile stream)
+//   - /html-in-3d  (layout, unoccluded/occluded hit testing, keyboard/toggle input round-trip, exact RGBA8)
+//   - /kdb         (server-backed shimu.web.graph + shimu.web.kdb KDB1 mutation & binary decode)
+pkg shimu.web.browsertest
+
+import std.text
+
+func runSiteFrontierCdpCert(mut errBuf: []mut u8) -> bool uses /env:ro, /fs:ro, /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    var chromePath: [512]u8
+    if FindChrome(chromePath[..]) == 0 {
+        return fe2eSetErr(errBuf, b"executable Chrome not found (required for live site certification)")
+    }
+    var kudaBuf: [512]u8
+    let kudaLen = fe2eFindKuda(kudaBuf[..])
+    guard kudaLen > 0 else {
+        return fe2eSetErr(errBuf, b"kuda compiler not found")
+    }
+    var repoBuf: [512]u8
+    let (repoLen, repoOk) = fe2eResolveRepoRoot(repoBuf[..])
+    guard repoOk else {
+        return fe2eSetErr(errBuf, b"could not resolve repo root")
+    }
+    var siteDir: [512]u8
+    let sdLen = fe2eJoin(siteDir[..], repoBuf[0..repoLen], b"/site")
+
+    var tmpDir: [256]u8
+    let tdLen = fe2eMakeTmpDir(b"shimu-site-cdp-", tmpDir[..])
+    guard tdLen > 0 else {
+        return fe2eSetErr(errBuf, b"failed to create temp dir")
+    }
+    defer {
+        let _ = fe2eRmTree(tmpDir[0..tdLen].as_str())
+    }
+
+    var srvBin: [512]u8
+    let sbLen = fe2eJoin(srvBin[..], tmpDir[0..tdLen], b"/shimu-site")
+    var outLog: [512]u8
+    let olLen = fe2eJoin(outLog[..], tmpDir[0..tdLen], b"/site.out")
+    var errLog: [512]u8
+    let elLen = fe2eJoin(errLog[..], tmpDir[0..tdLen], b"/site.err")
+
+    // Build real site server binary.
+    var buildOut: [16384]u8
+    var buildWritten: usize = 0
+    var buildArgs: [4]str = ["build", "-o", srvBin[0..sbLen].as_str(), siteDir[0..sdLen].as_str()]
+    let bRes = proc.run(kudaBuf[0..kudaLen].as_str(), buildArgs[..], b"", buildOut[..], &mut buildWritten, 120000)
+    guard bRes.err == 0 && bRes.val == 0 else {
+        println("SITE_BUILD_FAIL err={} code={}: {}", bRes.err, bRes.val, buildOut[0..buildWritten].as_str())
+        return fe2eSetErr(errBuf, b"failed to build shimu-site binary")
+    }
+
+    // Spawn site server on 127.0.0.1:0 with cwd = <repo>/site.
+    var srvPid: i32 = 0
+    defer {
+        if srvPid > 0 {
+            if !CleanupProcessTimed(srvPid, 2000i64) {
+                println("WARN failed to confirm shimu-site reap pid={}", srvPid)
+            }
+        }
+    }
+    var runArgs: [1]str = ["127.0.0.1:0"]
+    var env: [0]str
+    let sp = proc.start(srvBin[0..sbLen].as_str(), runArgs[..], env[..], siteDir[0..sdLen].as_str(), "", outLog[0..olLen].as_str(), errLog[0..elLen].as_str())
+    guard sp.err == 0 && sp.val > 0 else {
+        return fe2eSetErr(errBuf, b"failed to start shimu-site")
+    }
+    srvPid = sp.val
+
+    var readyLine: [4096]u8
+    var rl: usize = 0
+    var rok = false
+    let deadline = clock.mono_ns() + 8000u64 * 1000000u64
+    while clock.mono_ns() < deadline {
+        let fd = fs.open_ro(outLog[0..olLen].as_str())
+        if fd.err == 0 {
+            let got = fs.pread(fd.val, 0u64, readyLine[..])
+            fs.close(fd.val)
+            if got.err == 0 && got.val > 0 {
+                rl = got.val
+                if text.Find(readyLine[0..rl], b"shimu-site listening on http://127.0.0.1:").is_some() {
+                    rok = true
+                    break
+                }
+            }
+        }
+        var st: i32 = 0
+        let w = proc.wait_nb(srvPid, &mut st)
+        if w.err == 0 && w.val {
+            break
+        }
+        clock.sleep_ms(50)
+    }
+    guard rok else {
+        println("SITE_READY_FAIL ready={}", readyLine[0..rl].as_str())
+        return fe2eSetErr(errBuf, b"shimu-site did not emit listening line")
+    }
+    let idxPos = text.Find(readyLine[0..rl], b"http://127.0.0.1:")
+    guard idxPos.has_val else {
+        return fe2eSetErr(errBuf, b"failed to find listening url")
+    }
+    let (httpPort, pOk) = fe2eParseReadyPort(readyLine[idxPos.val..rl], b"http://127.0.0.1:")
+    guard pOk && httpPort > 0u16 else {
+        return fe2eSetErr(errBuf, b"failed to parse shimu-site bound port")
+    }
+    guard fe2eWaitForHttp(srvPid, httpPort, b"/healthz", 8000i64) else {
+        return fe2eSetErr(errBuf, b"shimu-site /healthz did not return 200")
+    }
+    println("SITE_CDP_START port={}", httpPort)
+
+    // Launch live Chrome 156 with owned profile + WebGPU SwiftShader.
+    var profileDir: [256]u8
+    let pdLen = fe2eMakeTmpDir(b"shimu-cdp-site-", profileDir[..])
+    guard pdLen > 0 else {
+        return fe2eSetErr(errBuf, b"failed to create Chrome profile dir")
+    }
+    var sess: HeadlessSession
+    sess.pid = 0
+    sess.ws_fd = -1
+    defer {
+        let reaped = CloseSessionChecked(&mut sess)
+        if reaped {
+            let _ = fe2eRmTree(profileDir[0..pdLen].as_str())
+        }
+    }
+    var cfg = DefaultConfig()
+    guard LaunchHeadlessOwned(cfg, b"about:blank", true, false, profileDir[0..pdLen], &mut sess) else {
+        return fe2eSetErr(errBuf, b"LaunchHeadlessOwned failed")
+    }
+
+    var rxHave: usize = 0
+    var cErr: i64 = 0
+    var pErr: i64 = 0
+    var valBuf: [4096]u8
+    var urlBuf: [128]u8
+
+    // 1. Landing page "/" links to /cgi, /html-in-3d, /kdb, /docs, /ui, /slides.
+    let uHome = fe2eFormatLoopbackUrl(httpPort, urlBuf[..])
+    guard fe2eSetupPage(&mut sess, urlBuf[0..uHome], 1280u32, 800u32, gFe2eRxBuf[..], &mut rxHave, gFe2ePayload[..], &mut cErr, &mut pErr) else {
+        return fe2eSetErr(errBuf, b"failed to load /")
+    }
+    let homeCheckJs = b"(async()=>{const links=[...document.querySelectorAll('a[href]')].map(a=>a.getAttribute('href'));const need=['/cgi','/html-in-3d','/kdb','/docs','/ui','/slides'];const miss=need.filter(h=>!links.includes(h));return miss.length===0?'OK':'MISS:'+miss.join(',');})()"
+    let (hn, hOk) = fe2eEvalStr(&mut sess, homeCheckJs, gFe2eRxBuf[..], &mut rxHave, gFe2ePayload[..], valBuf[..], &mut cErr, &mut pErr)
+    guard hOk && text.Equal(valBuf[0..hn], b"OK") else {
+        println("SITE_HOME_FAIL val={}", valBuf[0..hn].as_str())
+        return fe2eSetErr(errBuf, b"landing page missing required frontier links")
+    }
+    println("SITE_HOME_PASS")
+
+    // 2. /cgi: studio -> glTF PBR switch (pixel sig changes) -> gizmo transform (pixel sig + pick change) -> SVGF/Sky/SSE -> reset.
+    var uCgiLen = fe2eFormatLoopbackUrl(httpPort, urlBuf[..])
+    uCgiLen = text.Put(urlBuf[..], uCgiLen, b"cgi")
+    guard fe2eSetupPage(&mut sess, urlBuf[0..uCgiLen], 1280u32, 800u32, gFe2eRxBuf[..], &mut rxHave, gFe2ePayload[..], &mut cErr, &mut pErr) else {
+        return fe2eSetErr(errBuf, b"failed to load /cgi")
+    }
+    let cgiJs = b"(async()=>{const sleep=ms=>new Promise(r=>setTimeout(r,ms));for(let i=0;i<50&&!window.__shimuCgi;i++)await sleep(100);if(!window.__shimuCgi)return 'NO_CGI';await window.__shimuCgi.ready;const sig=async(u)=>{const r=await fetch(u);if(!r.ok)throw new Error('fetch '+u+' '+r.status);const b=new Uint8Array(await r.arrayBuffer());let s=0;for(let i=0;i<b.length;i+=4)s=(s*31+b[i]+b[i+1]*3+b[i+2]*7)>>>0;return b.length+':'+s;};const sStudio=await sig('/api/cgi/frame?scene=studio');const gltf=await window.__shimuCgi.setScene('gltf');if(!gltf||gltf.textureSampling!=='factor-modulated-average')return 'BAD_GLTF';const sGltf=await sig('/api/cgi/frame?scene=gltf');if(sGltf===sStudio)return 'GLTF_SAME_PIX';const pick0=await (await fetch('/api/cgi/pick?x=16&y=16&scene=gltf')).json();await window.__shimuCgi.applyTransform({instanceIdx:1,tx:1.15,ryDeg:30,scale:1.2});const sXf=await sig('/api/cgi/frame?scene=gltf');if(sXf===sGltf)return 'XF_SAME_PIX';const pick1=await (await fetch('/api/cgi/pick?x=16&y=16&scene=gltf')).json();if(pick1.primPath===pick0.primPath&&pick1.depth===pick0.depth)return 'PICK_UNCHANGED';const sDn=await sig('/api/cgi/frame?scene=gltf&denoise=1');if(sDn===sXf)return 'DN_SAME_PIX';window.__shimuCgi.setDenoise(true);const sky=await window.__shimuCgi.applySky(52,110,3.2);if(!sky||!sky.enabled)return 'BAD_SKY';const tiles=await window.__shimuCgi.startStream();if(tiles<1)return 'BAD_STREAM:'+tiles;await window.__shimuCgi.resetTransforms();const back=await window.__shimuCgi.setScene('studio');if(!back||!back.ok)return 'BAD_BACK';const sBackDef=await sig('/api/cgi/frame');const sBack=await sig('/api/cgi/frame?scene=studio');if(sBack===sGltf||sBackDef!==sBack)return 'BACK_MISMATCH:'+sBackDef+':'+sBack;return 'OK:'+sStudio+'->'+sGltf+'->'+sXf+'->dn:'+sDn+':back:'+sBack+':tiles='+tiles;})()"
+    let (cn, cOk) = fe2eEvalStr(&mut sess, cgiJs, gFe2eRxBuf[..], &mut rxHave, gFe2ePayload[..], valBuf[..], &mut cErr, &mut pErr)
+    guard cOk && text.Equal(valBuf[0..3], b"OK:") else {
+        println("SITE_CGI_FAIL ok={} val={}", cOk, valBuf[0..cn].as_str())
+        return fe2eSetErr(errBuf, b"/cgi live certification failed")
+    }
+    println("SITE_CGI_PASS {}", valBuf[0..cn].as_str())
+
+    // 3. /html-in-3d: layout, hit, occluder block, input round-trip, exact RGBA8 length & pixel change.
+    var uH3Len = fe2eFormatLoopbackUrl(httpPort, urlBuf[..])
+    uH3Len = text.Put(urlBuf[..], uH3Len, b"html-in-3d")
+    guard fe2eSetupPage(&mut sess, urlBuf[0..uH3Len], 1280u32, 800u32, gFe2eRxBuf[..], &mut rxHave, gFe2ePayload[..], &mut cErr, &mut pErr) else {
+        return fe2eSetErr(errBuf, b"failed to load /html-in-3d")
+    }
+    let h3Js = b"(async()=>{const lay=await (await fetch('/api/html3d/layout')).json();if(!lay.ok||lay.width!==192||lay.height!==216)return 'BAD_LAY';const h0=await (await fetch('/api/html3d/hit?nx=0&ny=0')).json();if(!h0.hit||h0.occluded)return 'BAD_HIT0:'+JSON.stringify(h0);const h1=await (await fetch('/api/html3d/hit?nx=0.4&ny=-0.15&occluder=1')).json();if(!h1.occluded)return 'BAD_OCC:'+JSON.stringify(h1);const f0=new Uint8Array(await (await fetch('/api/html3d/frame?mode=alert')).arrayBuffer());if(f0.length!==165888)return 'BAD_RGBA0:'+f0.length;const inp=await (await fetch('/api/html3d/input?toggle=1&key=Z',{method:'POST'})).json();if(!inp.ok||inp.mode!=='online'||!inp.input.endsWith('Z'))return 'BAD_INP:'+JSON.stringify(inp);const f1=new Uint8Array(await (await fetch('/api/html3d/frame')).arrayBuffer());if(f1.length!==165888)return 'BAD_RGBA1';let diff=0;for(let i=0;i<f0.length;i+=4)if(f0[i]!==f1[i]||f0[i+1]!==f1[i+1]||f0[i+2]!==f1[i+2])diff++;return diff>0?'OK:diff='+diff+':inp='+inp.input:'SAME_PIX';})()"
+    let (h3n, h3Ok) = fe2eEvalStr(&mut sess, h3Js, gFe2eRxBuf[..], &mut rxHave, gFe2ePayload[..], valBuf[..], &mut cErr, &mut pErr)
+    guard h3Ok && text.Equal(valBuf[0..3], b"OK:") else {
+        println("SITE_HTML3D_FAIL ok={} val={}", h3Ok, valBuf[0..h3n].as_str())
+        return fe2eSetErr(errBuf, b"/html-in-3d live certification failed")
+    }
+    println("SITE_HTML3D_PASS {}", valBuf[0..h3n].as_str())
+
+    // 4. /kdb: server-backed shimu.web.graph + shimu.web.kdb KDB1 mutation & binary delta frame decode.
+    var uKdbLen = fe2eFormatLoopbackUrl(httpPort, urlBuf[..])
+    uKdbLen = text.Put(urlBuf[..], uKdbLen, b"kdb")
+    guard fe2eSetupPage(&mut sess, urlBuf[0..uKdbLen], 1280u32, 800u32, gFe2eRxBuf[..], &mut rxHave, gFe2ePayload[..], &mut cErr, &mut pErr) else {
+        return fe2eSetErr(errBuf, b"failed to load /kdb")
+    }
+    let kdbJs = b"(async()=>{const s0=await (await fetch('/api/kdb/state')).json();if(!s0.ok||s0.magic!=='KDB1')return 'BAD_S0';const s1=await (await fetch('/api/kdb/mutate?delta=1',{method:'POST'})).json();if(!s1.ok||s1.rev!==s0.rev+1||s1.counter!==s0.counter+1||s1.parity===s0.parity)return 'BAD_S1:'+JSON.stringify(s1);const raw=new Uint8Array(await (await fetch('/api/kdb/state?format=kdb')).arrayBuffer());if(raw.length<12||raw[0]!==0x4b||raw[1]!==0x44||raw[2]!==0x42||raw[3]!==0x31)return 'BAD_MAGIC:'+raw.length;const dv=new DataView(raw.buffer);const fv=dv.getUint16(4,true);const ops=dv.getUint16(6,true);const rev=dv.getUint32(8,true);if((fv&0xff)!==1||(fv>>8)!==0x10||ops!==3||rev!==s1.rev)return 'BAD_HDR:'+fv+':'+ops+':'+rev;let pos=12;const dec=new TextDecoder();const vals=[];for(let i=0;i<ops;i++){if(pos+12>raw.length)return 'TRUNC_OP:'+i;const vl=dv.getUint32(pos+4,true);const kl=dv.getUint16(pos+8,true);const kind=raw[pos+10];pos+=12;if(pos+kl+vl>raw.length)return 'TRUNC_BODY:'+i;const k=dec.decode(raw.subarray(pos,pos+kl));const v=dec.decode(raw.subarray(pos+kl,pos+kl+vl));vals.push(kind+':'+k+'='+v);pos+=kl+vl;}if(pos!==raw.length)return 'TRAILING:'+pos+':'+raw.length;return 'OK:rev='+rev+':ops='+ops+':bytes='+raw.length+':'+vals.join(',');})()"
+    let (kn, kOk) = fe2eEvalStr(&mut sess, kdbJs, gFe2eRxBuf[..], &mut rxHave, gFe2ePayload[..], valBuf[..], &mut cErr, &mut pErr)
+    guard kOk && text.Equal(valBuf[0..3], b"OK:") else {
+        println("SITE_KDB_FAIL ok={} val={}", kOk, valBuf[0..kn].as_str())
+        return fe2eSetErr(errBuf, b"/kdb live certification failed")
+    }
+    println("SITE_KDB_PASS {}", valBuf[0..kn].as_str())
+
+    guard cErr == 0 && pErr == 0 else {
+        println("SITE_CONSOLE_ERRORS console={} page={}", cErr, pErr)
+        return fe2eSetErr(errBuf, b"non-zero Chrome console/page errors")
+    }
+    return true
+}
+
+test "live Chrome 156 CDP certifies site /, /cgi, /html-in-3d, and /kdb frontier routes" {
+    var errBuf: [256]u8
+    let ok = runSiteFrontierCdpCert(errBuf[..])
+    if !ok {
+        println("SITE_FRONTIER_CDP_FAIL: {}", errBuf[..].as_str())
+    }
+    assert(ok)
+}

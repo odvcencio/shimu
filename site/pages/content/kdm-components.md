@@ -1,6 +1,6 @@
 # Templates and components
 
-Kuda Markup (`.kdm`) lets you give a component typed inputs, insert child markup into a slot and write to the HTTP response as you go. Use a plain HTML template for pages that only need a few fields.
+Kuda Markup (`.kdm`) lets you give a component typed inputs, insert child markup into a slot, bind relational server queries (`@store` + `shimu.web.graph` + `KDB1` delta frames), and write to the HTTP response as you go — all compiled natively by Kuda `v0.23.0` with zero legacy compiler gaps. Use a plain HTML template for pages that only need a few fields.
 
 ## Run a component
 
