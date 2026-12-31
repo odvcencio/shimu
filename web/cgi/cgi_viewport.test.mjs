@@ -1259,12 +1259,28 @@ test('glTF PBR scene switch, 3D transform gizmo drag/reset, and transform 400 er
     assert.equal(vp.state.ryDeg, 30);
     assert.equal(vp.state.scale, 1.2);
 
-    // Axis handle pointer drag triggers POST /api/cgi/transform with dragged delta.
+    // Axis handle pointer drag triggers POST /api/cgi/transform ONCE even when browser fires click after pointerup.
+    const xfCountBefore = calls.filter((c) => c.url.includes('/cgi/transform') && c.method === 'POST').length;
     axisX.dispatch('pointerdown', { clientX: 100 });
     axisX.dispatch('pointermove', { clientX: 150 });
     axisX.dispatch('pointerup', { clientX: 150 });
+    axisX.dispatch('click', {});
     await new Promise((r) => setTimeout(r, 15));
+    const xfCountAfter = calls.filter((c) => c.url.includes('/cgi/transform') && c.method === 'POST').length;
+    assert.equal(xfCountAfter - xfCountBefore, 1);
     assert.ok(calls.some((c) => c.url.includes('/cgi/transform') && c.body.includes('"tx":2.25')));
+
+    // Per-instance pose isolation: transforming instance 2 must NOT inherit instance 1's tx=2.25.
+    await vp.applyTransform({ instanceIdx: 2, ty: 0.5 });
+    const inst2Call = calls.filter((c) => c.url.includes('/cgi/transform') && c.method === 'POST').at(-1);
+    assert.ok(inst2Call.body.includes('"instanceIdx":2'));
+    assert.ok(inst2Call.body.includes('"tx":0'));
+    assert.ok(inst2Call.body.includes('"ty":0.5'));
+
+    // Switching back to studio explicitly sends scene=studio.
+    await vp.setScene('studio');
+    assert.equal(vp.state.scene, 'studio');
+    assert.ok(calls.some((c) => c.url.includes('scene=studio')));
 
     // Mode switch to rotate updates attribute & aria-pressed.
     modeRotate.dispatch('click', {});

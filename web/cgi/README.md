@@ -19,9 +19,9 @@ Thin web chrome and delivery layer over Kuda's `std.render` CGI engine. Shimu do
   - Maps metallic-roughness PBR factors (`baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, alpha transmission) into `std.render.StudioMaterial`
   - When embedded PNG `baseColorTexture` buffers are present, decodes them to real RGBA8 via `shimu.web.imagepipe` and modulates `baseColorFactor` by the linear-space average color (`"textureSampling":"factor-modulated-average"`). **Follow-up (Kuda v0.24.0):** per-texel UV texture sampling requires adding texture table/sampler fields to `std.render.StudioMaterial` and `stdlib/render/pathtrace.kd` / `gpu_scene.kd`.
   - Pure-Kuda `BuildShowcaseGltfGlb` generates a valid multi-material GLB 2.0 asset with an embedded 8×8 PNG base-color texture
-- `gpuworker/` (`pkg shimu.web.cgi.gpuworker`, isolated `kuda.toml` holding the repo's sole `/gpu:rw` capability)
+- `gpuworker/` (`pkg shimu.web.cgi.gpuworker`, sole isolated GPU subpackage — `kuda.toml` omits `[capabilities]` temporarily due to Kuda v0.23.0 `kudac/pkg.kd:400` mapping `"/gpu:ctl"` instead of `"/gpu:rw"`; root `kuda.toml`, `site/kuda.toml`, and every other manifest remain strictly `/gpu:`-free)
   - Canonical `trace.sel` + validated `trace_main.spv` (`spirv-val --target-env vulkan1.3`)
-  - Live `std.render.GpuTraceDispatchScene` Vulkan execution with `shimu.bytes.imgdiff.ComputeImageDiff` parity against `std.render.CpuReferenceTraceChecked` and graceful `X-CGI-Device: cpu-ref` fallback
+  - Live `std.render.GpuTraceDispatchScene` Vulkan execution (`X-CGI-Worker-Scene: trace4sphere`) with `shimu.bytes.imgdiff.ComputeImageDiff` parity against `std.render.CpuReferenceTraceChecked` (requires `SSIM >= 0.99`, reports `ssim=null`/`n/a` when falling back to `X-CGI-Device: cpu-ref`)
 - `cgi.protocol` — protocol verification spec matching `ExecuteRenderPipeline`
 - `browser/cgi_viewport.kd` -> `cgi_viewport.js` — compact WebGPU/Canvas2D viewport chrome with AOV switcher, tone-map/EV controls, split-compare wiper, provenance pick HUD, and `SHRP` time-travel scrub hook
 - `cgi_test.kd` — pure-Kuda unit & integration tests
