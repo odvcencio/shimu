@@ -10,16 +10,22 @@ export KUDA_BIN=/home/draco/work/kuda-vnext/dist/kuda
 export GO_BIN=/usr/local/go/bin/go
 export NODE_BIN="$(command -v node)"
 
-# Build all compiled servers (--locked for Rust Axum) and the Go load driver into bin/
+# Build all compiled HTTP & WS servers (--locked for Rust Axum + WS) and the Go load driver into bin/
 ./bench/compete/cross/build.sh
 
-# Run Go unit tests for response validation, median, READY parsing, and dynamic labels
+# Run Go unit tests for response validation, median, READY parsing, dynamic labels, and WS KDB1 helpers
 (cd ./bench/compete/cross && "$GO_BIN" test -v ./...)
 
-# Full benchmark (Markdown scoreboard)
+# Full HTTP/1.1 benchmark (default hardened headers, Shimu 128w on --io=uring / 64w on --io=poll)
 ./bench/compete/cross/bin/crossbench --root ./bench/compete/cross
 
-# Quick smoke check
+# Equal-header parity comparison (Shimu --minimal-headers: omits 3 default security headers)
+./bench/compete/cross/bin/crossbench --root ./bench/compete/cross --minimal-headers
+
+# WebSocket KDB1 broadcast fanout benchmark (64 / 256 / 1,024 concurrent sockets)
+./bench/compete/cross/bin/crossbench --root ./bench/compete/cross --mode=ws-fanout --ws-clients 64,256,1024 --ws-rounds 20
+
+# Quick smoke check (or --mode=all to run both HTTP/1.1 and WS fanout)
 ./bench/compete/cross/bin/crossbench --root ./bench/compete/cross --quick
 
 # Machine-readable JSON output
@@ -75,58 +81,75 @@ Run sequentially per server:
 5. **Cold-Connection Burst**: 128 simultaneous goroutines (32 in `--quick`) wait at a `readyWG` readiness barrier before `startGate` closes. Latency is measured from the common `tRelease` timestamp (capturing scheduling skew, also reported separately as `skew µs`).
 6. **Counters**: Tracks `attempted`, `completed` (`Ok`), `failed` (`Fail`), and `skipped` (`Skip`) separately. Any incomplete or failed benchmark row is invalidated rather than printing partial throughput.
 
-## Live Measured Results
+## Live Measured Results (v0.10.0 — `PreparedResponse` + 128w `--io=uring` + `ShardedHub` WS Fanout)
+
+### HTTP/1.1 Loopback Scoreboard — Default Hardened Headers (`shimu_srv --workers 128`, `--io=uring`)
 
 ```text
 Host: linux/amd64, 20 CPUs (Intel(R) Core(TM) Ultra 9 285)
-Toolchains: go version go1.25.1 linux/amd64 | kuda 0.23.0 (pure-Kuda native compiler, linux/amd64) [-O2 --io=uring] | rustc 1.90.0 (1159e78c4 2025-09-14) | Node v26.12.1 (from bin/build-manifest.json)
-Mode: equal-body verification with framework-default headers
+Toolchains: go version go1.25.1 linux/amd64 | kuda 0.23.0 (pure-Kuda native compiler, linux/amd64) [-O2 --io=uring] | rustc 1.90.0 (1159e78c4 2025-09-14) | Node v26.12.1
+Mode: equal-body verification with framework-default headers (Shimu emits 3 baseline security headers: 210B / 202B)
 Workload: 5 cold starts (READY handshake + 1 /health, median) | keep-alive 8w x 2000 reqs (16000/endpoint, per-conn warmed 20 reqs) | cold burst 128 conns (barrier release)
 ```
 
 | Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold 128 req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Shimu (`shimu.net.server` + `std.http`) | 75.2 KiB | 960 µs | 69971 (102/219/381, 210B) | 74480 (100/208/313, 202B) | 4898 (26090, 3927) | 32128 / 0 / 0 | yes |
-| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 3551 µs | 55101 (124/292/626, 117B) | 68682 (110/191/299, 109B) | 4317 (29536, 2464) | 32128 / 0 / 0 | yes |
-| Go `net/http` | 7.74 MiB | 5448 µs | 67304 (108/208/403, 117B) | 73830 (104/178/302, 109B) | 3128 (40895, 1102) | 32128 / 0 / 0 | yes |
-| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 53785 µs | 58991 (97/346/583, 164B) | 75708 (81/248/406, 156B) | 23713 (5335, 1418) | 32128 / 0 / 0 | yes |
+| Shimu (`shimu.net.server` `PreparedResponse`, 128w) | 80.2 KiB | 2081 µs | 85859 (86/139/268, 210B) | 93445 (82/128/198, 202B) | 3638 (35161, 33668) | 32128 / 0 / 0 | yes |
+| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 2361 µs | 82097 (94/151/238, 117B) | 76655 (100/164/278, 109B) | 4710 (27157, 2836) | 32128 / 0 / 0 | yes |
+| Go `net/http` | 7.74 MiB | 5612 µs | 68693 (110/185/362, 117B) | 65725 (109/203/416, 109B) | 4339 (29457, 27466) | 32128 / 0 / 0 | yes |
+| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 66358 µs | 56755 (105/331/559, 164B) | 64855 (96/289/433, 156B) | 10646 (11929, 1496) | 32128 / 0 / 0 | yes |
 | Phoenix LiveView | — | — | unmeasured (no harness implementation in repo; elixir/mix not on PATH) | — | — | — | — |
+
+### HTTP/1.1 Loopback Scoreboard — Equal-Header Parity (`shimu_srv --workers 128 --minimal-headers`)
+
+Omits Shimu's 3 default security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) while retaining strict prepare-time CRLF/MIME/status validation and `Content-Type` / `Content-Length` / `Connection` headers (`104B` `/` and `96B` `/api/json`, smaller than Axum/Go's `117B` / `109B` because `shimu_srv` omits `Date:`):
+
+| Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold 128 req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| Shimu (`PreparedResponse`, `--minimal-headers`, 128w) | 80.2 KiB | 2927 µs | 85849 (87/142/255, 104B) | 82785 (91/146/238, 96B) | 2759 (46321, 43633) | 32128 / 0 / 0 | yes |
+| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 2971 µs | 71041 (98/202/469, 117B) | 76646 (99/170/270, 109B) | 4444 (28777, 2542) | 32128 / 0 / 0 | yes |
+| Go `net/http` | 7.74 MiB | 4537 µs | 72041 (105/177/344, 117B) | 74463 (102/171/311, 109B) | 28793 (4308, 4052) | 32128 / 0 / 0 | yes |
+| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 54345 µs | 44276 (130/443/733, 164B) | 49723 (124/405/636, 156B) | 14992 (8479, 1489) | 32128 / 0 / 0 | yes |
+
+### WebSocket `KDB1` Broadcast Fanout Scoreboard (`64 / 256 / 1,024` Concurrent Sockets)
+
+Compares `shimu.net.ws` (`ShardedHub` + `EncodeBroadcastFrame` + `BroadcastEncodedWithTimeout`), Rust (`tokio` TCP + RFC 6455 WS, zero extra deps), Go (`net` TCP + RFC 6455 WS), and Node (`node:net` RFC 6455 WS). Every server encodes a valid `64 B` `KDB1` binary frame (`version=1`, `flags=0x10`, `op_count=1`, `KDB_TEXT`, monotonic `rev`) **once per broadcast round** and delivers it to all `N` upgraded clients. The driver validates RFC 6455 framing, `KDB1` magic/version/flags/op_count/key/payload, and monotonic `rev` on every delivered frame (`20` sequential synchronous rounds per tier = `1,280` / `5,120` / `20,480` verified frames).
+
+| Runtime | Binary Size | 64 clients (deliv/s, p50/p99 µs) | 256 clients (deliv/s, p50/p99 µs) | 1024 clients (deliv/s, p50/p99 µs) | Exact |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| Shimu (`shimu.net.ws` `ShardedHub`) | 78.9 KiB | 133127 (447/758) | 101046 (2250/5425) | 151660 (6379/10083) | yes |
+| Rust (`tokio` TCP + RFC 6455 WS) | 781.0 KiB | 117623 (397/1184) | 170651 (1283/2614) | 167211 (5821/8151) | yes |
+| Go (`net` TCP + RFC 6455 WS) | 3.40 MiB | 147277 (371/927) | 212498 (1138/2388) | 165226 (6294/8514) | yes |
+| Node v26.12.1 (`node:net` RFC 6455 WS) | 4.2 KiB (+143.36 MiB runtime) | 117793 (488/1226) | 87931 (2993/6287) | 103154 (10071/15923) | yes |
 
 Exact artifact byte counts from this build:
 
-- `bin/shimu_srv`: `76,978 B` (`75.2 KiB`, built with `-O2 --io=uring`; `51.8 KiB` with `--io=poll`)
-- `bin/rust_axum`: `1,432,088 B` (`1.37 MiB`)
-- `bin/go_http`: `8,117,535 B` (`7.74 MiB`)
+- `bin/shimu_srv`: `82,082 B` (`80.2 KiB`, built with `-O2 --io=uring`; `57 KiB` with `--io=poll`)
+- `bin/shimu_ws`: `80,778 B` (`78.9 KiB`, built with `-O2 --io=uring`)
+- `bin/rust_axum`: `1,432,568 B` (`1.37 MiB`)
+- `bin/rust_ws`: `799,704 B` (`781.0 KiB`)
+- `bin/go_http`: `8,117,519 B` (`7.74 MiB`)
+- `bin/go_ws`: `3,562,473 B` (`3.40 MiB`)
 - `servers/node_ssr/server.mjs`: `2,636 B` (`2.6 KiB`) + `node` runtime `150,319,168 B` (`143.36 MiB`)
+- `servers/node_ws/server.mjs`: `4,293 B` (`4.2 KiB`) + `node` runtime `150,319,168 B` (`143.36 MiB`)
 
-### Cold-Burst Before/After (`128` Concurrent Connections)
+### Cold-Burst 10-Round Medians (`128` Concurrent Connections)
 
-Two separate considerations apply when interpreting the earlier `1,467 req/s` (`p99 87,229 µs`) single-shot cold-burst result:
+`shimu_srv` scales cleanly to `128` workers (`16 × 8` = `146` total tasks) when built with `--io=uring`, while keeping a guarded poll-safe `64`-worker topology (`8 × 8` = `74` total tasks ≤ `128` `--io=poll` task limit). Verified live on Linux with `ls -l /proc/<pid>/fd | grep io_uring` confirming 4 active `anon_inode:[io_uring]` rings.
 
-1. **Server scaling & I/O mode (verified improvement in `net/server/` + `build.sh`)**:
-   - The previous `shimu_srv` built with `--io=poll` (128-slot listen backlog, 128 total task cap) and `8` fixed workers over a `128`-slot channel.
-   - `shimu.net.server` now exports `PoolConfig`, mode-aware worker bounds (`ClampPoolWorkers` / `ValidPoolConfig` capped at `MAX_POLL_POOL_WORKERS = 64`; `ClampUringPoolWorkers` / `ValidUringPoolConfig` capped at `MAX_URING_POOL_WORKERS = 4000`), `DefaultPoolConfig()` (`64` workers, `256`-slot queue), `UringPoolConfig()` (`128` workers, `256`-slot queue), and `AcceptWithTimeout`. `SendKeepAliveBytes` already coalesces response headers + body into a single `2048 B` stack buffer write, and `Connection: close` already exits immediately without looping back to `Receive`.
-   - `shimu_srv` derives `WORKER_COUNT` from `WORKER_GROUPS * WORKERS_PER_GROUP` (`8 × 8 = 64`, `74` total tasks including `main` and `Accept`, fitting inside both `--io=poll` and `--io=uring`) over a validated `256`-slot accept channel, and `build.sh` invalidates any stale `build-manifest.json` before compiling with `-O2 --io=uring` (with `SHIMU_IO_MODE=poll` fallback and runtime `ppoll` fallback when the kernel refuses `io_uring`).
-   - Verify live `io_uring` rings on Linux with:
-     ```bash
-     ./bench/compete/cross/bin/shimu_srv --port 0 &
-     pid=$!; sleep 0.1
-     ls -l "/proc/${pid}/fd" | grep io_uring
-     kill "${pid}"
-     ```
-2. **Single-shot dispersion vs 10-round medians (and scheduling-stall hypothesis)**:
-   - On this WSL2 host, individual single-shot bursts exhibited occasional 25–40 ms pauses where 50–128 concurrent connections completed within 1–6 µs of each other upon resume (seen across Go, Axum, and Shimu). Host/VM scheduling jitter is a **hypothesis** for this dispersion; the data collected here does not independently prove equal impact across all runtimes.
-   - **Important**: comparing single-shot vs 10-round medians **reverses** the relative ordering against Rust Axum and Go. The single-shot run favored Shimu (`4,898` vs `4,317` Axum / `3,128` Go), whereas the 10-round medians favor Rust Axum and Go:
+10-round sweep captured via `crossbench --json` on this WSL2 host (**10/10 byte-exact rounds per row**; note that this sweep exhibited heavy VM/scheduler jitter up to `24–27 ms` launch skew across all runtimes, so `p99` values reflect that host contention alongside server accept speed):
 
-| Server | Single-shot `crossbench` req/s (`p99 µs`) | 10-round median req/s (max, `p50` / `p99 µs`) |
-| --- | ---: | ---: |
-| `shimu_srv` (`64w`, `c256`, `--io=uring`) | 4,898 (26,090) | 33,434 (47,857, 2,696 / 3,924) |
-| `shimu_srv` (`64w`, `c256`, `--io=poll`) | — | 13,853 (16,566, 5,933 / 9,182) |
-| `rust_axum` (`axum 0.8` + `tokio`) | 4,317 (29,536) | 53,638 (71,402, 1,996 / 2,518) |
-| `go_http` (`net/http`) | 3,128 (40,895) | 44,336 (69,899, 2,256 / 2,806) |
+| Server | 10-round median req/s (max, `p50` / `p99` µs, median skew µs) |
+| --- | ---: |
+| `shimu_srv` (`128w`, `c256`, `--io=uring`, default headers) | 3,540 (4,715, 25,907 / 37,145, skew 24,967) |
+| `shimu_srv` (`128w`, `c256`, `--io=uring`, `--minimal-headers`) | 4,408 (5,922, 3,027 / 29,088, skew 4,725) |
+| `shimu_srv` (`64w`, `c256`, `--io=uring`, default headers) | 3,978 (7,016, 13,026 / 32,209, skew 14,818) |
+| `shimu_srv` (`64w`, `c256`, `--io=poll`, default headers) | 2,346 (4,446, 36,527 / 54,451, skew 26,823) |
+| `rust_axum` (`axum 0.8` + `tokio`) | 4,879 (46,050, 25,826 / 26,294, skew 2,023) |
+| `go_http` (`net/http`) | 5,731 (55,404, 3,467 / 22,694, skew 1,718) |
+| `node_http` (`node:http`) | 6,395 (16,326, 7,652 / 20,457, skew 1,643) |
 
-   - The 10-round comparison isolates **`--io=uring` vs `--io=poll`** at `64w/c256` (`2.4×` median throughput improvement); no repeated `8w` baseline was captured in that same 10-round sweep to separate worker-count gain from `--io=uring` alone.
-   - **10-round aggregation & reproduction**: Each round runs a barrier-released 128-goroutine `GET /health` (`Connection: close`, `TCP_NODELAY`) burst measuring latency from the shared release timestamp. Per-round `p50` and `p99` use nearest-rank `sorted[(p*n+99)/100-1]`, and the reported numbers are the median of those 10 per-round values (`req/s`, `p50`, `p99`). To repeat against any compiled server binary in `bin/`, loop `./bench/compete/cross/bin/crossbench --root ./bench/compete/cross --json` 10 times and aggregate `.results[].cold_burst` medians (or run an equivalent standalone barrier-burst loop against `--port 0` + `READY <port>`).
+*(For reference, an earlier idle-host 10-round sweep on the v0.9.0 `64w/c256` server before `PreparedResponse` recorded `33,434` req/s `--io=uring` vs `13,853` req/s `--io=poll`, `53,638` req/s `rust_axum`, and `44,336` req/s `go_http`.)*
 
 ## Concurrency & Methodology Notes
 

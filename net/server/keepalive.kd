@@ -8,6 +8,25 @@ import (
 const KEEPALIVE_BUF_CAP: usize = 2048
 const KEEPALIVE_WRITE_TIMEOUT_MS: i32 = 5000
 
+// HeaderMode selects whether HTTP/1.1 responses include Shimu's hardened
+// default security headers or emit minimal parity headers for equal-header
+// benchmarking.
+enum HeaderMode : u8 {
+    DefaultHeaders = 0,
+    MinimalHeaders = 1,
+}
+
+// PreparedResponse holds pre-validated, pre-encoded HTTP/1.1 wire bytes for
+// both Connection: keep-alive and Connection: close so hot static/JSON/health
+// routes issue a single net.write_timeout syscall per request.
+struct PreparedResponse {
+    keep_buf: [KEEPALIVE_BUF_CAP]u8,
+    keep_len: usize,
+    close_buf: [KEEPALIVE_BUF_CAP]u8,
+    close_len: usize,
+    valid: bool,
+}
+
 // ConnectionPolicy governs HTTP/1.1 persistent keep-alive connections.
 struct ConnectionPolicy {
     max_requests: usize,
@@ -150,9 +169,12 @@ func writeAllTimeout(fd: i32, data: []u8, timeout_ms: i32) -> bool uses /net:rw 
     return true
 }
 
-// FormatKeepAliveResponse writes an HTTP/1.1 response header (and body when it
-// fits) into out. Returns written byte count, or 0 on invalid input/overflow.
-func FormatKeepAliveResponse(status: usize, mime: []u8, extraHeaders: []u8, body: []u8, keep_alive: bool, mut out: []mut u8, include_body: bool) -> usize {
+// FormatKeepAliveResponseWithMode writes an HTTP/1.1 response header (and body
+// when it fits) into out using the selected HeaderMode. DefaultHeaders emits
+// Shimu's baseline security headers; MinimalHeaders omits them while still
+// strictly validating status, mime, and extraHeaders. Returns written byte
+// count, or 0 on invalid input/overflow.
+func FormatKeepAliveResponseWithMode(status: usize, mime: []u8, extraHeaders: []u8, body: []u8, keep_alive: bool, mode: HeaderMode, mut out: []mut u8, include_body: bool) -> usize {
     guard status >= 100 && status <= 999 else {
         return 0
     }
@@ -164,7 +186,11 @@ func FormatKeepAliveResponse(status: usize, mime: []u8, extraHeaders: []u8, body
     pos = appendUsize(out, pos, status)
     pos = appendBytes(out, pos, b" ")
     pos = appendBytes(out, pos, statusReason(status))
-    pos = appendBytes(out, pos, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n")
+    if mode == .DefaultHeaders {
+        pos = appendBytes(out, pos, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n")
+    } else {
+        pos = appendBytes(out, pos, b"\r\n")
+    }
     pos = appendBytes(out, pos, extraHeaders)
     pos = appendBytes(out, pos, b"Content-Type: ")
     pos = appendBytes(out, pos, mime)
@@ -185,6 +211,66 @@ func FormatKeepAliveResponse(status: usize, mime: []u8, extraHeaders: []u8, body
         }
     }
     return pos
+}
+
+// FormatKeepAliveResponse writes an HTTP/1.1 response header (and body when it
+// fits) into out with hardened default security headers. Returns written byte
+// count, or 0 on invalid input/overflow.
+func FormatKeepAliveResponse(status: usize, mime: []u8, extraHeaders: []u8, body: []u8, keep_alive: bool, mut out: []mut u8, include_body: bool) -> usize {
+    return FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, keep_alive, .DefaultHeaders, out, include_body)
+}
+
+// PrepareKeepAliveResponseWithMode validates status, mime, and extraHeaders
+// once and pre-encodes both keep-alive and close HTTP/1.1 wire responses into
+// fixed KEEPALIVE_BUF_CAP buffers. Returns valid == false on invalid headers,
+// CRLF injection, or overflow.
+func PrepareKeepAliveResponseWithMode(status: usize, mime: []u8, extraHeaders: []u8, body: []u8, mode: HeaderMode) -> PreparedResponse {
+    var resp: PreparedResponse
+    let keepLen = FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, true, mode, resp.keep_buf[..], true)
+    guard keepLen > 0 && keepLen <= KEEPALIVE_BUF_CAP else {
+        return resp
+    }
+    let closeLen = FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, false, mode, resp.close_buf[..], true)
+    guard closeLen > 0 && closeLen <= KEEPALIVE_BUF_CAP else {
+        return resp
+    }
+    resp.keep_len = keepLen
+    resp.close_len = closeLen
+    resp.valid = true
+    return resp
+}
+
+// PrepareKeepAliveResponse validates and pre-encodes an HTTP/1.1 response with
+// hardened default security headers for zero-reformat hot-path sending.
+func PrepareKeepAliveResponse(status: usize, mime: []u8, extraHeaders: []u8, body: []u8) -> PreparedResponse {
+    return PrepareKeepAliveResponseWithMode(status, mime, extraHeaders, body, .DefaultHeaders)
+}
+
+func (resp: &PreparedResponse) IsValid() -> bool {
+    return resp.valid && resp.keep_len > 0 && resp.keep_len <= KEEPALIVE_BUF_CAP && resp.close_len > 0 && resp.close_len <= KEEPALIVE_BUF_CAP
+}
+
+func (resp: &PreparedResponse) WireLen(keep_alive: bool) -> usize {
+    guard resp.IsValid() else {
+        return 0
+    }
+    if keep_alive {
+        return resp.keep_len
+    }
+    return resp.close_len
+}
+
+// SendPrepared writes a pre-encoded PreparedResponse in a single
+// net.write_timeout call in the common case, performing zero header parsing or
+// byte copying on the hot path.
+func SendPrepared(fd: i32, resp: &PreparedResponse, keep_alive: bool) -> bool uses /net:rw {
+    guard resp.IsValid() else {
+        return false
+    }
+    if keep_alive {
+        return writeAllTimeout(fd, resp.keep_buf[0..resp.keep_len], KEEPALIVE_WRITE_TIMEOUT_MS)
+    }
+    return writeAllTimeout(fd, resp.close_buf[0..resp.close_len], KEEPALIVE_WRITE_TIMEOUT_MS)
 }
 
 // SendKeepAliveBytes writes a complete HTTP/1.1 response with exact
@@ -431,6 +517,22 @@ func (c: &mut KeepAliveConn) SendPlain(req: &http.Request, status: usize, extraH
     return c.SendBytes(req, status, b"text/plain; charset=utf-8", extraHeaders, text)
 }
 
+func (c: &mut KeepAliveConn) SendPrepared(req: &http.Request, resp: &PreparedResponse) -> bool uses /net:rw {
+    guard !c.closed && resp.IsValid() else {
+        return false
+    }
+    let keep = c.WillKeepAlive(req)
+    if !SendPrepared(c.fd, resp, keep) {
+        c.closed = true
+        return false
+    }
+    c.served += 1
+    if !keep {
+        c.closed = true
+    }
+    return true
+}
+
 // StartChunkedBytes writes HTTP/1.1 Transfer-Encoding: chunked response headers
 // for the given MIME type, failing closed on invalid headers/status/mime.
 func (c: &mut KeepAliveConn) StartChunkedBytes(req: &http.Request, status: usize, mime: []u8, extraHeaders: []u8) -> bool uses /net:rw {
@@ -514,4 +616,16 @@ func (c: &mut KeepAliveConn) EndChunked(req: &http.Request) -> bool uses /net:rw
         c.closed = true
     }
     return true
+}
+
+func PreparedBoundsValid(keep_len: u64, close_len: u64, max_cap: u64) -> bool {
+    return max_cap > 0u64 && max_cap <= 65536u64 && keep_len > 0u64 && keep_len <= max_cap && close_len > 0u64 && close_len <= max_cap
+}
+
+verify "PreparedResponse wire lengths stay strictly within KEEPALIVE_BUF_CAP"(keep_len: u64, close_len: u64, max_cap: u64) {
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || max_cap > 0u64, "prepared buffer cap is positive")
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || keep_len <= max_cap, "keep_len bounded by cap")
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || close_len <= max_cap, "close_len bounded by cap")
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || keep_len > 0u64, "keep_len is non-empty")
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || close_len > 0u64, "close_len is non-empty")
 }

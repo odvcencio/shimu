@@ -1,0 +1,176 @@
+pkg shimu.net.ws
+
+import (
+    std.text
+)
+
+test "ShardedHub scales to 4096 clients with O(1) add, remove, and slot reuse" {
+    var hub: ShardedHub
+    assert(hub.TotalCount() == 0)
+    assert(hub.Add(-1, 1).is_none())
+    assert(hub.AddInShard(SHARDED_HUB_SHARDS, 10, 1).is_none())
+
+    var handles: [SHARDED_HUB_MAX_CLIENTS]usize
+    for i in 0..SHARDED_HUB_MAX_CLIENTS {
+        let h = hub.Add((1000 + i) as i32, (i % 16) as u32)
+        assert(h.is_some())
+        handles[i] = h.val
+        assert(hub.GetFd(h.val) == (1000 + i) as i32)
+        assert(hub.GetRoom(h.val) == (i % 16) as u32)
+    }
+    assert(hub.TotalCount() == SHARDED_HUB_MAX_CLIENTS)
+    assert(hub.full_shards == SHARDED_HUB_FULL_MASK)
+    assert(hub.Add(99999, 0).is_none())
+    assert(hub.ShardCount(0) == SHARD_SLOTS)
+    assert(hub.ShardCount(SHARDED_HUB_SHARDS - 1) == SHARD_SLOTS)
+    assert(hub.ShardCount(SHARDED_HUB_SHARDS) == 0)
+
+    // Remove a sparse set across shards and verify idempotency and reuse.
+    let h0 = handles[0]
+    let hMid = handles[1024 + 17]
+    let hLast = handles[SHARDED_HUB_MAX_CLIENTS - 1]
+    hub.Remove(h0)
+    hub.Remove(h0)
+    hub.Remove(hMid)
+    hub.Remove(hLast)
+    hub.Remove(SHARDED_HUB_MAX_CLIENTS + 5)
+    assert(hub.TotalCount() == SHARDED_HUB_MAX_CLIENTS - 3)
+    assert(!hub.IsOccupied(h0) && !hub.IsOccupied(hMid) && !hub.IsOccupied(hLast))
+    assert(hub.GetFd(h0) == -1 && hub.GetRoom(hMid) == 0u32)
+
+    let r0 = hub.Add(7001, 42u32)
+    let r1 = hub.Add(7002, 43u32)
+    let r2 = hub.Add(7003, 44u32)
+    assert(r0.is_some() && r1.is_some() && r2.is_some())
+    assert(hub.TotalCount() == SHARDED_HUB_MAX_CLIENTS)
+    assert(hub.Add(7004, 45u32).is_none())
+    assert(hub.FindByFd(7002).is_some())
+    assert(hub.FindByFd(-5).is_none())
+}
+
+test "EncodeBroadcastFrame matches EncodeFrame wire bytes and rejects overflow" {
+    let payload = b"KDB1\x01\x00\x00\x00\x01\x00\x00\x00"
+    let frame = EncodeBroadcastFrame(WS_OP_BIN, payload)
+    assert(frame.IsValid())
+    var raw: [128]u8
+    let rawLen = EncodeFrame(raw[..], true, WS_OP_BIN, payload, b"")
+    assert(frame.len == rawLen)
+    assert(text.Equal(frame.buf[0..frame.len], raw[0..rawLen]))
+
+    // Oversized frame fails cleanly without marking valid.
+    var big: [SHARDED_HUB_FRAME_SIZE]u8
+    let bad = EncodeBroadcastFrame(WS_OP_BIN, big[..])
+    assert(!bad.IsValid())
+    assert(!bad.valid && bad.len == 0)
+}
+
+func runShardedLoopbackSmoke() -> bool uses /net:rw {
+    var hub: ShardedHub
+    let ln = net.listen("127.0.0.1:0")
+    guard ln.err == 0 else {
+        return false
+    }
+    defer net.close(ln.val)
+    let portRes = net.local_port(ln.val)
+    guard portRes.err == 0 else {
+        return false
+    }
+    var addrBuf: [32]u8
+    var ab = text.NewStringBuilder(addrBuf[..])
+    ab.Append("127.0.0.1:")
+    ab.AppendU64(portRes.val as u64)
+    let addr = ab.String()
+
+    // Register 8 live TCP clients spanning multiple shards and two rooms.
+    var cliFds: [8]i32
+    var srvFds: [8]i32
+    var opened: usize = 0
+    for i in 0..8 {
+        let d = net.dial_timeout(addr, 1000)
+        guard d.err == 0 else {
+            for j in 0..opened {
+                net.close(cliFds[j])
+                net.close(srvFds[j])
+            }
+            return false
+        }
+        let a = net.accept_timeout(ln.val, 1000)
+        guard a.err == 0 else {
+            net.close(d.val)
+            for j in 0..opened {
+                net.close(cliFds[j])
+                net.close(srvFds[j])
+            }
+            return false
+        }
+        cliFds[i] = d.val
+        srvFds[i] = a.val
+        opened += 1
+        let room: u32 = if i < 4 { 1u32 } else { 2u32 }
+        let h = hub.AddInShard(i * 7, a.val, room)
+        guard h.is_some() else {
+            for j in 0..opened {
+                net.close(cliFds[j])
+                net.close(srvFds[j])
+            }
+            return false
+        }
+    }
+    defer {
+        for j in 0..8 {
+            net.close(cliFds[j])
+            net.close(srvFds[j])
+        }
+    }
+
+    let payload = b"KDB1\x01\x00\x00\x00"
+    let frame = EncodeBroadcastFrame(WS_OP_BIN, payload)
+    guard frame.IsValid() else {
+        return false
+    }
+
+    // Room-scoped broadcast reaches only the 4 sockets in room 1.
+    let roomStats = hub.BroadcastRoomEncoded(1u32, &frame, 500)
+    guard roomStats.encode_ok && roomStats.sent == 4 && roomStats.failed == 0 else {
+        return false
+    }
+    var rx: [64]u8
+    for i in 0..4 {
+        let r = net.read_timeout(cliFds[i], rx[..], 500)
+        guard r.err == 0 && r.val == frame.len && text.Equal(rx[0..r.val], frame.buf[0..frame.len]) else {
+            return false
+        }
+    }
+
+    // Full broadcast reaches all 8 sockets across all shards.
+    let allStats = hub.BroadcastEncodedWithTimeout(&frame, 500)
+    guard allStats.encode_ok && allStats.sent == 8 && allStats.failed == 0 else {
+        return false
+    }
+    for i in 0..8 {
+        let r = net.read_timeout(cliFds[i], rx[..], 500)
+        guard r.err == 0 && r.val == frame.len && text.Equal(rx[0..r.val], frame.buf[0..frame.len]) else {
+            return false
+        }
+    }
+
+    // Invalid frame returns encode_ok == false without writing.
+    var bad: EncodedFrame
+    let badStats = hub.BroadcastEncoded(&bad)
+    guard !badStats.encode_ok && badStats.sent == 0 && badStats.failed == 0 else {
+        return false
+    }
+
+    // Shard broadcast reports failed handle on closed/invalid fd.
+    let badHandle = hub.AddInShard(63, 99997, 9u32)
+    guard badHandle.is_some() else {
+        return false
+    }
+    var failedHandles: [4]usize
+    let shardStats = hub.BroadcastShardEncoded(63, &frame, 0, failedHandles[..])
+    return shardStats.encode_ok && shardStats.sent == 0 && shardStats.failed == 1 && failedHandles[0] == badHandle.val
+}
+
+test "ShardedHub fans out single pre-encoded frame across rooms and shards on loopback" uses /net:rw {
+    assert(runShardedLoopbackSmoke())
+}

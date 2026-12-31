@@ -141,16 +141,18 @@ type HostInfo struct {
 }
 
 type Report struct {
-	Timestamp     string         `json:"timestamp"`
-	Quick         bool           `json:"quick"`
-	ColdStartRuns int            `json:"cold_start_runs"`
-	Workers       int            `json:"workers"`
-	ReqsPerWorker int            `json:"reqs_per_worker"`
-	WarmupReqs    int            `json:"warmup_reqs"`
-	ColdBurstConn int            `json:"cold_burst_conns"`
-	Host          HostInfo       `json:"host"`
-	PayloadBytes  map[string]int `json:"payload_bytes"`
-	Results       []ServerResult `json:"results"`
+	Timestamp      string         `json:"timestamp"`
+	Quick          bool           `json:"quick"`
+	MinimalHeaders bool           `json:"minimal_headers,omitempty"`
+	ShimuWorkers   int            `json:"shimu_workers,omitempty"`
+	ColdStartRuns  int            `json:"cold_start_runs"`
+	Workers        int            `json:"workers"`
+	ReqsPerWorker  int            `json:"reqs_per_worker"`
+	WarmupReqs     int            `json:"warmup_reqs"`
+	ColdBurstConn  int            `json:"cold_burst_conns"`
+	Host           HostInfo       `json:"host"`
+	PayloadBytes   map[string]int `json:"payload_bytes"`
+	Results        []ServerResult `json:"results"`
 }
 
 type Payloads struct {
@@ -478,20 +480,30 @@ func parseReadyLine(line string) (int, error) {
 	return p, nil
 }
 
-func buildCommand(ctx context.Context, spec ServerSpec, root, nodeBin string) (*exec.Cmd, error) {
+func stdoutErrWriter() io.Writer {
+	return os.Stderr
+}
+
+func buildCommand(ctx context.Context, spec ServerSpec, root, nodeBin string, extraArgs ...string) (*exec.Cmd, error) {
 	fullPath := filepath.Join(root, spec.ArtifactPath)
+	args := make([]string, 0, 2+len(extraArgs))
+	args = append(args, "--port", "0")
+	args = append(args, extraArgs...)
 	switch spec.Kind {
 	case "binary":
-		return exec.CommandContext(ctx, fullPath, "--port", "0"), nil
+		return exec.CommandContext(ctx, fullPath, args...), nil
 	case "node":
-		return exec.CommandContext(ctx, nodeBin, fullPath, "--port", "0"), nil
+		nodeArgs := make([]string, 0, 1+len(args))
+		nodeArgs = append(nodeArgs, fullPath)
+		nodeArgs = append(nodeArgs, args...)
+		return exec.CommandContext(ctx, nodeBin, nodeArgs...), nil
 	default:
 		return nil, fmt.Errorf("unsupported kind %q", spec.Kind)
 	}
 }
 
-func startServer(ctx context.Context, spec ServerSpec, root, nodeBin string, deadline time.Time) (*runningServer, error) {
-	cmd, err := buildCommand(ctx, spec, root, nodeBin)
+func startServer(ctx context.Context, spec ServerSpec, root, nodeBin string, deadline time.Time, extraArgs ...string) (*runningServer, error) {
+	cmd, err := buildCommand(ctx, spec, root, nodeBin, extraArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -643,7 +655,7 @@ func verifyConnectionClose(rs *runningServer, healthBody []byte) error {
 	return nil
 }
 
-func measureColdStart(ctx context.Context, spec ServerSpec, root, nodeBin string, healthBody []byte, runs int) (ColdStartResult, error) {
+func measureColdStart(ctx context.Context, spec ServerSpec, root, nodeBin string, healthBody []byte, runs int, extraArgs ...string) (ColdStartResult, error) {
 	samples := make([]float64, 0, runs)
 	for i := 0; i < runs; i++ {
 		if err := ctx.Err(); err != nil {
@@ -651,7 +663,7 @@ func measureColdStart(ctx context.Context, spec ServerSpec, root, nodeBin string
 		}
 		deadline := time.Now().Add(readyTimeout)
 		t0 := time.Now()
-		rs, err := startServer(ctx, spec, root, nodeBin, deadline)
+		rs, err := startServer(ctx, spec, root, nodeBin, deadline, extraArgs...)
 		if err != nil {
 			return ColdStartResult{}, err
 		}
@@ -938,7 +950,7 @@ func runColdBurst(rs *runningServer, healthBody []byte, conns int) ColdBurstResu
 	return res
 }
 
-func runServerBench(ctx context.Context, spec ServerSpec, root, nodeBin string, p Payloads, coldRuns, workers, reqsPerWorker, warmupReqs, coldBurst int) ServerResult {
+func runServerBench(ctx context.Context, spec ServerSpec, root, nodeBin string, p Payloads, coldRuns, workers, reqsPerWorker, warmupReqs, coldBurst int, extraArgs ...string) ServerResult {
 	sr := ServerResult{
 		ID:    spec.ID,
 		Label: spec.Label,
@@ -969,7 +981,7 @@ func runServerBench(ctx context.Context, spec ServerSpec, root, nodeBin string, 
 		}
 	}
 
-	cs, err := measureColdStart(ctx, spec, root, nodeBin, p.HealthTxt, coldRuns)
+	cs, err := measureColdStart(ctx, spec, root, nodeBin, p.HealthTxt, coldRuns, extraArgs...)
 	if err != nil {
 		sr.Status = "failed"
 		sr.Error = fmt.Sprintf("cold start: %v", err)
@@ -977,7 +989,7 @@ func runServerBench(ctx context.Context, spec ServerSpec, root, nodeBin string, 
 	}
 	sr.ColdStart = cs
 
-	rs, err := startServer(ctx, spec, root, nodeBin, time.Now().Add(readyTimeout))
+	rs, err := startServer(ctx, spec, root, nodeBin, time.Now().Add(readyTimeout), extraArgs...)
 	if err != nil {
 		sr.Status = "failed"
 		sr.Error = fmt.Sprintf("start: %v", err)
@@ -1116,7 +1128,14 @@ func formatMarkdown(rep Report) string {
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "- **Payloads**: `/` = %d B (`text/html; charset=utf-8`), `/api/json` = %d B (`application/json`), `/health` = %d B (`text/plain; charset=utf-8`)\n",
 		rep.PayloadBytes["/"], rep.PayloadBytes["/api/json"], rep.PayloadBytes["/health"])
-	fmt.Fprintf(&b, "- **Mode**: equal-body verification with framework-default headers (exact response header byte counts shown per endpoint)\n")
+	if rep.MinimalHeaders {
+		fmt.Fprintf(&b, "- **Mode**: equal-body verification with parity headers (`shimu_srv --minimal-headers`, omitting baseline security headers; exact header byte counts shown per endpoint)\n")
+	} else {
+		fmt.Fprintf(&b, "- **Mode**: equal-body verification with framework-default headers (exact response header byte counts shown per endpoint)\n")
+	}
+	if rep.ShimuWorkers > 0 {
+		fmt.Fprintf(&b, "- **Shimu Workers**: %d\n", rep.ShimuWorkers)
+	}
 	fmt.Fprintf(&b, "- **Workload**: %d cold starts (READY handshake + 1 `/health`, median) | keep-alive %dw x %d reqs (%d total/endpoint, per-conn warmed %d reqs) | cold burst %d conns (barrier release)\n\n",
 		rep.ColdStartRuns, rep.Workers, rep.ReqsPerWorker, rep.Workers*rep.ReqsPerWorker, rep.WarmupReqs, rep.ColdBurstConn)
 
@@ -1153,6 +1172,11 @@ func main() {
 	rootFlag := flag.String("root", ".", "path to bench/compete/cross directory")
 	quickFlag := flag.Bool("quick", false, "run quick smoke benchmark")
 	jsonFlag := flag.Bool("json", false, "emit JSON report")
+	modeFlag := flag.String("mode", "http", "benchmark mode: http | ws-fanout | all")
+	minimalHeadersFlag := flag.Bool("minimal-headers", false, "pass --minimal-headers to shimu_srv for equal-header comparison")
+	shimuWorkersFlag := flag.Int("shimu-workers", 0, "shimu_srv worker count (64 or 128; 0 = auto from build manifest)")
+	wsClientsFlag := flag.String("ws-clients", "64,256,1024", "comma-separated concurrent WS client tiers")
+	wsRoundsFlag := flag.Int("ws-rounds", 0, "broadcast rounds per WS tier (0 = default 20 full / 5 quick)")
 	flag.Parse()
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -1174,12 +1198,17 @@ func main() {
 	reqsPerWorker := 2000
 	warmupReqs := 20
 	coldBurst := 128
+	wsRounds := 20
 	if *quickFlag {
 		coldRuns = 2
 		workers = 4
 		reqsPerWorker = 100
 		warmupReqs = 5
 		coldBurst = 32
+		wsRounds = 5
+	}
+	if *wsRoundsFlag > 0 {
+		wsRounds = *wsRoundsFlag
 	}
 
 	manifest, manifestOK := loadBuildManifest(root)
@@ -1211,6 +1240,61 @@ func main() {
 			kudaVer = cmdOutput(kudaBin, "version")
 		}
 		rustVer = cmdOutput("rustc", "--version")
+	}
+
+	hostInfo := HostInfo{
+		OS:              runtime.GOOS,
+		Arch:            runtime.GOARCH,
+		NumCPU:          runtime.NumCPU(),
+		GoVer:           goVer,
+		KudaVer:         kudaVer,
+		ShimuIOMode:     shimuIOMode,
+		ShimuBuildFlags: shimuBuildFlags,
+		RustVer:         rustVer,
+		NodeVer:         nodeVer,
+		ManifestFound:   manifestOK,
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(*modeFlag))
+	if mode != "http" && mode != "ws-fanout" && mode != "all" {
+		fmt.Fprintf(os.Stderr, "crossbench: invalid --mode %q (want http|ws-fanout|all)\n", *modeFlag)
+		os.Exit(2)
+	}
+
+	if mode == "ws-fanout" {
+		tiers, err := parseClientTiers(*wsClientsFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crossbench: %v\n", err)
+			os.Exit(2)
+		}
+		wsRep, wsFailed := runWsFanoutSuite(ctx, root, nodeBin, hostInfo, *quickFlag, tiers, wsRounds)
+		if *jsonFlag {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(wsRep); err != nil {
+				fmt.Fprintf(os.Stderr, "crossbench: encode json: %v\n", err)
+				os.Exit(2)
+			}
+		} else {
+			fmt.Print(formatWsFanoutMarkdown(wsRep))
+		}
+		if wsFailed {
+			os.Exit(1)
+		}
+		return
+	}
+
+	shimuWorkers := *shimuWorkersFlag
+	if shimuWorkers == 0 {
+		if shimuIOMode == "uring" {
+			shimuWorkers = 128
+		} else {
+			shimuWorkers = 64
+		}
+	}
+	shimuArgs := []string{"--workers", strconv.Itoa(shimuWorkers)}
+	if *minimalHeadersFlag {
+		shimuArgs = append(shimuArgs, "--minimal-headers")
 	}
 
 	specs := []ServerSpec{
@@ -1247,25 +1331,16 @@ func main() {
 	}
 
 	rep := Report{
-		Timestamp:     time.Now().UTC().Format(time.RFC3339),
-		Quick:         *quickFlag,
-		ColdStartRuns: coldRuns,
-		Workers:       workers,
-		ReqsPerWorker: reqsPerWorker,
-		WarmupReqs:    warmupReqs,
-		ColdBurstConn: coldBurst,
-		Host: HostInfo{
-			OS:              runtime.GOOS,
-			Arch:            runtime.GOARCH,
-			NumCPU:          runtime.NumCPU(),
-			GoVer:           goVer,
-			KudaVer:         kudaVer,
-			ShimuIOMode:     shimuIOMode,
-			ShimuBuildFlags: shimuBuildFlags,
-			RustVer:         rustVer,
-			NodeVer:         nodeVer,
-			ManifestFound:   manifestOK,
-		},
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		Quick:          *quickFlag,
+		MinimalHeaders: *minimalHeadersFlag,
+		ShimuWorkers:   shimuWorkers,
+		ColdStartRuns:  coldRuns,
+		Workers:        workers,
+		ReqsPerWorker:  reqsPerWorker,
+		WarmupReqs:     warmupReqs,
+		ColdBurstConn:  coldBurst,
+		Host:           hostInfo,
 		PayloadBytes: map[string]int{
 			"/":         len(payloads.IndexHTML),
 			"/api/json": len(payloads.APIJSON),
@@ -1282,7 +1357,11 @@ func main() {
 		if !*jsonFlag && spec.Kind != "unmeasured" {
 			fmt.Fprintf(os.Stderr, "benchmarking %s...\n", spec.ID)
 		}
-		res := runServerBench(ctx, spec, root, nodeBin, payloads, coldRuns, workers, reqsPerWorker, warmupReqs, coldBurst)
+		var extra []string
+		if spec.ID == "shimu" {
+			extra = shimuArgs
+		}
+		res := runServerBench(ctx, spec, root, nodeBin, payloads, coldRuns, workers, reqsPerWorker, warmupReqs, coldBurst, extra...)
 		if res.Status == "failed" {
 			anyFailed = true
 		}
@@ -1299,6 +1378,23 @@ func main() {
 	} else {
 		fmt.Print(formatMarkdown(rep))
 	}
+
+	if mode == "all" {
+		tiers, err := parseClientTiers(*wsClientsFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crossbench: %v\n", err)
+			os.Exit(2)
+		}
+		wsRep, wsFailed := runWsFanoutSuite(ctx, root, nodeBin, hostInfo, *quickFlag, tiers, wsRounds)
+		if wsFailed {
+			anyFailed = true
+		}
+		if !*jsonFlag {
+			fmt.Println()
+			fmt.Print(formatWsFanoutMarkdown(wsRep))
+		}
+	}
+
 	if anyFailed {
 		os.Exit(1)
 	}

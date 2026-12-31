@@ -612,3 +612,116 @@ test "KeepAliveConn WriteChunk handles payloads larger than 2048B coalesced buff
     }
     assert(srvOk && cliOk)
 }
+
+func runPreparedLoopbackTest() -> bool uses /net:rw {
+    let body = b"{\"status\":\"ok\"}"
+    let defResp = PrepareKeepAliveResponse(200, b"application/json", b"", body)
+    guard defResp.IsValid() else {
+        return false
+    }
+    let minResp = PrepareKeepAliveResponseWithMode(200, b"application/json", b"", body, .MinimalHeaders)
+    guard minResp.IsValid() else {
+        return false
+    }
+    // Verify identical wire bytes against FormatKeepAliveResponse.
+    var expectedKeep: [KEEPALIVE_BUF_CAP]u8
+    let ekLen = FormatKeepAliveResponse(200, b"application/json", b"", body, true, expectedKeep[..], true)
+    var expectedClose: [KEEPALIVE_BUF_CAP]u8
+    let ecLen = FormatKeepAliveResponse(200, b"application/json", b"", body, false, expectedClose[..], true)
+    guard defResp.WireLen(true) == ekLen && text.Equal(defResp.keep_buf[0..defResp.keep_len], expectedKeep[0..ekLen]) else {
+        return false
+    }
+    guard defResp.WireLen(false) == ecLen && text.Equal(defResp.close_buf[0..defResp.close_len], expectedClose[0..ecLen]) else {
+        return false
+    }
+    // MinimalHeaders omits the 3 default security headers but keeps Content-Type, Content-Length, and Connection.
+    guard minResp.WireLen(true) < defResp.WireLen(true) && minResp.WireLen(false) < defResp.WireLen(false) else {
+        return false
+    }
+    guard text.IndexOfSub(minResp.keep_buf[0..minResp.keep_len], b"X-Content-Type-Options") < 0 else {
+        return false
+    }
+    guard text.IndexOfSub(minResp.keep_buf[0..minResp.keep_len], b"Content-Type: application/json\r\n") >= 0 else {
+        return false
+    }
+    guard text.IndexOfSub(minResp.keep_buf[0..minResp.keep_len], b"Content-Length: 15\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ok\"}") >= 0 else {
+        return false
+    }
+    // Strict prepare-time validation rejects CRLF injection, bad mime, bad status, and overflow.
+    guard !PrepareKeepAliveResponse(200, b"text/plain", b"X-Bad: a\r\nb\r\n", b"ok").IsValid() else {
+        return false
+    }
+    guard !PrepareKeepAliveResponseWithMode(200, b"text/plain", b"X-Bad: a\nb\r\n", b"ok", .MinimalHeaders).IsValid() else {
+        return false
+    }
+    guard !PrepareKeepAliveResponse(200, b"text/plain\r\nX-Inj: 1", b"", b"ok").IsValid() else {
+        return false
+    }
+    guard !PrepareKeepAliveResponse(99, b"text/plain", b"", b"ok").IsValid() else {
+        return false
+    }
+    var huge: [KEEPALIVE_BUF_CAP]u8
+    guard !PrepareKeepAliveResponse(200, b"text/plain", b"", huge[..]).IsValid() else {
+        return false
+    }
+
+    // Round-trip both default (keep-alive) and minimal (close) prepared responses over TCP.
+    let lRes = http.Bind("127.0.0.1:0")
+    guard lRes.err == 0 else {
+        return false
+    }
+    let l = lRes.val
+    defer l.Close()
+    let peerRes = dialListener(&l)
+    guard peerRes.err == 0 else {
+        return false
+    }
+    let peer = peerRes.val
+    defer net.close(peer)
+    let fdOpt = l.AcceptClient(1000)
+    guard fdOpt.err == 0 else {
+        return false
+    }
+    let fd = fdOpt.val
+    defer net.close(fd)
+
+    let pol = DefaultConnectionPolicy()
+    var srvOk = false
+    var cliOk = false
+    par {
+        {
+            var conn = NewKeepAliveConn(fd, pol)
+            var rbuf: [1024]u8
+            let r1 = conn.Next(rbuf[..])
+            if r1.is_some() && conn.SendPrepared(&r1.val, &defResp) {
+                let r2 = conn.Next(rbuf[..])
+                if r2.is_some() && conn.SendPrepared(&r2.val, &minResp) {
+                    srvOk = conn.served == 2 && conn.closed
+                }
+            }
+        }
+        {
+            let q1 = b"GET /api/json HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+            let w1 = net.write_timeout(peer, q1, 1000)
+            if w1.err == 0 && w1.val == q1.len {
+                var cbuf: [4096]u8
+                var buffered: usize = 0
+                let n1 = readOneFramedResponse(peer, cbuf[..], &mut buffered)
+                if n1 == defResp.keep_len && text.Equal(cbuf[0..n1], defResp.keep_buf[0..defResp.keep_len]) {
+                    let q2 = b"GET /api/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    let w2 = net.write_timeout(peer, q2, 1000)
+                    if w2.err == 0 && w2.val == q2.len {
+                        buffered = 0
+                        let n2 = readOneFramedResponse(peer, cbuf[..], &mut buffered)
+                        cliOk = n2 == minResp.close_len && text.Equal(cbuf[0..n2], minResp.close_buf[0..minResp.close_len])
+                    }
+                }
+            }
+        }
+    }
+    return srvOk && cliOk
+}
+
+test "PreparedResponse matches wire bytes, enforces HeaderMode and CRLF validation, and sends on TCP" uses /net:rw {
+    assert(runPreparedLoopbackTest())
+}
