@@ -1,0 +1,406 @@
+// shimu.web.store.embedded — Bounded, capability-safe, SMT-verified adapter
+// over github.com/odvcencio/deltadb/embed (in-process KV + BM25/substring search
+// + snippet highlighting with zero network/deltadbd requirement).
+pkg shimu.web.store.embedded
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/embed" as dbe
+)
+
+const EMBEDDED_MAX_DIR_LEN: usize = 64
+
+const EMBEDDED_MAX_QUERY_LEN: usize = 256
+
+const EMBEDDED_MAX_KEY_LEN: usize = 128
+
+const EMBEDDED_MAX_VAL_LEN: usize = 4096
+
+const EMBEDDED_MAX_DOC_LEN: usize = 4096
+
+const EMBEDDED_MAX_TAG_LEN: usize = 32
+
+const EMBEDDED_MAX_RESULTS: usize = 64
+
+const ERR_EMB_NOT_FOUND: i32 = 2
+
+const ERR_EMB_IO: i32 = 5
+
+const ERR_EMB_NOT_OPEN: i32 = 9
+
+const ERR_EMB_BAD_INPUT: i32 = 22
+
+const ERR_EMB_BAD_PATH: i32 = 2201
+
+const ERR_EMB_BAD_QUERY: i32 = 2202
+
+const ERR_EMB_FULL: i32 = 28
+
+const ERR_EMB_CORRUPT: i32 = 74
+
+const BYTE_TAB: u8 = 9u8
+
+const BYTE_LF: u8 = 10u8
+
+const BYTE_CR: u8 = 13u8
+
+const BYTE_SPACE: u8 = 32u8
+
+const BYTE_DOT: u8 = 46u8
+
+const BYTE_SLASH: u8 = 47u8
+
+const BYTE_BACKSLASH: u8 = 92u8
+
+const BYTE_DEL: u8 = 127u8
+
+struct EmbeddedStore {
+    db: dbe.Db,
+    open: bool,
+    persistent: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Pure SMT-verified security predicates (called directly by runtime guards)
+// ---------------------------------------------------------------------------
+func EmbeddedDirIsSafe(
+    len: u64,
+    max_len: u64,
+    starts_slash: bool,
+    has_dotdot: bool,
+    has_ctrl: bool,
+    has_nul: bool,
+    has_backslash: bool,
+) -> bool {
+    return len > 0u64 && len <= max_len && !starts_slash && !has_dotdot && !has_ctrl && !has_nul && !has_backslash
+}
+
+func SearchQueryIsSafe(
+    len: u64,
+    max_len: u64,
+    has_ctrl: bool,
+    has_nul: bool,
+    has_non_ws: bool,
+) -> bool {
+    return len > 0u64 && len <= max_len && !has_ctrl && !has_nul && has_non_ws
+}
+
+func EmbeddedOpAllowed(is_open: bool, valid_input: bool) -> bool {
+    return is_open && valid_input
+}
+
+func ValidEmbeddedDir(dir: []u8) -> bool {
+    let starts_slash = dir.len > 0 && dir[0] == BYTE_SLASH
+    var has_dotdot = false
+    var has_ctrl = false
+    var has_nul = false
+    var has_backslash = false
+    for i in 0..dir.len {
+        let b = dir[i]
+        if b == 0u8 {
+            has_nul = true
+        }
+        if b < 32u8 || b == BYTE_DEL {
+            has_ctrl = true
+        }
+        if b == BYTE_BACKSLASH {
+            has_backslash = true
+        }
+        if b == BYTE_DOT && i + 1 < dir.len && dir[i + 1] == BYTE_DOT {
+            has_dotdot = true
+        }
+    }
+    return EmbeddedDirIsSafe(
+        dir.len as u64,
+        EMBEDDED_MAX_DIR_LEN as u64,
+        starts_slash,
+        has_dotdot,
+        has_ctrl,
+        has_nul,
+        has_backslash,
+    )
+}
+
+func ValidSearchQuery(q: []u8) -> bool {
+    var has_ctrl = false
+    var has_nul = false
+    var has_non_ws = false
+    for b in q {
+        if b == 0u8 {
+            has_nul = true
+        }
+        if b < 32u8 || b == BYTE_DEL {
+            has_ctrl = true
+        }
+        if b != BYTE_SPACE && b != BYTE_TAB && b != BYTE_CR && b != BYTE_LF {
+            has_non_ws = true
+        }
+    }
+    return SearchQueryIsSafe(
+        q.len as u64,
+        EMBEDDED_MAX_QUERY_LEN as u64,
+        has_ctrl,
+        has_nul,
+        has_non_ws,
+    )
+}
+
+func validKey(key: []u8) -> bool {
+    guard key.len > 0 && key.len <= EMBEDDED_MAX_KEY_LEN else {
+        return false
+    }
+    return text.FindByte(key, 0u8).is_none()
+}
+
+func validVal(val: []u8) -> bool {
+    guard val.len <= EMBEDDED_MAX_VAL_LEN else {
+        return false
+    }
+    return text.FindByte(val, 0u8).is_none()
+}
+
+func validDoc(doc: []u8) -> bool {
+    guard doc.len > 0 && doc.len <= EMBEDDED_MAX_DOC_LEN else {
+        return false
+    }
+    return text.FindByte(doc, 0u8).is_none()
+}
+
+func validTag(tag: []u8) -> bool {
+    guard tag.len <= EMBEDDED_MAX_TAG_LEN else {
+        return false
+    }
+    for b in tag {
+        if b == 0u8 || b < 32u8 || b == BYTE_DEL {
+            return false
+        }
+    }
+    return true
+}
+
+func mapEmbedErr(err: i32) -> i32 {
+    if err == 0 {
+        return 0
+    }
+    return ERR_EMB_IO
+}
+
+// Open opens or creates a persistent embedded DeltaDB directory relative to cwd.
+// Rejects leading '/', '..', backslashes, NUL, control bytes, empty paths, and >64B.
+func Open(dir: []u8) -> !EmbeddedStore uses /fs:rw {
+    guard ValidEmbeddedDir(dir) else {
+        fail ERR_EMB_BAD_PATH
+    }
+    let res = dbe.Open(dir.as_str())
+    guard res.err == 0 else {
+        fail mapEmbedErr(res.err)
+    }
+    return EmbeddedStore.{
+        db: res.val,
+        open: true,
+        persistent: true,
+    }
+}
+
+// OpenMemory opens an in-memory embedded DeltaDB store (zero filesystem access).
+func OpenMemory() -> EmbeddedStore {
+    let db = dbe.OpenMemory()
+    return EmbeddedStore.{
+        db: db,
+        open: true,
+        persistent: false,
+    }
+}
+
+func (s: &mut EmbeddedStore) Put(key: []u8, val: []u8) -> !void {
+    guard EmbeddedOpAllowed(s.open, validKey(key) && validVal(val)) else {
+        if !s.open {
+            fail ERR_EMB_NOT_OPEN
+        }
+        fail ERR_EMB_BAD_INPUT
+    }
+    let res = dbe.Put(&mut s.db, key, val)
+    if res.err != 0 {
+        fail ERR_EMB_FULL
+    }
+}
+
+func (s: &EmbeddedStore) Get(key: []u8, mut out: []mut u8) -> !usize {
+    guard EmbeddedOpAllowed(s.open, validKey(key)) else {
+        if !s.open {
+            fail ERR_EMB_NOT_OPEN
+        }
+        fail ERR_EMB_BAD_INPUT
+    }
+    let n = dbe.Get(&s.db, key, out)
+    if n == 0 {
+        fail ERR_EMB_NOT_FOUND
+    }
+    return n
+}
+
+func (s: &mut EmbeddedStore) Del(key: []u8) -> bool {
+    guard EmbeddedOpAllowed(s.open, validKey(key)) else {
+        return false
+    }
+    return dbe.Del(&mut s.db, key)
+}
+
+func (s: &mut EmbeddedStore) IndexDoc(extId: u64, docText: []u8) -> !i32 uses /fs:rw {
+    guard EmbeddedOpAllowed(s.open, extId > 0u64 && validDoc(docText)) else {
+        if !s.open {
+            fail ERR_EMB_NOT_OPEN
+        }
+        fail ERR_EMB_BAD_INPUT
+    }
+    let rc = dbe.IndexDoc(&mut s.db, extId, docText)
+    if rc < 0 {
+        fail ERR_EMB_FULL
+    }
+    return rc
+}
+
+func (s: &EmbeddedStore) SearchBM25(
+    query: []u8,
+    k: usize,
+    mut outExtIds: []mut u64,
+    mut outScores: []mut f32,
+) -> !usize {
+    guard EmbeddedOpAllowed(s.open, ValidSearchQuery(query)) else {
+        if !s.open {
+            fail ERR_EMB_NOT_OPEN
+        }
+        fail ERR_EMB_BAD_QUERY
+    }
+    var lim = k
+    if lim > EMBEDDED_MAX_RESULTS {
+        lim = EMBEDDED_MAX_RESULTS
+    }
+    if lim > outExtIds.len {
+        lim = outExtIds.len
+    }
+    if lim > outScores.len {
+        lim = outScores.len
+    }
+    if lim == 0 {
+        return 0
+    }
+    return dbe.Search(query, lim, outExtIds, outScores)
+}
+
+func (s: &EmbeddedStore) SearchSubstring(
+    sub: []u8,
+    caseSensitive: bool,
+    k: usize,
+    mut outExtIds: []mut u64,
+    mut outScores: []mut f32,
+) -> !usize {
+    guard EmbeddedOpAllowed(s.open, ValidSearchQuery(sub)) else {
+        if !s.open {
+            fail ERR_EMB_NOT_OPEN
+        }
+        fail ERR_EMB_BAD_QUERY
+    }
+    var lim = k
+    if lim > EMBEDDED_MAX_RESULTS {
+        lim = EMBEDDED_MAX_RESULTS
+    }
+    if lim > outExtIds.len {
+        lim = outExtIds.len
+    }
+    if lim > outScores.len {
+        lim = outScores.len
+    }
+    if lim == 0 {
+        return 0
+    }
+    return dbe.SearchSubstring(sub, caseSensitive, lim, outExtIds, outScores)
+}
+
+func (s: &EmbeddedStore) Highlight(
+    extId: u64,
+    query: []u8,
+    openTag: []u8,
+    closeTag: []u8,
+    maxLen: usize,
+    mut out: []mut u8,
+) -> !usize {
+    guard EmbeddedOpAllowed(
+        s.open,
+        extId > 0u64 && ValidSearchQuery(query) && validTag(openTag) && validTag(closeTag) && maxLen > 0,
+    ) else {
+        if !s.open {
+            fail ERR_EMB_NOT_OPEN
+        }
+        fail ERR_EMB_BAD_QUERY
+    }
+    let lim = if maxLen < out.len { maxLen } else { out.len }
+    guard lim > 0 else {
+        return 0
+    }
+    return dbe.Highlight(extId, query, openTag, closeTag, lim, out)
+}
+
+func (s: &mut EmbeddedStore) Checkpoint() -> !void uses /fs:rw {
+    guard s.open else {
+        fail ERR_EMB_NOT_OPEN
+    }
+    if !s.persistent {
+        return
+    }
+    let res = dbe.Checkpoint(&mut s.db)
+    guard res.err == 0 else {
+        fail ERR_EMB_IO
+    }
+}
+
+func (s: &mut EmbeddedStore) Close() uses /fs:rw {
+    if !s.open {
+        return
+    }
+    dbe.Close(&mut s.db)
+    s.open = false
+}
+
+// ---------------------------------------------------------------------------
+// SMT formal verification blocks tied directly to runtime guard predicates
+// ---------------------------------------------------------------------------
+verify "EmbeddedDirIsSafe rejects path traversal, absolute paths, NUL, ctrl, backslash, and >max"(
+    len: u64,
+    max_len: u64,
+    starts_slash: bool,
+    has_dotdot: bool,
+    has_ctrl: bool,
+    has_nul: bool,
+    has_backslash: bool,
+) {
+    verify.invariant(len > 0u64 || !EmbeddedDirIsSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "empty dir rejected")
+    verify.invariant(len <= max_len || !EmbeddedDirIsSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "overlong dir rejected")
+    verify.invariant(!starts_slash || !EmbeddedDirIsSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "leading slash rejected")
+    verify.invariant(!has_dotdot || !EmbeddedDirIsSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "dotdot traversal rejected")
+    verify.invariant(!has_ctrl || !EmbeddedDirIsSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "control byte rejected")
+    verify.invariant(!has_nul || !EmbeddedDirIsSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "NUL byte rejected")
+    verify.invariant(!has_backslash || !EmbeddedDirIsSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "backslash rejected")
+    verify.invariant(EmbeddedDirIsSafe(12u64, 64u64, false, false, false, false, false), "valid relative dir accepted (witness)")
+}
+
+verify "SearchQueryIsSafe rejects empty, overlong, whitespace-only, ctrl, and NUL queries"(
+    len: u64,
+    max_len: u64,
+    has_ctrl: bool,
+    has_nul: bool,
+    has_non_ws: bool,
+) {
+    verify.invariant(len > 0u64 || !SearchQueryIsSafe(len, max_len, has_ctrl, has_nul, has_non_ws), "empty query rejected")
+    verify.invariant(len <= max_len || !SearchQueryIsSafe(len, max_len, has_ctrl, has_nul, has_non_ws), "overlong query rejected")
+    verify.invariant(!has_ctrl || !SearchQueryIsSafe(len, max_len, has_ctrl, has_nul, has_non_ws), "control byte rejected")
+    verify.invariant(!has_nul || !SearchQueryIsSafe(len, max_len, has_ctrl, has_nul, has_non_ws), "NUL byte rejected")
+    verify.invariant(has_non_ws || !SearchQueryIsSafe(len, max_len, has_ctrl, has_nul, has_non_ws), "whitespace-only query rejected")
+    verify.invariant(SearchQueryIsSafe(8u64, 256u64, false, false, true), "valid query accepted (witness)")
+}
+
+verify "EmbeddedOpAllowed requires open store and valid input"(is_open: bool, valid_input: bool) {
+    verify.invariant(is_open || !EmbeddedOpAllowed(is_open, valid_input), "closed store rejects op")
+    verify.invariant(valid_input || !EmbeddedOpAllowed(is_open, valid_input), "invalid input rejects op")
+    verify.invariant(EmbeddedOpAllowed(true, true), "open store with valid input allows op (witness)")
+}

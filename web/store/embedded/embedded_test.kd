@@ -1,0 +1,195 @@
+pkg shimu.web.store.embedded
+
+import std.text
+
+func makeRelTmpDir(prefix: []u8, mut out: []mut u8) -> usize {
+    var n = text.Put(out, 0, prefix)
+    var nb: [24]u8
+    let ps = text.FormatU64(os.pid() as u64, nb[..]) ?? b"0"
+    n = text.Put(out, n, ps)
+    return n
+}
+
+func cleanupSearchDir(sdir: []u8) uses /fs:rw {
+    var dbuf: [16384]u8
+    let listed = fs.list(sdir.as_str(), dbuf[..])
+    if listed.err == 0 && listed.val > 0 {
+        let size = listed.val
+        var i: usize = 0
+        while i < size && size - i >= 20 {
+            let width = (dbuf[i + 16] as usize) + (dbuf[i + 17] as usize) * 256
+            if width < 20 || width > size - i {
+                break
+            }
+            let start = i + 19
+            let next = i + width
+            var end = start
+            while end < next && dbuf[end] != 0u8 {
+                end += 1
+            }
+            let name = dbuf[start..end]
+            i = next
+            if name.len == 0 || text.Equal(name, b".") || text.Equal(name, b"..") {
+                continue
+            }
+            var fp: [256]u8
+            var n = text.Put(fp[..], 0, sdir)
+            n = text.Byte(fp[..], n, 47u8)
+            n = text.Put(fp[..], n, name)
+            if n <= fp.len {
+                fs.unlink(fp[0..n].as_str())
+            }
+        }
+    }
+    fs.rmdir(sdir.as_str())
+}
+
+func cleanupDirTree(dir: []u8) uses /fs:rw {
+    var p: [256]u8
+    let sdir = text.Put(p[..], 0, dir)
+    let sn = text.Put(p[..], sdir, b"/search")
+    if sn <= p.len {
+        cleanupSearchDir(p[0..sn])
+    }
+    let files: [4]str = [
+        "/tables.snap",
+        "/tables.tmp",
+        "/vectors.snap",
+        "/vectors.tmp",
+    ]
+    for f in files {
+        var fp: [256]u8
+        let n = text.Put(fp[..], 0, dir)
+        let m = text.Put(fp[..], n, str.as_bytes(f))
+        if m <= fp.len {
+            fs.unlink(fp[0..m].as_str())
+        }
+    }
+    fs.rmdir(dir.as_str())
+}
+
+func checkDirValidation() -> !void {
+    guard ValidEmbeddedDir(b"data") else { fail 1 }
+    guard ValidEmbeddedDir(b"data/embedded_v1") else { fail 2 }
+    guard !ValidEmbeddedDir(b"") else { fail 3 }
+    guard !ValidEmbeddedDir(b"/etc/passwd") else { fail 4 }
+    guard !ValidEmbeddedDir(b"../escape") else { fail 5 }
+    guard !ValidEmbeddedDir(b"a/../b") else { fail 6 }
+    guard !ValidEmbeddedDir(b"a..b") else { fail 7 }
+    guard !ValidEmbeddedDir(b"a\\b") else { fail 8 }
+    guard !ValidEmbeddedDir(b"a\x00b") else { fail 9 }
+    guard !ValidEmbeddedDir(b"a\nb") else { fail 10 }
+    guard !ValidEmbeddedDir(b"a\x7fb") else { fail 11 }
+    var longDir: [80]u8
+    for i in 0..longDir.len { longDir[i] = 97u8 }
+    guard ValidEmbeddedDir(longDir[0..64]) else { fail 12 }
+    guard !ValidEmbeddedDir(longDir[0..65]) else { fail 13 }
+}
+
+func checkQueryValidation() -> !void {
+    guard ValidSearchQuery(b"deltadb") else { fail 1 }
+    guard ValidSearchQuery(b"reactive search") else { fail 2 }
+    guard !ValidSearchQuery(b"") else { fail 3 }
+    guard !ValidSearchQuery(b"   \t\r\n") else { fail 4 }
+    guard !ValidSearchQuery(b"bad\x00query") else { fail 5 }
+    guard !ValidSearchQuery(b"bad\nquery") else { fail 6 }
+    guard !ValidSearchQuery(b"bad\x7fquery") else { fail 7 }
+    var longQ: [260]u8
+    for i in 0..longQ.len { longQ[i] = 113u8 }
+    guard ValidSearchQuery(longQ[0..256]) else { fail 8 }
+    guard !ValidSearchQuery(longQ[0..257]) else { fail 9 }
+}
+
+func runMemoryRoundTrip() -> !void uses /fs:rw {
+    var s = OpenMemory()
+    defer s.Close()
+    s.Put(b"k1", b"alpha")?
+    s.Put(b"k2", b"beta")?
+    var vbuf: [128]u8
+    let vl = s.Get(b"k1", vbuf[..])?
+    guard text.Equal(vbuf[0..vl], b"alpha") else { fail 101 }
+    guard s.Del(b"k2") else { fail 102 }
+    let miss = s.Get(b"k2", vbuf[..])
+    guard miss.err == ERR_EMB_NOT_FOUND else { fail 103 }
+    let _ = s.IndexDoc(1u64, b"Shimu reactive graph compiles to native Kuda")?
+    let _ = s.IndexDoc(2u64, b"Embedded DeltaDB provides BM25 search with snippets")?
+    var ids: [8]u64
+    var scores: [8]f32
+    let hits = s.SearchBM25(b"BM25 search", 5, ids[..], scores[..])?
+    guard hits >= 1 && ids[0] == 2u64 else { fail 104 }
+    let subHits = s.SearchSubstring(b"DeltaDB", true, 5, ids[..], scores[..])?
+    guard subHits >= 1 && ids[0] == 2u64 else { fail 105 }
+    var hbuf: [256]u8
+    let hl = s.Highlight(2u64, b"BM25", b"<mark>", b"</mark>", hbuf.len, hbuf[..])?
+    guard hl > 0 && text.Find(hbuf[0..hl], b"<mark>BM25</mark>").is_some() else { fail 106 }
+}
+
+func runDiskPersistenceRoundTrip(dir: []u8) -> !void uses /fs:rw {
+    cleanupDirTree(dir)
+    defer cleanupDirTree(dir)
+
+    // Session 1: write KV + index docs + Checkpoint + Close.
+    var s1 = Open(dir)?
+    s1.Put(b"tasks_total", b"42")?
+    s1.Put(b"note_1", b"Persist across restart")?
+    let _ = s1.IndexDoc(10u64, b"Pure Kuda embedded DeltaDB stores reactive snapshots durably")?
+    let _ = s1.IndexDoc(20u64, b"Full text BM25 ranking highlights matching search terms")?
+    s1.Checkpoint()?
+    s1.Close()
+
+    // Closed store fails closed on operations.
+    var closedBuf: [64]u8
+    let cGet = s1.Get(b"tasks_total", closedBuf[..])
+    guard cGet.err == ERR_EMB_NOT_OPEN else { fail 201 }
+    let cPut = s1.Put(b"x", b"y")
+    guard cPut.err == ERR_EMB_NOT_OPEN else { fail 202 }
+
+    // Session 2: reopen from disk and verify KV + BM25 + substring + highlight survived.
+    var s2 = Open(dir)?
+    defer s2.Close()
+    var vbuf: [128]u8
+    let vl = s2.Get(b"tasks_total", vbuf[..])?
+    guard text.Equal(vbuf[0..vl], b"42") else { fail 203 }
+    let vl2 = s2.Get(b"note_1", vbuf[..])?
+    guard text.Equal(vbuf[0..vl2], b"Persist across restart") else { fail 204 }
+    var ids: [8]u64
+    var scores: [8]f32
+    let hits = s2.SearchBM25(b"durably snapshots", 5, ids[..], scores[..])?
+    guard hits >= 1 && ids[0] == 10u64 else { fail 205 }
+    let hits2 = s2.SearchBM25(b"BM25 ranking", 5, ids[..], scores[..])?
+    guard hits2 >= 1 && ids[0] == 20u64 else { fail 206 }
+    let subHits = s2.SearchSubstring(b"highlights", false, 5, ids[..], scores[..])?
+    guard subHits >= 1 && ids[0] == 20u64 else { fail 207 }
+    var hbuf: [256]u8
+    let hl = s2.Highlight(20u64, b"BM25", b"<b>", b"</b>", hbuf.len, hbuf[..])?
+    guard hl > 0 && text.Find(hbuf[0..hl], b"<b>BM25</b>").is_some() else { fail 208 }
+}
+
+test "ValidEmbeddedDir and ValidSearchQuery enforce strict bounds and reject traversal" {
+    let r1 = checkDirValidation()
+    assert(r1.err == 0)
+    let r2 = checkQueryValidation()
+    assert(r2.err == 0)
+}
+
+test "Open rejects traversal and absolute paths before touching filesystem" uses /fs:rw {
+    let r1 = Open(b"../escape")
+    assert(r1.err == ERR_EMB_BAD_PATH)
+    let r2 = Open(b"/tmp/abs")
+    assert(r2.err == ERR_EMB_BAD_PATH)
+    let r3 = Open(b"")
+    assert(r3.err == ERR_EMB_BAD_PATH)
+}
+
+test "EmbeddedStore memory KV, BM25 search, substring, and highlight work" uses /fs:rw {
+    let r = runMemoryRoundTrip()
+    assert(r.err == 0)
+}
+
+test "EmbeddedStore persists KV, BM25 search, and highlight across Checkpoint/Close/reopen" uses /fs:rw {
+    var dirBuf: [64]u8
+    let dn = makeRelTmpDir(b"tmp_emb_rt_", dirBuf[..])
+    assert(dn > 0 && dn <= EMBEDDED_MAX_DIR_LEN)
+    let r = runDiskPersistenceRoundTrip(dirBuf[0..dn])
+    assert(r.err == 0)
+}

@@ -1164,3 +1164,91 @@ test "Emitted wasm_gen.kd compiles directly via --target=wasm32 and executes opt
     let ok = runWasmReducerCompileTest()
     assert(ok)
 }
+
+test "@store embedded and @search emit zero-external-DB artifacts with strict dir validation" {
+    var plan: SplitPlan
+    var buf: [49152]u8
+
+    // 1. Bare @store embedded defaults to dir("data") and keeps db_enabled=false.
+    let bare_kdm = b"package pages\nstream component Notes() {\n  @store embedded\n  <main><h1>Notes</h1></main>\n  @query note_text { initial: \"hello world\" }\n  @action save_note invalidates(note_text) role(editor) { update: \"note_text\" }\n  @live notes_view subscribes(note_text) {}\n}\n"
+    assert(SplitSource(b"pages/notes.kdm", bare_kdm, &mut plan))
+    assert(plan.safe && plan.is_reactive && plan.embedded_enabled && !plan.db_enabled && !plan.search_enabled)
+    assert(text.Equal(plan.embedded_dir[0..plan.embedded_dir_len], b"data"))
+
+    // 2. @store embedded dir("data/notes_v1") + @search emits embedded graph_gen + /api/search server_gen.
+    let emb_kdm = b"package pages\nstream component EmbeddedNotes() {\n  @store embedded dir(\"data/notes_v1\")\n  @search bm25\n  <main><h1>Embedded Notes</h1></main>\n  @query note_text { initial: \"Pure Kuda embedded DeltaDB\" }\n  @query note_count { initial: \"1\" }\n  @derive has_notes reads(note_count) { clamp_pos }\n  @action save_note invalidates(note_text) role(editor) { update: \"note_text\" }\n  @action inc_notes invalidates(note_count) role(editor) { update: \"note_count\" }\n  @live notes_view subscribes(note_text, note_count, has_notes) {}\n  @optimistic save_note { target: \"note_text\"\n    preview: \"saving...\"\n    rollback: \"previous\" }\n}\n"
+    assert(SplitSource(b"pages/emb.kdm", emb_kdm, &mut plan))
+    assert(plan.safe && plan.is_reactive && plan.embedded_enabled && plan.search_enabled && !plan.db_enabled)
+    assert(text.Equal(plan.embedded_dir[0..plan.embedded_dir_len], b"data/notes_v1"))
+
+    let gn = EmitGraphGen(&plan, emb_kdm, buf[..])
+    assert(gn.err == 0 && gn.val > 0)
+    let gs = buf[0..gn.val]
+    assert(text.Find(gs, b"shimu.web.store.embedded as embedded").is_some())
+    assert(text.Find(gs, b"InitReactiveStateEmbedded").is_some())
+    assert(text.Find(gs, b"ApplyActionEmbedded").is_some())
+    assert(text.Find(gs, b"SearchEmbeddedDocs").is_some())
+    assert(text.Find(gs, b"DELTADB_ADDR").is_none())
+    assert(text.Find(gs, b"PgOpen").is_none())
+    assert(text.Find(gs, b"deltadb/client").is_none())
+
+    let sn = EmitServerGen(&plan, emb_kdm, buf[..])
+    assert(sn.err == 0 && sn.val > 0)
+    let ss = buf[0..sn.val]
+    assert(text.Find(ss, b"/api/search").is_some())
+    assert(text.Find(ss, b"extractSearchQueryParam").is_some())
+    assert(text.Find(ss, b"SearchEmbeddedDocs").is_some())
+    assert(text.Find(ss, b"ApplyActionEmbedded").is_some())
+    assert(text.Find(ss, b"--addr").is_some())
+    assert(text.Find(ss, b"--data-dir").is_some())
+    assert(text.Find(ss, b"DELTADB_ADDR").is_none())
+    assert(text.Find(ss, b"CurrentDbConfig").is_none())
+
+    let mn = FormatSplitManifestJSON(&plan, buf[..])
+    assert(mn.err == 0)
+    let ms = buf[0..mn.val]
+    assert(text.Find(ms, b"\"embedded_enabled\":true").is_some())
+    assert(text.Find(ms, b"\"embedded_dir\":\"data/notes_v1\"").is_some())
+    assert(text.Find(ms, b"\"search_enabled\":true").is_some())
+    assert(text.Find(ms, b"\"db_enabled\":false").is_some())
+    assert(text.Find(ms, b"\"store\":\"embedded\"").is_some())
+
+    // 3. Invalid dir paths fail closed (traversal, leading /, backslash, NUL, ctrl, >64B, empty).
+    let bad_dotdot = b"@store embedded dir(\"../escape\")\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b1.kdm", bad_dotdot, &mut plan) && plan.syntax_error)
+    let bad_mid = b"@store embedded dir(\"a/../b\")\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b2.kdm", bad_mid, &mut plan) && plan.syntax_error)
+    let bad_abs = b"@store embedded dir(\"/tmp/abs\")\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b3.kdm", bad_abs, &mut plan) && plan.syntax_error)
+    let bad_bs = b"@store embedded dir(\"a\\b\")\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b4.kdm", bad_bs, &mut plan) && plan.syntax_error)
+    let bad_nul = b"@store embedded dir(\"a\x00b\")\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b5.kdm", bad_nul, &mut plan) && plan.syntax_error)
+    let bad_ctrl = b"@store embedded dir(\"a\x07b\")\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b6.kdm", bad_ctrl, &mut plan) && plan.syntax_error)
+    let bad_empty = b"@store embedded dir(\"\")\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b7.kdm", bad_empty, &mut plan) && plan.syntax_error)
+    let bad_long = b"@store embedded dir(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\")\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b8.kdm", bad_long, &mut plan) && plan.syntax_error)
+
+    // 4. @search without @store embedded fails closed.
+    let bad_search = b"@search\n@query q { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(!SplitSource(b"pages/b9.kdm", bad_search, &mut plan) && plan.syntax_error)
+
+    // 5. Mixing @store embedded with @schema or table(...) fails closed.
+    let bad_mix_schema = b"@store embedded\n@schema tasks { id: int pk, title: text }\n@query q { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b10.kdm", bad_mix_schema, &mut plan) && plan.syntax_error)
+    let bad_mix_tbl = b"@store embedded\n@query q table(\"tasks\") { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/b11.kdm", bad_mix_tbl, &mut plan) && plan.syntax_error)
+
+    // 6. Pure predicate spot checks matching SMT verify blocks.
+    assert(EmbeddedDirPathSafe(12u64, 64u64, false, false, false, false, false))
+    assert(!EmbeddedDirPathSafe(0u64, 64u64, false, false, false, false, false))
+    assert(!EmbeddedDirPathSafe(65u64, 64u64, false, false, false, false, false))
+    assert(!EmbeddedDirPathSafe(12u64, 64u64, true, false, false, false, false))
+    assert(!EmbeddedDirPathSafe(12u64, 64u64, false, true, false, false, false))
+    assert(EmbeddedSearchSafe(true, true, true, false))
+    assert(!EmbeddedSearchSafe(true, false, true, true))
+    assert(!EmbeddedSearchSafe(false, true, true, false))
+    assert(!EmbeddedSearchSafe(true, false, false, false))
+}

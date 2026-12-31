@@ -141,6 +141,10 @@ const SPLIT_MAX_REACTIVE_STATIC_BYTES: usize = 12288
 
 const SPLIT_MAX_TABLE_LEN: usize = 32
 
+const SPLIT_MAX_EMBEDDED_DIR_LEN: usize = 64
+
+const DEFAULT_EMBEDDED_DIR: []u8 = b"data"
+
 const SPLIT_MAX_TABLES: usize = 8
 
 const SPLIT_MAX_COLS: usize = 16
@@ -172,6 +176,7 @@ const ERR_DB_SQL_LEN: i32 = 413
 enum StoreKind : u8 {
     None = 0,
     DeltaDB = 1,
+    Embedded = 2,
 }
 
 enum SqlColType : u8 {
@@ -302,6 +307,10 @@ struct SplitPlan {
     stage_count: usize,
     is_reactive: bool,
     db_enabled: bool,
+    embedded_enabled: bool,
+    embedded_dir: [64]u8,
+    embedded_dir_len: usize,
+    search_enabled: bool,
     default_store_kind: StoreKind,
     default_table: [48]u8,
     default_table_len: usize,
@@ -394,6 +403,38 @@ func CrossTableRbacSafe(cross_table_write: bool, has_role_check: bool, leaked_se
     return !leaked_server_sym && !cap_escape && (!cross_table_write || has_role_check)
 }
 
+func EmbeddedDirPathSafe(len: u64, max_len: u64, starts_slash: bool, has_dotdot: bool, has_ctrl: bool, has_nul: bool, has_backslash: bool) -> bool {
+    return len > 0u64 && len <= max_len && !starts_slash && !has_dotdot && !has_ctrl && !has_nul && !has_backslash
+}
+
+func EmbeddedSearchSafe(embedded_enabled: bool, search_enabled: bool, dir_safe: bool, db_enabled: bool) -> bool {
+    return (!embedded_enabled || (dir_safe && !db_enabled)) && (!search_enabled || embedded_enabled)
+}
+
+func isValidEmbeddedDir(dir: []u8) -> bool {
+    let starts_slash = dir.len > 0 && dir[0] == BYTE_SLASH
+    var has_dotdot = false
+    var has_ctrl = false
+    var has_nul = false
+    var has_backslash = false
+    for i in 0..dir.len {
+        let b = dir[i]
+        if b == 0u8 {
+            has_nul = true
+        }
+        if b < 32u8 || b == 127u8 {
+            has_ctrl = true
+        }
+        if b == BYTE_BACKSLASH {
+            has_backslash = true
+        }
+        if b == BYTE_DOT && i + 1 < dir.len && dir[i + 1] == BYTE_DOT {
+            has_dotdot = true
+        }
+    }
+    return EmbeddedDirPathSafe(dir.len as u64, SPLIT_MAX_EMBEDDED_DIR_LEN as u64, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash)
+}
+
 func SqlColTypeName(ty: SqlColType) -> []u8 {
     return match ty {
         SqlColType.Int => b"INT",
@@ -436,6 +477,7 @@ func StoreKindName(kind: StoreKind) -> []u8 {
     return match kind {
         StoreKind.None => b"none",
         StoreKind.DeltaDB => b"deltadb",
+        StoreKind.Embedded => b"embedded",
     }
 }
 
@@ -1038,6 +1080,9 @@ func InitSplitPlan(plan: &mut SplitPlan, source_path: []u8) {
     plan.stage_count = 0
     plan.is_reactive = false
     plan.db_enabled = false
+    plan.embedded_enabled = false
+    plan.embedded_dir_len = 0
+    plan.search_enabled = false
     plan.default_store_kind = StoreKind.None
     plan.default_table_len = 0
     plan.db_block_count = 0
@@ -1850,7 +1895,28 @@ func parseReactiveHeaderClauses(plan: &mut SplitPlan, block_idx: usize, header: 
     }
 }
 
-// parseStoreDirective parses a component/file-level `@store deltadb table("...")` line.
+func parseEmbeddedDirArg(header: []u8, open_paren: usize, mut out: []mut u8, out_len: &mut usize) -> (usize, bool, bool) {
+    *out_len = 0
+    let close = findByteFrom(header, open_paren + 1, BYTE_RPAREN)
+    guard close < header.len else {
+        return (header.len, false, true)
+    }
+    var inner = text.TrimAscii(header[open_paren + 1..close])
+    guard inner.len >= 3 && (inner[0] == BYTE_QUOTE || inner[0] == BYTE_SQUOTE) && inner[inner.len - 1] == inner[0] else {
+        return (close + 1, false, true)
+    }
+    inner = inner[1..inner.len - 1]
+    guard inner.len > 0 && isValidEmbeddedDir(inner) else {
+        return (close + 1, false, true)
+    }
+    let ok = clampCopy(out, inner, out_len)
+    return (close + 1, true, ok)
+}
+
+// parseStoreDirective parses a component/file-level:
+//   - `@store deltadb table("...")`
+//   - `@store embedded`
+//   - `@store embedded dir("...")`
 func parseStoreDirective(plan: &mut SplitPlan, line: []u8) {
     guard plan.default_store_kind == StoreKind.None else {
         plan.syntax_error = true
@@ -1861,9 +1927,61 @@ func parseStoreDirective(plan: &mut SplitPlan, line: []u8) {
     var sbuf: [32]u8
     var slen: usize = 0
     let (after_store, s_ok) = extractIdent(line, pos, sbuf[..], &mut slen)
-    guard s_ok && slen > 0 && text.Equal(sbuf[0..slen], b"deltadb") else {
+    guard s_ok && slen > 0 else {
         plan.syntax_error = true
-        setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported @store backend; expected 'deltadb'")
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported @store backend; expected 'deltadb' or 'embedded'")
+        return
+    }
+    if text.Equal(sbuf[0..slen], b"embedded") {
+        guard !plan.db_enabled && plan.schema_count == 0 else {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"cannot mix @store embedded with deltadb or @schema")
+            return
+        }
+        pos = skipHorizWs(line, after_store)
+        if pos >= line.len {
+            guard clampCopy(plan.embedded_dir[..], DEFAULT_EMBEDDED_DIR, &mut plan.embedded_dir_len) else {
+                plan.truncated = true
+                return
+            }
+            plan.default_store_kind = StoreKind.Embedded
+            plan.embedded_enabled = true
+            return
+        }
+        guard startsWith(line[pos..line.len], b"dir") && (pos + 3 >= line.len || !isIdent(line[pos + 3])) else {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"unexpected clause in @store embedded; expected dir(\"path\")")
+            return
+        }
+        let lp = skipHorizWs(line, pos + 3)
+        guard lp < line.len && line[lp] == BYTE_LPAREN else {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"@store embedded dir clause requires '(\"path\")'")
+            return
+        }
+        let (after_dir, d_ok, d_copy_ok) = parseEmbeddedDirArg(line, lp, plan.embedded_dir[..], &mut plan.embedded_dir_len)
+        guard d_ok else {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"invalid @store embedded dir(\"path\"): relative <=64B, no '..' or ctrl")
+            return
+        }
+        if !d_copy_ok {
+            plan.truncated = true
+            return
+        }
+        let tail = text.TrimAscii(line[after_dir..line.len])
+        guard tail.len == 0 else {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"unexpected trailing token in @store embedded directive")
+            return
+        }
+        plan.default_store_kind = StoreKind.Embedded
+        plan.embedded_enabled = true
+        return
+    }
+    guard text.Equal(sbuf[0..slen], b"deltadb") else {
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported @store backend; expected 'deltadb' or 'embedded'")
         return
     }
     pos = skipHorizWs(line, after_store)
@@ -1901,6 +2019,21 @@ func parseStoreDirective(plan: &mut SplitPlan, line: []u8) {
     }
     plan.default_store_kind = StoreKind.DeltaDB
     plan.db_enabled = true
+}
+
+func parseSearchDirective(plan: &mut SplitPlan, line: []u8) {
+    guard !plan.search_enabled else {
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"duplicate @search directive")
+        return
+    }
+    let rest = text.TrimAscii(line[7..line.len])
+    if rest.len > 0 && !text.Equal(rest, b"bm25") {
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"unsupported @search mode; expected optional 'bm25'")
+        return
+    }
+    plan.search_enabled = true
 }
 
 func findSchemaTable(plan: &SplitPlan, name: []u8) -> (usize, bool) {
@@ -2052,6 +2185,11 @@ func parseSchemaDirective(plan: &mut SplitPlan, src: []u8, at: usize) -> usize {
         setPlanError(plan, ERR_SPLIT_SCHEMA, b"@schema table must declare at least 2 distinct columns (1 PK + 1 value)")
         return src.len
     }
+    guard !plan.embedded_enabled else {
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"cannot mix @schema with @store embedded")
+        return src.len
+    }
     plan.schema_count += 1
     plan.db_enabled = true
     if plan.default_store_kind == StoreKind.None {
@@ -2200,13 +2338,30 @@ func parseBlocks(src: []u8, plan: &mut SplitPlan) {
             pos = next_pos
             continue
         }
-        // Check for component/file-level `@store deltadb table("...")` directive.
+        // Check for component/file-level `@store ...` directive.
         if startsWith(trimmed, b"@store") && (trimmed.len == 6 || !isIdent(trimmed[6])) {
             if in_static {
                 flushStaticBlock(plan, src, static_start, pos)
                 in_static = false
             }
             parseStoreDirective(plan, trimmed)
+            if plan.syntax_error || plan.truncated {
+                return
+            }
+            pos = if line_end < src.len {
+                line_end + 1
+            } else {
+                src.len
+            }
+            continue
+        }
+        // Check for optional component/file-level `@search [bm25]` directive.
+        if startsWith(trimmed, b"@search") && (trimmed.len == 7 || !isIdent(trimmed[7])) {
+            if in_static {
+                flushStaticBlock(plan, src, static_start, pos)
+                in_static = false
+            }
+            parseSearchDirective(plan, trimmed)
             if plan.syntax_error || plan.truncated {
                 return
             }
@@ -3624,6 +3779,47 @@ func resolveSchemaAndInferredEdges(plan: &mut SplitPlan) {
 
 func validateDbPersistence(plan: &mut SplitPlan) {
     plan.db_block_count = 0
+    if plan.embedded_enabled && plan.db_enabled {
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"cannot mix @store embedded with deltadb")
+        return
+    }
+    if plan.search_enabled && !plan.embedded_enabled {
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SYNTAX, b"@search requires @store embedded")
+        return
+    }
+    if plan.embedded_enabled {
+        if !isValidEmbeddedDir(plan.embedded_dir[0..plan.embedded_dir_len]) {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"invalid @store embedded dir(\"path\")")
+            return
+        }
+        if !plan.is_reactive {
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SYNTAX, b"@store embedded requires reactive @query/@action graph")
+            return
+        }
+        for i in 0..plan.block_count {
+            let k = plan.blocks[i].kind
+            if k == SplitBlockKind.Query || k == SplitBlockKind.Action {
+                if plan.blocks[i].has_table {
+                    plan.syntax_error = true
+                    setPlanError(plan, ERR_SPLIT_SYNTAX, b"table(...) is not supported with @store embedded")
+                    return
+                }
+                plan.blocks[i].store_kind = StoreKind.Embedded
+                plan.blocks[i].has_store = true
+                if k == SplitBlockKind.Query {
+                    plan.blocks[i].caps.cap_db_query = true
+                } else {
+                    plan.blocks[i].caps.cap_db_write = true
+                }
+                plan.db_block_count += 1
+            }
+        }
+        return
+    }
     // Pass 1: resolve every @query's authoritative persistence binding from its own clause or file-level @store.
     for i in 0..plan.block_count {
         if plan.blocks[i].kind != SplitBlockKind.Query {
@@ -4440,7 +4636,9 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     }
 
     var n: usize = 0
-    if plan.db_enabled {
+    if plan.embedded_enabled {
+        n = text.Put(out, 0, b"// Generated by shimu.web.split (zero-glue shimu.web.graph + embedded DeltaDB + BM25 search + KDB1 batch engine).\npkg main\n\nimport (\n    std.text\n    shimu.web.store.embedded as embedded\n    shimu.web.graph\n    shimu.web.kdb\n    shimu.web.live\n)\n\n")
+    } else if plan.db_enabled {
         n = text.Put(out, 0, b"// Generated by shimu.web.split (zero-glue shimu.web.graph + DeltaDB PGWire v3 + KDB1 batch engine).\npkg main\n\nimport (\n    std.text\n    \"github.com/odvcencio/deltadb/client\" as deltadb\n    shimu.web.graph\n    shimu.web.kdb\n    shimu.web.live\n)\n\n")
     } else {
         n = text.Put(out, 0, b"// Generated by shimu.web.split (zero-glue shimu.web.graph + KDB1 batch engine).\npkg main\n\nimport (\n    std.text\n    shimu.web.graph\n    shimu.web.kdb\n    shimu.web.live\n)\n\n")
@@ -4451,6 +4649,13 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     n = emitUsizeConst(out, n, b"SPLIT_GRAPH_LIVE_COUNT", live_count)
     n = emitUsizeConst(out, n, b"SPLIT_GRAPH_EDGE_COUNT", plan.dep_edge_count)
     n = emitBoolConst(out, n, b"DB_ENABLED", plan.db_enabled)
+    if plan.embedded_enabled {
+        n = emitBoolConst(out, n, b"EMBEDDED_ENABLED", true)
+        n = emitBoolConst(out, n, b"SEARCH_ENABLED", plan.search_enabled)
+        n = text.Put(out, n, b"const EMBEDDED_DEFAULT_DIR: []u8 = ")
+        n = putKudaBytesLit(out, n, plan.embedded_dir[0..plan.embedded_dir_len])
+        n = text.Byte(out, n, BYTE_LF)
+    }
     n = text.Put(out, n, b"const FRAME_HISTORY_CAP: usize = 16\nconst ACTION_MODE_SET: u8 = 1u8\nconst ACTION_MODE_INC: u8 = 2u8\nconst ACTION_MODE_DEC: u8 = 3u8\n")
     if plan.db_enabled {
         n = text.Put(out, n, b"const ERR_DB_CONFLICT: i32 = 409\nconst ERR_DB_STALE: i32 = 4090\nconst ERR_DB_UNAVAIL: i32 = 503\nconst ERR_DB_UNAVAIL_RB: i32 = 5031\nconst ERR_DB_ROLLBACK_FAIL: i32 = 5032\nconst ERR_DB_UNKNOWN: i32 = 5033\nconst ERR_DB_PROTO_ERR: i32 = 5034\nconst ERR_DB_SQL_LEN: i32 = 413\n")
@@ -4473,6 +4678,8 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     n = text.Put(out, n, b"\nstruct FrameHistEntry {\n    rev: u64,\n    len: usize,\n    data: [1024]u8,\n}\n\nstruct ReactiveState {\n    g: graph.Graph,\n    hub: graph.ScopedHub,\n    hist: [16]FrameHistEntry,\n    hist_count: usize,\n    hist_head: usize,\n    last_kdb: [1024]u8,\n    last_kdb_len: usize,\n    tick_ms: u64,\n")
     if plan.db_enabled {
         n = text.Put(out, n, b"    db_row_exists: [32]bool,\n    sync: graph.ReplicaSyncCursor,\n    commit_log_enabled: bool,\n")
+    } else if plan.embedded_enabled {
+        n = text.Put(out, n, b"    store: embedded.EmbeddedStore,\n    store_open: bool,\n")
     }
     n = text.Put(out, n, b"}\n\n")
 
@@ -4537,8 +4744,14 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     n = text.Put(out, n, b"func encodeSseOne(mut out: []mut u8, pos: usize, rev: u64, frame: []u8) -> usize {\n    var b64: [6200]u8\n    let enc = text.EncodeBase64(frame, b64[..])\n    guard enc.is_some() else { return text.Bad() }\n    var nb: [24]u8\n    let rs = text.FormatU64(rev, nb[..]) ?? b\"0\"\n    var p = text.Put(out, pos, b\"retry: 250\\nevent: kdb\\nid: \")\n    p = text.Put(out, p, rs)\n    p = text.Put(out, p, b\"\\ndata: \")\n    p = text.Put(out, p, enc.val)\n    p = text.Put(out, p, b\"\\n\\n\")\n    return if p <= out.len { p } else { text.Bad() }\n}\n\n")
     n = text.Put(out, n, b"func EncodeSseReplay(st: &ReactiveState, since_rev: u64, mut out: []mut u8) -> usize {\n    let cur = st.g.revision\n    if since_rev > 0u64 && since_rev == cur {\n        return 0\n    }\n    if since_rev > 0u64 && cur > since_rev && (cur - since_rev) <= (FRAME_HISTORY_CAP as u64) {\n        var p: usize = 0\n        var all_found = true\n        var r = since_rev + 1u64\n        while r <= cur {\n            let idx = findHistFrame(st, r)\n            if idx.is_none() {\n                all_found = false\n                break\n            }\n            let hi = idx.val\n            p = encodeSseOne(out, p, r, st.hist[hi].data[0..st.hist[hi].len])\n            if p == text.Bad() {\n                all_found = false\n                break\n            }\n            r += 1u64\n        }\n        if all_found && p > 0 { return p }\n    }\n    var snap: [4608]u8\n    let sn = BuildSnapshotKdbFrame(st, snap[..])\n    guard sn > 0 else { return text.Bad() }\n    return encodeSseOne(out, 0, cur, snap[0..sn])\n}\n\n")
 
-    // Emit InitReactiveState / InitReactiveStateDb using single atomic PropagateBatchCommitted for initial seeds.
-    if plan.db_enabled {
+    // Emit InitReactiveState / InitReactiveStateDb / InitReactiveStateEmbedded using single atomic PropagateBatchCommitted for initial seeds.
+    if plan.embedded_enabled {
+        n = text.Put(out, n, b"var gScratchGraph: graph.Graph\nvar gScratchHub: graph.ScopedHub\n\n")
+        n = text.Put(out, n, b"func indexEmbeddedDoc(store: &mut embedded.EmbeddedStore, ext_id: u64, key: []u8, val: []u8) -> bool uses /fs:rw {\n    var dbuf: [512]u8\n    var dp = text.Put(dbuf[..], 0, key)\n    dp = text.Put(dbuf[..], dp, b\": \")\n    dp = text.Put(dbuf[..], dp, val)\n    guard dp <= dbuf.len else { return false }\n    let rc = store.IndexDoc(ext_id, dbuf[0..dp])\n    return rc.err == 0\n}\n\n")
+        n = text.Put(out, n, b"func SearchEmbeddedDocs(st: &ReactiveState, query: []u8, mut out: []mut u8) -> (usize, bool) {\n    guard st.store_open && embedded.ValidSearchQuery(query) else { return (0, false) }\n    var ids: [16]u64\n    var scores: [16]f32\n    let res = st.store.SearchBM25(query, 16, ids[..], scores[..])\n    guard res.err == 0 else { return (0, false) }\n    let hits = res.val\n    var n = text.Put(out, 0, b\"{\\\"ok\\\":true,\\\"query\\\":\")\n    n = putJsonScriptEsc(out, n, query)\n    n = text.Put(out, n, b\",\\\"count\\\":\")\n    var nb: [24]u8\n    n = text.Put(out, n, text.FormatU64(hits as u64, nb[..]) ?? b\"0\")\n    n = text.Put(out, n, b\",\\\"hits\\\":[\")\n    var hbuf: [256]u8\n    for i in 0..hits {\n        if i > 0 { n = text.Byte(out, n, 44u8) }\n        let hl = st.store.Highlight(ids[i], query, b\"<mark>\", b\"</mark>\", hbuf.len, hbuf[..])\n        let hl_len = if hl.err == 0 && hl.val <= hbuf.len { hl.val } else { 0 }\n        let snip = hbuf[0..hl_len]\n        let smilli = if scores[i] > 0.0 { (scores[i] * 1000.0) as u64 } else { 0u64 }\n        n = text.Put(out, n, b\"{\\\"id\\\":\")\n        n = text.Put(out, n, text.FormatU64(ids[i], nb[..]) ?? b\"0\")\n        n = text.Put(out, n, b\",\\\"score_milli\\\":\")\n        n = text.Put(out, n, text.FormatU64(smilli, nb[..]) ?? b\"0\")\n        n = text.Put(out, n, b\",\\\"snippet\\\":\")\n        n = putJsonScriptEsc(out, n, snip)\n        n = text.Byte(out, n, 125u8)\n        if n == text.Bad() || n > out.len { return (0, false) }\n    }\n    n = text.Put(out, n, b\"]}\")\n    guard n != text.Bad() && n <= out.len else { return (0, false) }\n    return (n, true)\n}\n\n")
+        n = text.Put(out, n, b"func CloseReactiveStateEmbedded(st: &mut ReactiveState) uses /fs:rw {\n    if !st.store_open { return }\n    let _ = st.store.Checkpoint()\n    st.store.Close()\n    st.store_open = false\n}\n\n")
+        n = text.Put(out, n, b"func InitReactiveStateEmbedded(st: &mut ReactiveState, dir: []u8) -> bool uses /fs:rw {\n    guard embedded.ValidEmbeddedDir(dir) else { return false }\n    let opened = embedded.Open(dir)\n    guard opened.err == 0 else { return false }\n    st.store = opened.val\n    st.store_open = true\n    st.g.Init()\n    st.hub.Init()\n    st.hist_count = 0\n    st.hist_head = 0\n    st.last_kdb_len = 0\n    st.tick_ms = 1u64\n")
+    } else if plan.db_enabled {
         var ddl_buf: [8192]u8
         let ddl_len = EmitSchemaSql(plan, ddl_buf[..])?
         n = text.Put(out, n, b"func SchemaSQL() -> []u8 {\n    return ")
@@ -4669,7 +4882,63 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
         n = text.Put(out, n, b"    var init_ops: [")
         n = putU64(out, n, query_count as u64)
         n = text.Put(out, n, b"]graph.Mutation\n")
-        if plan.db_enabled {
+        if plan.embedded_enabled {
+            n = text.Put(out, n, b"    var hbuf: [256]u8\n")
+            var qi: usize = 0
+            for i in 0..plan.block_count {
+                let b = &plan.blocks[i]
+                if b.kind != SplitBlockKind.Query {
+                    continue
+                }
+                let sym = b.symbol[0..b.symbol_len]
+                var init_buf: [64]u8
+                var init_len: usize = 0
+                let body = src[b.body_start..b.body_end]
+                if !extractBodyKV(body, b"initial", init_buf[..], &mut init_len) {
+                    if !extractBodyKV(body, b"seed", init_buf[..], &mut init_len) {
+                        let _ = extractBodyKV(body, b"value", init_buf[..], &mut init_len)
+                    }
+                }
+                n = text.Put(out, n, b"    let hr_")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b" = st.store.Get(")
+                n = putKudaBytesLit(out, n, sym)
+                n = text.Put(out, n, b", hbuf[..])\n    if hr_")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b".err == 0 {\n        init_ops[")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b"] = graph.NewKvSet(")
+                n = putKudaBytesLit(out, n, sym)
+                n = text.Put(out, n, b", hbuf[0..hr_")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b".val])\n    } else {\n        let iv_")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b" = ")
+                if init_len > 0 {
+                    n = putKudaBytesLit(out, n, init_buf[0..init_len])
+                } else {
+                    n = putKudaBytesLit(out, n, b"0")
+                }
+                n = text.Put(out, n, b"\n        guard st.store.Put(")
+                n = putKudaBytesLit(out, n, sym)
+                n = text.Put(out, n, b", iv_")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b").err == 0 else { CloseReactiveStateEmbedded(st); return false }\n        guard indexEmbeddedDoc(&mut st.store, ")
+                n = putU64(out, n, (qi + 1) as u64)
+                n = text.Put(out, n, b"u64, ")
+                n = putKudaBytesLit(out, n, sym)
+                n = text.Put(out, n, b", iv_")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b") else { CloseReactiveStateEmbedded(st); return false }\n        init_ops[")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b"] = graph.NewKvSet(")
+                n = putKudaBytesLit(out, n, sym)
+                n = text.Put(out, n, b", iv_")
+                n = putU64(out, n, qi as u64)
+                n = text.Put(out, n, b")\n    }\n")
+                qi += 1
+            }
+        } else if plan.db_enabled {
             n = text.Put(out, n, b"    var hbuf: [128]u8\n")
             var qi: usize = 0
             for i in 0..plan.block_count {
@@ -4790,7 +5059,11 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
                 qi += 1
             }
         }
-        n = text.Put(out, n, b"    let init_res = graph.PropagateBatchCommitted(&mut st.g, &mut st.hub, init_ops[..], st.tick_ms)\n    guard !init_res.overflow else { return false }\n    st.tick_ms += 1u64\n    if init_res.frame_bytes > 0 && st.g.last_frame_len <= st.last_kdb.len {\n        recordLastFrame(st, init_res.revision)\n    }\n")
+        if plan.embedded_enabled {
+            n = text.Put(out, n, b"    let init_res = graph.PropagateBatchCommitted(&mut st.g, &mut st.hub, init_ops[..], st.tick_ms)\n    guard !init_res.overflow else { CloseReactiveStateEmbedded(st); return false }\n    guard st.store.Checkpoint().err == 0 else { CloseReactiveStateEmbedded(st); return false }\n    st.tick_ms += 1u64\n    if init_res.frame_bytes > 0 && st.g.last_frame_len <= st.last_kdb.len {\n        recordLastFrame(st, init_res.revision)\n    }\n")
+        } else {
+            n = text.Put(out, n, b"    let init_res = graph.PropagateBatchCommitted(&mut st.g, &mut st.hub, init_ops[..], st.tick_ms)\n    guard !init_res.overflow else { return false }\n    st.tick_ms += 1u64\n    if init_res.frame_bytes > 0 && st.g.last_frame_len <= st.last_kdb.len {\n        recordLastFrame(st, init_res.revision)\n    }\n")
+        }
     }
     n = text.Put(out, n, b"    return true\n}\n\n")
     if plan.db_enabled {
@@ -4812,8 +5085,10 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
         n = text.Put(out, n, b"        }\n    }\n    if res.ok && res.frame_bytes > 0 && st.g.last_frame_len <= st.last_kdb.len {\n        st.tick_ms += 1u64\n        recordLastFrame(st, res.revision)\n    }\n    return res\n}\n\n")
     }
 
-    // Emit ApplyAction / ApplyActionDb returning !usize (error code on invalid input, DB conflict/outage, or graph overflow).
-    if plan.db_enabled {
+    // Emit ApplyAction / ApplyActionDb / ApplyActionEmbedded returning !usize (error code on invalid input, DB conflict/outage, or graph overflow).
+    if plan.embedded_enabled {
+        n = text.Put(out, n, b"func ApplyActionEmbedded(st: &mut ReactiveState, action_id: u32, mode: u8, payload: []u8, mut out_kdb: []mut u8) -> !usize uses /fs:rw {\n    guard st.store_open else { fail 9 }\n    var vbuf: [128]u8\n")
+    } else if plan.db_enabled {
         n = text.Put(out, n, b"func ApplyActionDb(st: &mut ReactiveState, cfg: &deltadb.Config, action_id: u32, mode: u8, payload: []u8, mut out_kdb: []mut u8) -> !usize uses /net:rw, /clock:ro {\n    var vbuf: [128]u8\n")
     } else {
         n = text.Put(out, n, b"func ApplyAction(st: &mut ReactiveState, action_id: u32, mode: u8, payload: []u8, mut out_kdb: []mut u8) -> !usize {\n    var vbuf: [128]u8\n")
@@ -4977,6 +5252,37 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
                     oi += 1
                 }
             }
+            if plan.embedded_enabled && inv_count > 0 {
+                // Dry-run graph propagation + frame/JSON size BEFORE persisting to embedded DeltaDB.
+                n = text.Put(out, n, b"        gScratchGraph = st.g\n        gScratchHub.Init()\n        let dry_res = graph.PropagateBatchCommitted(&mut gScratchGraph, &mut gScratchHub, ops[..], st.tick_ms)\n        guard !dry_res.overflow else { fail 28 }\n        if dry_res.frame_bytes > 0 {\n            guard gScratchGraph.last_frame_len <= st.last_kdb.len && gScratchGraph.last_frame_len <= out_kdb.len else { fail 28 }\n        }\n        var snap_dry: [8192]u8\n        guard renderSnapshotJSONFromGraph(&gScratchGraph, snap_dry[..]) != text.Bad() else { fail 28 }\n")
+                var em_oi: usize = 0
+                for ei in 0..plan.dep_edge_count {
+                    let e = &plan.dep_edges[ei]
+                    if e.kind == SplitEdgeKind.Invalidates && e.resolved && e.from_block == i && !e.is_dup_root {
+                        let qidx = e.root_query_block
+                        let qsym = plan.blocks[qidx].symbol[0..plan.blocks[qidx].symbol_len]
+                        var q_slot: usize = 0
+                        for qi in 0..qidx {
+                            if plan.blocks[qi].kind == SplitBlockKind.Query {
+                                q_slot += 1
+                            }
+                        }
+                        n = text.Put(out, n, b"        guard st.store.Put(")
+                        n = putKudaBytesLit(out, n, qsym)
+                        n = text.Put(out, n, b", nv_")
+                        n = putU64(out, n, em_oi as u64)
+                        n = text.Put(out, n, b").err == 0 else { fail 5 }\n        guard indexEmbeddedDoc(&mut st.store, ")
+                        n = putU64(out, n, (q_slot + 1) as u64)
+                        n = text.Put(out, n, b"u64, ")
+                        n = putKudaBytesLit(out, n, qsym)
+                        n = text.Put(out, n, b", nv_")
+                        n = putU64(out, n, em_oi as u64)
+                        n = text.Put(out, n, b") else { fail 5 }\n")
+                        em_oi += 1
+                    }
+                }
+                n = text.Put(out, n, b"        guard st.store.Checkpoint().err == 0 else { fail 5 }\n")
+            }
             if db_inv_count > 0 {
                 // P0: Dry-run graph propagation, derived limits, KDB1 frame size, and escaped JSON snapshot
                 // on isolated scratch state (empty hub = zero premature broadcasts) BEFORE beginning SQL tx.
@@ -5128,12 +5434,23 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     }
     if plan.is_reactive {
         n = text.Put(out, n, b"\n// Zero-glue HTTP server wired to static_gen.kd + graph_gen.kd.\n// RBAC resolves roles strictly from server-side authenticated session principals\n// bound to HMAC-signed session cookies (never from client-supplied role headers).\nconst MAX_SESSIONS: usize = 64\nconst MAX_ACTION_BODY: usize = 256\nstruct SessionPrincipal {\n    active: bool,\n    id: [16]u8,\n    roles: [64]u8,\n    roles_len: usize,\n}\nvar gReactive: ReactiveState\nvar gKeyBuf: [64]u8\nvar gKeys: auth.Keys\nvar gSessions: [64]SessionPrincipal\nvar gSessCursor: usize\nvar gIslandBuf: [32768]u8\nvar gIslandLen: usize\n\nfunc nowSec() -> i64 uses /clock:ro { return clock.mono_ns() / 1000000000i64 }\n\nfunc BindSessionPrincipal(sid: []u8, roles: []u8) -> bool {\n    guard sid.len == 16 && roles.len > 0 && roles.len <= 64 else { return false }\n    let slot = gSessCursor\n    gSessCursor = (gSessCursor + 1) % MAX_SESSIONS\n    gSessions[slot].active = true\n    for i in 0..16 { gSessions[slot].id[i] = sid[i] }\n    let rl = text.Put(gSessions[slot].roles[..], 0, roles)\n    gSessions[slot].roles_len = rl\n    return rl == roles.len\n}\n\nfunc LookupSessionRoles(sid: []u8) -> []u8 {\n    guard sid.len == 16 else { return b\"\" }\n    for i in 0..MAX_SESSIONS {\n        if gSessions[i].active && text.Equal(gSessions[i].id[..], sid) {\n            return gSessions[i].roles[0..gSessions[i].roles_len]\n        }\n    }\n    return b\"\"\n}\n\nfunc loadIslandAsset(path: str) uses /fs:ro {\n    gIslandLen = 0\n    let fd = fs.open_ro(path)\n    guard fd.err == 0 else { return }\n    defer fs.close(fd.val)\n    let sz = fs.fsize(fd.val)\n    guard sz.err == 0 && sz.val > 0u64 && (sz.val as usize) <= gIslandBuf.len else { return }\n    var total: usize = 0\n    let need = sz.val as usize\n    while total < need {\n        let rd = fs.pread(fd.val, total as u64, gIslandBuf[total..need])\n        if rd.err != 0 || rd.val == 0 { return }\n        total += rd.val\n    }\n    gIslandLen = total\n}\n\n")
-        if plan.db_enabled {
+        if plan.embedded_enabled {
+            n = text.Put(out, n, b"func InitServerWithDir(secret: str, dir: []u8) -> bool uses /fs:rw, /rand:ro {\n    let ko = auth.FromSecretOrRandom(secret, gKeyBuf[..], false)\n    guard ko.is_some() else { return false }\n    gKeys = ko.val\n    for i in 0..MAX_SESSIONS { gSessions[i].active = false; gSessions[i].roles_len = 0 }\n    gSessCursor = 0\n    return InitReactiveStateEmbedded(&mut gReactive, dir)\n}\n\nfunc InitServer(secret: str) -> bool uses /env:ro, /fs:rw, /rand:ro {\n    let env_dir = str.as_bytes(os.env(\"SHIMU_DATA_DIR\") ?? \"\")\n    let use_dir = if env_dir.len > 0 { env_dir } else { EMBEDDED_DEFAULT_DIR }\n    return InitServerWithDir(secret, use_dir)\n}\n\nfunc CloseServer() uses /fs:rw {\n    CloseReactiveStateEmbedded(&mut gReactive)\n}\n\nfunc hexVal(c: u8) -> (u8, bool) {\n    if c >= 48u8 && c <= 57u8 { return (c - 48u8, true) }\n    if c >= 65u8 && c <= 70u8 { return (c - 55u8, true) }\n    if c >= 97u8 && c <= 102u8 { return (c - 87u8, true) }\n    return (0u8, false)\n}\n\nfunc extractSearchQueryParam(target: []u8, mut out: []mut u8) -> (usize, bool) {\n    let qmark = text.FindByte(target, 63u8)\n    guard qmark.is_some() else { return (0, false) }\n    let qs = target[qmark.val + 1..target.len]\n    var pos: usize = 0\n    var raw: []u8 = b\"\"\n    var found = false\n    while pos < qs.len {\n        var end = pos\n        while end < qs.len && qs[end] != 38u8 { end += 1 }\n        let part = qs[pos..end]\n        if part.len >= 2 && part[0] == 113u8 && part[1] == 61u8 {\n            raw = part[2..part.len]\n            found = true\n            break\n        }\n        pos = if end < qs.len { end + 1 } else { qs.len }\n    }\n    guard found && raw.len > 0 else { return (0, false) }\n    var oi: usize = 0\n    var ri: usize = 0\n    while ri < raw.len {\n        guard oi < out.len else { return (0, false) }\n        let ch = raw[ri]\n        if ch == 43u8 {\n            out[oi] = 32u8\n            oi += 1\n            ri += 1\n        } else if ch == 37u8 {\n            guard ri + 2 < raw.len else { return (0, false) }\n            let (hi, ok1) = hexVal(raw[ri + 1])\n            let (lo, ok2) = hexVal(raw[ri + 2])\n            guard ok1 && ok2 else { return (0, false) }\n            let dec = (hi << 4u8) | lo\n            guard dec >= 32u8 && dec != 127u8 else { return (0, false) }\n            out[oi] = dec\n            oi += 1\n            ri += 3\n        } else {\n            guard ch >= 32u8 && ch != 127u8 else { return (0, false) }\n            out[oi] = ch\n            oi += 1\n            ri += 1\n        }\n    }\n    return (oi, oi > 0)\n}\n\n")
+        } else if plan.db_enabled {
             n = text.Put(out, n, b"func InitServer(secret: str) -> bool uses /env:ro, /net:rw, /clock:ro, /rand:ro {\n    let ko = auth.FromSecretOrRandom(secret, gKeyBuf[..], false)\n    guard ko.is_some() else { return false }\n    gKeys = ko.val\n    for i in 0..MAX_SESSIONS { gSessions[i].active = false; gSessions[i].roles_len = 0 }\n    gSessCursor = 0\n    guard InitDbConfig() else { return false }\n    let db_cfg = CurrentDbConfig()\n    return InitReactiveStateDb(&mut gReactive, &db_cfg)\n}\n\n")
         } else {
             n = text.Put(out, n, b"func InitServer(secret: str) -> bool uses /rand:ro {\n    let ko = auth.FromSecretOrRandom(secret, gKeyBuf[..], false)\n    guard ko.is_some() else { return false }\n    gKeys = ko.val\n    for i in 0..MAX_SESSIONS { gSessions[i].active = false; gSessions[i].roles_len = 0 }\n    gSessCursor = 0\n    return InitReactiveState(&mut gReactive)\n}\n\n")
         }
-        n = text.Put(out, n, b"func parseServerPort(raw: []u8) -> (u16, bool) {\n    guard raw.len > 0 else { return (8080u16, true) }\n    var acc: u32 = 0u32\n    for b in raw {\n        guard b >= 48u8 && b <= 57u8 else { return (0u16, false) }\n        acc = acc * 10u32 + ((b - 48u8) as u32)\n        guard acc <= 65535u32 else { return (0u16, false) }\n    }\n    return (acc as u16, true)\n}\n\nfunc parseU64Ascii(raw: []u8) -> (u64, bool) {\n    let s = text.TrimAscii(raw)\n    guard s.len > 0 else { return (0u64, false) }\n    var acc: u64 = 0u64\n    for b in s {\n        guard b >= 48u8 && b <= 57u8 else { return (0u64, false) }\n        let d = (b - 48u8) as u64\n        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else { return (0u64, false) }\n        acc = acc * 10u64 + d\n    }\n    return (acc, true)\n}\n\nfunc parseSinceRev(req: &http.Request) -> u64 {\n    let lei = req.Header(b\"Last-Event-ID\")\n    if lei.len > 0 {\n        let (v, ok) = parseU64Ascii(lei)\n        if ok { return v }\n    }\n    let q = text.Find(req.target, b\"since=\")\n    if q.is_some() {\n        let rest = req.target[q.val + 6..req.target.len]\n        var end: usize = 0\n        while end < rest.len && rest[end] >= 48u8 && rest[end] <= 57u8 { end += 1 }\n        if end > 0 {\n            let (v, ok) = parseU64Ascii(rest[0..end])\n            if ok { return v }\n        }\n    }\n    return 0u64\n}\n\nfunc parseActionJsonStrict(body: []u8, mut op_out: []mut u8, op_len: &mut usize, mut val_out: []mut u8, val_len: &mut usize, mut tx_out: []mut u8, tx_len: &mut usize) -> bool {\n    *op_len = 0\n    *val_len = 0\n    *tx_len = 0\n    guard text.ValidUTF8(body) else { return false }\n    var p = json.SkipWs(body, 0)\n    guard p < body.len && body[p] == 123u8 else { return false }\n    p = json.SkipWs(body, p + 1)\n    guard p < body.len && body[p] != 125u8 else { return false }\n    var seen_op = false\n    var seen_val = false\n    var seen_tx = false\n    var kbuf: [64]u8\n    while p < body.len {\n        let ks = json.ReadString(body, p)\n        guard ks.err == 0 else { return false }\n        let ku = json.UnescapeString(body[ks.val.start..ks.val.end], kbuf[..])\n        guard ku.err == 0 else { return false }\n        let key = ku.val\n        p = json.SkipWs(body, ks.val.end)\n        guard p < body.len && body[p] == 58u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n        guard p < body.len && body[p] == 34u8 else { return false }\n        let vs = json.ReadString(body, p)\n        guard vs.err == 0 else { return false }\n        p = json.SkipWs(body, vs.val.end)\n        if text.Equal(key, b\"op\") {\n            guard !seen_op else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], op_out)\n            guard vu.err == 0 && vu.val.len > 0 else { return false }\n            *op_len = vu.val.len\n            seen_op = true\n        } else if text.Equal(key, b\"value\") {\n            guard !seen_val else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], val_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 120 else { return false }\n            *val_len = vu.val.len\n            seen_val = true\n        } else if text.Equal(key, b\"txId\") {\n            guard !seen_tx else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], tx_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 32 else { return false }\n            *tx_len = vu.val.len\n            seen_tx = true\n        } else {\n            return false\n        }\n        if p < body.len && body[p] == 125u8 {\n            guard json.SkipWs(body, p + 1) == body.len else { return false }\n            return (seen_op || seen_val) && !(seen_op && seen_val)\n        }\n        guard p < body.len && body[p] == 44u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n    }\n    return false\n}\n\nfunc HandleHttpRequest(req: &http.Request) -> usize uses /env:ro, /net:rw, /clock:ro, /rand:ro {\n    let now = nowSec()\n    let is_get = req.method == http.Method.Get\n    let is_post = req.method == http.Method.Post\n    if is_get && text.Equal(req.path, b\"/island.js\") {\n        if gIslandLen == 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"island_not_loaded\\\"}\")\n            return 404\n        }\n        http.SendBytes(req.fd, 200, b\"text/javascript; charset=utf-8\", b\"Cache-Control: no-store\\r\\n\", gIslandBuf[0..gIslandLen])\n        return 200\n    }\n    if is_post && text.Equal(req.path, b\"/api/session\") {\n        let auth_hdr = req.Header(b\"Authorization\")\n        guard auth_hdr.len > 7 && text.Equal(auth_hdr[0..7], b\"Bearer \") else {\n            http.SendJSON(req.fd, 401, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"missing_token\\\"}\")\n            return 401\n        }\n        let presented = auth_hdr[7..auth_hdr.len]\n        let ed_tok = str.as_bytes(os.env(\"SHIMU_EDITOR_TOKEN\") ?? \"\")\n        let vw_tok = str.as_bytes(os.env(\"SHIMU_VIEWER_TOKEN\") ?? \"\")\n        var role: []u8 = b\"\"\n        if ed_tok.len > 0 && auth.SecretEqual(presented, ed_tok) {\n            role = b\"editor\"\n        } else if vw_tok.len > 0 && auth.SecretEqual(presented, vw_tok) {\n            role = b\"viewer\"\n        } else {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_token\\\"}\")\n            return 403\n        }\n        var sid: [16]u8\n        guard os.random(sid[..]).err == 0 && BindSessionPrincipal(sid[..], role) else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"session_error\\\"}\")\n            return 500\n        }\n        var cookie_buf: [256]u8\n        let cn = gKeys.SetSession(cookie_buf[..], 0, sid[..], now)\n        var csrf_buf: [128]u8\n        let cl = if cn > 12 && cn <= cookie_buf.len { gKeys.RenewCsrf(cookie_buf[12..cn], now, csrf_buf[..]) } else { 0 }\n        guard cn > 0 && cn <= cookie_buf.len && cl > 0 else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"cookie_error\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        hn = text.Put(hdrs[..], hn, cookie_buf[0..cn])\n        var body: [256]u8\n        var bn = text.Put(body[..], 0, b\"{\\\"ok\\\":true,\\\"role\\\":\\\"\")\n        bn = text.Put(body[..], bn, role)\n        bn = text.Put(body[..], bn, b\"\\\",\\\"csrf\\\":\\\"\")\n        bn = text.Put(body[..], bn, csrf_buf[0..cl])\n        bn = text.Put(body[..], bn, b\"\\\"}\")\n        guard hn <= hdrs.len && bn <= body.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, hdrs[0..hn], body[0..bn])\n        return 200\n    }\n")
+        n = text.Put(out, n, b"func parseServerPort(raw: []u8) -> (u16, bool) {\n    guard raw.len > 0 else { return (8080u16, true) }\n    var acc: u32 = 0u32\n    for b in raw {\n        guard b >= 48u8 && b <= 57u8 else { return (0u16, false) }\n        acc = acc * 10u32 + ((b - 48u8) as u32)\n        guard acc <= 65535u32 else { return (0u16, false) }\n    }\n    return (acc as u16, true)\n}\n\nfunc parseU64Ascii(raw: []u8) -> (u64, bool) {\n    let s = text.TrimAscii(raw)\n    guard s.len > 0 else { return (0u64, false) }\n    var acc: u64 = 0u64\n    for b in s {\n        guard b >= 48u8 && b <= 57u8 else { return (0u64, false) }\n        let d = (b - 48u8) as u64\n        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else { return (0u64, false) }\n        acc = acc * 10u64 + d\n    }\n    return (acc, true)\n}\n\nfunc parseSinceRev(req: &http.Request) -> u64 {\n    let lei = req.Header(b\"Last-Event-ID\")\n    if lei.len > 0 {\n        let (v, ok) = parseU64Ascii(lei)\n        if ok { return v }\n    }\n    let q = text.Find(req.target, b\"since=\")\n    if q.is_some() {\n        let rest = req.target[q.val + 6..req.target.len]\n        var end: usize = 0\n        while end < rest.len && rest[end] >= 48u8 && rest[end] <= 57u8 { end += 1 }\n        if end > 0 {\n            let (v, ok) = parseU64Ascii(rest[0..end])\n            if ok { return v }\n        }\n    }\n    return 0u64\n}\n\nfunc parseActionJsonStrict(body: []u8, mut op_out: []mut u8, op_len: &mut usize, mut val_out: []mut u8, val_len: &mut usize, mut tx_out: []mut u8, tx_len: &mut usize) -> bool {\n    *op_len = 0\n    *val_len = 0\n    *tx_len = 0\n    guard text.ValidUTF8(body) else { return false }\n    var p = json.SkipWs(body, 0)\n    guard p < body.len && body[p] == 123u8 else { return false }\n    p = json.SkipWs(body, p + 1)\n    guard p < body.len && body[p] != 125u8 else { return false }\n    var seen_op = false\n    var seen_val = false\n    var seen_tx = false\n    var kbuf: [64]u8\n    while p < body.len {\n        let ks = json.ReadString(body, p)\n        guard ks.err == 0 else { return false }\n        let ku = json.UnescapeString(body[ks.val.start..ks.val.end], kbuf[..])\n        guard ku.err == 0 else { return false }\n        let key = ku.val\n        p = json.SkipWs(body, ks.val.end)\n        guard p < body.len && body[p] == 58u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n        guard p < body.len && body[p] == 34u8 else { return false }\n        let vs = json.ReadString(body, p)\n        guard vs.err == 0 else { return false }\n        p = json.SkipWs(body, vs.val.end)\n        if text.Equal(key, b\"op\") {\n            guard !seen_op else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], op_out)\n            guard vu.err == 0 && vu.val.len > 0 else { return false }\n            *op_len = vu.val.len\n            seen_op = true\n        } else if text.Equal(key, b\"value\") {\n            guard !seen_val else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], val_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 120 else { return false }\n            *val_len = vu.val.len\n            seen_val = true\n        } else if text.Equal(key, b\"txId\") {\n            guard !seen_tx else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], tx_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 32 else { return false }\n            *tx_len = vu.val.len\n            seen_tx = true\n        } else {\n            return false\n        }\n        if p < body.len && body[p] == 125u8 {\n            guard json.SkipWs(body, p + 1) == body.len else { return false }\n            return (seen_op || seen_val) && !(seen_op && seen_val)\n        }\n        guard p < body.len && body[p] == 44u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n    }\n    return false\n}\n\n")
+        n = text.Put(out, n, b"func HandleHttpRequest(req: &http.Request) -> usize uses /env:ro, ")
+        if plan.embedded_enabled {
+            n = text.Put(out, n, b"/fs:rw, ")
+        }
+        n = text.Put(out, n, b"/net:rw, /clock:ro, /rand:ro {\n    let now = nowSec()\n    let is_get = req.method == http.Method.Get\n    let is_post = req.method == http.Method.Post\n    if is_get && text.Equal(req.path, b\"/island.js\") {\n        if gIslandLen == 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"island_not_loaded\\\"}\")\n            return 404\n        }\n        http.SendBytes(req.fd, 200, b\"text/javascript; charset=utf-8\", b\"Cache-Control: no-store\\r\\n\", gIslandBuf[0..gIslandLen])\n        return 200\n    }\n")
+        if plan.embedded_enabled {
+            n = text.Put(out, n, b"    if is_get && text.Equal(req.path, b\"/api/search\") {\n        var qbuf: [256]u8\n        let (ql, qok) = extractSearchQueryParam(req.target, qbuf[..])\n        if !qok {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_query\\\"}\")\n            return 400\n        }\n        var sresp: [8192]u8\n        let (sn, sok) = SearchEmbeddedDocs(&gReactive, qbuf[0..ql], sresp[..])\n        if !sok {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_query\\\"}\")\n            return 400\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", sresp[0..sn])\n        return 200\n    }\n")
+        }
+        n = text.Put(out, n, b"    if is_post && text.Equal(req.path, b\"/api/session\") {\n        let auth_hdr = req.Header(b\"Authorization\")\n        guard auth_hdr.len > 7 && text.Equal(auth_hdr[0..7], b\"Bearer \") else {\n            http.SendJSON(req.fd, 401, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"missing_token\\\"}\")\n            return 401\n        }\n        let presented = auth_hdr[7..auth_hdr.len]\n        let ed_tok = str.as_bytes(os.env(\"SHIMU_EDITOR_TOKEN\") ?? \"\")\n        let vw_tok = str.as_bytes(os.env(\"SHIMU_VIEWER_TOKEN\") ?? \"\")\n        var role: []u8 = b\"\"\n        if ed_tok.len > 0 && auth.SecretEqual(presented, ed_tok) {\n            role = b\"editor\"\n        } else if vw_tok.len > 0 && auth.SecretEqual(presented, vw_tok) {\n            role = b\"viewer\"\n        } else {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_token\\\"}\")\n            return 403\n        }\n        var sid: [16]u8\n        guard os.random(sid[..]).err == 0 && BindSessionPrincipal(sid[..], role) else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"session_error\\\"}\")\n            return 500\n        }\n        var cookie_buf: [256]u8\n        let cn = gKeys.SetSession(cookie_buf[..], 0, sid[..], now)\n        var csrf_buf: [128]u8\n        let cl = if cn > 12 && cn <= cookie_buf.len { gKeys.RenewCsrf(cookie_buf[12..cn], now, csrf_buf[..]) } else { 0 }\n        guard cn > 0 && cn <= cookie_buf.len && cl > 0 else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"cookie_error\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        hn = text.Put(hdrs[..], hn, cookie_buf[0..cn])\n        var body: [256]u8\n        var bn = text.Put(body[..], 0, b\"{\\\"ok\\\":true,\\\"role\\\":\\\"\")\n        bn = text.Put(body[..], bn, role)\n        bn = text.Put(body[..], bn, b\"\\\",\\\"csrf\\\":\\\"\")\n        bn = text.Put(body[..], bn, csrf_buf[0..cl])\n        bn = text.Put(body[..], bn, b\"\\\"}\")\n        guard hn <= hdrs.len && bn <= body.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, hdrs[0..hn], body[0..bn])\n        return 200\n    }\n")
         if plan.db_enabled {
             n = text.Put(out, n, b"    if is_get && (text.Equal(req.path, b\"/\") || text.Equal(req.path, b\"/index.html\")) {\n        if gReactive.commit_log_enabled {\n            let db_cfg = CurrentDbConfig()\n            let _ = PollReplicaUpdates(&mut gReactive, &db_cfg)\n        }\n")
         } else {
@@ -5165,12 +5482,19 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             n = text.Put(out, n, b"    if is_get && text.Equal(req.path, b\"/api/live\") {\n")
         }
         n = text.Put(out, n, b"        let accept = req.Header(b\"Accept\")\n        let wants_bin = text.Find(accept, b\"application/octet-stream\").is_some() || text.Find(req.target, b\"format=kdb\").is_some()\n        if wants_bin {\n            var snap_kdb: [4608]u8\n            let kf_len = BuildSnapshotKdbFrame(&gReactive, snap_kdb[..])\n            if kf_len == 0 {\n                http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"kdb_overflow\\\"}\")\n                return 500\n            }\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], snap_kdb[0..kf_len])\n            return 200\n        }\n        let since_rev = parseSinceRev(req)\n        var sse_buf: [16384]u8\n        let slen = EncodeSseReplay(&gReactive, since_rev, sse_buf[..])\n        if slen == text.Bad() || slen > sse_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"sse_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/event-stream\", b\"Cache-Control: no-cache\\r\\n\", sse_buf[0..slen])\n        return 200\n    }\n    if is_post && req.path.len > 12 && text.Equal(req.path[0..12], b\"/api/action/\") {\n        let act_name = req.path[12..req.path.len]\n        let act_id = ActionIdByName(act_name)\n        if act_id < 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unknown_action\\\"}\")\n            return 404\n        }\n        var tok_buf: [128]u8\n        let tok = auth.CsrfToken(req, tok_buf[..])\n        if !gKeys.Guard(req.Cookies(), tok, now) {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"csrf_invalid\\\"}\")\n            return 403\n        }\n        let req_role = ActionRequiredRole(act_id as u32)\n        if req_role.len > 0 {\n            var sid: [16]u8\n            if !gKeys.Session(req.Cookies(), now, sid[..]) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n            let trusted_roles = LookupSessionRoles(sid[..])\n            if !auth.RequireRole(trusted_roles, req_role) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n        }\n        let enc = action.Encoding(req.Header(b\"Content-Type\"))\n        if enc == 0 {\n            http.SendJSON(req.fd, 415, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unsupported_content_type\\\"}\")\n            return 415\n        }\n        if req.body.len == 0 || req.body.len > MAX_ACTION_BODY {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_body\\\"}\")\n            return 400\n        }\n        var op_buf: [16]u8\n        var op_len: usize = 0\n        var val_buf: [128]u8\n        var vl: usize = 0\n        var tx_buf: [32]u8\n        var tx_len: usize = 0\n        var parsed_ok = false\n        if enc == 2 {\n            parsed_ok = parseActionJsonStrict(req.body, op_buf[..], &mut op_len, val_buf[..], &mut vl, tx_buf[..], &mut tx_len)\n        } else {\n            let fo = action.Field(req.body, enc, b\"op\", op_buf[..])\n            let fv = action.Field(req.body, enc, b\"value\", val_buf[..])\n            let ft = action.Field(req.body, enc, b\"txId\", tx_buf[..])\n            if fo != text.Bad() && fo > 0 && fo <= op_buf.len && fv == text.Bad() {\n                op_len = fo\n                parsed_ok = true\n            } else if fv != text.Bad() && fv > 0 && fv <= 120 && fo == text.Bad() {\n                vl = fv\n                parsed_ok = true\n            }\n            if ft != text.Bad() && ft > 0 && ft <= tx_buf.len {\n                tx_len = ft\n            }\n        }\n        if tx_len == 0 {\n            let tx_hdr = req.Header(b\"X-Shimu-Tx\")\n            if tx_hdr.len > 0 && tx_hdr.len <= tx_buf.len {\n                tx_len = text.Put(tx_buf[..], 0, tx_hdr)\n            }\n        }\n        var mode: u8 = 0u8\n        var val: []u8 = b\"\"\n        if parsed_ok && op_len > 0 {\n            if text.Equal(op_buf[0..op_len], b\"inc\") {\n                mode = ACTION_MODE_INC\n            } else if text.Equal(op_buf[0..op_len], b\"dec\") {\n                mode = ACTION_MODE_DEC\n            } else {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_op\\\"}\")\n                return 400\n            }\n        } else if parsed_ok && vl > 0 && vl <= 120 {\n            mode = ACTION_MODE_SET\n            val = val_buf[0..vl]\n        } else {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n            return 400\n        }\n        var kdb_buf: [1024]u8\n        var snap_pre: [8192]u8\n        if RenderSnapshotJSON(&gReactive, snap_pre[..]) == text.Bad() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_capacity\\\"}\")\n            return 500\n        }\n        // Worst-case escaped snapshot for this plan fits in snap_buf/resp before commit.\n        let est_worst = (SPLIT_GRAPH_QUERY_COUNT + SPLIT_GRAPH_DERIVE_COUNT) * 800 + 64\n        if est_worst > 8192 {\n            http.SendJSON(req.fd, 413, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_budget_exceeded\\\"}\")\n            return 413\n        }\n")
-        if plan.db_enabled {
+        if plan.embedded_enabled {
+            n = text.Put(out, n, b"        let kres = ApplyActionEmbedded(&mut gReactive, act_id as u32, mode, val, kdb_buf[..])\n        if kres.err != 0 {\n            if kres.err == 22 {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n                return 400\n            }\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"apply_failed\\\"}\")\n            return 500\n        }\n")
+        } else if plan.db_enabled {
             n = text.Put(out, n, b"        let db_cfg = CurrentDbConfig()\n        let kres = ApplyActionDb(&mut gReactive, &db_cfg, act_id as u32, mode, val, kdb_buf[..])\n        if kres.err != 0 {\n            if kres.err == ERR_DB_CONFLICT {\n                http.SendJSON(req.fd, 409, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_conflict\\\",\\\"rolled_back\\\":true}\")\n                return 409\n            }\n            if kres.err == ERR_DB_STALE {\n                http.SendJSON(req.fd, 409, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_stale_conflict\\\",\\\"rolled_back\\\":true}\")\n                return 409\n            }\n            if kres.err == ERR_DB_UNAVAIL_RB {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_error\\\",\\\"rolled_back\\\":true}\")\n                return 503\n            }\n            if kres.err == ERR_DB_ROLLBACK_FAIL {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_rollback_failed\\\",\\\"rolled_back\\\":false}\")\n                return 503\n            }\n            if kres.err == ERR_DB_UNKNOWN {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_outcome_unknown\\\",\\\"rolled_back\\\":false}\")\n                return 503\n            }\n            if kres.err == ERR_DB_PROTO_ERR {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_protocol_error\\\",\\\"rolled_back\\\":false}\")\n                return 503\n            }\n            if kres.err == ERR_DB_UNAVAIL {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_unavailable\\\",\\\"rolled_back\\\":false}\")\n                return 503\n            }\n            if kres.err == ERR_DB_SQL_LEN {\n                http.SendJSON(req.fd, 413, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"sql_too_long\\\"}\")\n                return 413\n            }\n            if kres.err == 22 {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n                return 400\n            }\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"apply_failed\\\"}\")\n            return 500\n        }\n")
         } else {
             n = text.Put(out, n, b"        let kres = ApplyAction(&mut gReactive, act_id as u32, mode, val, kdb_buf[..])\n        if kres.err != 0 {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"apply_failed\\\"}\")\n            return 500\n        }\n")
         }
-        n = text.Put(out, n, b"        let klen = kres.val\n        let accept = req.Header(b\"Accept\")\n        if text.Find(accept, b\"application/octet-stream\").is_some() {\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], kdb_buf[0..klen])\n            return 200\n        }\n        var b64_buf: [1400]u8\n        let b64 = if klen > 0 { text.EncodeBase64(kdb_buf[0..klen], b64_buf[..]) } else { some(b\"\") }\n        if b64.is_none() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"encode_failed\\\"}\")\n            return 500\n        }\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var resp: [12288]u8\n        var nb: [24]u8\n        var p = text.Put(resp[..], 0, b\"{\\\"ok\\\":true,\\\"revision\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n        if tx_len > 0 {\n            p = text.Put(resp[..], p, b\",\\\"txId\\\":\")\n            p = putJsonScriptEsc(resp[..], p, tx_buf[0..tx_len])\n        }\n        p = text.Put(resp[..], p, b\",\\\"kdb_bytes\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(klen as u64, nb[..]) ?? b\"0\")\n        p = text.Put(resp[..], p, b\",\\\"kdb_b64\\\":\\\"\")\n        p = text.Put(resp[..], p, b64.val)\n        p = text.Put(resp[..], p, b\"\\\",\\\"state\\\":\")\n        p = text.Put(resp[..], p, snap_buf[0..sn])\n        p = text.Put(resp[..], p, b\"}\")\n        if p == text.Bad() || p > resp.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"resp_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", resp[0..p])\n        return 200\n    }\n    http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"not_found\\\"}\")\n    return 404\n}\n\nfunc main() -> i32 uses /env:ro, /fs:ro, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {\n    let (port, pok) = parseServerPort(str.as_bytes(os.env(\"PORT\") ?? \"\"))\n    var use_port: u16 = if pok { port } else { 8080u16 }\n    if os.argc() >= 3 && text.Equal(str.as_bytes(os.argv(1)), b\"--port\") {\n        let (ap, aok) = parseServerPort(str.as_bytes(os.argv(2)))\n        guard aok else {\n            println(\"BAD_PORT\")\n            return 2\n        }\n        use_port = ap\n    }\n    let secret = os.env(\"SHIMU_SECRET\") ?? \"\"\n    guard InitServer(secret) else {\n        println(\"INIT_FAIL\")\n        return 1\n    }\n    let island_path = os.env(\"SHIMU_ISLAND_JS\") ?? \"island.js\"\n    loadIslandAsset(island_path)\n    var bind_buf: [32]u8\n    var blen = text.Put(bind_buf[..], 0, b\"127.0.0.1:\")\n    var nb: [16]u8\n    blen = text.Put(bind_buf[..], blen, text.FormatU64(use_port as u64, nb[..]) ?? b\"0\")\n    let ln_res = http.Bind(bind_buf[0..blen].as_str())\n    guard ln_res.err == 0 else {\n        println(\"BIND_FAIL err={}\", ln_res.err)\n        return 1\n    }\n    let ln = ln_res.val\n    defer ln.Close()\n    let actual_port = ln.LocalPort()\n    let lp = if actual_port.err == 0 { actual_port.val } else { use_port }\n    println(\"READY http://127.0.0.1:{}\", lp)\n    var req_buf: [16384]u8\n    while true {\n        let fd_res = ln.AcceptClient(1000)\n        if fd_res.err != 0 { continue }\n        let fd = fd_res.val\n        let req_opt = kserver.Receive(fd, req_buf[..], 5000)\n        if req_opt.is_some() {\n            let req = req_opt.val\n            let _ = HandleHttpRequest(&req)\n        }\n        net.close(fd)\n    }\n    return 0\n}\n")
+        n = text.Put(out, n, b"        let klen = kres.val\n        let accept = req.Header(b\"Accept\")\n        if text.Find(accept, b\"application/octet-stream\").is_some() {\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], kdb_buf[0..klen])\n            return 200\n        }\n        var b64_buf: [1400]u8\n        let b64 = if klen > 0 { text.EncodeBase64(kdb_buf[0..klen], b64_buf[..]) } else { some(b\"\") }\n        if b64.is_none() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"encode_failed\\\"}\")\n            return 500\n        }\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var resp: [12288]u8\n        var nb: [24]u8\n        var p = text.Put(resp[..], 0, b\"{\\\"ok\\\":true,\\\"revision\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n        if tx_len > 0 {\n            p = text.Put(resp[..], p, b\",\\\"txId\\\":\")\n            p = putJsonScriptEsc(resp[..], p, tx_buf[0..tx_len])\n        }\n        p = text.Put(resp[..], p, b\",\\\"kdb_bytes\\\":\")\n        p = text.Put(resp[..], p, text.FormatU64(klen as u64, nb[..]) ?? b\"0\")\n        p = text.Put(resp[..], p, b\",\\\"kdb_b64\\\":\\\"\")\n        p = text.Put(resp[..], p, b64.val)\n        p = text.Put(resp[..], p, b\"\\\",\\\"state\\\":\")\n        p = text.Put(resp[..], p, snap_buf[0..sn])\n        p = text.Put(resp[..], p, b\"}\")\n        if p == text.Bad() || p > resp.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"resp_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", resp[0..p])\n        return 200\n    }\n    http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"not_found\\\"}\")\n    return 404\n}\n\n")
+        if plan.embedded_enabled {
+            n = text.Put(out, n, b"func parseAddrPort(raw: []u8) -> (u16, bool) {\n    var i = raw.len\n    while i > 0 {\n        i -= 1\n        if raw[i] == 58u8 {\n            return parseServerPort(raw[i + 1..raw.len])\n        }\n    }\n    return parseServerPort(raw)\n}\n\nfunc main() -> i32 uses /env:ro, /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {\n    let (port, pok) = parseServerPort(str.as_bytes(os.env(\"PORT\") ?? \"\"))\n    var use_port: u16 = if pok { port } else { 8080u16 }\n    var dir_override: []u8 = b\"\"\n    var ai: usize = 1\n    while ai < os.argc() {\n        let arg = str.as_bytes(os.argv(ai))\n        if text.Equal(arg, b\"--port\") && ai + 1 < os.argc() {\n            let (ap, aok) = parseServerPort(str.as_bytes(os.argv(ai + 1)))\n            guard aok else {\n                println(\"BAD_PORT\")\n                return 2\n            }\n            use_port = ap\n            ai += 2\n        } else if text.Equal(arg, b\"--addr\") && ai + 1 < os.argc() {\n            let (ap, aok) = parseAddrPort(str.as_bytes(os.argv(ai + 1)))\n            guard aok else {\n                println(\"BAD_PORT\")\n                return 2\n            }\n            use_port = ap\n            ai += 2\n        } else if text.Equal(arg, b\"--data-dir\") && ai + 1 < os.argc() {\n            dir_override = str.as_bytes(os.argv(ai + 1))\n            ai += 2\n        } else {\n            ai += 1\n        }\n    }\n    let secret = os.env(\"SHIMU_SECRET\") ?? \"\"\n    let ok_init = if dir_override.len > 0 { InitServerWithDir(secret, dir_override) } else { InitServer(secret) }\n    guard ok_init else {\n        println(\"INIT_FAIL\")\n        return 1\n    }\n    defer CloseServer()\n    let island_path = os.env(\"SHIMU_ISLAND_JS\") ?? \"island.js\"\n    loadIslandAsset(island_path)\n    var bind_buf: [32]u8\n    var blen = text.Put(bind_buf[..], 0, b\"127.0.0.1:\")\n    var nb: [16]u8\n    blen = text.Put(bind_buf[..], blen, text.FormatU64(use_port as u64, nb[..]) ?? b\"0\")\n    let ln_res = http.Bind(bind_buf[0..blen].as_str())\n    guard ln_res.err == 0 else {\n        println(\"BIND_FAIL err={}\", ln_res.err)\n        return 1\n    }\n    let ln = ln_res.val\n    defer ln.Close()\n    let actual_port = ln.LocalPort()\n    let lp = if actual_port.err == 0 { actual_port.val } else { use_port }\n    println(\"READY http://127.0.0.1:{}\", lp)\n    var req_buf: [16384]u8\n    while true {\n        let fd_res = ln.AcceptClient(1000)\n        if fd_res.err != 0 { continue }\n        let fd = fd_res.val\n        let req_opt = kserver.Receive(fd, req_buf[..], 5000)\n        if req_opt.is_some() {\n            let req = req_opt.val\n            let _ = HandleHttpRequest(&req)\n        }\n        net.close(fd)\n    }\n    return 0\n}\n")
+        } else {
+            n = text.Put(out, n, b"func main() -> i32 uses /env:ro, /fs:ro, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {\n    let (port, pok) = parseServerPort(str.as_bytes(os.env(\"PORT\") ?? \"\"))\n    var use_port: u16 = if pok { port } else { 8080u16 }\n    if os.argc() >= 3 && text.Equal(str.as_bytes(os.argv(1)), b\"--port\") {\n        let (ap, aok) = parseServerPort(str.as_bytes(os.argv(2)))\n        guard aok else {\n            println(\"BAD_PORT\")\n            return 2\n        }\n        use_port = ap\n    }\n    let secret = os.env(\"SHIMU_SECRET\") ?? \"\"\n    guard InitServer(secret) else {\n        println(\"INIT_FAIL\")\n        return 1\n    }\n    let island_path = os.env(\"SHIMU_ISLAND_JS\") ?? \"island.js\"\n    loadIslandAsset(island_path)\n    var bind_buf: [32]u8\n    var blen = text.Put(bind_buf[..], 0, b\"127.0.0.1:\")\n    var nb: [16]u8\n    blen = text.Put(bind_buf[..], blen, text.FormatU64(use_port as u64, nb[..]) ?? b\"0\")\n    let ln_res = http.Bind(bind_buf[0..blen].as_str())\n    guard ln_res.err == 0 else {\n        println(\"BIND_FAIL err={}\", ln_res.err)\n        return 1\n    }\n    let ln = ln_res.val\n    defer ln.Close()\n    let actual_port = ln.LocalPort()\n    let lp = if actual_port.err == 0 { actual_port.val } else { use_port }\n    println(\"READY http://127.0.0.1:{}\", lp)\n    var req_buf: [16384]u8\n    while true {\n        let fd_res = ln.AcceptClient(1000)\n        if fd_res.err != 0 { continue }\n        let fd = fd_res.val\n        let req_opt = kserver.Receive(fd, req_buf[..], 5000)\n        if req_opt.is_some() {\n            let req = req_opt.val\n            let _ = HandleHttpRequest(&req)\n        }\n        net.close(fd)\n    }\n    return 0\n}\n")
+        }
     }
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
@@ -5552,6 +5876,12 @@ func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
     n = putBoolLit(out, n, plan.db_enabled)
     n = text.Put(out, n, b",\"db_table\":")
     n = putJsonStr(out, n, plan.default_table[0..plan.default_table_len])
+    n = text.Put(out, n, b",\"embedded_enabled\":")
+    n = putBoolLit(out, n, plan.embedded_enabled)
+    n = text.Put(out, n, b",\"embedded_dir\":")
+    n = putJsonStr(out, n, plan.embedded_dir[0..plan.embedded_dir_len])
+    n = text.Put(out, n, b",\"search_enabled\":")
+    n = putBoolLit(out, n, plan.search_enabled)
     n = text.Put(out, n, b",\"inferred_edges\":")
     n = putU64(out, n, plan.inferred_edge_count as u64)
     n = text.Put(out, n, b",\"schemas\":[")
@@ -5646,6 +5976,8 @@ func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
         if b.store_kind == StoreKind.DeltaDB {
             n = text.Put(out, n, b",\"store\":\"deltadb\",\"table\":")
             n = putJsonStr(out, n, b.table_name[0..b.table_name_len])
+        } else if b.store_kind == StoreKind.Embedded {
+            n = text.Put(out, n, b",\"store\":\"embedded\"")
         }
         if b.kind == SplitBlockKind.Optimistic {
             n = text.Put(out, n, b",\"action\":")
@@ -5818,4 +6150,22 @@ verify "CrossTableRbacSafe gate blocks unguarded cross-table writes and symbol/c
     verify.invariant(!leaked_server_sym || !CrossTableRbacSafe(cross_table_write, has_role_check, leaked_server_sym, cap_escape), "leaked server symbol rejected")
     verify.invariant(!cap_escape || !CrossTableRbacSafe(cross_table_write, has_role_check, leaked_server_sym, cap_escape), "capability escape rejected")
     verify.invariant(CrossTableRbacSafe(true, true, false, false), "role-guarded clean cross-table write accepted (witness)")
+}
+
+verify "EmbeddedDirPathSafe rejects traversal, absolute paths, NUL, ctrl, backslash, and >max"(len: u64, max_len: u64, starts_slash: bool, has_dotdot: bool, has_ctrl: bool, has_nul: bool, has_backslash: bool) {
+    verify.invariant(len > 0u64 || !EmbeddedDirPathSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "empty embedded dir rejected")
+    verify.invariant(len <= max_len || !EmbeddedDirPathSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "overlong embedded dir rejected")
+    verify.invariant(!starts_slash || !EmbeddedDirPathSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "leading slash rejected")
+    verify.invariant(!has_dotdot || !EmbeddedDirPathSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "dotdot traversal rejected")
+    verify.invariant(!has_ctrl || !EmbeddedDirPathSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "control byte rejected")
+    verify.invariant(!has_nul || !EmbeddedDirPathSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "NUL byte rejected")
+    verify.invariant(!has_backslash || !EmbeddedDirPathSafe(len, max_len, starts_slash, has_dotdot, has_ctrl, has_nul, has_backslash), "backslash rejected")
+    verify.invariant(EmbeddedDirPathSafe(10u64, 64u64, false, false, false, false, false), "valid relative embedded dir accepted (witness)")
+}
+
+verify "EmbeddedSearchSafe isolates embedded backend from external DeltaDB and guards @search"(embedded_enabled: bool, search_enabled: bool, dir_safe: bool, db_enabled: bool) {
+    verify.invariant(!(embedded_enabled && db_enabled) || !EmbeddedSearchSafe(embedded_enabled, search_enabled, dir_safe, db_enabled), "embedded and external DeltaDB cannot coexist")
+    verify.invariant(!(embedded_enabled && !dir_safe) || !EmbeddedSearchSafe(embedded_enabled, search_enabled, dir_safe, db_enabled), "embedded backend requires safe dir")
+    verify.invariant(!(search_enabled && !embedded_enabled) || !EmbeddedSearchSafe(embedded_enabled, search_enabled, dir_safe, db_enabled), "@search requires @store embedded")
+    verify.invariant(EmbeddedSearchSafe(true, true, true, false), "clean embedded + search plan accepted (witness)")
 }
