@@ -16,6 +16,7 @@ const CDP_RX_CAP: usize = 65548
 struct CdpReader {
     rx_buf: [65548]u8,
     rx_have: usize,
+    frag_buf: [65536]u8,
     assembler: ws.FragmentAssembler,
     console_errors: i64,
     page_errors: i64,
@@ -116,10 +117,39 @@ func inspectCdpFrame(msg: []u8, want_id: u32, reader: &mut CdpReader) -> i32 {
     return 0
 }
 
+func sendAllTimeout(fd: i32, data: []u8, deadline_ns: u64, max_ms: i32) -> bool uses /net:rw, /clock:ro {
+    let now0 = clock.mono_ns()
+    let cap_ns = now0 + ((if max_ms > 0 { max_ms as u64 } else { 0u64 }) * 1000000u64)
+    let eff_deadline = if cap_ns < deadline_ns { cap_ns } else { deadline_ns }
+    var sent: usize = 0
+    while sent < data.len {
+        let now = clock.mono_ns()
+        if now >= eff_deadline {
+            return false
+        }
+        let remMsU64 = (eff_deadline - now) / 1000000u64
+        let remMs = if remMsU64 == 0u64 {
+            1i32
+        } else if remMsU64 > 250u64 {
+            250i32
+        } else {
+            remMsU64 as i32
+        }
+        let wr = net.write_timeout(fd, data[sent..], remMs)
+        if wr.err != 0 || wr.val == 0 {
+            return false
+        }
+        sent += wr.val
+    }
+    return true
+}
+
 // readCdpMsgDeadline reads one complete RFC 6455 message (including fragmented
-// messages) under a single monotonic deadline. Handles ping/pong control frames,
-// propagates pong write failures, and invalidates the session on framing errors
-// or buffer-full incomplete frames so reads never stall indefinitely.
+// messages) under a single monotonic deadline. Checks the deadline before
+// processing buffered frames, stores in-flight fragments in reader.frag_buf,
+// bounds pong writes by min(remaining, 250ms), skips pong frames, and
+// invalidates the session on framing errors, buffer-full incomplete frames, or
+// timeout mid-fragment so partial state never corrupts subsequent commands.
 func readCdpMsgDeadline(
     sess: &mut HeadlessSession,
     reader: &mut CdpReader,
@@ -131,8 +161,14 @@ func readCdpMsgDeadline(
     }
     var ctrl: [128]u8
     while true {
+        if clock.mono_ns() >= deadline_ns {
+            if reader.assembler.active {
+                invalidateSession(sess, reader)
+            }
+            return 0
+        }
         if reader.rx_have > 0 {
-            let mr = reader.assembler.Consume(reader.rx_buf[0..reader.rx_have], false, payload_out, ctrl[..])
+            let mr = reader.assembler.Consume(reader.rx_buf[0..reader.rx_have], false, reader.frag_buf[..], ctrl[..])
             if mr.state == ws.WS_MSG_INVALID {
                 reader.protocol_errors += 1
                 invalidateSession(sess, reader)
@@ -145,7 +181,7 @@ func readCdpMsgDeadline(
                     var mask: [4]u8
                     nextClientMaskTimed(sess, mask[..])
                     let pn = ws.EncodeFrame(pong[..], true, ws.WS_OP_PONG, ctrl[0..mr.length], mask[..])
-                    guard pn > 0 && ws.Send(sess.ws_fd, pong[0..pn]) else {
+                    guard pn > 0 && sendAllTimeout(sess.ws_fd, pong[0..pn], deadline_ns, 250) else {
                         invalidateSession(sess, reader)
                         return 0
                     }
@@ -162,10 +198,15 @@ func readCdpMsgDeadline(
             }
             if mr.state == ws.WS_MSG_COMPLETE {
                 shiftRx(reader.rx_buf[..], &mut reader.rx_have, mr.used)
-                return mr.length
+                guard mr.length <= payload_out.len else {
+                    reader.protocol_errors += 1
+                    invalidateSession(sess, reader)
+                    return 0
+                }
+                return copyBytes(payload_out, reader.frag_buf[0..mr.length])
             }
             if mr.used > 0 {
-                // Non-final fragment consumed into payload_out; keep draining.
+                // Non-final fragment buffered into reader.frag_buf; keep draining.
                 shiftRx(reader.rx_buf[..], &mut reader.rx_have, mr.used)
                 continue
             }
@@ -177,6 +218,9 @@ func readCdpMsgDeadline(
         }
         let now = clock.mono_ns()
         if now >= deadline_ns {
+            if reader.assembler.active {
+                invalidateSession(sess, reader)
+            }
             return 0
         }
         let remNs = deadline_ns - now
@@ -190,6 +234,9 @@ func readCdpMsgDeadline(
         }
         let rd = net.read_timeout(sess.ws_fd, reader.rx_buf[reader.rx_have..], remMs)
         if rd.err != 0 || rd.val == 0 {
+            if reader.assembler.active {
+                invalidateSession(sess, reader)
+            }
             return 0
         }
         reader.rx_have += rd.val

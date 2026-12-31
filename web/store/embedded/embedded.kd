@@ -17,7 +17,11 @@ const EMBEDDED_MAX_KEY_LEN: usize = 128
 
 const EMBEDDED_MAX_VAL_LEN: usize = 32768
 
-const EMBEDDED_MAX_DOC_LEN: usize = 32768
+// Kept at 4096 for deltadb@v0.8.0 safety: active trigram cap SRC_MAX_TRIS=65536
+// auto-flushes at 85% leaving ~9,830 trigrams headroom (every <=4096B doc fits
+// losslessly without calling dbe.FlushSearch directly, avoiding the upstream
+// SearchFlush<->SearchCompact mutual recursion at search/segment.kd:484,677).
+const EMBEDDED_MAX_DOC_LEN: usize = 4096
 
 const EMBEDDED_MAX_TAG_LEN: usize = 32
 
@@ -64,17 +68,10 @@ const BYTE_BACKSLASH: u8 = 92u8
 
 const BYTE_DEL: u8 = 127u8
 
-// DeltaDB v0.8.0 active trigram cap is SRC_MAX_TRIS = 65536 (85% auto-flush
-// leaves ~9,830 headroom before insertion). Flush persistent stores proactively
-// before activeDocBytes approaches that threshold so large high-diversity docs
-// do not silently drop trigrams.
-const EMBEDDED_TRI_FLUSH_BUDGET: usize = 55000
-
 struct EmbeddedStore {
     db: dbe.Db,
     open: bool,
     persistent: bool,
-    activeDocBytes: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -314,7 +311,6 @@ func Open(dir: []u8) -> !EmbeddedStore uses /fs:rw {
         db: res.val,
         open: true,
         persistent: true,
-        activeDocBytes: 0,
     }
 }
 
@@ -329,7 +325,6 @@ func OpenMemory() -> !EmbeddedStore {
         db: db,
         open: true,
         persistent: false,
-        activeDocBytes: 0,
     }
 }
 
@@ -379,11 +374,9 @@ func (s: &mut EmbeddedStore) Del(key: []u8) -> bool {
     return dbe.Del(&mut s.db, key)
 }
 
-// IndexDoc indexes docText under extId.
-// Note: upstream deltadb@v0.8.0 caps active trigrams at SRC_MAX_TRIS = 65536
-// with a 32-probe dedup table (triSeenInsert). Persistent stores proactively
-// flush search segments when activeDocBytes + docText.len would exceed
-// EMBEDDED_TRI_FLUSH_BUDGET (55,000) to avoid silent trigram drops.
+// IndexDoc indexes docText under extId (capped at EMBEDDED_MAX_DOC_LEN = 4096
+// so every document fits within deltadb@v0.8.0's 15% post-flush trigram
+// headroom without triggering SearchFlush<->SearchCompact mutual recursion).
 func (s: &mut EmbeddedStore) IndexDoc(extId: u64, docText: []u8) -> !i32 uses /fs:rw {
     guard EmbeddedOpAllowed(s.open, extId > 0u64 && validDoc(docText)) else {
         if !s.open {
@@ -391,18 +384,10 @@ func (s: &mut EmbeddedStore) IndexDoc(extId: u64, docText: []u8) -> !i32 uses /f
         }
         fail ERR_EMB_BAD_INPUT
     }
-    if s.persistent && s.activeDocBytes > 0 && s.activeDocBytes + docText.len > EMBEDDED_TRI_FLUSH_BUDGET {
-        let fl = dbe.FlushSearch(&mut s.db)
-        guard fl.err == 0 else {
-            fail ERR_EMB_IO
-        }
-        s.activeDocBytes = 0
-    }
     let rc = dbe.IndexDoc(&mut s.db, extId, docText)
     if rc < 0 {
         fail ERR_EMB_FULL
     }
-    s.activeDocBytes += docText.len
     return rc
 }
 
@@ -505,7 +490,6 @@ func (s: &mut EmbeddedStore) Checkpoint() -> !void uses /fs:rw {
     guard res.err == 0 else {
         fail ERR_EMB_IO
     }
-    s.activeDocBytes = 0
 }
 
 func (s: &mut EmbeddedStore) Close() uses /fs:rw {
