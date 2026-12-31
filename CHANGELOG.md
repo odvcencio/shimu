@@ -6,7 +6,7 @@ Built and verified on **Kuda `v0.24.2`** (`e9e8c9af`) and **DeltaDB `v0.9.0`** (
 
 ### Added
 - **Go-style colocated testing & repo-wide enforcement (`#145`, `#146`):** migrated all legacy `tests/main.kd` suites across `audio/{wav,flac,levels,playback}`, `physics/{cloth,mount}`, `net/tests/ranges`, and `scene3d/{meshstream,streamdraw}` to colocated `*_test.kd` files; relocated `--embed`/browser AudioWorklet checks to `web/audio/harness/`; widened `scripts/ci.kd` `legacyTestsCheck()` repo-wide (`0` legacy `*/tests/main.kd` dispatchers).
-- **Repo-wide `kuda lint` gate & idiomatic Kuda sweep (`#145`, `#146`):** cleared all 5 standard `kuda lint` warnings (including `gpuworker` tail-recursive `serveLoop` TCO + `methodBytes`), swept `KD7015`/`KD7019` and `kuda fmt` across Shimu, and upgraded `scripts/ci.kd` `lintAllNonTest()` to lint all `548` non-test `.kd` files in parallel.
+- **Repo-wide `kuda lint` gate & idiomatic Kuda sweep (`#145`, `#146`):** cleared all 5 standard `kuda lint` warnings (including `gpuworker` tail-recursive `serveLoop` TCO + `methodBytes`), swept `KD7015`/`KD7019` and `kuda fmt` across Shimu, and upgraded `scripts/ci.kd` `lintAllNonTest()` to lint all `542` non-test `.kd` files in parallel.
 - **Benchmarked hot-path & SIMD optimizations (`#146`):** measured `1.41x–4.64x` speedups (`kuda 0.23.0 -O2`, median of 5) across `imgdiff_256x256` (`3.14x`), `fluid_2d_64x64` (`3.07x`), `fluid_3d_16x16x16` (`1.74x`), `mixer_step_16x1000` (`1.78x`), `synth_render_480x8v` (`1.88x`), `cull_batch_4096` (`2.36x`), `softview_merge_65536` (`1.41x`), and `keepalive_prepare` (`4.64x`), preserving exact fluid division and scalar/batch culling NaN parity.
 
 ### Changed
