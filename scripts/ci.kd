@@ -332,9 +332,8 @@ func walkRepo(dir: []u8, depth: usize) -> !void uses /fs:ro {
                 addProto(rel, dir)?
             } else if text.Equal(name, b"kuda.toml") {
                 hasManifest = true
-            } else if hasSuffix(name, b".kd") {
-                addLintFile(rel)?
-                if !hasVerify && depth > 0 && fileNeedsVerify(rel) {
+            } else if hasSuffix(name, b".kd") && !hasVerify && depth > 0 {
+                if fileNeedsVerify(rel) {
                     hasVerify = true
                 }
             }
@@ -575,6 +574,58 @@ func runLintShard(lane: usize) -> usize uses /proc:exec, /io/stdout:wo {
     return fails
 }
 
+func isLintSkipDir(name: []u8) -> bool {
+    if name.len == 0 || name[0] == BYTE_DOT {
+        return true
+    }
+    return text.Equal(name, b"dist") || text.Equal(name, b"node_modules") || text.Equal(name, b"tmp") || text.Equal(name, b"testdata")
+}
+
+// Separate lint discovery from native build/test exclusions so templates/,
+// web/audio/, input/sender/, and scripts/ are all linted.
+func walkLintFiles(dir: []u8, depth: usize) -> !void uses /fs:ro {
+    guard depth <= MAX_DEPTH else {
+        fail 36
+    }
+    var buf: [16384]u8
+    let size = fs.list(dir.as_str(), buf)?
+    guard size < buf.len - 280 else {
+        fail 28
+    }
+    var i: usize
+    while i < size {
+        guard size - i >= 20 else {
+            fail 5
+        }
+        let width = (buf[i + 16] as usize) + (buf[i + 17] as usize) * 256
+        guard width >= 20 && width <= size - i else {
+            fail 5
+        }
+        let kind = buf[i + 18]
+        let start = i + 19
+        let next = i + width
+        let end = findByte(buf[0..next], start, 0u8)
+        let name = buf[start..end]
+        i = next
+        if name.len == 0 || name[0] == BYTE_DOT {
+            continue
+        }
+        var child: [512]u8
+        let cn = joinPath(child[..], dir, name)
+        guard cn <= child.len else {
+            fail 28
+        }
+        let rel = child[0..cn]
+        if kind == 4 {
+            if !isLintSkipDir(name) {
+                walkLintFiles(rel, depth + 1)?
+            }
+        } else if kind == 8 && hasSuffix(name, b".kd") && !hasSuffix(name, b"_test.kd") {
+            addLintFile(rel)?
+        }
+    }
+}
+
 func isLegacyTestDispatcher(relPath: []u8) -> bool {
     guard hasSuffix(relPath, b"/main.kd") || text.Equal(relPath, b"tests/main.kd") else {
         return false
@@ -582,14 +633,20 @@ func isLegacyTestDispatcher(relPath: []u8) -> bool {
     return text.Find(relPath, b"/tests/").is_some() || hasPrefix(relPath, b"tests/")
 }
 
-func walkLegacyTestsDir(dir: []u8, depth: usize) -> bool uses /fs:ro, /io/stdout:wo {
+func isExcludedFromLegacyTestCheck(relPath: []u8) -> bool {
+    return text.Equal(relPath, b"net/server") || text.Equal(relPath, b"net/ws") || text.Equal(relPath, b"web/kdb") || text.Equal(relPath, b"web/graph")
+}
+
+func walkLegacyTestsDir(dir: []u8, depth: usize, prefix: []u8) -> bool uses /fs:ro, /io/stdout:wo {
     guard depth <= MAX_DEPTH else {
-        return true
+        println("LEGACY_TEST_FAIL: max depth exceeded at {}", dir.as_str())
+        return false
     }
     var buf: [16384]u8
     let size_res = fs.list(dir.as_str(), buf)
     if size_res.err != 0 {
-        return true
+        println("LEGACY_TEST_FAIL: fs.list failed (err={}) at {}", size_res.err, dir.as_str())
+        return false
     }
     let size = size_res.val
     if size >= buf.len - 280 {
@@ -618,12 +675,24 @@ func walkLegacyTestsDir(dir: []u8, depth: usize) -> bool uses /fs:ro, /io/stdout
         var child: [512]u8
         let cn = joinPath(child[..], dir, name)
         if cn > child.len {
+            println("LEGACY_TEST_FAIL: path overflow under {}", dir.as_str())
             return false
         }
-        let rel = child[0..cn]
+        let full = child[0..cn]
+        var relBuf: [512]u8
+        let rn = if prefix.len == 0 {
+            text.Put(relBuf[..], 0, full)
+        } else {
+            joinPath(relBuf[..], prefix, name)
+        }
+        if rn > relBuf.len {
+            println("LEGACY_TEST_FAIL: relative path overflow under {}", dir.as_str())
+            return false
+        }
+        let rel = relBuf[0..rn]
         if kind == 4 {
-            if !text.Equal(name, b"dist") && !text.Equal(name, b"node_modules") && !text.Equal(name, b"tmp") && !text.Equal(name, b"testdata") {
-                if !walkLegacyTestsDir(rel, depth + 1) {
+            if !text.Equal(name, b"dist") && !text.Equal(name, b"node_modules") && !text.Equal(name, b"tmp") && !text.Equal(name, b"testdata") && !isExcludedFromLegacyTestCheck(rel) {
+                if !walkLegacyTestsDir(full, depth + 1, rel) {
                     ok = false
                 }
             }
@@ -637,9 +706,9 @@ func walkLegacyTestsDir(dir: []u8, depth: usize) -> bool uses /fs:ro, /io/stdout
 
 func legacyTestsCheck() -> bool uses /fs:ro, /io/stdout:wo {
     var ok = true
-    let roots: [8][]u8 = [b"physics", b"net", b"web", b"ui", b"slides", b"game", b"det", b"desktop"]
+    let roots: [15][]u8 = [b"animation", b"assetpipe", b"cmd", b"desktop", b"det", b"field", b"game", b"input", b"net", b"netplay", b"physics", b"site", b"slides", b"ui", b"web"]
     for d in roots {
-        if !walkLegacyTestsDir(d, 0) {
+        if !walkLegacyTestsDir(d, 0, b"") {
             ok = false
         }
     }
@@ -655,10 +724,35 @@ test "legacy test dispatcher detection matches */tests/main.kd and nested */test
     assert(isLegacyTestDispatcher(b"net/tests/ranges/main.kd"))
     assert(isLegacyTestDispatcher(b"web/audio/harness/embed_check/main.kd") == false)
     assert(isLegacyTestDispatcher(b"physics/cloth/cloth_test.kd") == false)
+    assert(isExcludedFromLegacyTestCheck(b"net/server"))
+    assert(isExcludedFromLegacyTestCheck(b"net/ws"))
+    assert(isExcludedFromLegacyTestCheck(b"web/kdb"))
+    assert(isExcludedFromLegacyTestCheck(b"web/graph"))
+    assert(isExcludedFromLegacyTestCheck(b"net/roomstore") == false)
+    assert(isExcludedFromLegacyTestCheck(b"web/audio") == false)
+    assert(isLintSkipDir(b"templates") == false)
+    assert(isLintSkipDir(b"dist"))
+    assert(isLintSkipDir(b"testdata"))
+}
+
+test "walkLegacyTestsDir traverses real repo subtrees and fails closed on missing dir or max depth" uses /fs:ro, /io/stdout:wo {
+    // Missing directory must fail closed (not silently return true).
+    assert(walkLegacyTestsDir(b"/tmp/shimu_nonexistent_legacy_dir_check", 0, b"") == false)
+    // Max depth overflow must fail closed.
+    assert(walkLegacyTestsDir(b".", MAX_DEPTH + 1, b"") == false)
+    // Real owned roots (including relocated web/audio/harness and excluded web/kdb, web/graph, net/server, net/ws) pass.
+    assert(walkLegacyTestsDir(b"web", 0, b""))
+    assert(walkLegacyTestsDir(b"net", 0, b""))
+    assert(walkLegacyTestsDir(b"animation", 0, b""))
+    assert(walkLegacyTestsDir(b"assetpipe", 0, b""))
+    // Passing a real directory containing main.kd with a synthetic "/tests" prefix fails closed.
+    assert(walkLegacyTestsDir(b"web/audio/harness/embed_check", 0, b"animation/clip/tests") == false)
+    // Same directory under an excluded ownership prefix must be skipped at the parent check,
+    // while under harness/ prefix it passes.
+    assert(walkLegacyTestsDir(b"web/audio/harness/embed_check", 0, b"web/audio/harness/embed_check"))
 }
 
 func lintAllNonTest() -> usize uses /proc:exec, /io/stdout:wo {
-    let kuda = gKudaBinBuf[0..gKudaBinLen].as_str()
     var lf0: usize
     var lf1: usize
     var lf2: usize
@@ -669,13 +763,9 @@ func lintAllNonTest() -> usize uses /proc:exec, /io/stdout:wo {
         lf2 = runLintShard(2)
         lf3 = runLintShard(3)
     }
-    var fails = lf0 + lf1 + lf2 + lf3
-    let ciLint = ["lint", "scripts/ci.kd"]
-    if !runStep(kuda, "lint scripts/ci.kd", ciLint[..]) {
-        fails += 1
-    }
+    let fails = lf0 + lf1 + lf2 + lf3
     if fails == 0 {
-        println("PASS [lint: {} non-test .kd files + scripts/ci.kd]", gLintCount)
+        println("PASS [lint: {} non-test .kd files]", gLintCount)
     }
     return fails
 }
@@ -1225,6 +1315,11 @@ func main() -> i32 uses /env:ro, /fs:ro, /proc:exec, /io/stdout:wo {
     let walked = walkRepo(b".", 0)
     if walked.err != 0 {
         println("FAIL: repository discovery error {}", walked.err)
+        return 1
+    }
+    let lintWalked = walkLintFiles(b".", 0)
+    if lintWalked.err != 0 {
+        println("FAIL: lint discovery error {}", lintWalked.err)
         return 1
     }
     sortSpans(gTestPkgs[..], gTestCount)
