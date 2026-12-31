@@ -42,10 +42,10 @@ const ERR_EMB_FULL: i32 = 28
 
 const ERR_EMB_CORRUPT: i32 = 74
 
-// DeltaDB v0.8.0 uses process-global tables and search state; allow at most
-// one active EmbeddedStore at a time so a second Open/OpenMemory cannot wipe
-// or corrupt the first instance.
-var gStoreActive: bool = false
+// DeltaDB v0.8.0 uses process-global tables and search state; enforce an
+// atomic single-active-store lock so concurrent Open/OpenMemory calls cannot
+// wipe or corrupt the active instance.
+var gStoreActive: i64 = 0
 
 const BYTE_TAB: u8 = 9u8
 
@@ -198,36 +198,45 @@ func checkDirNoSymlinks(dir: []u8) -> bool uses /fs:ro {
     if s1 <= sp.len {
         var dbuf: [16384]u8
         let listed = fs.list(sp[0..s1].as_str(), dbuf[..])
-        if listed.err == 0 && listed.val > 0 {
-            let size = listed.val
-            var off: usize = 0
-            while off < size && size - off >= 20 {
-                let width = (dbuf[off + 16] as usize) + (dbuf[off + 17] as usize) * 256
-                if width < 20 || width > size - off {
-                    return false
-                }
-                let kind = dbuf[off + 18]
-                let start = off + 19
-                let next = off + width
-                var end = start
-                while end < next && dbuf[end] != 0u8 {
-                    end += 1
-                }
-                let name = dbuf[start..end]
-                off = next
-                if name.len == 0 || text.Equal(name, b".") || text.Equal(name, b"..") {
-                    continue
-                }
-                if kind == 10 {
-                    return false
-                }
-                var ep: [512]u8
-                var en = text.Put(ep[..], 0, sp[0..s1])
-                en = text.Byte(ep[..], en, BYTE_SLASH)
-                en = text.Put(ep[..], en, name)
-                if en > ep.len || !isNotSymlinkPath(ep[0..en]) {
-                    return false
-                }
+        // ENOENT (2) means <dir>/search does not exist yet; any other error
+        // or near-full buffer fails closed.
+        if listed.err == 2 {
+            return true
+        }
+        guard listed.err == 0 && listed.val < dbuf.len - 280 else {
+            return false
+        }
+        let size = listed.val
+        var off: usize = 0
+        while off < size {
+            guard size - off >= 20 else {
+                return false
+            }
+            let width = (dbuf[off + 16] as usize) + (dbuf[off + 17] as usize) * 256
+            if width < 20 || width > size - off {
+                return false
+            }
+            let kind = dbuf[off + 18]
+            let start = off + 19
+            let next = off + width
+            var end = start
+            while end < next && dbuf[end] != 0u8 {
+                end += 1
+            }
+            let name = dbuf[start..end]
+            off = next
+            if name.len == 0 || text.Equal(name, b".") || text.Equal(name, b"..") {
+                continue
+            }
+            if kind == 10 {
+                return false
+            }
+            var ep: [512]u8
+            var en = text.Put(ep[..], 0, sp[0..s1])
+            en = text.Byte(ep[..], en, BYTE_SLASH)
+            en = text.Put(ep[..], en, name)
+            if en > ep.len || !isNotSymlinkPath(ep[0..en]) {
+                return false
             }
         }
     }
@@ -281,17 +290,18 @@ func Open(dir: []u8) -> !EmbeddedStore uses /fs:rw {
     guard ValidEmbeddedDir(dir) else {
         fail ERR_EMB_BAD_PATH
     }
-    guard !gStoreActive else {
+    guard atomic.cas_i64(&mut gStoreActive, 0, 1) else {
         fail ERR_EMB_BUSY
     }
-    guard checkDirNoSymlinks(dir) else {
+    if !checkDirNoSymlinks(dir) {
+        atomic.store_i64(&mut gStoreActive, 0)
         fail ERR_EMB_SYMLINK
     }
     let res = dbe.Open(dir.as_str())
-    guard res.err == 0 else {
+    if res.err != 0 {
+        atomic.store_i64(&mut gStoreActive, 0)
         fail mapEmbedErr(res.err)
     }
-    gStoreActive = true
     return EmbeddedStore.{
         db: res.val,
         open: true,
@@ -302,11 +312,10 @@ func Open(dir: []u8) -> !EmbeddedStore uses /fs:rw {
 // OpenMemory opens an in-memory embedded DeltaDB store (zero filesystem access).
 // Fails closed with ERR_EMB_BUSY if another EmbeddedStore is currently open.
 func OpenMemory() -> !EmbeddedStore {
-    guard !gStoreActive else {
+    guard atomic.cas_i64(&mut gStoreActive, 0, 1) else {
         fail ERR_EMB_BUSY
     }
     let db = dbe.OpenMemory()
-    gStoreActive = true
     return EmbeddedStore.{
         db: db,
         open: true,
@@ -360,6 +369,13 @@ func (s: &mut EmbeddedStore) IndexDoc(extId: u64, docText: []u8) -> !i32 uses /f
         fail ERR_EMB_FULL
     }
     return rc
+}
+
+func (s: &mut EmbeddedStore) DeleteDoc(extId: u64) -> bool {
+    guard EmbeddedOpAllowed(s.open, extId > 0u64) else {
+        return false
+    }
+    return dbe.DeleteDoc(&mut s.db, extId)
 }
 
 func (s: &EmbeddedStore) SearchBM25(
@@ -462,7 +478,7 @@ func (s: &mut EmbeddedStore) Close() uses /fs:rw {
     }
     dbe.Close(&mut s.db)
     s.open = false
-    gStoreActive = false
+    atomic.store_i64(&mut gStoreActive, 0)
 }
 
 // ---------------------------------------------------------------------------
