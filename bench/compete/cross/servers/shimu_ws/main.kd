@@ -1,0 +1,279 @@
+// bench/compete/cross/servers/shimu_ws — Native Kuda WebSocket KDB1 broadcast
+// fanout server built on shimu.net.ws (ShardedHub + EncodeBroadcastFrame +
+// BroadcastEncodedWithTimeout). Supports up to 4,096 concurrent sockets with
+// zero heap allocation and single-frame pre-encoding per broadcast round.
+pkg main
+
+import (
+    std.text
+    shimu.net.server
+    shimu.net.ws
+)
+
+const KDB1_PAYLOAD_LEN: usize = 64
+const WS_WRITE_TIMEOUT_MS: i32 = 2000
+
+func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos > dst.len || src.len > dst.len - pos {
+        return dst.len + 1
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func appendUsize(mut dst: []mut u8, pos: usize, v: usize) -> usize {
+    var digits: [24]u8
+    var n: usize = 0
+    var cur = v
+    if cur == 0 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while cur > 0 {
+            digits[n] = (48 + (cur % 10)) as u8
+            cur = cur / 10
+            n += 1
+        }
+    }
+    if pos > dst.len || n > dst.len - pos {
+        return dst.len + 1
+    }
+    for i in 0..n {
+        dst[pos + i] = digits[n - 1 - i]
+    }
+    return pos + n
+}
+
+func parsePort(raw: []u8) -> ?u16 {
+    guard raw.len > 0 && raw.len <= 5 else {
+        return none
+    }
+    var val: u32 = 0
+    for b in raw {
+        guard b >= 48u8 && b <= 57u8 else {
+            return none
+        }
+        val = val * 10u32 + ((b - 48u8) as u32)
+    }
+    guard val <= 65535u32 else {
+        return none
+    }
+    return some(val as u16)
+}
+
+func parseU32(raw: []u8) -> u32 {
+    var val: u32 = 0u32
+    for b in raw {
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        val = val * 10u32 + ((b - 48u8) as u32)
+    }
+    return val
+}
+
+func resolvePort(mut out: []mut u8) -> usize uses /env:ro {
+    let argc = os.argc()
+    var i: usize = 1
+    while i < argc {
+        let arg = str.as_bytes(os.argv(i))
+        if text.Equal(arg, b"--port") && i + 1 < argc {
+            let v = str.as_bytes(os.argv(i + 1))
+            if parsePort(v).is_some() {
+                return appendBytes(out, 0, v)
+            }
+        } else if parsePort(arg).is_some() {
+            return appendBytes(out, 0, arg)
+        }
+        i += 1
+    }
+    let envPort = str.as_bytes(os.env("PORT") ?? "")
+    if parsePort(envPort).is_some() {
+        return appendBytes(out, 0, envPort)
+    }
+    return appendBytes(out, 0, b"8080")
+}
+
+func putU32LE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = (v & 0xffu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    out[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    out[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+// buildKdb1Payload writes a canonical 64-byte KDB1 frame matching crossbench:
+//   0..4   "KDB1" (0x3142444b LE)
+//   4..6   version=1, flags=0x10 (has revision)
+//   6..8   op_count=1
+//   8..12  revision=rev (u32le)
+//   12..24 OpHeader(target=0x01020304, val_len=36, key_len=4, op=1, flags=0)
+//   24..28 key "node"
+//   28..64 value pattern (deterministic ASCII bytes)
+func buildKdb1Payload(mut out: []mut u8, rev: u32) -> usize {
+    guard out.len >= KDB1_PAYLOAD_LEN else {
+        return 0
+    }
+    putU32LE(out, 0, 0x3142444bu32)
+    out[4] = 1u8
+    out[5] = 0x10u8
+    out[6] = 1u8
+    out[7] = 0u8
+    putU32LE(out, 8, rev)
+    putU32LE(out, 12, 0x01020304u32)
+    putU32LE(out, 16, 36u32)
+    out[20] = 4u8
+    out[21] = 0u8
+    out[22] = 1u8
+    out[23] = 0u8
+    out[24] = 110u8 // n
+    out[25] = 111u8 // o
+    out[26] = 100u8 // d
+    out[27] = 101u8 // e
+    for i in 0..36 {
+        out[28 + i] = (65 + (i % 26)) as u8
+    }
+    return KDB1_PAYLOAD_LEN
+}
+
+func hasPrefix(s: []u8, prefix: []u8) -> bool {
+    guard s.len >= prefix.len else {
+        return false
+    }
+    return text.Equal(s[0..prefix.len], prefix)
+}
+
+func extractRevParam(path: []u8) -> u32 {
+    let idx = text.IndexOfSub(path, b"rev=")
+    if idx < 0 {
+        return 0u32
+    }
+    let start = (idx as usize) + 4
+    if start >= path.len {
+        return 0u32
+    }
+    return parseU32(path[start..path.len])
+}
+
+func sendPlainNum(fd: i32, val: usize, keep: bool) -> bool uses /net:rw {
+    var body: [32]u8
+    let n = appendUsize(body[..], 0, val)
+    return server.SendKeepAlivePlain(fd, 200, b"", body[0..n], keep)
+}
+
+func closeAllHub(hub: &mut ws.ShardedHub) uses /net:rw {
+    for h in 0..ws.SHARDED_HUB_MAX_CLIENTS {
+        let fd = hub.GetFd(h)
+        if fd >= 0 {
+            net.close(fd)
+            hub.Remove(h)
+        }
+    }
+}
+
+func main() -> i32 uses /net:rw, /env:ro, /io/stdout:wo {
+    var portBuf: [16]u8
+    let portLen = resolvePort(portBuf[..])
+    if portLen == 0 || portLen > portBuf.len {
+        return 2
+    }
+    var addrBuf: [64]u8
+    var pos = appendBytes(addrBuf[..], 0, b"127.0.0.1:")
+    pos = appendBytes(addrBuf[..], pos, portBuf[0..portLen])
+    if pos > addrBuf.len {
+        return 2
+    }
+
+    let lnRes = net.listen(addrBuf[0..pos].as_str())
+    guard lnRes.err == 0 else {
+        return lnRes.err
+    }
+    let ln = lnRes.val
+    defer net.close(ln)
+
+    let portRes = net.local_port(ln)
+    guard portRes.err == 0 else {
+        return portRes.err
+    }
+    println("READY {}", portRes.val)
+
+    var hub: ws.ShardedHub
+    var reqBuf: [2048]u8
+    var hsBuf: [256]u8
+    var kdbBuf: [KDB1_PAYLOAD_LEN]u8
+    var running = true
+
+    while running {
+        let acc = net.accept_timeout(ln, 60000)
+        if acc.err != 0 {
+            break
+        }
+        let fd = acc.val
+        let reqOpt = server.Receive(fd, reqBuf[..], 5000)
+        if reqOpt.is_none() {
+            net.close(fd)
+            continue
+        }
+        let req = reqOpt.val
+        if hasPrefix(req.path, b"/ws") {
+            let reply = ws.Handshake(&req, hsBuf[..])
+            if reply.is_none() || !ws.Send(fd, reply.val) {
+                net.close(fd)
+                continue
+            }
+            let h = hub.Add(fd, 1u32)
+            if h.is_none() {
+                net.close(fd)
+            }
+        } else if hasPrefix(req.path, b"/count") {
+            let _ok = sendPlainNum(fd, hub.TotalCount(), false)
+            net.close(fd)
+        } else if hasPrefix(req.path, b"/trigger") {
+            // Serve persistent control commands on this dedicated socket so
+            // trigger latency never includes TCP handshake overhead.
+            var ctrlReq = req
+            var first = true
+            while true {
+                if !first {
+                    let nextOpt = server.Receive(fd, reqBuf[..], 30000)
+                    if nextOpt.is_none() {
+                        break
+                    }
+                    ctrlReq = nextOpt.val
+                }
+                first = false
+                if hasPrefix(ctrlReq.path, b"/trigger") {
+                    let rev = extractRevParam(ctrlReq.raw)
+                    let plen = buildKdb1Payload(kdbBuf[..], rev)
+                    let frame = ws.EncodeBroadcastFrame(ws.WS_OP_BIN, kdbBuf[0..plen])
+                    let stats = hub.BroadcastEncodedDropFailed(&frame, WS_WRITE_TIMEOUT_MS)
+                    if !sendPlainNum(fd, stats.sent, true) {
+                        break
+                    }
+                } else if hasPrefix(ctrlReq.path, b"/count") {
+                    if !sendPlainNum(fd, hub.TotalCount(), true) {
+                        break
+                    }
+                } else if hasPrefix(ctrlReq.path, b"/quit") {
+                    let _ok = server.SendKeepAlivePlain(fd, 200, b"", b"bye\n", false)
+                    running = false
+                    break
+                } else {
+                    let _ok = server.SendKeepAlivePlain(fd, 404, b"", b"not found\n", false)
+                    break
+                }
+            }
+            net.close(fd)
+        } else if hasPrefix(req.path, b"/quit") {
+            let _ok = server.SendKeepAlivePlain(fd, 200, b"", b"bye\n", false)
+            net.close(fd)
+            running = false
+        } else {
+            let _ok = server.SendKeepAlivePlain(fd, 404, b"", b"not found\n", false)
+            net.close(fd)
+        }
+    }
+    closeAllHub(&mut hub)
+    return 0
+}

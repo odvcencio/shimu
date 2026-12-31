@@ -1,0 +1,408 @@
+// shimu.net.ws — Scalable zero-alloc multi-bucket WebSocket hub (up to 4,096
+// concurrent clients) with O(1) add/remove and pre-encoded single-frame
+// broadcast fanout. Preserves the legacy 64-slot Hub API unchanged.
+pkg shimu.net.ws
+
+import (
+    "std/core"
+)
+
+const (
+    SHARDED_HUB_SHARDS: usize = 64
+    SHARD_SLOTS: usize = 64
+    SHARDED_HUB_MAX_CLIENTS: usize = SHARDED_HUB_SHARDS * SHARD_SLOTS
+    SHARDED_HUB_FRAME_SIZE: usize = 4096
+    SHARDED_HUB_FULL_MASK: u64 = 0xffffffffffffffffu64
+)
+
+// HubShard holds up to 64 WebSocket client descriptors with a 64-bit active
+// occupancy bitmap for O(1) slot allocation, removal, and sparse fanout.
+struct HubShard {
+    active: u64,
+    fds: [SHARD_SLOTS]i32,
+    room_id: [SHARD_SLOTS]u32,
+}
+
+// ShardedHub tracks up to 4,096 concurrent WebSocket clients across 64 fixed
+// 64-slot shards with zero heap allocation and O(1) Add/Remove by handle.
+// Handles encode `(shard << 6) | slot` in 0..4095.
+struct ShardedHub {
+    shards: [SHARDED_HUB_SHARDS]HubShard,
+    full_shards: u64,
+    total: usize,
+}
+
+// EncodedFrame stores a single pre-encoded unmasked RFC 6455 server frame so
+// broadcast fanout encodes the frame header once instead of per client.
+struct EncodedFrame {
+    buf: [SHARDED_HUB_FRAME_SIZE]u8,
+    len: usize,
+    valid: bool,
+}
+
+// BroadcastStats summarizes a single-frame fanout pass.
+struct BroadcastStats {
+    encode_ok: bool,
+    sent: usize,
+    failed: usize,
+}
+
+func ctzU64(x: u64) -> usize {
+    if x == 0u64 {
+        return 64
+    }
+    // Isolate lowest set bit: `x & -x`. All lower bits become 1 when subtracting 1.
+    let lowest = x & (0u64 - x)
+    return core.PopcountU64(lowest - 1u64) as usize
+}
+
+func makeHandle(shard: usize, slot: usize) -> usize {
+    return (shard << 6) | slot
+}
+
+func handleShard(handle: usize) -> usize {
+    return handle >> 6
+}
+
+func handleSlot(handle: usize) -> usize {
+    return handle & 63
+}
+
+func frameHeaderLen(payload_len: usize) -> usize {
+    if payload_len < 126 {
+        return 2
+    }
+    if payload_len <= 65535 {
+        return 4
+    }
+    return 10
+}
+
+// EncodeBroadcastFrame encodes a single FIN=1 unmasked RFC 6455 server frame
+// into a fixed stack-friendly struct for reuse across all target clients.
+// Rejects continuation opcode, reserved opcodes, control frames >125 B, and
+// payloads exceeding SHARDED_HUB_FRAME_SIZE.
+func EncodeBroadcastFrame(op: u8, data: []u8) -> EncodedFrame {
+    var frame: EncodedFrame
+    guard isValidOpcode(op) && op != WS_OP_CONT else {
+        return frame
+    }
+    if isControlOpcode(op) && data.len > 125 {
+        return frame
+    }
+    if op == WS_OP_CLOSE && data.len == 1 {
+        return frame
+    }
+    let hdrLen = frameHeaderLen(data.len)
+    guard hdrLen <= SHARDED_HUB_FRAME_SIZE && data.len <= SHARDED_HUB_FRAME_SIZE - hdrLen else {
+        return frame
+    }
+    let totalLen = hdrLen + data.len
+    guard ShardedFrameBoundsValid(hdrLen as u64, data.len as u64, totalLen as u64, SHARDED_HUB_FRAME_SIZE as u64) else {
+        return frame
+    }
+    let n = EncodeFrame(frame.buf[..], true, op, data, b"")
+    guard n > 0 && n <= SHARDED_HUB_FRAME_SIZE else {
+        return frame
+    }
+    frame.len = n
+    frame.valid = true
+    return frame
+}
+
+func (frame: &EncodedFrame) IsValid() -> bool {
+    return frame.valid && frame.len > 0 && frame.len <= SHARDED_HUB_FRAME_SIZE
+}
+
+// Add inserts fd into any non-full shard in O(1) time and returns its handle.
+// Callers must guarantee fd is not already registered in the hub.
+func (hub: &mut ShardedHub) Add(fd: i32, room_id: u32) -> ?usize {
+    guard fd >= 0 && hub.full_shards != SHARDED_HUB_FULL_MASK else {
+        return none
+    }
+    let shard = ctzU64(~hub.full_shards)
+    guard shard < SHARDED_HUB_SHARDS else {
+        return none
+    }
+    return hub.AddInShard(shard, fd, room_id)
+}
+
+// AddInShard inserts fd into a specific shard in O(1) time.
+func (hub: &mut ShardedHub) AddInShard(shard: usize, fd: i32, room_id: u32) -> ?usize {
+    guard fd >= 0 && shard < SHARDED_HUB_SHARDS else {
+        return none
+    }
+    let active = hub.shards[shard].active
+    guard active != SHARDED_HUB_FULL_MASK else {
+        return none
+    }
+    let slot = ctzU64(~active)
+    guard slot < SHARD_SLOTS else {
+        return none
+    }
+    let bit = 1u64 << (slot as u64)
+    let nextActive = active | bit
+    hub.shards[shard].active = nextActive
+    hub.shards[shard].fds[slot] = fd
+    hub.shards[shard].room_id[slot] = room_id
+    if nextActive == SHARDED_HUB_FULL_MASK {
+        hub.full_shards |= 1u64 << (shard as u64)
+    }
+    hub.total += 1
+    return some(makeHandle(shard, slot))
+}
+
+// Remove clears a client handle in O(1) time. Removing an empty or out-of-range
+// handle is a safe no-op.
+func (hub: &mut ShardedHub) Remove(handle: usize) {
+    let shard = handleShard(handle)
+    guard shard < SHARDED_HUB_SHARDS else {
+        return
+    }
+    let slot = handleSlot(handle)
+    let bit = 1u64 << (slot as u64)
+    let active = hub.shards[shard].active
+    guard (active & bit) != 0u64 else {
+        return
+    }
+    hub.shards[shard].active = active ^ bit
+    hub.shards[shard].fds[slot] = -1
+    hub.shards[shard].room_id[slot] = 0u32
+    hub.full_shards &= ~(1u64 << (shard as u64))
+    if hub.total > 0 {
+        hub.total -= 1
+    }
+}
+
+func (hub: &ShardedHub) TotalCount() -> usize {
+    return hub.total
+}
+
+func (hub: &ShardedHub) ShardCount(shard: usize) -> usize {
+    guard shard < SHARDED_HUB_SHARDS else {
+        return 0
+    }
+    return core.PopcountU64(hub.shards[shard].active) as usize
+}
+
+func (hub: &ShardedHub) IsOccupied(handle: usize) -> bool {
+    let shard = handleShard(handle)
+    guard shard < SHARDED_HUB_SHARDS else {
+        return false
+    }
+    let slot = handleSlot(handle)
+    return (hub.shards[shard].active & (1u64 << (slot as u64))) != 0u64
+}
+
+func (hub: &ShardedHub) GetFd(handle: usize) -> i32 {
+    guard hub.IsOccupied(handle) else {
+        return -1
+    }
+    return hub.shards[handleShard(handle)].fds[handleSlot(handle)]
+}
+
+func (hub: &ShardedHub) GetRoom(handle: usize) -> u32 {
+    guard hub.IsOccupied(handle) else {
+        return 0u32
+    }
+    return hub.shards[handleShard(handle)].room_id[handleSlot(handle)]
+}
+
+func (hub: &ShardedHub) FindByFd(fd: i32) -> ?usize {
+    guard fd >= 0 else {
+        return none
+    }
+    for s in 0..SHARDED_HUB_SHARDS {
+        var mask = hub.shards[s].active
+        while mask != 0u64 {
+            let slot = ctzU64(mask)
+            if hub.shards[s].fds[slot] == fd {
+                return some(makeHandle(s, slot))
+            }
+            mask &= mask - 1u64
+        }
+    }
+    return none
+}
+
+func writeFrameAll(fd: i32, packet: []u8, timeout_ms: i32) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < packet.len {
+        let w = net.write_timeout(fd, packet[sent..packet.len], timeout_ms)
+        if w.err != 0 || w.val == 0 {
+            return false
+        }
+        sent += w.val
+    }
+    return true
+}
+
+// BroadcastShardEncoded writes a pre-encoded frame to every active client in
+// one shard using sparse bit iteration, recording failed handles when
+// failed_out has capacity.
+func (hub: &ShardedHub) BroadcastShardEncoded(shard: usize, frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
+    guard frame.IsValid() else {
+        return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
+    }
+    guard shard < SHARDED_HUB_SHARDS else {
+        return BroadcastStats.{ encode_ok: true, sent: 0, failed: 0 }
+    }
+    let packet = frame.buf[0..frame.len]
+    var mask = hub.shards[shard].active
+    var sent: usize = 0
+    var failed: usize = 0
+    while mask != 0u64 {
+        let slot = ctzU64(mask)
+        let fd = hub.shards[shard].fds[slot]
+        if writeFrameAll(fd, packet, timeout_ms) {
+            sent += 1
+        } else {
+            if failed < failed_out.len {
+                failed_out[failed] = makeHandle(shard, slot)
+            }
+            failed += 1
+        }
+        mask &= mask - 1u64
+    }
+    return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
+}
+
+// BroadcastAllCollectFailed writes a single pre-encoded frame to every active
+// client across all shards, recording failed handles in failed_out so callers
+// can close and Remove broken sockets before sending again.
+func (hub: &ShardedHub) BroadcastAllCollectFailed(frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
+    guard frame.IsValid() else {
+        return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
+    }
+    let packet = frame.buf[0..frame.len]
+    var sent: usize = 0
+    var failed: usize = 0
+    for s in 0..SHARDED_HUB_SHARDS {
+        var mask = hub.shards[s].active
+        while mask != 0u64 {
+            let slot = ctzU64(mask)
+            let fd = hub.shards[s].fds[slot]
+            if writeFrameAll(fd, packet, timeout_ms) {
+                sent += 1
+            } else {
+                if failed < failed_out.len {
+                    failed_out[failed] = makeHandle(s, slot)
+                }
+                failed += 1
+            }
+            mask &= mask - 1u64
+        }
+    }
+    return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
+}
+
+// BroadcastRoomCollectFailed writes a single pre-encoded frame to active clients
+// in room_id, recording failed handles in failed_out so callers can close and
+// Remove broken sockets cleanly.
+func (hub: &ShardedHub) BroadcastRoomCollectFailed(room_id: u32, frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
+    guard frame.IsValid() else {
+        return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
+    }
+    let packet = frame.buf[0..frame.len]
+    var sent: usize = 0
+    var failed: usize = 0
+    for s in 0..SHARDED_HUB_SHARDS {
+        var mask = hub.shards[s].active
+        while mask != 0u64 {
+            let slot = ctzU64(mask)
+            if hub.shards[s].room_id[slot] == room_id {
+                let fd = hub.shards[s].fds[slot]
+                if writeFrameAll(fd, packet, timeout_ms) {
+                    sent += 1
+                } else {
+                    if failed < failed_out.len {
+                        failed_out[failed] = makeHandle(s, slot)
+                    }
+                    failed += 1
+                }
+            }
+            mask &= mask - 1u64
+        }
+    }
+    return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
+}
+
+// RemoveAndCloseFailed closes the socket and removes every recorded handle from
+// the hub so subsequent broadcasts never append onto a partial frame.
+func (hub: &mut ShardedHub) RemoveAndCloseFailed(failed_handles: []usize, count: usize) uses /net:rw {
+    var limit = count
+    if limit > failed_handles.len {
+        limit = failed_handles.len
+    }
+    for i in 0..limit {
+        let h = failed_handles[i]
+        let fd = hub.GetFd(h)
+        if fd >= 0 {
+            net.close(fd)
+        }
+        hub.Remove(h)
+    }
+}
+
+// BroadcastEncodedDropFailed fans out a single pre-encoded frame to all active
+// clients and immediately closes & deregisters any socket whose write fails or
+// is partial, preventing subsequent broadcasts from corrupting framing.
+func (hub: &mut ShardedHub) BroadcastEncodedDropFailed(frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+    guard frame.IsValid() else {
+        return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
+    }
+    let packet = frame.buf[0..frame.len]
+    var sent: usize = 0
+    var failed: usize = 0
+    for s in 0..SHARDED_HUB_SHARDS {
+        var mask = hub.shards[s].active
+        while mask != 0u64 {
+            let slot = ctzU64(mask)
+            let fd = hub.shards[s].fds[slot]
+            if writeFrameAll(fd, packet, timeout_ms) {
+                sent += 1
+            } else {
+                net.close(fd)
+                hub.Remove(makeHandle(s, slot))
+                failed += 1
+            }
+            mask &= mask - 1u64
+        }
+    }
+    return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
+}
+
+// BroadcastEncodedWithTimeout fans out a single pre-encoded frame to every
+// active client across all shards without re-encoding headers per client.
+func (hub: &ShardedHub) BroadcastEncodedWithTimeout(frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+    var empty: [0]usize
+    return hub.BroadcastAllCollectFailed(frame, timeout_ms, empty[..])
+}
+
+// BroadcastEncoded writes a single pre-encoded frame to all active clients
+// with a non-blocking immediate write attempt (timeout_ms = 0).
+func (hub: &ShardedHub) BroadcastEncoded(frame: &EncodedFrame) -> BroadcastStats uses /net:rw {
+    return hub.BroadcastEncodedWithTimeout(frame, 0)
+}
+
+// BroadcastRoomEncoded writes a single pre-encoded frame only to active clients
+// belonging to room_id.
+func (hub: &ShardedHub) BroadcastRoomEncoded(room_id: u32, frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+    var empty: [0]usize
+    return hub.BroadcastRoomCollectFailed(room_id, frame, timeout_ms, empty[..])
+}
+
+func ShardedFrameBoundsValid(hdr_len: u64, payload_len: u64, total_len: u64, max_cap: u64) -> bool {
+    return max_cap > 0u64 && max_cap <= 65536u64 && hdr_len >= 2u64 && hdr_len <= 14u64 && hdr_len <= max_cap && payload_len <= max_cap && total_len >= hdr_len && total_len >= payload_len && total_len <= max_cap
+}
+
+// Note: total_len == hdr_len + payload_len is enforced at runtime in
+// EncodeBroadcastFrame (after checked subtraction); Kuda v0.23.0's SMT solver
+// proves the pure-comparison frame bounds below over ShardedFrameBoundsValid.
+verify "ShardedHub frame encoding stays strictly within SHARDED_HUB_FRAME_SIZE"(hdr_len: u64, payload_len: u64, total_len: u64) {
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || hdr_len >= 2u64, "RFC 6455 header >= 2 bytes")
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || hdr_len <= 14u64, "RFC 6455 header <= 14 bytes")
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || total_len >= hdr_len, "no overflow past header")
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || total_len >= payload_len, "no overflow past payload")
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || total_len <= 4096u64, "encoded frame never overflows SHARDED_HUB_FRAME_SIZE")
+}

@@ -1,6 +1,14 @@
-// bench/compete/cross/servers/shimu_srv — Minimal native Kuda HTTP/1.1
-// keep-alive server using shimu.net.server + std.http for cross-framework
-// loopback benchmarking.
+// bench/compete/cross/servers/shimu_srv — Native Kuda HTTP/1.1 keep-alive
+// server using shimu.net.server PreparedResponse fast path + std.http.
+//
+// Supports two guarded worker topologies:
+//   - Poll-safe default (64 workers): 8 groups x 8 workers = 74 total tasks
+//     (fits inside both --io=poll 128-task and --io=uring 4,096-task limits).
+//   - io_uring scaled (--workers 128): 16 groups x 8 workers = 146 total tasks
+//     (MUST only be launched on binaries built with --io=uring).
+//
+// Supports --minimal-headers to opt into HeaderMode.MinimalHeaders for
+// equal-header parity benchmarking while defaulting to hardened security headers.
 pkg main
 
 import (
@@ -9,14 +17,11 @@ import (
     shimu.net.server
 )
 
-// Single source of truth for the spawned worker topology: 8 groups x 8 workers
-// = 64 workers (74 total tasks incl. main + Accept), fitting inside both
-// --io=poll (128 tasks) and --io=uring (4,096 tasks).
-// Sentinel shutdown is cooperative and drains between connections; active
-// keep-alive clients with max_requests == 0 must close or hit idle_timeout_ms.
-const WORKER_GROUPS: usize = 8
+const WORKER_GROUPS_POLL: usize = 8
+const WORKER_GROUPS_URING: usize = 16
 const WORKERS_PER_GROUP: usize = 8
-const WORKER_COUNT: usize = WORKER_GROUPS * WORKERS_PER_GROUP
+const WORKER_COUNT_POLL: usize = WORKER_GROUPS_POLL * WORKERS_PER_GROUP
+const WORKER_COUNT_URING: usize = WORKER_GROUPS_URING * WORKERS_PER_GROUP
 const ACCEPT_QUEUE_CAP: usize = 256
 
 func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
@@ -46,7 +51,18 @@ func parsePort(raw: []u8) -> ?u16 {
     return some(val as u16)
 }
 
-func resolvePort(mut out: []mut u8) -> usize uses /env:ro {
+struct ServerFlags {
+    port_len: usize,
+    minimal_headers: bool,
+    workers: usize,
+}
+
+func parseFlags(mut portOut: []mut u8) -> ServerFlags uses /env:ro {
+    var flags = ServerFlags.{
+        port_len: 0,
+        minimal_headers: false,
+        workers: WORKER_COUNT_POLL,
+    }
     let argc = os.argc()
     var i: usize = 1
     while i < argc {
@@ -54,25 +70,51 @@ func resolvePort(mut out: []mut u8) -> usize uses /env:ro {
         if text.Equal(arg, b"--port") && i + 1 < argc {
             let v = str.as_bytes(os.argv(i + 1))
             if parsePort(v).is_some() {
-                return appendBytes(out, 0, v)
+                flags.port_len = appendBytes(portOut, 0, v)
             }
+            i += 1
+        } else if text.Equal(arg, b"--minimal-headers") {
+            flags.minimal_headers = true
+        } else if text.Equal(arg, b"--workers") && i + 1 < argc {
+            let v = str.as_bytes(os.argv(i + 1))
+            if text.Equal(v, b"128") {
+                flags.workers = WORKER_COUNT_URING
+            } else if text.Equal(v, b"64") {
+                flags.workers = WORKER_COUNT_POLL
+            } else {
+                flags.workers = 0
+            }
+            i += 1
         } else if parsePort(arg).is_some() {
-            return appendBytes(out, 0, arg)
+            flags.port_len = appendBytes(portOut, 0, arg)
         }
         i += 1
     }
-    let envPort = str.as_bytes(os.env("PORT") ?? "")
-    if parsePort(envPort).is_some() {
-        return appendBytes(out, 0, envPort)
+    if flags.port_len == 0 {
+        let envPort = str.as_bytes(os.env("PORT") ?? "")
+        if parsePort(envPort).is_some() {
+            flags.port_len = appendBytes(portOut, 0, envPort)
+        } else {
+            flags.port_len = appendBytes(portOut, 0, b"8080")
+        }
     }
-    return appendBytes(out, 0, b"8080")
+    return flags
 }
 
-func serveWorker(clients: chan<i32>) uses /net:rw {
+func serveWorker(clients: chan<i32>, minimalHeaders: bool) uses /net:rw {
     let indexHtml = b"<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Shimu Cross-Framework Loopback Benchmark</title>\n</head>\n<body>\n<header><h1>Cross-Framework Benchmark</h1></header>\n<main>\n<p>Identical HTTP/1.1 loopback payload served byte-for-byte across native runtimes.</p>\n<ul>\n<li>Item 1: alpha (active)</li>\n<li>Item 2: beta (active)</li>\n<li>Item 3: gamma (idle)</li>\n</ul>\n</main>\n<footer><span>v1.0</span></footer>\n</body>\n</html>\n"
     let apiJson = b"{\"service\":\"shimu-cross-bench\",\"status\":\"ok\",\"items\":[{\"id\":1,\"name\":\"alpha\",\"active\":true},{\"id\":2,\"name\":\"beta\",\"active\":true},{\"id\":3,\"name\":\"gamma\",\"active\":false}],\"version\":\"1.0\"}"
     let healthTxt = b"ok\n"
     let notFoundTxt = b"not found\n"
+
+    let mode: server.HeaderMode = if minimalHeaders { .MinimalHeaders } else { .DefaultHeaders }
+    let indexResp = server.PrepareKeepAliveResponseWithMode(200, b"text/html; charset=utf-8", b"", indexHtml, mode)
+    let jsonResp = server.PrepareKeepAliveResponseWithMode(200, b"application/json", b"", apiJson, mode)
+    let healthResp = server.PrepareKeepAliveResponseWithMode(200, b"text/plain; charset=utf-8", b"", healthTxt, mode)
+    let notFoundResp = server.PrepareKeepAliveResponseWithMode(404, b"text/plain; charset=utf-8", b"", notFoundTxt, mode)
+    guard indexResp.IsValid() && jsonResp.IsValid() && healthResp.IsValid() && notFoundResp.IsValid() else {
+        return
+    }
 
     let pol = server.ConnectionPolicy.{
         max_requests: 0,
@@ -94,14 +136,31 @@ func serveWorker(clients: chan<i32>) uses /net:rw {
             let req = reqOpt.val
             let keep = server.ShouldKeepAlive(&req, served + 1, &pol)
             var ok = false
+            let isHead = req.method == .Head
             if req.Is(.Get, b"/") {
-                ok = server.SendKeepAliveBytes(req.fd, 200, b"text/html; charset=utf-8", b"", indexHtml, keep)
+                if isHead {
+                    ok = server.SendPreparedHead(req.fd, &indexResp, keep)
+                } else {
+                    ok = server.SendPrepared(req.fd, &indexResp, keep)
+                }
             } else if req.Is(.Get, b"/api/json") {
-                ok = server.SendKeepAliveBytes(req.fd, 200, b"application/json", b"", apiJson, keep)
+                if isHead {
+                    ok = server.SendPreparedHead(req.fd, &jsonResp, keep)
+                } else {
+                    ok = server.SendPrepared(req.fd, &jsonResp, keep)
+                }
             } else if req.Is(.Get, b"/health") {
-                ok = server.SendKeepAlivePlain(req.fd, 200, b"", healthTxt, keep)
+                if isHead {
+                    ok = server.SendPreparedHead(req.fd, &healthResp, keep)
+                } else {
+                    ok = server.SendPrepared(req.fd, &healthResp, keep)
+                }
             } else {
-                ok = server.SendKeepAlivePlain(req.fd, 404, b"", notFoundTxt, keep)
+                if isHead {
+                    ok = server.SendPreparedHead(req.fd, &notFoundResp, keep)
+                } else {
+                    ok = server.SendPrepared(req.fd, &notFoundResp, keep)
+                }
             }
             served += 1
             if !ok || !keep {
@@ -112,29 +171,59 @@ func serveWorker(clients: chan<i32>) uses /net:rw {
     }
 }
 
-func serveGroup8(clients: chan<i32>) uses /net:rw {
+func serveGroup8(clients: chan<i32>, minimalHeaders: bool) uses /net:rw {
     par {
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
-        { serveWorker(clients) }
+        { serveWorker(clients, minimalHeaders) }
+        { serveWorker(clients, minimalHeaders) }
+        { serveWorker(clients, minimalHeaders) }
+        { serveWorker(clients, minimalHeaders) }
+        { serveWorker(clients, minimalHeaders) }
+        { serveWorker(clients, minimalHeaders) }
+        { serveWorker(clients, minimalHeaders) }
+        { serveWorker(clients, minimalHeaders) }
     }
 }
 
-func main() -> i32 uses /net:rw, /env:ro, /io/stdout:wo {
+// hasLiveIoUring inspects /proc/self/fd/3..31 for anon_inode:[io_uring] so a
+// binary compiled with --io=poll (or running on a kernel that fell back to
+// ppoll) can NEVER exceed the 128-task --io=poll limit even with --workers 128.
+func hasLiveIoUring() -> bool uses /fs:ro {
+    var pathBuf: [32]u8
+    var linkBuf: [128]u8
+    for fd in 3..32 {
+        var pos = appendBytes(pathBuf[..], 0, b"/proc/self/fd/")
+        if fd >= 10 {
+            pathBuf[pos] = (48 + (fd / 10)) as u8
+            pos += 1
+        }
+        pathBuf[pos] = (48 + (fd % 10)) as u8
+        pos += 1
+        let r = fs.readlink(pathBuf[0..pos].as_str(), linkBuf[..])
+        if r.err == 0 && text.IndexOfSub(linkBuf[0..r.val], b"[io_uring]") >= 0 {
+            return true
+        }
+    }
+    return false
+}
+
+func main() -> i32 uses /net:rw, /env:ro, /fs:ro, /io/stdout:wo {
     var portBuf: [16]u8
-    let portLen = resolvePort(portBuf[..])
-    if portLen == 0 || portLen > portBuf.len {
+    let flags = parseFlags(portBuf[..])
+    if flags.port_len == 0 || flags.port_len > portBuf.len {
+        return 2
+    }
+    if flags.workers != WORKER_COUNT_POLL && flags.workers != WORKER_COUNT_URING {
+        return 2
+    }
+    // Fail closed if --workers 128 was requested on a poll-mode binary or a
+    // kernel without live io_uring rings.
+    if flags.workers == WORKER_COUNT_URING && !hasLiveIoUring() {
         return 2
     }
 
     var addrBuf: [64]u8
     var pos = appendBytes(addrBuf[..], 0, b"127.0.0.1:")
-    pos = appendBytes(addrBuf[..], pos, portBuf[0..portLen])
+    pos = appendBytes(addrBuf[..], pos, portBuf[0..flags.port_len])
     if pos > addrBuf.len {
         return 2
     }
@@ -150,34 +239,68 @@ func main() -> i32 uses /net:rw, /env:ro, /io/stdout:wo {
     guard localPortRes.err == 0 else {
         return localPortRes.err
     }
-    println("READY {}", localPortRes.val)
 
-    let cfg = server.PoolConfig.{
-        workers: WORKER_COUNT,
+    let pollCfg = server.PoolConfig.{
+        workers: WORKER_COUNT_POLL,
         queue_cap: ACCEPT_QUEUE_CAP,
         accept_timeout_ms: server.DEFAULT_ACCEPT_TIMEOUT_MS,
         policy: server.DefaultConnectionPolicy(),
     }
-    guard server.ValidPoolConfig(&cfg) && server.GroupedFanoutFits(WORKER_COUNT, WORKERS_PER_GROUP, server.POLL_RUNTIME_TASK_LIMIT) else {
+    let uringCfg = server.PoolConfig.{
+        workers: WORKER_COUNT_URING,
+        queue_cap: ACCEPT_QUEUE_CAP,
+        accept_timeout_ms: server.DEFAULT_ACCEPT_TIMEOUT_MS,
+        policy: server.DefaultConnectionPolicy(),
+    }
+    guard server.ValidPoolConfig(&pollCfg) && server.GroupedFanoutFits(WORKER_COUNT_POLL, WORKERS_PER_GROUP, server.POLL_RUNTIME_TASK_LIMIT) else {
         return 2
     }
-    // Guard against constant drift relative to the hardcoded 8x8 par topology
-    // and the KD2415 literal channel capacity below.
-    guard WORKER_GROUPS == 8 && WORKERS_PER_GROUP == 8 && ACCEPT_QUEUE_CAP == 256 else {
+    guard server.ValidUringPoolConfig(&uringCfg) && server.GroupedFanoutFits(WORKER_COUNT_URING, WORKERS_PER_GROUP, server.URING_RUNTIME_TASK_LIMIT) else {
         return 2
     }
+    // Guard against constant drift relative to the hardcoded 8x8 / 16x8 par
+    // topologies and the KD2415 literal channel capacity below.
+    guard WORKER_GROUPS_POLL == 8 && WORKER_GROUPS_URING == 16 && WORKERS_PER_GROUP == 8 && ACCEPT_QUEUE_CAP == 256 else {
+        return 2
+    }
+
+    println("READY {}", localPortRes.val)
+
+    let minimal = flags.minimal_headers
     let clients = chan<i32>(256)
     var acceptStatus: i32 = 0
-    par {
-        { acceptStatus = server.AcceptWithTimeout(&ln, clients, WORKER_COUNT, 0, cfg.accept_timeout_ms) }
-        { serveGroup8(clients) }
-        { serveGroup8(clients) }
-        { serveGroup8(clients) }
-        { serveGroup8(clients) }
-        { serveGroup8(clients) }
-        { serveGroup8(clients) }
-        { serveGroup8(clients) }
-        { serveGroup8(clients) }
+    if flags.workers == WORKER_COUNT_URING {
+        par {
+            { acceptStatus = server.AcceptWithTimeout(&ln, clients, WORKER_COUNT_URING, 0, uringCfg.accept_timeout_ms) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+        }
+    } else {
+        par {
+            { acceptStatus = server.AcceptWithTimeout(&ln, clients, WORKER_COUNT_POLL, 0, pollCfg.accept_timeout_ms) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+            { serveGroup8(clients, minimal) }
+        }
     }
     if acceptStatus != 0 {
         return acceptStatus

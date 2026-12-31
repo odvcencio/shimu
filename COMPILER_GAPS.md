@@ -2,30 +2,24 @@
 
 Status verified against **Kuda `v0.23.0`** (`79871660`, including PRs `#427–#430`, `#473`, `#484`, `#494`, `#497–#500`, `#502`, `#503`, `#510`, `#511`, `#515`, and `#517`) on Linux amd64.
 
-The [documentation site](site/README.md), `examples/kdm_app`, `examples/markup`, and Shimu's Cycle 1–4 packages all build, verify, and test cleanly with native Kuda.
+**0 legacy compiler gaps remain open on Kuda `v0.23.0`.**
+
+The [documentation site](site/README.md), `examples/kdm_app`, `examples/markup`, `examples/shimu-app`, and Shimu's Cycle 1–4 packages all build, verify, and test cleanly with native Kuda.
 
 ```sh
 kuda check site/pages
 kuda test examples/kdm_app
 kuda run examples/markup
+kuda run examples/shimu-app
+kuda test examples/shimu-app
+kuda build --target=wasm32 examples/shimu-app client.wasm
 ```
 
-## Still open in Kuda `v0.23.0` (`79871660`)
+## By-design target boundaries in Kuda `v0.23.0` (`79871660`)
 
-### 1. Host-capability packages on `--target=wasm32` (by design)
+### Host-capability packages on `--target=wasm32` (intentional)
 
-Single-file and directory `--target=wasm32` builds link pure `std.text` and `std.json` (including qualified imports, selective imports with aliases, constant-only imports, local `const` shadowing, and full `T ! E` / `void ! E` error unions such as `std.json.ReadU64`) with zero Wasm imports (`kuda#511`, `kuda#515`). Host-capability packages such as `std.http` remain intentionally rejected with `cannot link trusted package import`.
-
-### 2. Legacy `--target=js --browser-runtime` flag
-
-The older [Facet example](examples/shimu-app/client.kd) references two JS runtime bundles emitted by the retired Go-based compiler's `--target=js --browser-runtime` and `--gpu-runtime` flags. Native Kuda replaces these with `--target=browser [--compact]` (`x.browser`).
-
-```text
-$ kuda build --target=js --browser-runtime -o boot.js
-kuda: unknown flag "--browser-runtime" for "kuda build"
-```
-
-New apps use the pure-Kuda generated modules in [`web/runtime/`](web/runtime) and `kuda run cmd/browser` instead.
+Single-file and directory `--target=wasm32` builds link pure `std.text` and `std.json` (including qualified imports, selective imports with aliases, constant-only imports, local `const` shadowing, and full `T ! E` / `void ! E` error unions such as `std.json.ReadU64`) with zero Wasm imports (`kuda#511`, `kuda#515`). Host-capability and trusted native packages such as `std.http` or `std.scene3d` remain intentionally rejected on freestanding `--target=wasm32` with `cannot link trusted package import`.
 
 ## Resolved since Kuda `0.18.0`
 
@@ -33,6 +27,7 @@ Every item below was checked against Kuda `v0.23.0` (`79871660`) and is no longe
 
 | Former gap / upstream item | Resolution in Kuda `v0.23.0` |
 | --- | --- |
+| Legacy `--target=js --browser-runtime` / `--gpu-runtime` flags | **RESOLVED**: [`examples/shimu-app`](examples/shimu-app/README.md) migrated to native Kuda `--target=wasm32` + pure-Kuda [`web/runtime/`](web/runtime) (`kuda run cmd/browser -- --check`) with zero Wasm imports; 0 legacy compiler gaps remain |
 | `--target=wasm32` selective imports & aliases | **RESOLVED** (`#515`, `79871660`): `WasmLinkBindSelect`/`lw_select` with aliases, constant-only imports, local `const` shadowing, and aliased error enums in `fail`/`match` (47/47 `test_kudac_wasm_std`) |
 | `--target=wasm32` error-union (`!T` / `void ! E`, `json.ReadU64`) | **RESOLVED** (`#515`, `79871660`): full `T ! E` and `void ! E` lowering, explicit local `! E` annotations, `IR_STMT_TRAP`, and `u64` size/frame overflow checks |
 | `gpu.dispatch_spirv` native `KD2415` in `stdlib/render` | **RESOLVED** (`#515`, `79871660`): fallback stub in `runtime/system.kd` with `/gpu:rw` Vulkan override (`check stdlib/render`: `515 declarations`) |

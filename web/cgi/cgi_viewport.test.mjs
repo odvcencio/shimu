@@ -993,3 +993,198 @@ test('Descriptor/limit validation, full zero-count dummy buffers, lazy init from
     restoreGlobals(saved);
   }
 });
+
+test('SVGF denoise toggle, physical sky POST /api/cgi/sky, and SSE farm tile stream', async () => {
+  const dom = makeFakeDom();
+  const denoiseEl = makeFakeElement('input');
+  const skyElevEl = makeFakeElement('input');
+  const skyAzimEl = makeFakeElement('input');
+  const skyTurbEl = makeFakeElement('input');
+  const skyApplyEl = makeFakeElement('button');
+  const streamBtnEl = makeFakeElement('button');
+  const streamHudEl = makeFakeElement('code');
+  skyElevEl.value = '55';
+  skyAzimEl.value = '120';
+  skyTurbEl.value = '3.5';
+  const origQs = dom.root.querySelector;
+  dom.root.querySelector = (sel) => {
+    if (sel === '[data-cgi-denoise]') return denoiseEl;
+    if (sel === '[data-cgi-sky-elev]') return skyElevEl;
+    if (sel === '[data-cgi-sky-azim]') return skyAzimEl;
+    if (sel === '[data-cgi-sky-turb]') return skyTurbEl;
+    if (sel === '[data-cgi-sky-apply]') return skyApplyEl;
+    if (sel === '[data-cgi-stream-btn]') return streamBtnEl;
+    if (sel === '[data-cgi-stream-hud]') return streamHudEl;
+    return origQs(sel);
+  };
+  const calls = [];
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, method: init?.method || 'GET', body: init?.body || '' });
+    if (url.includes('/cgi/sky')) {
+      return { ok: true, json: async () => ({ ok: true, enabled: true, envWidth: 32, envHeight: 16 }) };
+    }
+    if (url.includes('/cgi/stream')) {
+      const sse = [
+        'event: tile',
+        'data: {"tileIndex":0,"totalTiles":4,"workerId":0,"x":0,"y":0,"w":16,"h":16,"samplesTaken":512,"done":false}',
+        '',
+        'event: tile',
+        'data: {"tileIndex":1,"totalTiles":4,"workerId":1,"x":16,"y":0,"w":16,"h":16,"samplesTaken":512,"done":false}',
+        '',
+        'event: done',
+        'data: {"tilesDone":2,"totalTiles":4,"samplesDone":1024,"complete":true}',
+        '',
+      ].join('\n');
+      return { ok: true, text: async () => sse };
+    }
+    const px = new Uint8Array(4 * 4 * 4);
+    px.fill(128);
+    return {
+      ok: true,
+      headers: { get: (k) => (k === 'X-CGI-Width' || k === 'X-CGI-Height' ? '4' : null) },
+      arrayBuffer: async () => px.buffer,
+    };
+  };
+  try {
+    const vp = mountCgiViewport(dom.root, { apiBase: '/api' });
+    await vp.ready;
+    vp.setDenoise(true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(vp.state.denoise, true);
+    assert.equal(dom.root.getAttribute('data-cgi-denoise'), 'true');
+    assert.ok(calls.some((c) => c.url.includes('denoise=1')));
+
+    const skyRes = await vp.applySky(55, 120, 3.5);
+    assert.equal(skyRes.enabled, true);
+    assert.equal(dom.root.getAttribute('data-cgi-sky-elev'), '55');
+    assert.ok(calls.some((c) => c.url.includes('/cgi/sky') && c.method === 'POST'));
+
+    const tiles = await vp.startStream();
+    assert.equal(tiles, 2);
+    assert.equal(vp.state.streamDone, true);
+    assert.equal(streamHudEl.textContent, '2/4 tiles');
+    vp.destroy();
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('incremental SSE ReadableStream parses chunks and handles event: error without false completion', async () => {
+  const dom = makeFakeDom();
+  const streamHudEl = makeFakeElement('code');
+  const origQs = dom.root.querySelector;
+  dom.root.querySelector = (sel) => (sel === '[data-cgi-stream-hud]' ? streamHudEl : origQs(sel));
+  const savedFetch = globalThis.fetch;
+  const enc = new TextEncoder();
+  const makeChunkStream = (chunks) => {
+    let i = 0;
+    return {
+      getReader() {
+        return {
+          async read() {
+            if (i >= chunks.length) return { done: true, value: undefined };
+            return { done: false, value: enc.encode(chunks[i++]) };
+          },
+        };
+      },
+    };
+  };
+  let mode = 'ok';
+  globalThis.fetch = async (url) => {
+    if (url.includes('/cgi/stream')) {
+      if (mode === 'ok') {
+        return {
+          ok: true,
+          body: makeChunkStream([
+            'event: tile\ndata: {"tileIndex":0,"totalTiles":2,',
+            '"workerId":0,"x":0,"y":0,"w":16,"h":16,"samplesTaken":512,"done":false}\n\n',
+            'event: tile\ndata: {"tileIndex":1,"totalTiles":2,"workerId":1,"x":16,"y":0,"w":16,"h":16,"samplesTaken":512,"done":true}\n\n',
+            'event: done\ndata: {"tilesDone":2,"totalTiles":2,"samplesDone":1024,"complete":true}\n\n',
+          ]),
+        };
+      }
+      return {
+        ok: true,
+        body: makeChunkStream([
+          'event: tile\ndata: {"tileIndex":0,"totalTiles":2,"workerId":0,"x":0,"y":0,"w":16,"h":16,"samplesTaken":512,"done":false}\n\n',
+          'event: error\ndata: {"error":"tile_failed","complete":false}\n\n',
+        ]),
+      };
+    }
+    const px = new Uint8Array(4 * 4 * 4);
+    px.fill(100);
+    return {
+      ok: true,
+      headers: { get: (k) => (k === 'X-CGI-Width' || k === 'X-CGI-Height' ? '4' : null) },
+      arrayBuffer: async () => px.buffer,
+    };
+  };
+  try {
+    const vp = mountCgiViewport(dom.root, { apiBase: '/api' });
+    await vp.ready;
+    const tOk = await vp.startStream();
+    assert.equal(tOk, 2);
+    assert.equal(vp.state.streamDone, true);
+    assert.equal(vp.state.streamError, false);
+    assert.equal(streamHudEl.textContent, '2/2 tiles');
+
+    mode = 'err';
+    const tErr = await vp.startStream();
+    assert.equal(tErr, 1);
+    assert.equal(vp.state.streamDone, false);
+    assert.equal(vp.state.streamError, true);
+    assert.equal(streamHudEl.textContent, 'error');
+    vp.destroy();
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('overlapping SSE streams abort/ignore stale stream without double-counting', async () => {
+  const dom = makeFakeDom();
+  const streamHudEl = makeFakeElement('code');
+  const origQs = dom.root.querySelector;
+  dom.root.querySelector = (sel) => (sel === '[data-cgi-stream-hud]' ? streamHudEl : origQs(sel));
+  const savedFetch = globalThis.fetch;
+  let releaseFirst = null;
+  const firstReady = new Promise((res) => { releaseFirst = res; });
+  let reqIdx = 0;
+  globalThis.fetch = async (url) => {
+    if (url.includes('/cgi/stream')) {
+      reqIdx += 1;
+      const idx = reqIdx;
+      if (idx === 1) {
+        return {
+          ok: true,
+          text: () => firstReady.then(() => 'event: tile\ndata: {"tileIndex":0,"totalTiles":2}\n\nevent: tile\ndata: {"tileIndex":1,"totalTiles":2}\n\n'),
+        };
+      }
+      return {
+        ok: true,
+        text: async () => 'event: tile\ndata: {"tileIndex":0,"totalTiles":2}\n\nevent: tile\ndata: {"tileIndex":1,"totalTiles":2}\n\nevent: done\ndata: {"tilesDone":2,"totalTiles":2,"complete":true}\n\n',
+      };
+    }
+    const px = new Uint8Array(4 * 4 * 4);
+    px.fill(100);
+    return {
+      ok: true,
+      headers: { get: (k) => (k === 'X-CGI-Width' || k === 'X-CGI-Height' ? '4' : null) },
+      arrayBuffer: async () => px.buffer,
+    };
+  };
+  try {
+    const vp = mountCgiViewport(dom.root, { apiBase: '/api' });
+    await vp.ready;
+    const p1 = vp.startStream();
+    const p2 = vp.startStream();
+    await p2;
+    releaseFirst();
+    await p1;
+    assert.equal(vp.state.streamTiles, 2);
+    assert.equal(streamHudEl.textContent, '2/2 tiles');
+    vp.destroy();
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
