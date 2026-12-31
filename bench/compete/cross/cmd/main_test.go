@@ -261,3 +261,35 @@ func TestWsFanoutHelpers(t *testing.T) {
 		t.Fatalf("expected error for tier 0")
 	}
 }
+
+func TestAggregateColdBurstsMedian(t *testing.T) {
+	rounds := []ColdBurstResult{
+		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 1000, ElapsedMS: 128, LaunchSkewMaxUS: 900, Latency: LatencyStats{P99US: 9000}},
+		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 3000, ElapsedMS: 42, LaunchSkewMaxUS: 500, Latency: LatencyStats{P99US: 5000}},
+		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 2000, ElapsedMS: 64, LaunchSkewMaxUS: 700, Latency: LatencyStats{P99US: 7000}},
+	}
+	agg := aggregateColdBursts(rounds)
+	if !agg.Complete || agg.Rounds != 3 {
+		t.Fatalf("unexpected agg state: complete=%v rounds=%d", agg.Complete, agg.Rounds)
+	}
+	if agg.ReqPerSec != 2000 || agg.MinReqPerSec != 1000 || agg.MaxReqPerSec != 3000 {
+		t.Fatalf("rps stats: got med=%.0f min=%.0f max=%.0f", agg.ReqPerSec, agg.MinReqPerSec, agg.MaxReqPerSec)
+	}
+	if agg.MedianP99US != 7000 || agg.Latency.P99US != 7000 {
+		t.Fatalf("p99 median: got %.0f / %.0f want 7000", agg.MedianP99US, agg.Latency.P99US)
+	}
+	if agg.MedianSkewUS != 700 || agg.LaunchSkewMaxUS != 700 {
+		t.Fatalf("skew median: got %.0f / %.0f want 700", agg.MedianSkewUS, agg.LaunchSkewMaxUS)
+	}
+}
+
+func TestGenerateTempP256CertPEM(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath, pool, err := generateTempP256CertPEM(dir)
+	if err != nil {
+		t.Fatalf("generateTempP256CertPEM: %v", err)
+	}
+	if certPath == "" || keyPath == "" || pool == nil {
+		t.Fatalf("expected non-empty cert, key, and pool")
+	}
+}

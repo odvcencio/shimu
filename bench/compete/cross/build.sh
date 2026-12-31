@@ -27,6 +27,7 @@ if ! (cd "${REPO_ROOT}" && "${KUDA_BIN}" build -O2 "--io=${SHIMU_IO_MODE}" -o "$
   fi
 fi
 (cd "${REPO_ROOT}" && "${KUDA_BIN}" build -O2 "--io=${SHIMU_IO_MODE}" -o "${ROOT}/bin/shimu_ws" ./bench/compete/cross/servers/shimu_ws)
+(cd "${REPO_ROOT}" && "${KUDA_BIN}" build -O2 "--io=${SHIMU_IO_MODE}" -o "${ROOT}/bin/shimu_tls" ./bench/compete/cross/servers/shimu_tls)
 
 echo "[2/4] Building Rust Axum + WS servers (cargo build --release --locked)..."
 cargo build --release --locked \
@@ -35,9 +36,10 @@ cargo build --release --locked \
 cp "${ROOT}/servers/rust_axum/target/release/rust_axum" "${ROOT}/bin/rust_axum"
 cp "${ROOT}/servers/rust_axum/target/release/rust_ws" "${ROOT}/bin/rust_ws"
 
-echo "[3/4] Building Go net/http + WS servers..."
+echo "[3/4] Building Go net/http + WS + TLS servers..."
 (cd "${ROOT}/servers/go_http" && "${GO_BIN}" build -o "${ROOT}/bin/go_http" .)
 (cd "${ROOT}/servers/go_ws" && "${GO_BIN}" build -o "${ROOT}/bin/go_ws" .)
+(cd "${ROOT}/servers/go_tls" && "${GO_BIN}" build -o "${ROOT}/bin/go_tls" .)
 
 echo "[4/4] Building Go loopback load driver..."
 (cd "${ROOT}" && "${GO_BIN}" build -o "${ROOT}/bin/crossbench" ./cmd)
