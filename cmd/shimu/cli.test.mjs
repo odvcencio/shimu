@@ -559,8 +559,8 @@ test("deploy checks local ES module imports and optional raw JS and Wasm budgets
 
 test("reactive template scaffolds, tests, builds, splits, and serves live reactive HTTP routes", async () => {
   const help = run(root, "new", "--help")
-  assert.match(help, /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|cgi/)
-  assert.match(run(root, "new", "-h"), /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|cgi/)
+  assert.match(help, /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|embedded\|cgi/)
+  assert.match(run(root, "new", "-h"), /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|embedded\|cgi/)
   assert.match(run(root, "doctor"), /Found kuda at /)
   assert.throws(() => run(root, "new", join(tmp, "dup"), "--template", "reactive", "--template", "cgi"), error => error.status === 2)
   assert.throws(() => run(root, "new", join(tmp, "flagval"), "--template", "cgi", "--replace", "--with-3d"), error => error.status === 2)
@@ -794,4 +794,67 @@ test("cgi template scaffolds, passes selftest, and serves all viewport/GPU/pick 
 
     assert.equal((await get("/api/render/frame?aov=invalid")).status, 400)
   })
+})
+
+test("embedded template scaffolds, tests, builds, serves BM25 search, and passes desktop headless run", async () => {
+  const dir = join(tmp, "embedded app")
+  run(root, "new", dir, "--template", "embedded", "--name", "embnotes")
+  assert.ok(existsSync(join(dir, "main.kd")))
+  assert.ok(existsSync(join(dir, "embedded_test.kd")))
+  assert.ok(existsSync(join(dir, "pages/app.kdm")))
+  assert.match(readFileSync(join(dir, "kuda.toml"), "utf8"), /deltadb = "github\.com\/odvcencio\/deltadb@v0\.8\.0"/)
+  assert.match(readFileSync(join(dir, "kuda.toml"), "utf8"), /"\/fs:rw"/)
+
+  run(dir, "check")
+  const testOut = run(dir, "test")
+  assert.match(testOut, /PASS embnotes embedded \.kdm splits with embedded DeltaDB and BM25 search enabled/)
+  assert.doesNotMatch(testOut, /tests=0 passed=0/)
+
+  run(dir, "build")
+  assert.ok(existsSync(join(dir, "bin/reactive_server")))
+  assert.ok(existsSync(join(dir, "bin/island.js")))
+  assert.ok(existsSync(join(dir, ".split_out/graph_gen.kd")))
+  assert.ok(existsSync(join(dir, ".split_out/server_gen.kd")))
+  const manifest = JSON.parse(readFileSync(join(dir, ".split_out/split_manifest.json"), "utf8"))
+  assert.equal(manifest.embedded_enabled, true)
+  assert.equal(manifest.search_enabled, true)
+  assert.equal(manifest.db_enabled, false)
+
+  // Verify shimu desktop run --headless works cleanly with the self-contained embedded binary.
+  const desktopState = join(tmp, "embedded-desktop-state")
+  const desktopOut = run(dir, "desktop", "run", "--headless", "--app", "bin/reactive_server", "--app-id", "embedded-smoke", "--state-dir", desktopState, "--health", "/api/state")
+  assert.match(desktopOut, /DESKTOP_READY http:\/\/127\.0\.0\.1:\d+\/ headless=true/)
+
+  // Verify live BM25 search endpoint with highlighted snippet and zero external DB process.
+  const srv = spawn("./bin/app", ["--serve", "0"], {
+    cwd: dir,
+    env,
+    detached: true,
+  })
+  try {
+    const port = await Promise.race([
+      once(srv.stdout, "data").then(([data]) => /Listening on port (\d+)/.exec(data.toString())[1]),
+      once(srv, "exit").then(([code]) => { throw new Error("Embedded launcher exited " + code) }),
+    ])
+    const base = "http://127.0.0.1:" + port
+    const html = await fetch(base + "/")
+    assert.equal(html.status, 200)
+    assert.match(await html.text(), /Embedded Reactive Board/)
+
+    const search = await fetch(base + "/api/search?q=DeltaDB")
+    assert.equal(search.status, 200)
+    const body = await search.json()
+    assert.equal(body.ok, true)
+    assert.equal(body.count, 1)
+    assert.match(body.hits[0].snippet, /<mark>DeltaDB<\/mark>/)
+
+    const bad = await fetch(base + "/api/search?q=")
+    assert.equal(bad.status, 400)
+  } finally {
+    if (srv.exitCode == null && !srv.signalCode) {
+      const exit = once(srv, "exit")
+      process.kill(-srv.pid, "SIGTERM")
+      await exit
+    }
+  }
 })
