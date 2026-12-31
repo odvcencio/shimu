@@ -71,19 +71,39 @@ func encodeWsTextFrame(payload []byte) []byte {
 }
 
 func extractDelta(r *http.Request) (int64, bool) {
-	if !r.URL.Query().Has("delta") {
+	raw := r.URL.RawQuery
+	if raw == "" {
 		return 1, true
 	}
-	s := r.URL.Query().Get("delta")
-	if s == "" || len(s) > 10 {
+	found := false
+	valStr := ""
+	for _, part := range strings.Split(raw, "&") {
+		if part == "" {
+			continue
+		}
+		if part == "delta" {
+			return 0, false
+		}
+		if strings.HasPrefix(part, "delta=") {
+			if found {
+				return 0, false
+			}
+			found = true
+			valStr = part[len("delta="):]
+		}
+	}
+	if !found {
+		return 1, true
+	}
+	if valStr == "" || len(valStr) > 10 {
 		return 0, false
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
+	for i := 0; i < len(valStr); i++ {
+		if valStr[i] < '0' || valStr[i] > '9' {
 			return 0, false
 		}
 	}
-	v, err := strconv.ParseInt(s, 10, 64)
+	v, err := strconv.ParseInt(valStr, 10, 64)
 	if err != nil || v < 1 || v > math.MaxInt32 {
 		return 0, false
 	}

@@ -246,8 +246,8 @@ func TestAllServersNonDefaultDeltaAndValidation(t *testing.T) {
 			}
 			ctrlBR := bufio.NewReaderSize(ctrl, 512)
 
-			// Invalid deltas must return HTTP 400 without advancing rev/WAL.
-			for _, badQuery := range []string{"delta=0", "delta=-1", "delta=9999999999", "delta=abc"} {
+			// Invalid deltas (including bare ?delta and ?delta=%ZZ) must return HTTP 400 without advancing rev/WAL.
+			for _, badQuery := range []string{"delta", "delta=", "delta=%ZZ", "delta=0", "delta=-1", "delta=9999999999", "delta=abc"} {
 				_ = ctrl.SetDeadline(time.Now().Add(3 * time.Second))
 				req := "POST /api/mutate?" + badQuery + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
 				if _, err := ctrl.Write([]byte(req)); err != nil {
@@ -259,31 +259,77 @@ func TestAllServersNonDefaultDeltaAndValidation(t *testing.T) {
 				}
 			}
 
-			// Valid non-default delta=3 must update total=3, parity="odd", rev=1, frame, and WAL record.
+			// Valid even delta=2 (0 -> 2, parity stays "even"): Shimu emits a 1-op KDB1 diff (total only).
 			_ = ctrl.SetDeadline(time.Now().Add(3 * time.Second))
-			if _, err := ctrl.Write([]byte("POST /api/mutate?delta=3 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")); err != nil {
+			if _, err := ctrl.Write([]byte("POST /api/mutate?delta=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")); err != nil {
 				t.Fatal(err)
 			}
 			code, body, err := readHTTPResponse(ctrlBR)
 			if err != nil || code != 200 {
-				t.Fatalf("delta=3 status %d (%v): %q", code, err, string(body))
+				t.Fatalf("delta=2 status %d (%v): %q", code, err, string(body))
 			}
 			mr, err := parseStrictMutateResponse(body)
-			if err != nil || mr.Rev != 1 || mr.Total != 3 || mr.Parity != "odd" || mr.Sent != 1 {
-				t.Fatalf("unexpected delta=3 response: %+v (%v)", mr, err)
+			if err != nil || mr.Rev != 1 || mr.Total != 2 || mr.Parity != "even" || mr.Sent != 1 {
+				t.Fatalf("unexpected delta=2 response: %+v (%v)", mr, err)
 			}
-
 			var buf [128]byte
 			_ = wsConn.SetReadDeadline(time.Now().Add(3 * time.Second))
 			op, payload, _, err := readWsFrame(wsBR, buf[:])
 			if err != nil {
+				t.Fatalf("WS read delta=2: %v", err)
+			}
+			if err := validateReactiveFrameExpectParity(spec.WireMode, op, payload, 1, 2, "even", false); err != nil {
+				t.Fatalf("delta=2 frame validate: %v", err)
+			}
+
+			// Valid odd delta=3 (2 -> 5, parity flips "even" -> "odd"): Shimu emits a 2-op KDB1 diff (total + parity).
+			_ = ctrl.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := ctrl.Write([]byte("POST /api/mutate?delta=3 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")); err != nil {
+				t.Fatal(err)
+			}
+			code, body, err = readHTTPResponse(ctrlBR)
+			if err != nil || code != 200 {
+				t.Fatalf("delta=3 status %d (%v): %q", code, err, string(body))
+			}
+			mr, err = parseStrictMutateResponse(body)
+			if err != nil || mr.Rev != 2 || mr.Total != 5 || mr.Parity != "odd" || mr.Sent != 1 {
+				t.Fatalf("unexpected delta=3 response: %+v (%v)", mr, err)
+			}
+			_ = wsConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			op, payload, _, err = readWsFrame(wsBR, buf[:])
+			if err != nil {
 				t.Fatalf("WS read delta=3: %v", err)
 			}
-			if err := validateReactiveFrame(spec.WireMode, op, payload, 1, 3, "odd"); err != nil {
+			if err := validateReactiveFrameExpectParity(spec.WireMode, op, payload, 2, 5, "odd", true); err != nil {
 				t.Fatalf("delta=3 frame validate: %v", err)
 			}
-			if _, err := verifyWALFile(rs.walPath, 1, 3); err != nil {
-				t.Fatalf("delta=3 WAL validate: %v", err)
+
+			// Verify both WAL records on disk (rev=1 delta=2 total=2, rev=2 delta=3 total=5).
+			walData, err := os.ReadFile(rs.walPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(walData) != 48 {
+				t.Fatalf("WAL size mismatch: got %d want 48", len(walData))
+			}
+			wantRecs := []struct {
+				rev   uint64
+				total int64
+				delta int32
+			}{
+				{1, 2, 2},
+				{2, 5, 3},
+			}
+			for i, w := range wantRecs {
+				off := i * 24
+				gotRev := binary.LittleEndian.Uint64(walData[off : off+8])
+				gotTotal := int64(binary.LittleEndian.Uint64(walData[off+8 : off+16]))
+				gotDelta := int32(binary.LittleEndian.Uint32(walData[off+16 : off+20]))
+				gotMagic := binary.LittleEndian.Uint32(walData[off+20 : off+24])
+				if gotMagic != walMagic || gotRev != w.rev || gotTotal != w.total || gotDelta != w.delta {
+					t.Fatalf("WAL record %d mismatch: got (magic=0x%08x rev=%d total=%d delta=%d) want %+v",
+						i+1, gotMagic, gotRev, gotTotal, gotDelta, w)
+				}
 			}
 		})
 	}

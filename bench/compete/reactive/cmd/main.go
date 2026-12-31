@@ -141,12 +141,14 @@ type JsonDiffPayload struct {
 }
 
 type Kdb1Decoded struct {
-	Version uint8
-	Flags   uint8
-	Rev     uint32
-	OpCount uint16
-	Total   string
-	Parity  string
+	Version   uint8
+	Flags     uint8
+	Rev       uint32
+	OpCount   uint16
+	HasTotal  bool
+	HasParity bool
+	Total     string
+	Parity    string
 }
 
 type boundedBuffer struct {
@@ -320,9 +322,11 @@ func decodeKdb1Frame(payload []byte) (Kdb1Decoded, error) {
 	if pos != len(payload) {
 		return dec, fmt.Errorf("trailing bytes in KDB1 frame: %d", len(payload)-pos)
 	}
-	if !sawTotal || !sawParity {
-		return dec, fmt.Errorf("missing required KDB1 ops (total=%v parity=%v)", sawTotal, sawParity)
+	if !sawTotal {
+		return dec, fmt.Errorf("missing required KDB1 total op")
 	}
+	dec.HasTotal = sawTotal
+	dec.HasParity = sawParity
 	return dec, nil
 }
 
@@ -515,6 +519,10 @@ func parseStrictMutateResponse(payload []byte) (MutateResponse, error) {
 }
 
 func validateReactiveFrame(wireMode string, opcode byte, payload []byte, wantRev uint64, wantTotal int64, wantParity string) error {
+	return validateReactiveFrameExpectParity(wireMode, opcode, payload, wantRev, wantTotal, wantParity, true)
+}
+
+func validateReactiveFrameExpectParity(wireMode string, opcode byte, payload []byte, wantRev uint64, wantTotal int64, wantParity string, expectParityOp bool) error {
 	if wireMode == "kdb1" {
 		if opcode != 0x02 {
 			return fmt.Errorf("expected WS binary opcode 0x02, got 0x%02x", opcode)
@@ -523,8 +531,12 @@ func validateReactiveFrame(wireMode string, opcode byte, payload []byte, wantRev
 		if err != nil {
 			return err
 		}
-		if dec.OpCount != 2 {
-			return fmt.Errorf("expected 2 KDB1 ops (total+parity), got %d", dec.OpCount)
+		wantOps := uint16(1)
+		if expectParityOp {
+			wantOps = 2
+		}
+		if dec.OpCount != wantOps {
+			return fmt.Errorf("expected %d KDB1 ops (expectParity=%v), got %d", wantOps, expectParityOp, dec.OpCount)
 		}
 		if uint64(dec.Rev) != wantRev {
 			return fmt.Errorf("KDB1 rev mismatch: got %d want %d", dec.Rev, wantRev)
@@ -533,8 +545,12 @@ func validateReactiveFrame(wireMode string, opcode byte, payload []byte, wantRev
 		if dec.Total != wantTotalStr {
 			return fmt.Errorf("KDB1 total mismatch: got %q want %q", dec.Total, wantTotalStr)
 		}
-		if dec.Parity != wantParity {
-			return fmt.Errorf("KDB1 parity mismatch: got %q want %q", dec.Parity, wantParity)
+		if expectParityOp {
+			if !dec.HasParity || dec.Parity != wantParity {
+				return fmt.Errorf("KDB1 parity mismatch: got %q (present=%v) want %q", dec.Parity, dec.HasParity, wantParity)
+			}
+		} else if dec.HasParity {
+			return fmt.Errorf("unexpected KDB1 parity op when parity did not change (got %q)", dec.Parity)
 		}
 		return nil
 	}
