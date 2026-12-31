@@ -1,0 +1,281 @@
+pkg shimu.web.graph
+
+import (
+    std.text
+    shimu.web.kdb
+    shimu.web.live
+)
+
+func putPgRow4(mut out: []mut u8, pos: usize, c0: []u8, c1: []u8, c2: []u8, c3: []u8) -> usize {
+    let payload_len = 4 + 2 + (4 + c0.len) + (4 + c1.len) + (4 + c2.len) + (4 + c3.len)
+    var p = pos
+    out[p] = 68u8
+    out[p + 1] = ((payload_len >> 24) & 255) as u8
+    out[p + 2] = ((payload_len >> 16) & 255) as u8
+    out[p + 3] = ((payload_len >> 8) & 255) as u8
+    out[p + 4] = (payload_len & 255) as u8
+    out[p + 5] = 0u8
+    out[p + 6] = 4u8
+    p += 7
+    let cols: [4][]u8 = [c0, c1, c2, c3]
+    for ci in 0..4 {
+        let col = cols[ci]
+        let n = col.len
+        out[p] = ((n >> 24) & 255) as u8
+        out[p + 1] = ((n >> 16) & 255) as u8
+        out[p + 2] = ((n >> 8) & 255) as u8
+        out[p + 3] = (n & 255) as u8
+        p += 4
+        for bi in 0..n {
+            out[p + bi] = col[bi]
+        }
+        p += n
+    }
+    return p
+}
+
+test "CommitLogEntry SQL escaping, max-seq SQL, and NUL rejection" {
+    var sql: [512]u8
+    let e = NewCommitLogEntry(7u64, b"rep'a", b"tasks_total", b"o'brien")
+    assert(e.err == 0)
+    let sl = BuildCommitLogInsertSQL(&e.val, sql[..])
+    assert(sl.err == 0)
+    assert(text.Equal(sql[0..sl.val], b"INSERT INTO shimu_commit_log (seq, origin_id, node_key, val) VALUES (7, 'rep''a', 'tasks_total', 'o''brien')"))
+
+    let bad_nul = NewCommitLogEntry(8u64, b"rep_a", b"k\x00x", b"v")
+    assert(bad_nul.err != 0)
+    let bad_seq = NewCommitLogEntry(0u64, b"rep_a", b"k", b"v")
+    assert(bad_seq.err != 0)
+
+    var msql: [128]u8
+    let ml = BuildCommitLogMaxSeqSQL(msql[..])
+    assert(text.Equal(msql[0..ml], b"SELECT seq FROM shimu_commit_log ORDER BY seq DESC LIMIT 1"))
+
+    var cur: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur, b"rep'b"))
+    var psql: [256]u8
+    let pl = BuildCommitLogPollSQL(&cur, 16, psql[..])
+    assert(pl.err == 0)
+    assert(text.Equal(psql[0..pl.val], b"SELECT seq, origin_id, node_key, val FROM shimu_commit_log WHERE seq > 0 AND origin_id != 'rep''b' ORDER BY seq LIMIT 16"))
+
+    // ConfirmCommitLogSeq / AbortCommitLogSeq keep rollback isolated.
+    var pend_rb = PendingCommit.{ seq: 5u64, key_hash: Hash64(b"tasks_total"), active: true }
+    AbortCommitLogSeq(&mut pend_rb)
+    assert(!pend_rb.active && cur.last_seq == 0u64 && cur.next_local_seq == 1u64)
+    assert(!ConfirmCommitLogSeq(&mut cur, &mut pend_rb))
+
+    var pend_ok = PendingCommit.{ seq: 5u64, key_hash: Hash64(b"tasks_total"), active: true }
+    assert(ConfirmCommitLogSeq(&mut cur, &mut pend_ok))
+    // ConfirmCommitLogSeq advances ONLY next_local_seq, NEVER last_seq!
+    assert(!pend_ok.active && cur.last_seq == 0u64 && cur.next_local_seq == 6u64)
+    assert(cursorKeySeq(&cur, Hash64(b"tasks_total")) == 5u64)
+}
+
+test "ReplicaSyncCursor ingests remote commits into Graph+ScopedHub with zero self-echo, dedup, and hash tracking" {
+    var g: Graph
+    var hub: ScopedHub
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceKey(b"src_tasks", b"tasks_total", false)
+    assert(src.is_some())
+    let qn = g.AddQueryNode(b"tasks_total", src.val, b"tasks_total", 60000u64)
+    assert(qn.is_some())
+    let dn = g.AddDerivedNode(b"parity", DERIVE_MOD2)
+    assert(dn.is_some())
+    assert(g.AddEdge(qn.val, dn.val))
+    let s1 = g.AddViewSink(b"sink_tasks", b"tasks_total", kdb.KDB_TEXT, b"", b"", b"")
+    let s2 = g.AddViewSink(b"sink_parity", b"parity", kdb.KDB_TEXT, b"", b"", b"")
+    assert(s1.is_some() && s2.is_some())
+    assert(g.AddEdge(qn.val, s1.val) && g.AddEdge(dn.val, s2.val))
+    assert(g.Compile())
+    let sub = hub.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1)
+    assert(sub.is_some())
+
+    var cur_b: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_b, b"replica-b"))
+
+    var rows_buf: [1024]u8
+    var rp: usize = 0
+    rp = putPgRow4(rows_buf[..], rp, b"1", b"replica-a", b"tasks_total", b"5")
+    rp = putPgRow4(rows_buf[..], rp, b"2", b"replica-b", b"tasks_total", b"99")
+    rp = putPgRow4(rows_buf[..], rp, b"1", b"replica-a", b"tasks_total", b"77")
+
+    var entries: [8]CommitLogEntry
+    let pn = ParseCommitLogRows(rows_buf[0..rp], entries[..])
+    assert(pn.err == 0 && pn.val == 3)
+
+    let r1 = IngestCommitLogEntries(&mut cur_b, entries[0..pn.val], &mut g, &mut hub, 10u64)
+    assert(r1.ok && r1.ingested == 1 && r1.skipped_self == 1 && r1.skipped_dup == 1)
+    assert(r1.ingested_hash_count == 1 && r1.ingested_hashes[0] == Hash64(b"tasks_total"))
+    assert(r1.last_seq == 2u64 && cur_b.next_local_seq == 3u64)
+    assert(text.Equal(g.NodeValue(qn.val), b"5"))
+    assert(text.Equal(g.NodeValue(dn.val), b"odd"))
+    assert(r1.frame_bytes > 0)
+    let frame = hub.LastFrame(sub.val)
+    assert(frame.len == r1.frame_bytes)
+    var kr: kdb.Reader
+    assert(kr.ParseHeader(frame) && kr.op_count == 2u16)
+
+    // Replaying the exact same batch produces 0 ingested and 0 frame bytes.
+    let r2 = IngestCommitLogEntries(&mut cur_b, entries[0..pn.val], &mut g, &mut hub, 11u64)
+    assert(r2.ok && r2.ingested == 0 && r2.skipped_self == 1 && r2.skipped_dup == 2)
+    assert(r2.frame_bytes == 0)
+}
+
+test "ReplicaSyncCursor does NOT advance last_seq when propagation overflows and retries cleanly" {
+    // 8 distinct 128B updates exceed MAX_FRAME_LEN (1024B) in a single KDB1 frame.
+    var g: Graph
+    var hub: ScopedHub
+    g.Init()
+    hub.Init()
+    let keys: [8][]u8 = [b"k0", b"k1", b"k2", b"k3", b"k4", b"k5", b"k6", b"k7"]
+    let snames: [8][]u8 = [b"s0", b"s1", b"s2", b"s3", b"s4", b"s5", b"s6", b"s7"]
+    let vnames: [8][]u8 = [b"v0", b"v1", b"v2", b"v3", b"v4", b"v5", b"v6", b"v7"]
+    for i in 0..8 {
+        let s = g.AddSourceKey(snames[i], keys[i], false)
+        assert(s.is_some())
+        let q = g.AddQueryNode(keys[i], s.val, keys[i], 60000u64)
+        assert(q.is_some())
+        let v = g.AddViewSink(vnames[i], keys[i], kdb.KDB_TEXT, b"", b"", b"")
+        assert(v.is_some())
+        assert(g.AddEdge(q.val, v.val))
+    }
+    assert(g.Compile())
+    assert(hub.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1).is_some())
+
+    var big_val: [128]u8
+    for bi in 0..128 {
+        big_val[bi] = 65u8
+    }
+    var entries: [8]CommitLogEntry
+    for i in 0..8 {
+        let er = NewCommitLogEntry((i + 1) as u64, b"replica-a", keys[i], big_val[..])
+        assert(er.err == 0)
+        entries[i] = er.val
+    }
+
+    var cur: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur, b"replica-b"))
+
+    let ov = IngestCommitLogEntries(&mut cur, entries[..], &mut g, &mut hub, 20u64)
+    assert(!ov.ok && ov.overflow && ov.ingested == 0)
+    // CRITICAL: last_seq MUST stay 0 so failed batch is retried!
+    assert(cur.last_seq == 0u64 && cur.ingested_count == 0u64)
+
+    // Retry first 4 entries (fits in 1024B) -> succeeds and advances last_seq to 4.
+    let ok1 = IngestCommitLogEntries(&mut cur, entries[0..4], &mut g, &mut hub, 21u64)
+    assert(ok1.ok && !ok1.overflow && ok1.ingested == 4 && cur.last_seq == 4u64)
+
+    // Retry remaining 4 entries -> succeeds and advances last_seq to 8.
+    let ok2 = IngestCommitLogEntries(&mut cur, entries[4..8], &mut g, &mut hub, 22u64)
+    assert(ok2.ok && !ok2.overflow && ok2.ingested == 4 && cur.last_seq == 8u64)
+}
+
+test "ConfirmCommitLogSeq does NOT skip unpolled disjoint keys or regress same key" {
+    // Replica A commits seq=1 on tasks_total ("42") and seq=2 on other_total ("7").
+    // Replica B commits seq=3 on tasks_total ("99") BEFORE polling.
+    // On poll: tasks_total MUST stay "99" (no regression!), while other_total MUST ingest "7"!
+    var gb: Graph
+    var hubb: ScopedHub
+    gb.Init()
+    hubb.Init()
+    let s1 = gb.AddSourceKey(b"src_t", b"tasks_total", false)
+    let s2 = gb.AddSourceKey(b"src_o", b"other_total", false)
+    assert(s1.is_some() && s2.is_some())
+    let q1 = gb.AddQueryNode(b"tasks_total", s1.val, b"tasks_total", 60000u64)
+    let q2 = gb.AddQueryNode(b"other_total", s2.val, b"other_total", 60000u64)
+    assert(q1.is_some() && q2.is_some())
+    let v1 = gb.AddViewSink(b"sink_t", b"tasks_total", kdb.KDB_TEXT, b"", b"", b"")
+    let v2 = gb.AddViewSink(b"sink_o", b"other_total", kdb.KDB_TEXT, b"", b"", b"")
+    assert(v1.is_some() && v2.is_some() && gb.AddEdge(q1.val, v1.val) && gb.AddEdge(q2.val, v2.val))
+    assert(gb.Compile())
+    assert(hubb.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1).is_some())
+
+    // Seed B's local value to "99".
+    var init_ops: [1]Mutation = [NewKvSet(b"tasks_total", b"99")]
+    assert(!PropagateBatchCommitted(&mut gb, &mut hubb, init_ops[..], 1u64).overflow)
+
+    var cur_b: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_b, b"replica-b"))
+    var pend_b = PendingCommit.{ seq: 3u64, key_hash: Hash64(b"tasks_total"), active: true }
+    assert(ConfirmCommitLogSeq(&mut cur_b, &mut pend_b))
+    assert(cur_b.last_seq == 0u64 && cur_b.next_local_seq == 4u64)
+
+    let e1 = NewCommitLogEntry(1u64, b"replica-a", b"tasks_total", b"42")
+    let e2 = NewCommitLogEntry(2u64, b"replica-a", b"other_total", b"7")
+    let e3 = NewCommitLogEntry(3u64, b"replica-b", b"tasks_total", b"99")
+    assert(e1.err == 0 && e2.err == 0 && e3.err == 0)
+    var batch: [3]CommitLogEntry = [e1.val, e2.val, e3.val]
+    let res = IngestCommitLogEntries(&mut cur_b, batch[..], &mut gb, &mut hubb, 30u64)
+    assert(res.ok && res.ingested == 1 && res.skipped_self == 1 && res.skipped_dup == 1 && cur_b.last_seq == 3u64)
+    assert(text.Equal(gb.NodeValue(q1.val), b"99"))
+    assert(text.Equal(gb.NodeValue(q2.val), b"7"))
+}
+
+test "Remote-only keys do not saturate per-key LWW slots and covered slots reclaim cleanly" {
+    var gb: Graph
+    var hubb: ScopedHub
+    gb.Init()
+    hubb.Init()
+    let s1 = gb.AddSourceKey(b"src_t", b"tasks_total", false)
+    assert(s1.is_some())
+    let q1 = gb.AddQueryNode(b"tasks_total", s1.val, b"tasks_total", 60000u64)
+    assert(q1.is_some())
+    let v1 = gb.AddViewSink(b"sink_t", b"tasks_total", kdb.KDB_TEXT, b"", b"", b"")
+    assert(v1.is_some() && gb.AddEdge(q1.val, v1.val))
+    assert(gb.Compile())
+    assert(hubb.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1).is_some())
+
+    var init_ops: [1]Mutation = [NewKvSet(b"tasks_total", b"99")]
+    assert(!PropagateBatchCommitted(&mut gb, &mut hubb, init_ops[..], 1u64).overflow)
+
+    var cur_b: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_b, b"replica-b"))
+
+    // Ingest 32 distinct remote-only keys (none present in gb).
+    var rem: [32]CommitLogEntry
+    var kb: [24]u8
+    var nb: [16]u8
+    for i in 0..32 {
+        var kl = text.Put(kb[..], 0, b"remote_")
+        kl = text.Put(kb[..], kl, text.FormatU64(i as u64, nb[..]) ?? b"0")
+        let er = NewCommitLogEntry((i + 1) as u64, b"replica-a", kb[0..kl], b"x")
+        assert(er.err == 0)
+        rem[i] = er.val
+    }
+    let rr = IngestCommitLogEntries(&mut cur_b, rem[..], &mut gb, &mut hubb, 10u64)
+    assert(rr.ok && rr.ingested == 32 && cur_b.last_seq == 32u64)
+    // Remote-only keys MUST NOT consume per-key LWW slots!
+    assert(cur_b.key_count == 0)
+
+    // Local commit at seq=35 on tasks_total MUST still be protected against remote seq=33!
+    var pend = PendingCommit.{ seq: 35u64, key_hash: Hash64(b"tasks_total"), active: true }
+    assert(ConfirmCommitLogSeq(&mut cur_b, &mut pend))
+    assert(cur_b.key_count == 1)
+    let older = NewCommitLogEntry(33u64, b"replica-a", b"tasks_total", b"42")
+    assert(older.err == 0)
+    var one: [1]CommitLogEntry = [older.val]
+    let res = IngestCommitLogEntries(&mut cur_b, one[..], &mut gb, &mut hubb, 11u64)
+    assert(res.ok && res.ingested == 0 && res.skipped_dup == 1)
+    assert(text.Equal(gb.NodeValue(q1.val), b"99"))
+
+    // Slot reclamation: fill 32 slots <= cur.last_seq, then verify 33rd key reclaims cleanly.
+    var cur_r: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_r, b"replica-r"))
+    cur_r.last_seq = 50u64
+    for i in 0..32 {
+        assert(cursorRecordKeySeq(&mut cur_r, (1000 + i) as u64, (i + 1) as u64))
+    }
+    assert(cur_r.key_count == 32)
+    assert(cursorRecordKeySeq(&mut cur_r, 9999u64, 51u64))
+    assert(cursorKeySeq(&cur_r, 9999u64) == 51u64)
+
+    // Fail-closed: if all 32 slots hold active seq > last_seq, adding a 33rd returns false.
+    var cur_f: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_f, b"replica-f"))
+    cur_f.last_seq = 1u64
+    for i in 0..32 {
+        assert(cursorRecordKeySeq(&mut cur_f, (2000 + i) as u64, (100 + i) as u64))
+    }
+    assert(!cursorRecordKeySeq(&mut cur_f, 8888u64, 200u64))
+}

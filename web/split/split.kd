@@ -141,7 +141,17 @@ const SPLIT_MAX_REACTIVE_STATIC_BYTES: usize = 12288
 
 const SPLIT_MAX_TABLE_LEN: usize = 32
 
+const SPLIT_MAX_TABLES: usize = 8
+
+const SPLIT_MAX_COLS: usize = 16
+
+const SPLIT_MAX_COL_TYPE_LEN: usize = 16
+
 const ERR_SPLIT_DANGLING_REF: i32 = 2
+
+const ERR_SPLIT_SCHEMA: i32 = 3
+
+const ERR_SPLIT_RBAC: i32 = 4
 
 const ERR_DB_CONFLICT: i32 = 409
 
@@ -164,6 +174,29 @@ enum StoreKind : u8 {
     DeltaDB = 1,
 }
 
+enum SqlColType : u8 {
+    None = 0,
+    Int = 1,
+    Text = 2,
+    Float = 3,
+    Bool = 4,
+}
+
+struct SchemaColumn {
+    name: [32]u8,
+    name_len: usize,
+    col_type: SqlColType,
+    is_pk: bool,
+}
+
+struct SchemaTable {
+    name: [32]u8,
+    name_len: usize,
+    cols: [16]SchemaColumn,
+    col_count: usize,
+    has_pk: bool,
+}
+
 struct SplitDepEdge {
     kind: SplitEdgeKind,
     from_block: usize,
@@ -173,6 +206,7 @@ struct SplitDepEdge {
     target_name_len: usize,
     resolved: bool,
     is_dup_root: bool,
+    inferred: bool,
 }
 
 struct SplitUniform {
@@ -219,6 +253,12 @@ struct SplitBlock {
     has_table: bool,
     table_name: [48]u8,
     table_name_len: usize,
+    has_from: bool,
+    from_table: [32]u8,
+    from_table_len: usize,
+    has_writes: bool,
+    writes_table: [32]u8,
+    writes_table_len: usize,
     has_explicit_opt_target: bool,
     has_optimistic_target: bool,
     derive_op: DeriveOp,
@@ -266,6 +306,11 @@ struct SplitPlan {
     default_table: [48]u8,
     default_table_len: usize,
     db_block_count: usize,
+    schemas: [8]SchemaTable,
+    schema_count: usize,
+    has_schema_error: bool,
+    inferred_edge_count: usize,
+    has_cross_table_rbac_violation: bool,
     has_dangling_invalidation: bool,
     has_dangling_optimistic: bool,
     has_dangling_read: bool,
@@ -337,6 +382,56 @@ func DbConflictTriggersRollback(db_enabled: bool, db_conflict: bool, tx_rolled_b
     return !(db_enabled && db_conflict) || (tx_rolled_back && !graph_mutated)
 }
 
+func SchemaTableValid(name_valid: bool, col_count: u64, max_cols: u64, table_count: u64, max_tables: u64, has_nul_or_ctrl: bool) -> bool {
+    return name_valid && !has_nul_or_ctrl && col_count > 0u64 && col_count <= max_cols && table_count > 0u64 && table_count <= max_tables
+}
+
+func InferredInvalidationComplete(writes_table_match: bool, explicit_edge_present: bool, inferred_edge_added: bool) -> bool {
+    return !writes_table_match || explicit_edge_present || inferred_edge_added
+}
+
+func CrossTableRbacSafe(cross_table_write: bool, has_role_check: bool, leaked_server_sym: bool, cap_escape: bool) -> bool {
+    return !leaked_server_sym && !cap_escape && (!cross_table_write || has_role_check)
+}
+
+func SqlColTypeName(ty: SqlColType) -> []u8 {
+    return match ty {
+        SqlColType.Int => b"INT",
+        SqlColType.Text => b"TEXT",
+        SqlColType.Float => b"REAL",
+        SqlColType.Bool => b"BOOL",
+        _ => b"TEXT",
+    }
+}
+
+func eqAsciiLower(a: []u8, lower_lit: []u8) -> bool {
+    guard a.len == lower_lit.len else {
+        return false
+    }
+    for i in 0..a.len {
+        if text.LowerASCII(a[i]) != lower_lit[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func parseSqlColType(raw: []u8) -> (SqlColType, bool) {
+    if eqAsciiLower(raw, b"int") || eqAsciiLower(raw, b"i64") || eqAsciiLower(raw, b"i32") || eqAsciiLower(raw, b"integer") || eqAsciiLower(raw, b"bigint") {
+        return (SqlColType.Int, true)
+    }
+    if eqAsciiLower(raw, b"text") || eqAsciiLower(raw, b"str") || eqAsciiLower(raw, b"string") || eqAsciiLower(raw, b"varchar") {
+        return (SqlColType.Text, true)
+    }
+    if eqAsciiLower(raw, b"float") || eqAsciiLower(raw, b"real") || eqAsciiLower(raw, b"f32") || eqAsciiLower(raw, b"f64") {
+        return (SqlColType.Float, true)
+    }
+    if eqAsciiLower(raw, b"bool") || eqAsciiLower(raw, b"boolean") {
+        return (SqlColType.Bool, true)
+    }
+    return (SqlColType.Text, false)
+}
+
 func StoreKindName(kind: StoreKind) -> []u8 {
     return match kind {
         StoreKind.None => b"none",
@@ -374,23 +469,58 @@ func ClassifyDbTxOutcome(ok: bool, outcome_code: u8, rolled_back: bool, is_dupli
     return ERR_DB_UNAVAIL
 }
 
-func isReservedTableName(s: []u8) -> bool {
-    return s.len == 2 && text.LowerASCII(s[0]) == 107u8 && text.LowerASCII(s[1]) == 118u8
+func isLegacyReservedTableName(s: []u8) -> bool {
+    return eqAsciiLower(s, b"kv") || eqAsciiLower(s, b"shimu_commit_log")
 }
 
+func isReservedTableName(s: []u8) -> bool {
+    if isLegacyReservedTableName(s) {
+        return true
+    }
+    if eqAsciiLower(s, b"select") || eqAsciiLower(s, b"insert") || eqAsciiLower(s, b"update") || eqAsciiLower(s, b"delete") {
+        return true
+    }
+    if eqAsciiLower(s, b"create") || eqAsciiLower(s, b"drop") || eqAsciiLower(s, b"table") || eqAsciiLower(s, b"where") || eqAsciiLower(s, b"from") {
+        return true
+    }
+    if eqAsciiLower(s, b"and") || eqAsciiLower(s, b"or") || eqAsciiLower(s, b"null") || eqAsciiLower(s, b"primary") || eqAsciiLower(s, b"key") {
+        return true
+    }
+    if eqAsciiLower(s, b"check") || eqAsciiLower(s, b"unique") || eqAsciiLower(s, b"foreign") || eqAsciiLower(s, b"references") || eqAsciiLower(s, b"default") {
+        return true
+    }
+    if eqAsciiLower(s, b"index") || eqAsciiLower(s, b"values") || eqAsciiLower(s, b"into") || eqAsciiLower(s, b"set") || eqAsciiLower(s, b"begin") || eqAsciiLower(s, b"commit") || eqAsciiLower(s, b"rollback") {
+        return true
+    }
+    if eqAsciiLower(s, b"order") || eqAsciiLower(s, b"limit") || eqAsciiLower(s, b"distinct") || eqAsciiLower(s, b"join") || eqAsciiLower(s, b"group") || eqAsciiLower(s, b"having") || eqAsciiLower(s, b"exists") || eqAsciiLower(s, b"not") || eqAsciiLower(s, b"in") || eqAsciiLower(s, b"between") {
+        return true
+    }
+    return false
+}
+
+// Legacy @store deltadb table("...") compatibility: accepts names like "key",
+// while rejecting "kv", "shimu_commit_log", >32B, control bytes, and NUL.
 func isSqlIdent(s: []u8) -> bool {
     guard s.len > 0 && s.len <= SPLIT_MAX_TABLE_LEN && isIdentStart(s[0]) else {
         return false
     }
     for ch in s {
-        guard isIdent(ch) else {
+        if ch < 32u8 || ch == 127u8 || !isIdent(ch) {
             return false
         }
     }
-    guard !isReservedTableName(s) else {
+    guard !isLegacyReservedTableName(s) else {
         return false
     }
     return true
+}
+
+// Strict SQL identifier check for @schema tables, columns, from(...), and writes(...).
+func isSchemaSqlIdent(s: []u8) -> bool {
+    guard isSqlIdent(s) else {
+        return false
+    }
+    return !isReservedTableName(s)
 }
 
 func BlockKindName(kind: SplitBlockKind) -> []u8 {
@@ -872,6 +1002,10 @@ func InitSplitBlock(b: &mut SplitBlock) {
     b.store_kind = StoreKind.None
     b.has_table = false
     b.table_name_len = 0
+    b.has_from = false
+    b.from_table_len = 0
+    b.has_writes = false
+    b.writes_table_len = 0
     b.has_explicit_opt_target = false
     b.has_optimistic_target = false
     b.derive_op = DeriveOp.None
@@ -907,6 +1041,10 @@ func InitSplitPlan(plan: &mut SplitPlan, source_path: []u8) {
     plan.default_store_kind = StoreKind.None
     plan.default_table_len = 0
     plan.db_block_count = 0
+    plan.schema_count = 0
+    plan.has_schema_error = false
+    plan.inferred_edge_count = 0
+    plan.has_cross_table_rbac_violation = false
     plan.has_dangling_invalidation = false
     plan.has_dangling_optimistic = false
     plan.has_dangling_read = false
@@ -1332,6 +1470,7 @@ func addDepEdge(plan: &mut SplitPlan, kind: SplitEdgeKind, from_block: usize, ta
     plan.dep_edges[idx].root_query_block = 0
     plan.dep_edges[idx].resolved = false
     plan.dep_edges[idx].is_dup_root = false
+    plan.dep_edges[idx].inferred = false
     guard clampCopy(plan.dep_edges[idx].target_name[..], target, &mut plan.dep_edges[idx].target_name_len) else {
         plan.truncated = true
         return false
@@ -1640,6 +1779,70 @@ func parseReactiveHeaderClauses(plan: &mut SplitPlan, block_idx: usize, header: 
             plan.blocks[block_idx].has_table = true
             pos = next
             continue
+        } else if startsWith(rest, b"from") && (pos + 4 >= header.len || !isIdent(header[pos + 4])) {
+            let lp = skipHorizWs(header, pos + 4)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"from clause requires '(table_name)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Query && !plan.blocks[block_idx].has_from else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"from(...) allowed once on @query only")
+                return
+            }
+            let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].from_table[..], &mut plan.blocks[block_idx].from_table_len)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty from(...) clause")
+                return
+            }
+            if !copy_ok {
+                plan.truncated = true
+                pos = next
+                continue
+            }
+            guard isSchemaSqlIdent(plan.blocks[block_idx].from_table[0..plan.blocks[block_idx].from_table_len]) else {
+                plan.syntax_error = true
+                plan.has_schema_error = true
+                setPlanError(plan, ERR_SPLIT_SCHEMA, b"from(...) must be a valid SQL identifier (<=32B)")
+                return
+            }
+            plan.blocks[block_idx].has_from = true
+            pos = next
+            continue
+        } else if startsWith(rest, b"writes") && (pos + 6 >= header.len || !isIdent(header[pos + 6])) {
+            let lp = skipHorizWs(header, pos + 6)
+            guard lp < header.len && header[lp] == BYTE_LPAREN else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"writes clause requires '(table_name)'")
+                return
+            }
+            guard bkind == SplitBlockKind.Action && !plan.blocks[block_idx].has_writes else {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"writes(...) allowed once on @action only")
+                return
+            }
+            let (next, ok, copy_ok) = parseSingleArgClause(header, lp, plan.blocks[block_idx].writes_table[..], &mut plan.blocks[block_idx].writes_table_len)
+            if !ok {
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SYNTAX, b"malformed or empty writes(...) clause")
+                return
+            }
+            if !copy_ok {
+                plan.truncated = true
+                pos = next
+                continue
+            }
+            guard isSchemaSqlIdent(plan.blocks[block_idx].writes_table[0..plan.blocks[block_idx].writes_table_len]) else {
+                plan.syntax_error = true
+                plan.has_schema_error = true
+                setPlanError(plan, ERR_SPLIT_SCHEMA, b"writes(...) must be a valid SQL identifier (<=32B)")
+                return
+            }
+            plan.blocks[block_idx].has_writes = true
+            pos = next
+            continue
         }
         plan.syntax_error = true
         setPlanError(plan, ERR_SPLIT_SYNTAX, b"unexpected token in directive header")
@@ -1698,6 +1901,178 @@ func parseStoreDirective(plan: &mut SplitPlan, line: []u8) {
     }
     plan.default_store_kind = StoreKind.DeltaDB
     plan.db_enabled = true
+}
+
+func findSchemaTable(plan: &SplitPlan, name: []u8) -> (usize, bool) {
+    for i in 0..plan.schema_count {
+        if text.Equal(plan.schemas[i].name[0..plan.schemas[i].name_len], name) {
+            return (i, true)
+        }
+    }
+    return (0, false)
+}
+
+func parseSchemaColEntry(entry_raw: []u8, tbl: &mut SchemaTable) -> (bool, bool) {
+    let entry = text.TrimAscii(entry_raw)
+    if entry.len == 0 {
+        return (true, false)
+    }
+    let colon = findByteFrom(entry, 0, BYTE_COLON)
+    guard colon < entry.len else {
+        return (false, false)
+    }
+    let col_name = text.TrimAscii(entry[0..colon])
+    guard isSchemaSqlIdent(col_name) else {
+        return (false, false)
+    }
+    // Reject duplicate column names within the same table.
+    for ci in 0..tbl.col_count {
+        if text.Equal(tbl.cols[ci].name[0..tbl.cols[ci].name_len], col_name) {
+            return (false, false)
+        }
+    }
+    guard tbl.col_count < SPLIT_MAX_COLS else {
+        return (false, true)
+    }
+    let rhs = text.TrimAscii(entry[colon + 1..entry.len])
+    guard rhs.len > 0 else {
+        return (false, false)
+    }
+    var ty_end: usize = 0
+    while ty_end < rhs.len && isIdent(rhs[ty_end]) {
+        ty_end += 1
+    }
+    let (cty, ty_ok) = parseSqlColType(rhs[0..ty_end])
+    guard ty_ok else {
+        return (false, false)
+    }
+    var is_pk = false
+    let tail = text.TrimAscii(rhs[ty_end..rhs.len])
+    if tail.len > 0 {
+        if eqAsciiLower(tail, b"pk") || eqAsciiLower(tail, b"primary_key") || eqAsciiLower(tail, b"primary key") {
+            is_pk = true
+        } else {
+            return (false, false)
+        }
+    }
+    if is_pk && tbl.has_pk {
+        return (false, false)
+    }
+    let ci = tbl.col_count
+    guard clampCopy(tbl.cols[ci].name[..], col_name, &mut tbl.cols[ci].name_len) else {
+        return (false, true)
+    }
+    tbl.cols[ci].col_type = cty
+    tbl.cols[ci].is_pk = is_pk
+    if is_pk {
+        tbl.has_pk = true
+    }
+    tbl.col_count += 1
+    return (true, false)
+}
+
+// parseSchemaDirective parses `@schema <table> { col: type [pk], ... }` and
+// returns the byte offset immediately after the closing `}`.
+func parseSchemaDirective(plan: &mut SplitPlan, src: []u8, at: usize) -> usize {
+    guard plan.schema_count < SPLIT_MAX_TABLES else {
+        plan.has_schema_error = true
+        plan.truncated = true
+        setPlanError(plan, ERR_SPLIT_SCHEMA, b"@schema exceeds SPLIT_MAX_TABLES (8)")
+        return src.len
+    }
+    let line_end = findByteFrom(src, at, BYTE_LF)
+    var pos = skipHorizWs(src, at + 7)
+    var tname: [32]u8
+    var tlen: usize = 0
+    let (after_name, name_ok) = extractIdent(src, pos, tname[..], &mut tlen)
+    guard name_ok && tlen > 0 && isSchemaSqlIdent(tname[0..tlen]) else {
+        plan.has_schema_error = true
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SCHEMA, b"@schema table name must be a valid SQL identifier (<=32B)")
+        return src.len
+    }
+    let (_, dup) = findSchemaTable(plan, tname[0..tlen])
+    guard !dup else {
+        plan.has_schema_error = true
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SCHEMA, b"duplicate @schema table declaration")
+        return src.len
+    }
+    pos = skipHorizWs(src, after_name)
+    guard pos < line_end && src[pos] == BYTE_LBRACE else {
+        plan.has_schema_error = true
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SCHEMA, b"@schema requires '{ col: type [pk], ... }'")
+        return src.len
+    }
+    let close = findMatchingBrace(src, pos)
+    guard close < src.len else {
+        plan.has_schema_error = true
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SCHEMA, b"unclosed @schema block")
+        return src.len
+    }
+    let tidx = plan.schema_count
+    plan.schemas[tidx].name_len = 0
+    plan.schemas[tidx].col_count = 0
+    plan.schemas[tidx].has_pk = false
+    guard clampCopy(plan.schemas[tidx].name[..], tname[0..tlen], &mut plan.schemas[tidx].name_len) else {
+        plan.has_schema_error = true
+        plan.truncated = true
+        return src.len
+    }
+    let body = src[pos + 1..close]
+    var bp: usize = 0
+    while bp < body.len {
+        let le = findByteFrom(body, bp, BYTE_LF)
+        let cleaned = stripLineComment(body[bp..le])
+        var ep: usize = 0
+        while ep < cleaned.len {
+            let cm = findByteFrom(cleaned, ep, BYTE_COMMA)
+            let part = cleaned[ep..cm]
+            let (eok, eovr) = parseSchemaColEntry(part, &mut plan.schemas[tidx])
+            if !eok {
+                plan.has_schema_error = true
+                if eovr {
+                    plan.truncated = true
+                    setPlanError(plan, ERR_SPLIT_SCHEMA, b"@schema table exceeds SPLIT_MAX_COLS (16)")
+                } else {
+                    plan.syntax_error = true
+                    setPlanError(plan, ERR_SPLIT_SCHEMA, b"invalid @schema column declaration (expected col: type [pk])")
+                }
+                return src.len
+            }
+            ep = if cm < cleaned.len { cm + 1 } else { cleaned.len }
+        }
+        bp = if le < body.len { le + 1 } else { body.len }
+    }
+    guard plan.schemas[tidx].col_count >= 2 else {
+        plan.has_schema_error = true
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SCHEMA, b"@schema table must declare at least 2 distinct columns (1 PK + 1 value)")
+        return src.len
+    }
+    plan.schema_count += 1
+    plan.db_enabled = true
+    if plan.default_store_kind == StoreKind.None {
+        plan.default_store_kind = StoreKind.DeltaDB
+    }
+    if plan.default_table_len == 0 {
+        let _ = clampCopy(plan.default_table[..], tname[0..tlen], &mut plan.default_table_len)
+    }
+    let after_close = findByteFrom(src, close + 1, BYTE_LF)
+    let tail = stripLineComment(src[close + 1..after_close])
+    guard tail.len == 0 else {
+        plan.has_schema_error = true
+        plan.syntax_error = true
+        setPlanError(plan, ERR_SPLIT_SCHEMA, b"unexpected trailing token after @schema closing '}'")
+        return src.len
+    }
+    return if after_close < src.len {
+        after_close + 1
+    } else {
+        src.len
+    }
 }
 
 func buildSyntheticPath(kind: SplitBlockKind, idx: usize, mut out: []mut u8) -> usize {
@@ -1810,6 +2185,19 @@ func parseBlocks(src: []u8, plan: &mut SplitPlan) {
             } else {
                 src.len
             }
+            continue
+        }
+        // Check for component/file-level `@schema <table> { ... }` directive.
+        if startsWith(trimmed, b"@schema") && (trimmed.len == 7 || !isIdent(trimmed[7])) {
+            if in_static {
+                flushStaticBlock(plan, src, static_start, pos)
+                in_static = false
+            }
+            let next_pos = parseSchemaDirective(plan, src, ws_end)
+            if plan.syntax_error || plan.truncated || plan.has_schema_error {
+                return
+            }
+            pos = next_pos
             continue
         }
         // Check for component/file-level `@store deltadb table("...")` directive.
@@ -2042,7 +2430,7 @@ func parseBlocks(src: []u8, plan: &mut SplitPlan) {
             // Only activate the new reactive runtime when the source explicitly
             // opts into reactive clauses or `@optimistic`, preserving legacy
             // emission for standalone `@derive func ...` and `@live { ... }`.
-            if dm.kind == SplitBlockKind.Optimistic || plan.blocks[idx].has_reads || plan.blocks[idx].has_invalidates || plan.blocks[idx].has_subscribes {
+            if dm.kind == SplitBlockKind.Optimistic || plan.blocks[idx].has_reads || plan.blocks[idx].has_invalidates || plan.blocks[idx].has_subscribes || plan.blocks[idx].has_from || plan.blocks[idx].has_writes {
                 plan.is_reactive = true
             }
             plan.block_count += 1
@@ -3074,6 +3462,166 @@ func resolveReactiveBindings(plan: &mut SplitPlan) {
     }
 }
 
+func resolveSchemaAndInferredEdges(plan: &mut SplitPlan) {
+    // 1. Validate every @query from(T) against declared @schema tables.
+    for i in 0..plan.block_count {
+        if plan.blocks[i].kind != SplitBlockKind.Query || !plan.blocks[i].has_from {
+            continue
+        }
+        var tbuf: [32]u8
+        var tlen: usize = 0
+        if !clampCopy(tbuf[..], plan.blocks[i].from_table[0..plan.blocks[i].from_table_len], &mut tlen) {
+            plan.truncated = true
+            return
+        }
+        let tbl = tbuf[0..tlen]
+        let (_, exists) = findSchemaTable(plan, tbl)
+        if !exists {
+            plan.has_schema_error = true
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SCHEMA, b"@query from(...) references undeclared @schema table")
+            return
+        }
+        if plan.blocks[i].has_table {
+            let cur_tbl = plan.blocks[i].table_name[0..plan.blocks[i].table_name_len]
+            if !text.Equal(cur_tbl, tbl) {
+                plan.has_schema_error = true
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SCHEMA, b"@query from(...) conflicts with explicit table(...)")
+                return
+            }
+        } else {
+            if !clampCopy(plan.blocks[i].table_name[..], tbl, &mut plan.blocks[i].table_name_len) {
+                plan.truncated = true
+                return
+            }
+            plan.blocks[i].has_table = true
+        }
+        plan.blocks[i].has_store = true
+        plan.blocks[i].store_kind = StoreKind.DeltaDB
+        plan.db_enabled = true
+    }
+
+    // 1b. Reject integer-PK hash collisions between @query blocks targeting the same @schema table.
+    for i in 0..plan.block_count {
+        if plan.blocks[i].kind != SplitBlockKind.Query || !plan.blocks[i].has_from {
+            continue
+        }
+        let tbl_i = plan.blocks[i].from_table[0..plan.blocks[i].from_table_len]
+        let (is_sch, _, _, int_key) = resolveSchemaKvCols(plan, tbl_i)
+        if !is_sch || !int_key {
+            continue
+        }
+        let pk_i = stableQueryIntPk(plan.blocks[i].symbol[0..plan.blocks[i].symbol_len])
+        for j in (i + 1)..plan.block_count {
+            if plan.blocks[j].kind != SplitBlockKind.Query || !plan.blocks[j].has_from {
+                continue
+            }
+            let tbl_j = plan.blocks[j].from_table[0..plan.blocks[j].from_table_len]
+            if text.Equal(tbl_i, tbl_j) && stableQueryIntPk(plan.blocks[j].symbol[0..plan.blocks[j].symbol_len]) == pk_i {
+                plan.has_schema_error = true
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SCHEMA, b"@query integer PK hash collision within same @schema table")
+                return
+            }
+        }
+    }
+
+    // 2. Validate every @action writes(T), enforce cross-table RBAC, and infer invalidations.
+    for i in 0..plan.block_count {
+        if plan.blocks[i].kind != SplitBlockKind.Action || !plan.blocks[i].has_writes {
+            continue
+        }
+        var tbuf: [32]u8
+        var tlen: usize = 0
+        if !clampCopy(tbuf[..], plan.blocks[i].writes_table[0..plan.blocks[i].writes_table_len], &mut tlen) {
+            plan.truncated = true
+            return
+        }
+        let tbl = tbuf[0..tlen]
+        let (_, exists) = findSchemaTable(plan, tbl)
+        if !exists {
+            plan.has_schema_error = true
+            plan.syntax_error = true
+            setPlanError(plan, ERR_SPLIT_SCHEMA, b"@action writes(...) references undeclared @schema table")
+            return
+        }
+        if plan.blocks[i].has_table {
+            let cur_tbl = plan.blocks[i].table_name[0..plan.blocks[i].table_name_len]
+            if !text.Equal(cur_tbl, tbl) {
+                plan.has_schema_error = true
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SCHEMA, b"@action writes(...) conflicts with explicit table(...)")
+                return
+            }
+        } else {
+            if !clampCopy(plan.blocks[i].table_name[..], tbl, &mut plan.blocks[i].table_name_len) {
+                plan.truncated = true
+                return
+            }
+            plan.blocks[i].has_table = true
+        }
+        plan.blocks[i].has_store = true
+        plan.blocks[i].store_kind = StoreKind.DeltaDB
+        plan.db_enabled = true
+
+        // Multi-table schema writes MUST carry explicit role(...) authorization.
+        if !CrossTableRbacSafe(plan.schema_count > 1, plan.blocks[i].has_role, plan.has_leaked_symbol, plan.has_cap_escape) {
+            if plan.schema_count > 1 && !plan.blocks[i].has_role {
+                plan.has_cross_table_rbac_violation = true
+                setPlanError(plan, ERR_SPLIT_RBAC, b"cross-table @action writes(...) requires explicit role(...) check")
+                return
+            }
+        }
+
+        // Automatically infer Action -> Query invalidation edges where writes(T) == from(T).
+        for qi in 0..plan.block_count {
+            if plan.blocks[qi].kind != SplitBlockKind.Query || !plan.blocks[qi].has_from {
+                continue
+            }
+            let qtbl = plan.blocks[qi].from_table[0..plan.blocks[qi].from_table_len]
+            if !text.Equal(qtbl, tbl) {
+                continue
+            }
+            var already = false
+            for ei in 0..plan.dep_edge_count {
+                let e = &plan.dep_edges[ei]
+                if e.kind == SplitEdgeKind.Invalidates && e.from_block == i && e.resolved {
+                    if e.to_block == qi || e.root_query_block == qi {
+                        already = true
+                        break
+                    }
+                }
+            }
+            var added_inferred = false
+            if !already {
+                var qsym_buf: [48]u8
+                var qsym_len: usize = 0
+                if !clampCopy(qsym_buf[..], plan.blocks[qi].symbol[0..plan.blocks[qi].symbol_len], &mut qsym_len) {
+                    plan.truncated = true
+                    return
+                }
+                let eidx = plan.dep_edge_count
+                if !addDepEdge(plan, SplitEdgeKind.Invalidates, i, qsym_buf[0..qsym_len]) {
+                    return
+                }
+                plan.dep_edges[eidx].to_block = qi
+                plan.dep_edges[eidx].root_query_block = qi
+                plan.dep_edges[eidx].resolved = true
+                plan.dep_edges[eidx].inferred = true
+                plan.inferred_edge_count += 1
+                plan.blocks[i].has_invalidates = true
+                added_inferred = true
+            }
+            if !InferredInvalidationComplete(true, already, added_inferred) {
+                plan.has_schema_error = true
+                setPlanError(plan, ERR_SPLIT_SCHEMA, b"failed to establish inferred invalidation edge")
+                return
+            }
+        }
+    }
+}
+
 func validateDbPersistence(plan: &mut SplitPlan) {
     plan.db_block_count = 0
     // Pass 1: resolve every @query's authoritative persistence binding from its own clause or file-level @store.
@@ -3255,6 +3803,31 @@ func validateDbPersistence(plan: &mut SplitPlan) {
         setPlanError(plan, ERR_SPLIT_SYNTAX, b"DeltaDB persistence requires reactive @query/@action graph")
         return
     }
+    // Check integer-PK FNV-1a collisions across ALL persisted @query blocks
+    // (explicit table(...), inherited @store defaults, AND from(...)).
+    for i in 0..plan.block_count {
+        if plan.blocks[i].kind != SplitBlockKind.Query || plan.blocks[i].store_kind != StoreKind.DeltaDB {
+            continue
+        }
+        let tbl_i = plan.blocks[i].table_name[0..plan.blocks[i].table_name_len]
+        let (is_sch, _, _, int_key) = resolveSchemaKvCols(plan, tbl_i)
+        if !is_sch || !int_key {
+            continue
+        }
+        let pk_i = stableQueryIntPk(plan.blocks[i].symbol[0..plan.blocks[i].symbol_len])
+        for j in (i + 1)..plan.block_count {
+            if plan.blocks[j].kind != SplitBlockKind.Query || plan.blocks[j].store_kind != StoreKind.DeltaDB {
+                continue
+            }
+            let tbl_j = plan.blocks[j].table_name[0..plan.blocks[j].table_name_len]
+            if text.Equal(tbl_i, tbl_j) && stableQueryIntPk(plan.blocks[j].symbol[0..plan.blocks[j].symbol_len]) == pk_i {
+                plan.has_schema_error = true
+                plan.syntax_error = true
+                setPlanError(plan, ERR_SPLIT_SCHEMA, b"@query integer PK hash collision within same @schema table")
+                return
+            }
+        }
+    }
 }
 
 // auditSplitPlan runs shimu.web.placement classification + auditing and
@@ -3366,6 +3939,9 @@ func auditSplitPlan(plan: &mut SplitPlan, src: []u8) {
         resolveReactiveBindings(plan)
     }
     if !plan.has_cap_escape && !plan.has_leaked_symbol && !plan.truncated && !plan.syntax_error && !plan.has_dangling_invalidation && !plan.has_dangling_optimistic && !plan.has_dangling_read && !plan.has_ambiguous_invalidation {
+        resolveSchemaAndInferredEdges(plan)
+    }
+    if !plan.has_cap_escape && !plan.has_leaked_symbol && !plan.truncated && !plan.syntax_error && !plan.has_schema_error && !plan.has_cross_table_rbac_violation && !plan.has_dangling_invalidation && !plan.has_dangling_optimistic && !plan.has_dangling_read && !plan.has_ambiguous_invalidation {
         validateDbPersistence(plan)
         // Sync resolved DB capabilities back into placement_manifest and re-audit.
         for bi in 0..plan.block_count {
@@ -3401,13 +3977,17 @@ func auditSplitPlan(plan: &mut SplitPlan, src: []u8) {
     if !plan.has_cap_escape && !plan.has_leaked_symbol && !plan.truncated && !plan.syntax_error && !plan.has_dangling_invalidation && !plan.has_dangling_optimistic && !plan.has_dangling_read && !plan.has_ambiguous_invalidation {
         validateReactiveGraphBounds(plan, src)
     }
-    let reactive_ok = ReactiveSplitSafe(plan.has_dangling_invalidation, plan.has_dangling_optimistic, plan.has_dangling_read) && !plan.has_ambiguous_invalidation && !plan.has_graph_cycle && !plan.has_graph_overflow
+    let reactive_ok = ReactiveSplitSafe(plan.has_dangling_invalidation, plan.has_dangling_optimistic, plan.has_dangling_read) && !plan.has_ambiguous_invalidation && !plan.has_graph_cycle && !plan.has_graph_overflow && !plan.has_schema_error && !plan.has_cross_table_rbac_violation
     plan.safe = SplitPlanSafe(plan.has_cap_escape, plan.has_leaked_symbol, plan.truncated, plan.syntax_error, audit_ok && final_audit_ok) && reactive_ok
     if !plan.safe {
         if plan.has_cap_escape {
             setPlanError(plan, ERR_SPLIT_CAP_ESCAPE, b"cross-tier capability escape into client/wasm/GPU block")
         } else if plan.has_leaked_symbol {
             setPlanError(plan, ERR_SPLIT_SYMBOL_LEAK, b"server symbol leaked into client/wasm/GPU block")
+        } else if plan.has_cross_table_rbac_violation {
+            setPlanError(plan, ERR_SPLIT_RBAC, b"cross-table @action writes(...) requires explicit role(...) check")
+        } else if plan.has_schema_error {
+            setPlanError(plan, ERR_SPLIT_SCHEMA, b"invalid @schema or undeclared table reference")
         } else if plan.has_dangling_invalidation {
             setPlanError(plan, ERR_SPLIT_DANGLING_REF, b"dangling @action invalidates() target (no matching @query/@derive)")
         } else if plan.has_dangling_optimistic {
@@ -3707,6 +4287,94 @@ func emitStaticHtmlBytes(mut out: []mut u8, pos: usize, plan: &SplitPlan, src: [
 // ---------------------------------------------------------------------------
 // Per-tier source emitters (real, compilable Kuda artifacts)
 // ---------------------------------------------------------------------------
+// EmitSchemaSql emits deterministic DeltaDB PGWire v3 DDL SQL for all declared
+// `@schema` tables (and `shimu_commit_log` when DeltaDB persistence is enabled).
+func EmitSchemaSql(plan: &SplitPlan, mut out: []mut u8) -> !usize {
+    guard !plan.has_schema_error && !plan.truncated else {
+        fail ERR_SPLIT_SCHEMA
+    }
+    var n: usize = 0
+    for ti in 0..plan.schema_count {
+        let tbl = &plan.schemas[ti]
+        guard tbl.col_count > 0 && tbl.col_count <= SPLIT_MAX_COLS else {
+            fail ERR_SPLIT_SCHEMA
+        }
+        let tname = tbl.name[0..tbl.name_len]
+        guard SchemaTableValid(isSchemaSqlIdent(tname), tbl.col_count as u64, SPLIT_MAX_COLS as u64, plan.schema_count as u64, SPLIT_MAX_TABLES as u64, text.FindByte(tname, 0u8).is_some()) else {
+            fail ERR_SPLIT_SCHEMA
+        }
+        n = text.Put(out, n, b"CREATE TABLE IF NOT EXISTS ")
+        n = text.Put(out, n, tname)
+        n = text.Put(out, n, b" (")
+        for ci in 0..tbl.col_count {
+            if ci > 0 {
+                n = text.Put(out, n, b", ")
+            }
+            let col = &tbl.cols[ci]
+            let cname = col.name[0..col.name_len]
+            guard isSchemaSqlIdent(cname) && col.col_type != SqlColType.None else {
+                fail ERR_SPLIT_SCHEMA
+            }
+            n = text.Put(out, n, cname)
+            n = text.Byte(out, n, BYTE_SPACE)
+            n = text.Put(out, n, SqlColTypeName(col.col_type))
+            if col.is_pk {
+                n = text.Put(out, n, b" PRIMARY KEY")
+            }
+        }
+        n = text.Put(out, n, b");\n")
+        guard n <= out.len else {
+            fail ERR_SPLIT_NOSPC
+        }
+    }
+    if plan.db_enabled {
+        n = text.Put(out, n, b"CREATE TABLE IF NOT EXISTS shimu_commit_log (seq INT PRIMARY KEY, origin_id TEXT, node_key TEXT, val TEXT);\n")
+        guard n <= out.len else {
+            fail ERR_SPLIT_NOSPC
+        }
+    }
+    return n
+}
+
+// resolveSchemaKvCols returns (is_schema, key_col, val_col, is_int_key).
+// Legacy @store deltadb tables use ("k", "v", false); @schema tables use their
+// declared PK column (or col 0) and first non-PK column (or col 0).
+// stableQueryIntPk derives a stable positive 31-bit FNV-1a integer PK from a
+// query symbol so reordering or adding queries never reassigns existing row PKs.
+func stableQueryIntPk(sym: []u8) -> u64 {
+    var h: u32 = 2166136261u32
+    for ch in sym {
+        h = (h ^ (ch as u32)) * 16777619u32
+    }
+    let pos = h & 0x7fffffffu32
+    return (if pos == 0u32 { 1u32 } else { pos }) as u64
+}
+
+func resolveSchemaKvCols(plan: &SplitPlan, table: []u8) -> (bool, []u8, []u8, bool) {
+    let (ti, found) = findSchemaTable(plan, table)
+    if !found {
+        return (false, b"k", b"v", false)
+    }
+    let tbl = &plan.schemas[ti]
+    var pk_idx: usize = 0
+    for ci in 0..tbl.col_count {
+        if tbl.cols[ci].is_pk {
+            pk_idx = ci
+            break
+        }
+    }
+    var val_idx: usize = pk_idx
+    for ci in 0..tbl.col_count {
+        if ci != pk_idx {
+            val_idx = ci
+            break
+        }
+    }
+    let kcol = tbl.cols[pk_idx].name[0..tbl.cols[pk_idx].name_len]
+    let vcol = tbl.cols[val_idx].name[0..tbl.cols[val_idx].name_len]
+    return (true, kcol, vcol, tbl.cols[pk_idx].col_type == SqlColType.Int)
+}
+
 // EmitStaticGen emits `static_gen.kd` (`BuildTime` tier — 0 B JS / 0 B Wasm).
 func EmitStaticGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     guard StaticTierZeroBudget(true, 0u64, 0u64) else {
@@ -3783,7 +4451,7 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     n = emitUsizeConst(out, n, b"SPLIT_GRAPH_LIVE_COUNT", live_count)
     n = emitUsizeConst(out, n, b"SPLIT_GRAPH_EDGE_COUNT", plan.dep_edge_count)
     n = emitBoolConst(out, n, b"DB_ENABLED", plan.db_enabled)
-    n = text.Put(out, n, b"const FRAME_HISTORY_CAP: usize = 16\nconst ACTION_MODE_SET: u8 = 1u8\nconst ACTION_MODE_INC: u8 = 2u8\n")
+    n = text.Put(out, n, b"const FRAME_HISTORY_CAP: usize = 16\nconst ACTION_MODE_SET: u8 = 1u8\nconst ACTION_MODE_INC: u8 = 2u8\nconst ACTION_MODE_DEC: u8 = 3u8\n")
     if plan.db_enabled {
         n = text.Put(out, n, b"const ERR_DB_CONFLICT: i32 = 409\nconst ERR_DB_STALE: i32 = 4090\nconst ERR_DB_UNAVAIL: i32 = 503\nconst ERR_DB_UNAVAIL_RB: i32 = 5031\nconst ERR_DB_ROLLBACK_FAIL: i32 = 5032\nconst ERR_DB_UNKNOWN: i32 = 5033\nconst ERR_DB_PROTO_ERR: i32 = 5034\nconst ERR_DB_SQL_LEN: i32 = 413\n")
     }
@@ -3804,13 +4472,13 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
 
     n = text.Put(out, n, b"\nstruct FrameHistEntry {\n    rev: u64,\n    len: usize,\n    data: [1024]u8,\n}\n\nstruct ReactiveState {\n    g: graph.Graph,\n    hub: graph.ScopedHub,\n    hist: [16]FrameHistEntry,\n    hist_count: usize,\n    hist_head: usize,\n    last_kdb: [1024]u8,\n    last_kdb_len: usize,\n    tick_ms: u64,\n")
     if plan.db_enabled {
-        n = text.Put(out, n, b"    db_row_exists: [32]bool,\n")
+        n = text.Put(out, n, b"    db_row_exists: [32]bool,\n    sync: graph.ReplicaSyncCursor,\n    commit_log_enabled: bool,\n")
     }
     n = text.Put(out, n, b"}\n\n")
 
     n = text.Put(out, n, b"func graphParseI64(s: []u8) -> (i64, bool) {\n    guard s.len > 0 else { return (0i64, false) }\n    var i: usize = 0\n    var neg = false\n    if s[0] == 45u8 { neg = true; i = 1 }\n    guard i < s.len else { return (0i64, false) }\n    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }\n    var acc: u64 = 0u64\n    while i < s.len {\n        let c = s[i]\n        guard c >= 48u8 && c <= 57u8 else { return (0i64, false) }\n        let d = (c - 48u8) as u64\n        guard acc <= (limit - d) / 10u64 else { return (0i64, false) }\n        acc = acc * 10u64 + d\n        i += 1\n    }\n    if neg && acc == 9223372036854775808u64 { return (-9223372036854775807i64 - 1i64, true) }\n    return if neg { (0i64 - (acc as i64), true) } else { (acc as i64, true) }\n}\n\n")
 
-    n = text.Put(out, n, b"func resolveActionVal(cur: []u8, mode: u8, payload: []u8, mut out: []mut u8) -> ([]u8, bool) {\n    if mode == ACTION_MODE_SET {\n        guard payload.len > 0 && payload.len <= out.len && payload.len <= graph.MAX_VAL_LEN else { return (b\"\", false) }\n        guard text.FindByte(payload, 0u8).is_none() else { return (b\"\", false) }\n        let p = text.Put(out, 0, payload)\n        return (out[0..p], true)\n    }\n    if mode == ACTION_MODE_INC {\n        let (v, ok) = graphParseI64(cur)\n        guard ok && v < 0x7fffffffffffffffi64 else { return (b\"\", false) }\n        let nl = text.FmtI64(v + 1i64, out)\n        guard nl <= out.len else { return (b\"\", false) }\n        return (out[0..nl], true)\n    }\n    return (b\"\", false)\n}\n\n")
+    n = text.Put(out, n, b"func resolveActionVal(cur: []u8, mode: u8, payload: []u8, mut out: []mut u8) -> ([]u8, bool) {\n    if mode == ACTION_MODE_SET {\n        guard payload.len > 0 && payload.len <= out.len && payload.len <= graph.MAX_VAL_LEN else { return (b\"\", false) }\n        guard text.FindByte(payload, 0u8).is_none() else { return (b\"\", false) }\n        let p = text.Put(out, 0, payload)\n        return (out[0..p], true)\n    }\n    if mode == ACTION_MODE_INC {\n        let (v, ok) = graphParseI64(cur)\n        guard ok && v < 0x7fffffffffffffffi64 else { return (b\"\", false) }\n        let nl = text.FmtI64(v + 1i64, out)\n        guard nl <= out.len else { return (b\"\", false) }\n        return (out[0..nl], true)\n    }\n    if mode == ACTION_MODE_DEC {\n        let (v, ok) = graphParseI64(cur)\n        guard ok && v > (-9223372036854775807i64 - 1i64) else { return (b\"\", false) }\n        let nl = text.FmtI64(v - 1i64, out)\n        guard nl <= out.len else { return (b\"\", false) }\n        return (out[0..nl], true)\n    }\n    return (b\"\", false)\n}\n\n")
 
     n = text.Put(out, n, b"func recordLastFrame(st: &mut ReactiveState, rev: u64) {\n    let flen = st.g.last_frame_len\n    guard flen > 0 && flen <= st.last_kdb.len && flen <= st.g.last_frame.len else { return }\n    for i in 0..flen { st.last_kdb[i] = st.g.last_frame[i] }\n    st.last_kdb_len = flen\n    let slot = st.hist_head\n    st.hist[slot].rev = rev\n    st.hist[slot].len = flen\n    for i in 0..flen { st.hist[slot].data[i] = st.g.last_frame[i] }\n    st.hist_head = (st.hist_head + 1) % FRAME_HISTORY_CAP\n    if st.hist_count < FRAME_HISTORY_CAP { st.hist_count += 1 }\n}\n\n")
 
@@ -3871,21 +4539,26 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
 
     // Emit InitReactiveState / InitReactiveStateDb using single atomic PropagateBatchCommitted for initial seeds.
     if plan.db_enabled {
-        n = text.Put(out, n, b"var gScratchGraph: graph.Graph\nvar gScratchHub: graph.ScopedHub\nvar gDbAddr: [256]u8\nvar gDbAddrLen: usize\nvar gDbUser: [64]u8\nvar gDbUserLen: usize\nvar gDbName: [64]u8\nvar gDbNameLen: usize\nvar gDbPass: [128]u8\nvar gDbPassLen: usize\n\n")
+        var ddl_buf: [8192]u8
+        let ddl_len = EmitSchemaSql(plan, ddl_buf[..])?
+        n = text.Put(out, n, b"func SchemaSQL() -> []u8 {\n    return ")
+        n = putKudaBytesLit(out, n, ddl_buf[0..ddl_len])
+        n = text.Put(out, n, b"\n}\n\n")
+        n = text.Put(out, n, b"var gScratchGraph: graph.Graph\nvar gScratchHub: graph.ScopedHub\nvar gDbAddr: [256]u8\nvar gDbAddrLen: usize\nvar gDbUser: [64]u8\nvar gDbUserLen: usize\nvar gDbName: [64]u8\nvar gDbNameLen: usize\nvar gDbPass: [128]u8\nvar gDbPassLen: usize\nvar gReplicaId: [32]u8\nvar gReplicaIdLen: usize\n\n")
         n = text.Put(out, n, b"func CanPropagateAfterDbCommit(db_enabled: bool, db_committed: bool, db_rolled_back: bool, overflow: bool) -> bool {\n    return !overflow && (!db_enabled || (db_committed && !db_rolled_back))\n}\n\n")
         n = text.Put(out, n, b"func DbConflictTriggersRollback(db_enabled: bool, db_conflict: bool, tx_rolled_back: bool, graph_mutated: bool) -> bool {\n    return !(db_enabled && db_conflict) || (tx_rolled_back && !graph_mutated)\n}\n\n")
         n = text.Put(out, n, b"func classifyDbOutcome(ok: bool, outcome_code: u8, rolled_back: bool, is_duplicate: bool, affected: usize, expected: usize) -> i32 {\n    if ok { return if affected == expected { 0 } else { ERR_DB_STALE } }\n    if outcome_code == 1u8 && rolled_back { return if is_duplicate { ERR_DB_CONFLICT } else { ERR_DB_UNAVAIL_RB } }\n    if outcome_code == 2u8 { return ERR_DB_ROLLBACK_FAIL }\n    if outcome_code == 3u8 { return ERR_DB_UNKNOWN }\n    if outcome_code == 4u8 { return ERR_DB_PROTO_ERR }\n    return ERR_DB_UNAVAIL\n}\n\n")
         n = text.Put(out, n, b"func dbCopyEnv(name: str, fallback: []u8, mut dst: []mut u8, dst_len: &mut usize) -> bool uses /env:ro {\n    let raw = str.as_bytes(os.env(name) ?? \"\")\n    let src = if raw.len > 0 { raw } else { fallback }\n    if src.len == 0 {\n        *dst_len = 0\n        return true\n    }\n    guard src.len <= dst.len else { return false }\n    let p = text.Put(dst, 0, src)\n    guard p == src.len else { return false }\n    *dst_len = p\n    return true\n}\n\n")
-        n = text.Put(out, n, b"func InitDbConfig() -> bool uses /env:ro {\n    guard dbCopyEnv(\"DELTADB_ADDR\", b\"\", gDbAddr[..], &mut gDbAddrLen) && gDbAddrLen > 0 else { return false }\n    guard deltadb.Port(gDbAddr[0..gDbAddrLen]) != 0 else { return false }\n    guard dbCopyEnv(\"DELTADB_USER\", b\"root\", gDbUser[..], &mut gDbUserLen) else { return false }\n    guard dbCopyEnv(\"DELTADB_DB\", b\"default\", gDbName[..], &mut gDbNameLen) else { return false }\n    guard dbCopyEnv(\"DELTADB_PASSWORD\", b\"\", gDbPass[..], &mut gDbPassLen) else { return false }\n    return true\n}\n\n")
+        n = text.Put(out, n, b"func InitDbConfig() -> bool uses /env:ro {\n    guard dbCopyEnv(\"DELTADB_ADDR\", b\"\", gDbAddr[..], &mut gDbAddrLen) && gDbAddrLen > 0 else { return false }\n    guard deltadb.Port(gDbAddr[0..gDbAddrLen]) != 0 else { return false }\n    guard dbCopyEnv(\"DELTADB_USER\", b\"root\", gDbUser[..], &mut gDbUserLen) else { return false }\n    guard dbCopyEnv(\"DELTADB_DB\", b\"default\", gDbName[..], &mut gDbNameLen) else { return false }\n    guard dbCopyEnv(\"DELTADB_PASSWORD\", b\"\", gDbPass[..], &mut gDbPassLen) else { return false }\n    guard dbCopyEnv(\"SHIMU_REPLICA_ID\", b\"\", gReplicaId[..], &mut gReplicaIdLen) else { return false }\n    return true\n}\n\n")
         n = text.Put(out, n, b"func CurrentDbConfig() -> deltadb.Config {\n    return deltadb.Config.{ addr: gDbAddr[0..gDbAddrLen], user: gDbUser[0..gDbUserLen], database: gDbName[0..gDbNameLen], password: gDbPass[0..gDbPassLen] }\n}\n\n")
         n = text.Put(out, n, b"struct DbSqlOp {\n    len: usize,\n    data: [768]u8,\n}\n\nstruct DbBatchRes {\n    ok: bool,\n    code: i32,\n    rolled_back: bool,\n    affected: usize,\n}\n\n")
         n = text.Put(out, n, b"func classifyExecErr(r: usize ! (deltadb.ClientErr | Errno)) -> (bool, bool) {\n    match r {\n        deltadb.ClientErr.Duplicate => { return (true, false) },\n        deltadb.ClientErr.ForeignKey => { return (false, false) },\n        deltadb.ClientErr.CheckViolation => { return (false, false) },\n        deltadb.ClientErr.NotNull => { return (false, false) },\n        deltadb.ClientErr.Aborted => { return (false, false) },\n        deltadb.ClientErr.BadSQL => { return (false, false) },\n        deltadb.ClientErr.Refused => { return (false, false) },\n        deltadb.ClientErr.WrongPassword => { return (false, false) },\n        _ => { return (false, true) },\n    }\n}\n\n")
         n = text.Put(out, n, b"func execDbCasBatch(cfg: &deltadb.Config, ops: []DbSqlOp) -> DbBatchRes uses /net:rw, /clock:ro {\n    var pc_res = deltadb.PgOpen(cfg)\n    if pc_res.err != 0 {\n        return DbBatchRes.{ ok: false, code: ERR_DB_UNAVAIL, rolled_back: false, affected: 0 }\n    }\n    var pc = pc_res.val\n    defer pc.Close()\n    var frame: [4096]u8\n    let br = pc.ExecBuf(b\"BEGIN\", frame[..])\n    if br.err != 0 || pc.txStatus != 84u8 {\n        if pc.txStatus == 73u8 {\n            return DbBatchRes.{ ok: false, code: ERR_DB_UNAVAIL, rolled_back: false, affected: 0 }\n        }\n        let _rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n        if _rb.err == 0 && pc.txStatus == 73u8 {\n            return DbBatchRes.{ ok: false, code: ERR_DB_UNAVAIL_RB, rolled_back: true, affected: 0 }\n        }\n        return DbBatchRes.{ ok: false, code: ERR_DB_UNKNOWN, rolled_back: false, affected: 0 }\n    }\n    var affected: usize = 0\n    for i in 0..ops.len {\n        let sql = ops[i].data[0..ops[i].len]\n        let r = pc.ExecBuf(sql, frame[..])\n        if r.err != 0 {\n            let (is_dup, is_tr) = classifyExecErr(r)\n            if is_tr {\n                return DbBatchRes.{ ok: false, code: ERR_DB_UNKNOWN, rolled_back: false, affected: affected }\n            }\n            let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n            if rb.err == 0 && pc.txStatus == 73u8 {\n                let c = if is_dup { ERR_DB_CONFLICT } else { ERR_DB_UNAVAIL_RB }\n                return DbBatchRes.{ ok: false, code: c, rolled_back: true, affected: affected }\n            }\n            return DbBatchRes.{ ok: false, code: ERR_DB_ROLLBACK_FAIL, rolled_back: false, affected: affected }\n        }\n        if pc.txStatus != 84u8 {\n            let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n            if rb.err == 0 && pc.txStatus == 73u8 {\n                return DbBatchRes.{ ok: false, code: ERR_DB_PROTO_ERR, rolled_back: true, affected: affected }\n            }\n            return DbBatchRes.{ ok: false, code: ERR_DB_PROTO_ERR, rolled_back: false, affected: affected }\n        }\n        if r.val != 1 {\n            // Pre-COMMIT CAS guard: abort entire batch immediately so partial writes never commit.\n            let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n            if rb.err == 0 && pc.txStatus == 73u8 {\n                return DbBatchRes.{ ok: false, code: ERR_DB_STALE, rolled_back: true, affected: affected }\n            }\n            return DbBatchRes.{ ok: false, code: ERR_DB_ROLLBACK_FAIL, rolled_back: false, affected: affected }\n        }\n        affected += r.val\n    }\n    let cr = pc.ExecBuf(b\"COMMIT\", frame[..])\n    if cr.err != 0 {\n        let (_, is_tr) = classifyExecErr(cr)\n        if is_tr {\n            return DbBatchRes.{ ok: false, code: ERR_DB_UNKNOWN, rolled_back: false, affected: affected }\n        }\n        let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n        if rb.err == 0 && pc.txStatus == 73u8 {\n            return DbBatchRes.{ ok: false, code: ERR_DB_UNAVAIL_RB, rolled_back: true, affected: affected }\n        }\n        return DbBatchRes.{ ok: false, code: ERR_DB_ROLLBACK_FAIL, rolled_back: false, affected: affected }\n    }\n    if pc.txStatus != 73u8 {\n        return DbBatchRes.{ ok: false, code: ERR_DB_UNKNOWN, rolled_back: false, affected: affected }\n    }\n    return DbBatchRes.{ ok: true, code: 0, rolled_back: false, affected: affected }\n}\n\n")
-        n = text.Put(out, n, b"func buildSelectSQL(table: []u8, key: []u8, mut out: []mut u8) -> (usize, bool) {\n    guard text.FindByte(key, 0u8).is_none() else { return (0, false) }\n    var p = text.Put(out, 0, b\"SELECT v FROM \")\n    p = text.Put(out, p, table)\n    p = text.Put(out, p, b\" WHERE k = '\")\n    p = deltadb.WriteSQLEsc(out, p, key)\n    p = text.Byte(out, p, 39u8)\n    guard p != text.Bad() && p <= out.len else { return (0, false) }\n    return (p, true)\n}\n\n")
+        n = text.Put(out, n, b"struct DbLogEntry {\n    key_len: usize,\n    val_len: usize,\n    key: [96]u8,\n    val: [128]u8,\n}\n\nfunc isRetryableCommitErr(cr: usize ! (deltadb.ClientErr | Errno), sqlstate: []u8) -> bool {\n    if text.Equal(sqlstate, b\"23505\") || text.Equal(sqlstate, b\"40001\") { return true }\n    return match cr {\n        deltadb.ClientErr.Duplicate => true,\n        _ => false,\n    }\n}\n\nfunc isRetryableSeqConflict(rec: graph.PendingCommit ! (deltadb.ClientErr | Errno), sqlstate: []u8) -> bool {\n    if text.Equal(sqlstate, b\"23505\") || text.Equal(sqlstate, b\"40001\") { return true }\n    return match rec {\n        deltadb.ClientErr.Duplicate => true,\n        _ => false,\n    }\n}\n\nfunc execDbCasBatchWithLog(cfg: &deltadb.Config, ops: []DbSqlOp, sync: &mut graph.ReplicaSyncCursor, use_log: bool, logs: []DbLogEntry) -> DbBatchRes uses /net:rw, /clock:ro {\n    var attempt: usize = 0\n    while attempt < graph.MAX_COMMIT_SEQ_RETRIES {\n        attempt += 1\n        var pc_res = deltadb.PgOpen(cfg)\n        if pc_res.err != 0 {\n            return DbBatchRes.{ ok: false, code: ERR_DB_UNAVAIL, rolled_back: false, affected: 0 }\n        }\n        var pc = pc_res.val\n        var frame: [4096]u8\n        var pending: [16]graph.PendingCommit\n        var pcount: usize = 0\n        let br = pc.ExecBuf(b\"BEGIN\", frame[..])\n        if br.err != 0 || pc.txStatus != 84u8 {\n            if pc.txStatus == 73u8 {\n                pc.Close()\n                return DbBatchRes.{ ok: false, code: ERR_DB_UNAVAIL, rolled_back: false, affected: 0 }\n            }\n            let _rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n            pc.Close()\n            if _rb.err == 0 && pc.txStatus == 73u8 {\n                return DbBatchRes.{ ok: false, code: ERR_DB_UNAVAIL_RB, rolled_back: true, affected: 0 }\n            }\n            return DbBatchRes.{ ok: false, code: ERR_DB_UNKNOWN, rolled_back: false, affected: 0 }\n        }\n        var affected: usize = 0\n        var failed = false\n        var res = DbBatchRes.{ ok: false, code: ERR_DB_UNAVAIL, rolled_back: false, affected: 0 }\n        for i in 0..ops.len {\n            let sql = ops[i].data[0..ops[i].len]\n            let r = pc.ExecBuf(sql, frame[..])\n            if r.err != 0 {\n                let (is_dup, is_tr) = classifyExecErr(r)\n                if is_tr {\n                    res = DbBatchRes.{ ok: false, code: ERR_DB_UNKNOWN, rolled_back: false, affected: affected }\n                } else {\n                    let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n                    if rb.err == 0 && pc.txStatus == 73u8 {\n                        res = DbBatchRes.{ ok: false, code: if is_dup { ERR_DB_CONFLICT } else { ERR_DB_UNAVAIL_RB }, rolled_back: true, affected: affected }\n                    } else {\n                        res = DbBatchRes.{ ok: false, code: ERR_DB_ROLLBACK_FAIL, rolled_back: false, affected: affected }\n                    }\n                }\n                failed = true\n                break\n            }\n            if pc.txStatus != 84u8 {\n                let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n                res = DbBatchRes.{ ok: false, code: ERR_DB_PROTO_ERR, rolled_back: rb.err == 0 && pc.txStatus == 73u8, affected: affected }\n                failed = true\n                break\n            }\n            if r.val != 1 {\n                let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n                if rb.err == 0 && pc.txStatus == 73u8 {\n                    res = DbBatchRes.{ ok: false, code: ERR_DB_STALE, rolled_back: true, affected: affected }\n                } else {\n                    res = DbBatchRes.{ ok: false, code: ERR_DB_ROLLBACK_FAIL, rolled_back: false, affected: affected }\n                }\n                failed = true\n                break\n            }\n            affected += r.val\n        }\n        var retry_seq = false\n        if !failed && use_log {\n            for li in 0..logs.len {\n                if pcount >= 16 {\n                    let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n                    res = DbBatchRes.{ ok: false, code: ERR_DB_SQL_LEN, rolled_back: rb.err == 0 && pc.txStatus == 73u8, affected: affected }\n                    failed = true\n                    break\n                }\n                let rec = graph.RecordCommitLogEntry(&mut pc, sync, logs[li].key[0..logs[li].key_len], logs[li].val[0..logs[li].val_len], frame[..])\n                if rec.err != 0 {\n                    let dup_seq = isRetryableSeqConflict(rec, pc.sqlstate[..])\n                    let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n                    if dup_seq && rb.err == 0 && pc.txStatus == 73u8 && attempt < graph.MAX_COMMIT_SEQ_RETRIES {\n                        retry_seq = true\n                    } else if rb.err == 0 && pc.txStatus == 73u8 {\n                        res = DbBatchRes.{ ok: false, code: if dup_seq { ERR_DB_CONFLICT } else { ERR_DB_UNAVAIL_RB }, rolled_back: true, affected: affected }\n                    } else {\n                        res = DbBatchRes.{ ok: false, code: ERR_DB_ROLLBACK_FAIL, rolled_back: false, affected: affected }\n                    }\n                    failed = true\n                    break\n                }\n                pending[pcount] = rec.val\n                pcount += 1\n            }\n        }\n        if failed {\n            for pi in 0..pcount { graph.AbortCommitLogSeq(&mut pending[pi]) }\n            pc.Close()\n            if retry_seq { continue }\n            return res\n        }\n        let cr = pc.ExecBuf(b\"COMMIT\", frame[..])\n        if cr.err != 0 {\n            let retry_commit = isRetryableCommitErr(cr, pc.sqlstate[..])\n            for pi in 0..pcount { graph.AbortCommitLogSeq(&mut pending[pi]) }\n            let (_, is_tr) = classifyExecErr(cr)\n            if is_tr && !retry_commit {\n                pc.Close()\n                return DbBatchRes.{ ok: false, code: ERR_DB_UNKNOWN, rolled_back: false, affected: affected }\n            }\n            let rb = pc.ExecBuf(b\"ROLLBACK\", frame[..])\n            pc.Close()\n            if retry_commit && rb.err == 0 && pc.txStatus == 73u8 && attempt < graph.MAX_COMMIT_SEQ_RETRIES {\n                continue\n            }\n            if rb.err == 0 && pc.txStatus == 73u8 {\n                let c = if retry_commit { ERR_DB_CONFLICT } else { ERR_DB_UNAVAIL_RB }\n                return DbBatchRes.{ ok: false, code: c, rolled_back: true, affected: affected }\n            }\n            return DbBatchRes.{ ok: false, code: ERR_DB_ROLLBACK_FAIL, rolled_back: false, affected: affected }\n        }\n        if pc.txStatus != 73u8 {\n            for pi in 0..pcount { graph.AbortCommitLogSeq(&mut pending[pi]) }\n            pc.Close()\n            return DbBatchRes.{ ok: false, code: ERR_DB_UNKNOWN, rolled_back: false, affected: affected }\n        }\n        for pi in 0..pcount { let _ = graph.ConfirmCommitLogSeq(sync, &mut pending[pi]) }\n        pc.Close()\n        return DbBatchRes.{ ok: true, code: 0, rolled_back: false, affected: affected }\n    }\n    return DbBatchRes.{ ok: false, code: ERR_DB_CONFLICT, rolled_back: true, affected: 0 }\n}\n\nfunc buildSchemaSelectSQL(table: []u8, kcol: []u8, vcol: []u8, key: []u8, int_key: bool, mut out: []mut u8) -> (usize, bool) {\n    guard text.FindByte(key, 0u8).is_none() else { return (0, false) }\n    var p = text.Put(out, 0, b\"SELECT \")\n    p = text.Put(out, p, vcol)\n    p = text.Put(out, p, b\" FROM \")\n    p = text.Put(out, p, table)\n    p = text.Put(out, p, b\" WHERE \")\n    p = text.Put(out, p, kcol)\n    p = text.Put(out, p, b\" = \")\n    if int_key {\n        p = text.Put(out, p, key)\n    } else {\n        p = text.Byte(out, p, 39u8)\n        p = deltadb.WriteSQLEsc(out, p, key)\n        p = text.Byte(out, p, 39u8)\n    }\n    guard p != text.Bad() && p <= out.len else { return (0, false) }\n    return (p, true)\n}\n\nfunc buildSchemaUpdateSQL(table: []u8, kcol: []u8, vcol: []u8, key: []u8, int_key: bool, prev: []u8, val: []u8, mut out: []mut u8) -> (usize, bool) {\n    guard text.FindByte(key, 0u8).is_none() && text.FindByte(prev, 0u8).is_none() && text.FindByte(val, 0u8).is_none() else { return (0, false) }\n    var p = text.Put(out, 0, b\"UPDATE \")\n    p = text.Put(out, p, table)\n    p = text.Put(out, p, b\" SET \")\n    p = text.Put(out, p, vcol)\n    p = text.Put(out, p, b\" = '\")\n    p = deltadb.WriteSQLEsc(out, p, val)\n    p = text.Put(out, p, b\"' WHERE \")\n    p = text.Put(out, p, kcol)\n    p = text.Put(out, p, b\" = \")\n    if int_key {\n        p = text.Put(out, p, key)\n    } else {\n        p = text.Byte(out, p, 39u8)\n        p = deltadb.WriteSQLEsc(out, p, key)\n        p = text.Byte(out, p, 39u8)\n    }\n    p = text.Put(out, p, b\" AND \")\n    p = text.Put(out, p, vcol)\n    p = text.Put(out, p, b\" = '\")\n    p = deltadb.WriteSQLEsc(out, p, prev)\n    p = text.Byte(out, p, 39u8)\n    guard p != text.Bad() && p <= out.len else { return (0, false) }\n    return (p, true)\n}\n\nfunc buildSchemaInsertSQL(table: []u8, kcol: []u8, vcol: []u8, key: []u8, int_key: bool, val: []u8, mut out: []mut u8) -> (usize, bool) {\n    guard text.FindByte(key, 0u8).is_none() && text.FindByte(val, 0u8).is_none() else { return (0, false) }\n    var p = text.Put(out, 0, b\"INSERT INTO \")\n    p = text.Put(out, p, table)\n    p = text.Put(out, p, b\" (\")\n    p = text.Put(out, p, kcol)\n    p = text.Put(out, p, b\", \")\n    p = text.Put(out, p, vcol)\n    p = text.Put(out, p, b\") VALUES (\")\n    if int_key {\n        p = text.Put(out, p, key)\n    } else {\n        p = text.Byte(out, p, 39u8)\n        p = deltadb.WriteSQLEsc(out, p, key)\n        p = text.Byte(out, p, 39u8)\n    }\n    p = text.Put(out, p, b\", '\")\n    p = deltadb.WriteSQLEsc(out, p, val)\n    p = text.Put(out, p, b\"')\")\n    guard p != text.Bad() && p <= out.len else { return (0, false) }\n    return (p, true)\n}\n\nfunc hydrateQueryFromSchemaDb(cfg: &deltadb.Config, table: []u8, kcol: []u8, vcol: []u8, key: []u8, int_key: bool, mut out: []mut u8) -> (usize, bool, bool) uses /net:rw, /clock:ro {\n    var sql_buf: [512]u8\n    let (sl, sok) = buildSchemaSelectSQL(table, kcol, vcol, key, int_key, sql_buf[..])\n    guard sok else { return (0, false, false) }\n    var rows: [2048]u8\n    let qr = deltadb.PgQuery(cfg, sql_buf[0..sl], rows[..])\n    guard qr.err == 0 else { return (0, false, false) }\n    if qr.val == 0 { return (0, false, true) }\n    var row: deltadb.PgRow\n    guard deltadb.PgIterRows(rows[0..qr.val], 0, &mut row) && row.count == 1 && row.next == qr.val else { return (0, false, false) }\n    guard !row.isNull[0] else { return (0, false, false) }\n    let rval = rows[row.start[0]..row.end[0]]\n    guard rval.len <= out.len && rval.len <= graph.MAX_VAL_LEN && text.FindByte(rval, 0u8).is_none() else { return (0, false, false) }\n    let p = text.Put(out, 0, rval)\n    return (p, true, p == rval.len)\n}\n\nfunc buildSelectSQL(table: []u8, key: []u8, mut out: []mut u8) -> (usize, bool) {\n    guard text.FindByte(key, 0u8).is_none() else { return (0, false) }\n    var p = text.Put(out, 0, b\"SELECT v FROM \")\n    p = text.Put(out, p, table)\n    p = text.Put(out, p, b\" WHERE k = '\")\n    p = deltadb.WriteSQLEsc(out, p, key)\n    p = text.Byte(out, p, 39u8)\n    guard p != text.Bad() && p <= out.len else { return (0, false) }\n    return (p, true)\n}\n\n")
         n = text.Put(out, n, b"func buildUpdateSQL(table: []u8, key: []u8, prev: []u8, val: []u8, mut out: []mut u8) -> (usize, bool) {\n    guard text.FindByte(key, 0u8).is_none() && text.FindByte(prev, 0u8).is_none() && text.FindByte(val, 0u8).is_none() else { return (0, false) }\n    var p = text.Put(out, 0, b\"UPDATE \")\n    p = text.Put(out, p, table)\n    p = text.Put(out, p, b\" SET v = '\")\n    p = deltadb.WriteSQLEsc(out, p, val)\n    p = text.Put(out, p, b\"' WHERE k = '\")\n    p = deltadb.WriteSQLEsc(out, p, key)\n    p = text.Put(out, p, b\"' AND v = '\")\n    p = deltadb.WriteSQLEsc(out, p, prev)\n    p = text.Byte(out, p, 39u8)\n    guard p != text.Bad() && p <= out.len else { return (0, false) }\n    return (p, true)\n}\n\n")
         n = text.Put(out, n, b"func buildInsertSQL(table: []u8, key: []u8, val: []u8, mut out: []mut u8) -> (usize, bool) {\n    guard text.FindByte(key, 0u8).is_none() && text.FindByte(val, 0u8).is_none() else { return (0, false) }\n    var p = text.Put(out, 0, b\"INSERT INTO \")\n    p = text.Put(out, p, table)\n    p = text.Put(out, p, b\" (k, v) VALUES ('\")\n    p = deltadb.WriteSQLEsc(out, p, key)\n    p = text.Put(out, p, b\"', '\")\n    p = deltadb.WriteSQLEsc(out, p, val)\n    p = text.Put(out, p, b\"')\")\n    guard p != text.Bad() && p <= out.len else { return (0, false) }\n    return (p, true)\n}\n\n")
         n = text.Put(out, n, b"func hydrateQueryFromDb(cfg: &deltadb.Config, table: []u8, key: []u8, mut out: []mut u8) -> (usize, bool, bool) uses /net:rw, /clock:ro {\n    var sql_buf: [512]u8\n    let (sl, sok) = buildSelectSQL(table, key, sql_buf[..])\n    guard sok else { return (0, false, false) }\n    var rows: [2048]u8\n    let qr = deltadb.PgQuery(cfg, sql_buf[0..sl], rows[..])\n    guard qr.err == 0 else { return (0, false, false) }\n    if qr.val == 0 { return (0, false, true) }\n    var row: deltadb.PgRow\n    guard deltadb.PgIterRows(rows[0..qr.val], 0, &mut row) && row.count == 1 && row.next == qr.val else { return (0, false, false) }\n    guard !row.isNull[0] else { return (0, false, false) }\n    let rval = rows[row.start[0]..row.end[0]]\n    guard rval.len <= out.len && rval.len <= graph.MAX_VAL_LEN && text.FindByte(rval, 0u8).is_none() else { return (0, false, false) }\n    let p = text.Put(out, 0, rval)\n    return (p, true, p == rval.len)\n}\n\n")
-        n = text.Put(out, n, b"func InitReactiveStateDb(st: &mut ReactiveState, cfg: &deltadb.Config) -> bool uses /net:rw, /clock:ro {\n    st.g.Init()\n    st.hub.Init()\n    st.hist_count = 0\n    st.hist_head = 0\n    st.last_kdb_len = 0\n    st.tick_ms = 1u64\n    for di in 0..32 { st.db_row_exists[di] = false }\n")
+        n = text.Put(out, n, b"func InitReactiveStateDbWithOrigin(st: &mut ReactiveState, cfg: &deltadb.Config, origin_id: []u8) -> bool uses /net:rw, /clock:ro {\n    st.g.Init()\n    st.hub.Init()\n    st.hist_count = 0\n    st.hist_head = 0\n    st.last_kdb_len = 0\n    st.tick_ms = 1u64\n    st.commit_log_enabled = false\n    for di in 0..32 { st.db_row_exists[di] = false }\n    if origin_id.len > 0 {\n        guard graph.InitReplicaSyncCursor(&mut st.sync, origin_id) else { return false }\n        st.commit_log_enabled = true\n        guard graph.SeedReplicaCursorFromDb(cfg, &mut st.sync) else { return false }\n    }\n")
     } else {
         n = text.Put(out, n, b"func InitReactiveState(st: &mut ReactiveState) -> bool {\n    st.g.Init()\n    st.hub.Init()\n    st.hist_count = 0\n    st.hist_head = 0\n    st.last_kdb_len = 0\n    st.tick_ms = 1u64\n")
     }
@@ -4015,17 +4688,39 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
                 }
                 if b.store_kind == StoreKind.DeltaDB && b.table_name_len > 0 {
                     let tbl = b.table_name[0..b.table_name_len]
+                    let (is_sch, kcol, vcol, int_key) = resolveSchemaKvCols(plan, tbl)
                     n = text.Put(out, n, b"    let (hl_")
                     n = putU64(out, n, qi as u64)
                     n = text.Put(out, n, b", hf_")
                     n = putU64(out, n, qi as u64)
                     n = text.Put(out, n, b", hok_")
                     n = putU64(out, n, qi as u64)
-                    n = text.Put(out, n, b") = hydrateQueryFromDb(cfg, ")
-                    n = putKudaBytesLit(out, n, tbl)
-                    n = text.Put(out, n, b", ")
-                    n = putKudaBytesLit(out, n, sym)
-                    n = text.Put(out, n, b", hbuf[..])\n    guard hok_")
+                    if is_sch {
+                        var pk_buf: [64]u8
+                        var pk_len: usize = 0
+                        if int_key {
+                            pk_len = putU64(pk_buf[..], 0, stableQueryIntPk(sym))
+                        } else {
+                            pk_len = text.Put(pk_buf[..], 0, sym)
+                        }
+                        n = text.Put(out, n, b") = hydrateQueryFromSchemaDb(cfg, ")
+                        n = putKudaBytesLit(out, n, tbl)
+                        n = text.Put(out, n, b", ")
+                        n = putKudaBytesLit(out, n, kcol)
+                        n = text.Put(out, n, b", ")
+                        n = putKudaBytesLit(out, n, vcol)
+                        n = text.Put(out, n, b", ")
+                        n = putKudaBytesLit(out, n, pk_buf[0..pk_len])
+                        n = text.Put(out, n, b", ")
+                        n = putBoolLit(out, n, int_key)
+                        n = text.Put(out, n, b", hbuf[..])\n    guard hok_")
+                    } else {
+                        n = text.Put(out, n, b") = hydrateQueryFromDb(cfg, ")
+                        n = putKudaBytesLit(out, n, tbl)
+                        n = text.Put(out, n, b", ")
+                        n = putKudaBytesLit(out, n, sym)
+                        n = text.Put(out, n, b", hbuf[..])\n    guard hok_")
+                    }
                     n = putU64(out, n, qi as u64)
                     n = text.Put(out, n, b" else { return false }\n    st.db_row_exists[")
                     n = putU64(out, n, qi as u64)
@@ -4098,6 +4793,24 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
         n = text.Put(out, n, b"    let init_res = graph.PropagateBatchCommitted(&mut st.g, &mut st.hub, init_ops[..], st.tick_ms)\n    guard !init_res.overflow else { return false }\n    st.tick_ms += 1u64\n    if init_res.frame_bytes > 0 && st.g.last_frame_len <= st.last_kdb.len {\n        recordLastFrame(st, init_res.revision)\n    }\n")
     }
     n = text.Put(out, n, b"    return true\n}\n\n")
+    if plan.db_enabled {
+        n = text.Put(out, n, b"func InitReactiveStateDb(st: &mut ReactiveState, cfg: &deltadb.Config) -> bool uses /net:rw, /clock:ro {\n    return InitReactiveStateDbWithOrigin(st, cfg, gReplicaId[0..gReplicaIdLen])\n}\n\nfunc PollReplicaUpdates(st: &mut ReactiveState, cfg: &deltadb.Config) -> graph.ReplicaPollResult uses /net:rw, /clock:ro {\n    let res = graph.PollAndIngestAdaptive(cfg, &mut st.sync, &mut st.g, &mut st.hub, st.tick_ms)\n    if res.ok && res.ingested_hash_count > 0 {\n        for hi in 0..res.ingested_hash_count {\n            let hh = res.ingested_hashes[hi]\n")
+        var qslot: usize = 0
+        for i in 0..plan.block_count {
+            let b = &plan.blocks[i]
+            if b.kind != SplitBlockKind.Query {
+                continue
+            }
+            let sym = b.symbol[0..b.symbol_len]
+            n = text.Put(out, n, b"            if hh == graph.Hash64(")
+            n = putKudaBytesLit(out, n, sym)
+            n = text.Put(out, n, b") { st.db_row_exists[")
+            n = putU64(out, n, qslot as u64)
+            n = text.Put(out, n, b"] = true }\n")
+            qslot += 1
+        }
+        n = text.Put(out, n, b"        }\n    }\n    if res.ok && res.frame_bytes > 0 && st.g.last_frame_len <= st.last_kdb.len {\n        st.tick_ms += 1u64\n        recordLastFrame(st, res.revision)\n    }\n    return res\n}\n\n")
+    }
 
     // Emit ApplyAction / ApplyActionDb returning !usize (error code on invalid input, DB conflict/outage, or graph overflow).
     if plan.db_enabled {
@@ -4135,7 +4848,9 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             if db_inv_count > 0 {
                 n = text.Put(out, n, b"        var sql_ops: [")
                 n = putU64(out, n, db_inv_count as u64)
-                n = text.Put(out, n, b"]DbSqlOp\n")
+                n = text.Put(out, n, b"]DbSqlOp\n        var log_entries: [")
+                n = putU64(out, n, db_inv_count as u64)
+                n = text.Put(out, n, b"]DbLogEntry\n")
             }
             var oi: usize = 0
             var db_oi: usize = 0
@@ -4172,37 +4887,91 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
                     let is_db_op = plan.db_enabled && plan.blocks[qidx].store_kind == StoreKind.DeltaDB
                     if is_db_op {
                         let tbl = plan.blocks[qidx].table_name[0..plan.blocks[qidx].table_name_len]
+                        let (is_sch, kcol, vcol, int_key) = resolveSchemaKvCols(plan, tbl)
                         n = text.Put(out, n, b"        let (sl_")
                         n = putU64(out, n, db_oi as u64)
                         n = text.Put(out, n, b", sok_")
                         n = putU64(out, n, db_oi as u64)
                         n = text.Put(out, n, b") = if st.db_row_exists[")
                         n = putU64(out, n, q_slot as u64)
-                        n = text.Put(out, n, b"] { buildUpdateSQL(")
-                        n = putKudaBytesLit(out, n, tbl)
-                        n = text.Put(out, n, b", ")
-                        n = putKudaBytesLit(out, n, qsym)
-                        n = text.Put(out, n, b", cur_")
-                        n = putU64(out, n, oi as u64)
-                        n = text.Put(out, n, b", nv_")
-                        n = putU64(out, n, oi as u64)
-                        n = text.Put(out, n, b", sql_ops[")
-                        n = putU64(out, n, db_oi as u64)
-                        n = text.Put(out, n, b"].data[..]) } else { buildInsertSQL(")
-                        n = putKudaBytesLit(out, n, tbl)
-                        n = text.Put(out, n, b", ")
-                        n = putKudaBytesLit(out, n, qsym)
-                        n = text.Put(out, n, b", nv_")
-                        n = putU64(out, n, oi as u64)
-                        n = text.Put(out, n, b", sql_ops[")
-                        n = putU64(out, n, db_oi as u64)
-                        n = text.Put(out, n, b"].data[..]) }\n        guard sok_")
+                        if is_sch {
+                            var pk_buf: [64]u8
+                            var pk_len: usize = 0
+                            if int_key {
+                                pk_len = putU64(pk_buf[..], 0, stableQueryIntPk(qsym))
+                            } else {
+                                pk_len = text.Put(pk_buf[..], 0, qsym)
+                            }
+                            n = text.Put(out, n, b"] { buildSchemaUpdateSQL(")
+                            n = putKudaBytesLit(out, n, tbl)
+                            n = text.Put(out, n, b", ")
+                            n = putKudaBytesLit(out, n, kcol)
+                            n = text.Put(out, n, b", ")
+                            n = putKudaBytesLit(out, n, vcol)
+                            n = text.Put(out, n, b", ")
+                            n = putKudaBytesLit(out, n, pk_buf[0..pk_len])
+                            n = text.Put(out, n, b", ")
+                            n = putBoolLit(out, n, int_key)
+                            n = text.Put(out, n, b", cur_")
+                            n = putU64(out, n, oi as u64)
+                            n = text.Put(out, n, b", nv_")
+                            n = putU64(out, n, oi as u64)
+                            n = text.Put(out, n, b", sql_ops[")
+                            n = putU64(out, n, db_oi as u64)
+                            n = text.Put(out, n, b"].data[..]) } else { buildSchemaInsertSQL(")
+                            n = putKudaBytesLit(out, n, tbl)
+                            n = text.Put(out, n, b", ")
+                            n = putKudaBytesLit(out, n, kcol)
+                            n = text.Put(out, n, b", ")
+                            n = putKudaBytesLit(out, n, vcol)
+                            n = text.Put(out, n, b", ")
+                            n = putKudaBytesLit(out, n, pk_buf[0..pk_len])
+                            n = text.Put(out, n, b", ")
+                            n = putBoolLit(out, n, int_key)
+                            n = text.Put(out, n, b", nv_")
+                            n = putU64(out, n, oi as u64)
+                            n = text.Put(out, n, b", sql_ops[")
+                            n = putU64(out, n, db_oi as u64)
+                            n = text.Put(out, n, b"].data[..]) }\n        guard sok_")
+                        } else {
+                            n = text.Put(out, n, b"] { buildUpdateSQL(")
+                            n = putKudaBytesLit(out, n, tbl)
+                            n = text.Put(out, n, b", ")
+                            n = putKudaBytesLit(out, n, qsym)
+                            n = text.Put(out, n, b", cur_")
+                            n = putU64(out, n, oi as u64)
+                            n = text.Put(out, n, b", nv_")
+                            n = putU64(out, n, oi as u64)
+                            n = text.Put(out, n, b", sql_ops[")
+                            n = putU64(out, n, db_oi as u64)
+                            n = text.Put(out, n, b"].data[..]) } else { buildInsertSQL(")
+                            n = putKudaBytesLit(out, n, tbl)
+                            n = text.Put(out, n, b", ")
+                            n = putKudaBytesLit(out, n, qsym)
+                            n = text.Put(out, n, b", nv_")
+                            n = putU64(out, n, oi as u64)
+                            n = text.Put(out, n, b", sql_ops[")
+                            n = putU64(out, n, db_oi as u64)
+                            n = text.Put(out, n, b"].data[..]) }\n        guard sok_")
+                        }
                         n = putU64(out, n, db_oi as u64)
                         n = text.Put(out, n, b" else { fail ERR_DB_SQL_LEN }\n        sql_ops[")
                         n = putU64(out, n, db_oi as u64)
                         n = text.Put(out, n, b"].len = sl_")
                         n = putU64(out, n, db_oi as u64)
-                        n = text.Byte(out, n, BYTE_LF)
+                        n = text.Put(out, n, b"\n        log_entries[")
+                        n = putU64(out, n, db_oi as u64)
+                        n = text.Put(out, n, b"].key_len = text.Put(log_entries[")
+                        n = putU64(out, n, db_oi as u64)
+                        n = text.Put(out, n, b"].key[..], 0, ")
+                        n = putKudaBytesLit(out, n, qsym)
+                        n = text.Put(out, n, b")\n        log_entries[")
+                        n = putU64(out, n, db_oi as u64)
+                        n = text.Put(out, n, b"].val_len = text.Put(log_entries[")
+                        n = putU64(out, n, db_oi as u64)
+                        n = text.Put(out, n, b"].val[..], 0, nv_")
+                        n = putU64(out, n, oi as u64)
+                        n = text.Put(out, n, b")\n")
                         db_oi += 1
                     }
                     oi += 1
@@ -4212,7 +4981,7 @@ func EmitGraphGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
                 // P0: Dry-run graph propagation, derived limits, KDB1 frame size, and escaped JSON snapshot
                 // on isolated scratch state (empty hub = zero premature broadcasts) BEFORE beginning SQL tx.
                 n = text.Put(out, n, b"        gScratchGraph = st.g\n        gScratchHub.Init()\n        let dry_res = graph.PropagateBatchCommitted(&mut gScratchGraph, &mut gScratchHub, ops[..], st.tick_ms)\n        guard !dry_res.overflow else { fail 28 }\n        if dry_res.frame_bytes > 0 {\n            guard gScratchGraph.last_frame_len <= st.last_kdb.len && gScratchGraph.last_frame_len <= out_kdb.len else { fail 28 }\n        }\n        var snap_dry: [8192]u8\n        guard renderSnapshotJSONFromGraph(&gScratchGraph, snap_dry[..]) != text.Bad() else { fail 28 }\n")
-                n = text.Put(out, n, b"        let db_res = execDbCasBatch(cfg, sql_ops[..])\n        if !db_res.ok {\n            let is_conflict = db_res.code == ERR_DB_CONFLICT || db_res.code == ERR_DB_STALE\n            guard DbConflictTriggersRollback(true, is_conflict, db_res.rolled_back, false) else { fail ERR_DB_ROLLBACK_FAIL }\n            fail db_res.code\n        }\n        let _cls = classifyDbOutcome(db_res.ok, 0u8, db_res.rolled_back, false, db_res.affected, ")
+                n = text.Put(out, n, b"        let db_res = execDbCasBatchWithLog(cfg, sql_ops[..], &mut st.sync, st.commit_log_enabled, log_entries[..])\n        if !db_res.ok {\n            let is_conflict = db_res.code == ERR_DB_CONFLICT || db_res.code == ERR_DB_STALE\n            guard DbConflictTriggersRollback(true, is_conflict, db_res.rolled_back, false) else { fail ERR_DB_ROLLBACK_FAIL }\n            fail db_res.code\n        }\n        let _cls = classifyDbOutcome(db_res.ok, 0u8, db_res.rolled_back, false, db_res.affected, ")
                 n = putU64(out, n, db_inv_count as u64)
                 n = text.Put(out, n, b")\n        guard _cls == 0 else { fail _cls }\n        guard CanPropagateAfterDbCommit(true, db_res.ok, db_res.rolled_back, dry_res.overflow) else { fail ERR_DB_UNAVAIL }\n")
                 for ei in 0..plan.dep_edge_count {
@@ -4364,7 +5133,13 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
         } else {
             n = text.Put(out, n, b"func InitServer(secret: str) -> bool uses /rand:ro {\n    let ko = auth.FromSecretOrRandom(secret, gKeyBuf[..], false)\n    guard ko.is_some() else { return false }\n    gKeys = ko.val\n    for i in 0..MAX_SESSIONS { gSessions[i].active = false; gSessions[i].roles_len = 0 }\n    gSessCursor = 0\n    return InitReactiveState(&mut gReactive)\n}\n\n")
         }
-        n = text.Put(out, n, b"func parseServerPort(raw: []u8) -> (u16, bool) {\n    guard raw.len > 0 else { return (8080u16, true) }\n    var acc: u32 = 0u32\n    for b in raw {\n        guard b >= 48u8 && b <= 57u8 else { return (0u16, false) }\n        acc = acc * 10u32 + ((b - 48u8) as u32)\n        guard acc <= 65535u32 else { return (0u16, false) }\n    }\n    return (acc as u16, true)\n}\n\nfunc parseU64Ascii(raw: []u8) -> (u64, bool) {\n    let s = text.TrimAscii(raw)\n    guard s.len > 0 else { return (0u64, false) }\n    var acc: u64 = 0u64\n    for b in s {\n        guard b >= 48u8 && b <= 57u8 else { return (0u64, false) }\n        let d = (b - 48u8) as u64\n        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else { return (0u64, false) }\n        acc = acc * 10u64 + d\n    }\n    return (acc, true)\n}\n\nfunc parseSinceRev(req: &http.Request) -> u64 {\n    let lei = req.Header(b\"Last-Event-ID\")\n    if lei.len > 0 {\n        let (v, ok) = parseU64Ascii(lei)\n        if ok { return v }\n    }\n    let q = text.Find(req.target, b\"since=\")\n    if q.is_some() {\n        let rest = req.target[q.val + 6..req.target.len]\n        var end: usize = 0\n        while end < rest.len && rest[end] >= 48u8 && rest[end] <= 57u8 { end += 1 }\n        if end > 0 {\n            let (v, ok) = parseU64Ascii(rest[0..end])\n            if ok { return v }\n        }\n    }\n    return 0u64\n}\n\nfunc parseActionJsonStrict(body: []u8, mut op_out: []mut u8, op_len: &mut usize, mut val_out: []mut u8, val_len: &mut usize, mut tx_out: []mut u8, tx_len: &mut usize) -> bool {\n    *op_len = 0\n    *val_len = 0\n    *tx_len = 0\n    guard text.ValidUTF8(body) else { return false }\n    var p = json.SkipWs(body, 0)\n    guard p < body.len && body[p] == 123u8 else { return false }\n    p = json.SkipWs(body, p + 1)\n    guard p < body.len && body[p] != 125u8 else { return false }\n    var seen_op = false\n    var seen_val = false\n    var seen_tx = false\n    var kbuf: [64]u8\n    while p < body.len {\n        let ks = json.ReadString(body, p)\n        guard ks.err == 0 else { return false }\n        let ku = json.UnescapeString(body[ks.val.start..ks.val.end], kbuf[..])\n        guard ku.err == 0 else { return false }\n        let key = ku.val\n        p = json.SkipWs(body, ks.val.end)\n        guard p < body.len && body[p] == 58u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n        guard p < body.len && body[p] == 34u8 else { return false }\n        let vs = json.ReadString(body, p)\n        guard vs.err == 0 else { return false }\n        p = json.SkipWs(body, vs.val.end)\n        if text.Equal(key, b\"op\") {\n            guard !seen_op else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], op_out)\n            guard vu.err == 0 && vu.val.len > 0 else { return false }\n            *op_len = vu.val.len\n            seen_op = true\n        } else if text.Equal(key, b\"value\") {\n            guard !seen_val else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], val_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 120 else { return false }\n            *val_len = vu.val.len\n            seen_val = true\n        } else if text.Equal(key, b\"txId\") {\n            guard !seen_tx else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], tx_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 32 else { return false }\n            *tx_len = vu.val.len\n            seen_tx = true\n        } else {\n            return false\n        }\n        if p < body.len && body[p] == 125u8 {\n            guard json.SkipWs(body, p + 1) == body.len else { return false }\n            return (seen_op || seen_val) && !(seen_op && seen_val)\n        }\n        guard p < body.len && body[p] == 44u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n    }\n    return false\n}\n\nfunc HandleHttpRequest(req: &http.Request) -> usize uses /env:ro, /net:rw, /clock:ro, /rand:ro {\n    let now = nowSec()\n    let is_get = req.method == http.Method.Get\n    let is_post = req.method == http.Method.Post\n    if is_get && text.Equal(req.path, b\"/island.js\") {\n        if gIslandLen == 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"island_not_loaded\\\"}\")\n            return 404\n        }\n        http.SendBytes(req.fd, 200, b\"text/javascript; charset=utf-8\", b\"Cache-Control: no-store\\r\\n\", gIslandBuf[0..gIslandLen])\n        return 200\n    }\n    if is_post && text.Equal(req.path, b\"/api/session\") {\n        let auth_hdr = req.Header(b\"Authorization\")\n        guard auth_hdr.len > 7 && text.Equal(auth_hdr[0..7], b\"Bearer \") else {\n            http.SendJSON(req.fd, 401, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"missing_token\\\"}\")\n            return 401\n        }\n        let presented = auth_hdr[7..auth_hdr.len]\n        let ed_tok = str.as_bytes(os.env(\"SHIMU_EDITOR_TOKEN\") ?? \"\")\n        let vw_tok = str.as_bytes(os.env(\"SHIMU_VIEWER_TOKEN\") ?? \"\")\n        var role: []u8 = b\"\"\n        if ed_tok.len > 0 && auth.SecretEqual(presented, ed_tok) {\n            role = b\"editor\"\n        } else if vw_tok.len > 0 && auth.SecretEqual(presented, vw_tok) {\n            role = b\"viewer\"\n        } else {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_token\\\"}\")\n            return 403\n        }\n        var sid: [16]u8\n        guard os.random(sid[..]).err == 0 && BindSessionPrincipal(sid[..], role) else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"session_error\\\"}\")\n            return 500\n        }\n        var cookie_buf: [256]u8\n        let cn = gKeys.SetSession(cookie_buf[..], 0, sid[..], now)\n        var csrf_buf: [128]u8\n        let cl = if cn > 12 && cn <= cookie_buf.len { gKeys.RenewCsrf(cookie_buf[12..cn], now, csrf_buf[..]) } else { 0 }\n        guard cn > 0 && cn <= cookie_buf.len && cl > 0 else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"cookie_error\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        hn = text.Put(hdrs[..], hn, cookie_buf[0..cn])\n        var body: [256]u8\n        var bn = text.Put(body[..], 0, b\"{\\\"ok\\\":true,\\\"role\\\":\\\"\")\n        bn = text.Put(body[..], bn, role)\n        bn = text.Put(body[..], bn, b\"\\\",\\\"csrf\\\":\\\"\")\n        bn = text.Put(body[..], bn, csrf_buf[0..cl])\n        bn = text.Put(body[..], bn, b\"\\\"}\")\n        guard hn <= hdrs.len && bn <= body.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, hdrs[0..hn], body[0..bn])\n        return 200\n    }\n    if is_get && (text.Equal(req.path, b\"/\") || text.Equal(req.path, b\"/index.html\")) {\n        var csrf_buf: [128]u8\n        var cookie_buf: [256]u8\n        let sc = gKeys.EnsureCsrf(req.Cookies(), now, csrf_buf[..], cookie_buf[..])\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var html_buf: [16384]u8\n        var p = text.Put(html_buf[..], 0, b\"<!doctype html><html><head><meta charset=\\\"utf-8\\\">\")\n        if sc.ok {\n            p = text.Put(html_buf[..], p, b\"<meta name=\\\"csrf-token\\\" content=\\\"\")\n            p = stream.EscapeSlotText(html_buf[..], p, csrf_buf[0..sc.csrfLen])\n            p = text.Put(html_buf[..], p, b\"\\\">\")\n        }\n        p = text.Put(html_buf[..], p, b\"</head><body>\")\n        p = text.Put(html_buf[..], p, StaticHTML())\n        p = text.Put(html_buf[..], p, b\"<section id=\\\"shimu-reactive\\\">\")\n")
+        n = text.Put(out, n, b"func parseServerPort(raw: []u8) -> (u16, bool) {\n    guard raw.len > 0 else { return (8080u16, true) }\n    var acc: u32 = 0u32\n    for b in raw {\n        guard b >= 48u8 && b <= 57u8 else { return (0u16, false) }\n        acc = acc * 10u32 + ((b - 48u8) as u32)\n        guard acc <= 65535u32 else { return (0u16, false) }\n    }\n    return (acc as u16, true)\n}\n\nfunc parseU64Ascii(raw: []u8) -> (u64, bool) {\n    let s = text.TrimAscii(raw)\n    guard s.len > 0 else { return (0u64, false) }\n    var acc: u64 = 0u64\n    for b in s {\n        guard b >= 48u8 && b <= 57u8 else { return (0u64, false) }\n        let d = (b - 48u8) as u64\n        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else { return (0u64, false) }\n        acc = acc * 10u64 + d\n    }\n    return (acc, true)\n}\n\nfunc parseSinceRev(req: &http.Request) -> u64 {\n    let lei = req.Header(b\"Last-Event-ID\")\n    if lei.len > 0 {\n        let (v, ok) = parseU64Ascii(lei)\n        if ok { return v }\n    }\n    let q = text.Find(req.target, b\"since=\")\n    if q.is_some() {\n        let rest = req.target[q.val + 6..req.target.len]\n        var end: usize = 0\n        while end < rest.len && rest[end] >= 48u8 && rest[end] <= 57u8 { end += 1 }\n        if end > 0 {\n            let (v, ok) = parseU64Ascii(rest[0..end])\n            if ok { return v }\n        }\n    }\n    return 0u64\n}\n\nfunc parseActionJsonStrict(body: []u8, mut op_out: []mut u8, op_len: &mut usize, mut val_out: []mut u8, val_len: &mut usize, mut tx_out: []mut u8, tx_len: &mut usize) -> bool {\n    *op_len = 0\n    *val_len = 0\n    *tx_len = 0\n    guard text.ValidUTF8(body) else { return false }\n    var p = json.SkipWs(body, 0)\n    guard p < body.len && body[p] == 123u8 else { return false }\n    p = json.SkipWs(body, p + 1)\n    guard p < body.len && body[p] != 125u8 else { return false }\n    var seen_op = false\n    var seen_val = false\n    var seen_tx = false\n    var kbuf: [64]u8\n    while p < body.len {\n        let ks = json.ReadString(body, p)\n        guard ks.err == 0 else { return false }\n        let ku = json.UnescapeString(body[ks.val.start..ks.val.end], kbuf[..])\n        guard ku.err == 0 else { return false }\n        let key = ku.val\n        p = json.SkipWs(body, ks.val.end)\n        guard p < body.len && body[p] == 58u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n        guard p < body.len && body[p] == 34u8 else { return false }\n        let vs = json.ReadString(body, p)\n        guard vs.err == 0 else { return false }\n        p = json.SkipWs(body, vs.val.end)\n        if text.Equal(key, b\"op\") {\n            guard !seen_op else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], op_out)\n            guard vu.err == 0 && vu.val.len > 0 else { return false }\n            *op_len = vu.val.len\n            seen_op = true\n        } else if text.Equal(key, b\"value\") {\n            guard !seen_val else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], val_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 120 else { return false }\n            *val_len = vu.val.len\n            seen_val = true\n        } else if text.Equal(key, b\"txId\") {\n            guard !seen_tx else { return false }\n            let vu = json.UnescapeString(body[vs.val.start..vs.val.end], tx_out)\n            guard vu.err == 0 && vu.val.len > 0 && vu.val.len <= 32 else { return false }\n            *tx_len = vu.val.len\n            seen_tx = true\n        } else {\n            return false\n        }\n        if p < body.len && body[p] == 125u8 {\n            guard json.SkipWs(body, p + 1) == body.len else { return false }\n            return (seen_op || seen_val) && !(seen_op && seen_val)\n        }\n        guard p < body.len && body[p] == 44u8 else { return false }\n        p = json.SkipWs(body, p + 1)\n    }\n    return false\n}\n\nfunc HandleHttpRequest(req: &http.Request) -> usize uses /env:ro, /net:rw, /clock:ro, /rand:ro {\n    let now = nowSec()\n    let is_get = req.method == http.Method.Get\n    let is_post = req.method == http.Method.Post\n    if is_get && text.Equal(req.path, b\"/island.js\") {\n        if gIslandLen == 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"island_not_loaded\\\"}\")\n            return 404\n        }\n        http.SendBytes(req.fd, 200, b\"text/javascript; charset=utf-8\", b\"Cache-Control: no-store\\r\\n\", gIslandBuf[0..gIslandLen])\n        return 200\n    }\n    if is_post && text.Equal(req.path, b\"/api/session\") {\n        let auth_hdr = req.Header(b\"Authorization\")\n        guard auth_hdr.len > 7 && text.Equal(auth_hdr[0..7], b\"Bearer \") else {\n            http.SendJSON(req.fd, 401, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"missing_token\\\"}\")\n            return 401\n        }\n        let presented = auth_hdr[7..auth_hdr.len]\n        let ed_tok = str.as_bytes(os.env(\"SHIMU_EDITOR_TOKEN\") ?? \"\")\n        let vw_tok = str.as_bytes(os.env(\"SHIMU_VIEWER_TOKEN\") ?? \"\")\n        var role: []u8 = b\"\"\n        if ed_tok.len > 0 && auth.SecretEqual(presented, ed_tok) {\n            role = b\"editor\"\n        } else if vw_tok.len > 0 && auth.SecretEqual(presented, vw_tok) {\n            role = b\"viewer\"\n        } else {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_token\\\"}\")\n            return 403\n        }\n        var sid: [16]u8\n        guard os.random(sid[..]).err == 0 && BindSessionPrincipal(sid[..], role) else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"session_error\\\"}\")\n            return 500\n        }\n        var cookie_buf: [256]u8\n        let cn = gKeys.SetSession(cookie_buf[..], 0, sid[..], now)\n        var csrf_buf: [128]u8\n        let cl = if cn > 12 && cn <= cookie_buf.len { gKeys.RenewCsrf(cookie_buf[12..cn], now, csrf_buf[..]) } else { 0 }\n        guard cn > 0 && cn <= cookie_buf.len && cl > 0 else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"cookie_error\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        hn = text.Put(hdrs[..], hn, cookie_buf[0..cn])\n        var body: [256]u8\n        var bn = text.Put(body[..], 0, b\"{\\\"ok\\\":true,\\\"role\\\":\\\"\")\n        bn = text.Put(body[..], bn, role)\n        bn = text.Put(body[..], bn, b\"\\\",\\\"csrf\\\":\\\"\")\n        bn = text.Put(body[..], bn, csrf_buf[0..cl])\n        bn = text.Put(body[..], bn, b\"\\\"}\")\n        guard hn <= hdrs.len && bn <= body.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, hdrs[0..hn], body[0..bn])\n        return 200\n    }\n")
+        if plan.db_enabled {
+            n = text.Put(out, n, b"    if is_get && (text.Equal(req.path, b\"/\") || text.Equal(req.path, b\"/index.html\")) {\n        if gReactive.commit_log_enabled {\n            let db_cfg = CurrentDbConfig()\n            let _ = PollReplicaUpdates(&mut gReactive, &db_cfg)\n        }\n")
+        } else {
+            n = text.Put(out, n, b"    if is_get && (text.Equal(req.path, b\"/\") || text.Equal(req.path, b\"/index.html\")) {\n")
+        }
+        n = text.Put(out, n, b"        var csrf_buf: [128]u8\n        var cookie_buf: [256]u8\n        let sc = gKeys.EnsureCsrf(req.Cookies(), now, csrf_buf[..], cookie_buf[..])\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        var html_buf: [16384]u8\n        var p = text.Put(html_buf[..], 0, b\"<!doctype html><html><head><meta charset=\\\"utf-8\\\">\")\n        if sc.ok {\n            p = text.Put(html_buf[..], p, b\"<meta name=\\\"csrf-token\\\" content=\\\"\")\n            p = stream.EscapeSlotText(html_buf[..], p, csrf_buf[0..sc.csrfLen])\n            p = text.Put(html_buf[..], p, b\"\\\">\")\n        }\n        p = text.Put(html_buf[..], p, b\"</head><body>\")\n        p = text.Put(html_buf[..], p, StaticHTML())\n        p = text.Put(html_buf[..], p, b\"<section id=\\\"shimu-reactive\\\">\")\n")
         for i in 0..plan.block_count {
             let b = &plan.blocks[i]
             if b.kind != SplitBlockKind.Query && b.kind != SplitBlockKind.Derive {
@@ -4377,7 +5152,19 @@ func EmitServerGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             n = putKudaBytesLit(out, n, sym)
             n = text.Put(out, n, b"))\n        p = text.Put(html_buf[..], p, b\"</span>\")\n        if p == text.Bad() || p > html_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"html_overflow\\\"}\")\n            return 500\n        }\n")
         }
-        n = text.Put(out, n, b"        p = text.Put(html_buf[..], p, b\"</section><script type=\\\"application/json\\\" id=\\\"shimu-state\\\">\")\n        p = text.Put(html_buf[..], p, snap_buf[0..sn])\n        p = text.Put(html_buf[..], p, b\"</script><script type=\\\"module\\\">import{createReactiveClient}from'/island.js';const m=document.querySelector('meta[name=csrf-token]');const c=createReactiveClient({root:document,csrf:m?m.content:''});window.__shimuClient=c;c.connectLive('/api/live');</script></body></html>\")\n        if p == text.Bad() || p > html_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"html_overflow\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        if sc.cookieLen > 0 {\n            hn = text.Put(hdrs[..], hn, cookie_buf[0..sc.cookieLen])\n        }\n        guard hn <= hdrs.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"header_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/html; charset=utf-8\", hdrs[0..hn], html_buf[0..p])\n        return 200\n    }\n    if is_get && text.Equal(req.path, b\"/api/state\") {\n        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", snap_buf[0..sn])\n        return 200\n    }\n    if is_get && text.Equal(req.path, b\"/api/live\") {\n        let accept = req.Header(b\"Accept\")\n        let wants_bin = text.Find(accept, b\"application/octet-stream\").is_some() || text.Find(req.target, b\"format=kdb\").is_some()\n        if wants_bin {\n            var snap_kdb: [4608]u8\n            let kf_len = BuildSnapshotKdbFrame(&gReactive, snap_kdb[..])\n            if kf_len == 0 {\n                http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"kdb_overflow\\\"}\")\n                return 500\n            }\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], snap_kdb[0..kf_len])\n            return 200\n        }\n        let since_rev = parseSinceRev(req)\n        var sse_buf: [16384]u8\n        let slen = EncodeSseReplay(&gReactive, since_rev, sse_buf[..])\n        if slen == text.Bad() || slen > sse_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"sse_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/event-stream\", b\"Cache-Control: no-cache\\r\\n\", sse_buf[0..slen])\n        return 200\n    }\n    if is_post && req.path.len > 12 && text.Equal(req.path[0..12], b\"/api/action/\") {\n        let act_name = req.path[12..req.path.len]\n        let act_id = ActionIdByName(act_name)\n        if act_id < 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unknown_action\\\"}\")\n            return 404\n        }\n        var tok_buf: [128]u8\n        let tok = auth.CsrfToken(req, tok_buf[..])\n        if !gKeys.Guard(req.Cookies(), tok, now) {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"csrf_invalid\\\"}\")\n            return 403\n        }\n        let req_role = ActionRequiredRole(act_id as u32)\n        if req_role.len > 0 {\n            var sid: [16]u8\n            if !gKeys.Session(req.Cookies(), now, sid[..]) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n            let trusted_roles = LookupSessionRoles(sid[..])\n            if !auth.RequireRole(trusted_roles, req_role) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n        }\n        let enc = action.Encoding(req.Header(b\"Content-Type\"))\n        if enc == 0 {\n            http.SendJSON(req.fd, 415, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unsupported_content_type\\\"}\")\n            return 415\n        }\n        if req.body.len == 0 || req.body.len > MAX_ACTION_BODY {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_body\\\"}\")\n            return 400\n        }\n        var op_buf: [16]u8\n        var op_len: usize = 0\n        var val_buf: [128]u8\n        var vl: usize = 0\n        var tx_buf: [32]u8\n        var tx_len: usize = 0\n        var parsed_ok = false\n        if enc == 2 {\n            parsed_ok = parseActionJsonStrict(req.body, op_buf[..], &mut op_len, val_buf[..], &mut vl, tx_buf[..], &mut tx_len)\n        } else {\n            let fo = action.Field(req.body, enc, b\"op\", op_buf[..])\n            let fv = action.Field(req.body, enc, b\"value\", val_buf[..])\n            let ft = action.Field(req.body, enc, b\"txId\", tx_buf[..])\n            if fo != text.Bad() && fo > 0 && fo <= op_buf.len && fv == text.Bad() {\n                op_len = fo\n                parsed_ok = true\n            } else if fv != text.Bad() && fv > 0 && fv <= 120 && fo == text.Bad() {\n                vl = fv\n                parsed_ok = true\n            }\n            if ft != text.Bad() && ft > 0 && ft <= tx_buf.len {\n                tx_len = ft\n            }\n        }\n        if tx_len == 0 {\n            let tx_hdr = req.Header(b\"X-Shimu-Tx\")\n            if tx_hdr.len > 0 && tx_hdr.len <= tx_buf.len {\n                tx_len = text.Put(tx_buf[..], 0, tx_hdr)\n            }\n        }\n        var mode: u8 = 0u8\n        var val: []u8 = b\"\"\n        if parsed_ok && op_len > 0 {\n            if text.Equal(op_buf[0..op_len], b\"inc\") {\n                mode = ACTION_MODE_INC\n            } else {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_op\\\"}\")\n                return 400\n            }\n        } else if parsed_ok && vl > 0 && vl <= 120 {\n            mode = ACTION_MODE_SET\n            val = val_buf[0..vl]\n        } else {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n            return 400\n        }\n        var kdb_buf: [1024]u8\n        var snap_pre: [8192]u8\n        if RenderSnapshotJSON(&gReactive, snap_pre[..]) == text.Bad() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_capacity\\\"}\")\n            return 500\n        }\n        // Worst-case escaped snapshot for this plan fits in snap_buf/resp before commit.\n        let est_worst = (SPLIT_GRAPH_QUERY_COUNT + SPLIT_GRAPH_DERIVE_COUNT) * 800 + 64\n        if est_worst > 8192 {\n            http.SendJSON(req.fd, 413, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_budget_exceeded\\\"}\")\n            return 413\n        }\n")
+        n = text.Put(out, n, b"        p = text.Put(html_buf[..], p, b\"</section><script type=\\\"application/json\\\" id=\\\"shimu-state\\\">\")\n        p = text.Put(html_buf[..], p, snap_buf[0..sn])\n        p = text.Put(html_buf[..], p, b\"</script><script type=\\\"module\\\">import{createReactiveClient}from'/island.js';const m=document.querySelector('meta[name=csrf-token]');const c=createReactiveClient({root:document,csrf:m?m.content:''});window.__shimuClient=c;c.connectLive('/api/live');</script></body></html>\")\n        if p == text.Bad() || p > html_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"html_overflow\\\"}\")\n            return 500\n        }\n        var hdrs: [384]u8\n        var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\n\")\n        if sc.cookieLen > 0 {\n            hn = text.Put(hdrs[..], hn, cookie_buf[0..sc.cookieLen])\n        }\n        guard hn <= hdrs.len else {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"header_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/html; charset=utf-8\", hdrs[0..hn], html_buf[0..p])\n        return 200\n    }\n")
+        if plan.db_enabled {
+            n = text.Put(out, n, b"    if is_get && text.Equal(req.path, b\"/api/state\") {\n        if gReactive.commit_log_enabled {\n            let db_cfg = CurrentDbConfig()\n            let _ = PollReplicaUpdates(&mut gReactive, &db_cfg)\n        }\n")
+        } else {
+            n = text.Put(out, n, b"    if is_get && text.Equal(req.path, b\"/api/state\") {\n")
+        }
+        n = text.Put(out, n, b"        var snap_buf: [8192]u8\n        let sn = RenderSnapshotJSON(&gReactive, snap_buf[..])\n        if sn == text.Bad() || sn > snap_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_overflow\\\"}\")\n            return 500\n        }\n        http.SendJSON(req.fd, 200, b\"Cache-Control: no-store\\r\\n\", snap_buf[0..sn])\n        return 200\n    }\n")
+        if plan.db_enabled {
+            n = text.Put(out, n, b"    if is_get && text.Equal(req.path, b\"/api/live\") {\n        if gReactive.commit_log_enabled {\n            let db_cfg = CurrentDbConfig()\n            let _ = PollReplicaUpdates(&mut gReactive, &db_cfg)\n        }\n")
+        } else {
+            n = text.Put(out, n, b"    if is_get && text.Equal(req.path, b\"/api/live\") {\n")
+        }
+        n = text.Put(out, n, b"        let accept = req.Header(b\"Accept\")\n        let wants_bin = text.Find(accept, b\"application/octet-stream\").is_some() || text.Find(req.target, b\"format=kdb\").is_some()\n        if wants_bin {\n            var snap_kdb: [4608]u8\n            let kf_len = BuildSnapshotKdbFrame(&gReactive, snap_kdb[..])\n            if kf_len == 0 {\n                http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"kdb_overflow\\\"}\")\n                return 500\n            }\n            var hdrs: [128]u8\n            var hn = text.Put(hdrs[..], 0, b\"Cache-Control: no-store\\r\\nX-KDB-Revision: \")\n            var nb: [24]u8\n            hn = text.Put(hdrs[..], hn, text.FormatU64(GraphRevision(&gReactive), nb[..]) ?? b\"0\")\n            hn = text.Put(hdrs[..], hn, b\"\\r\\n\")\n            http.SendBytes(req.fd, 200, b\"application/vnd.kuda.kdb\", hdrs[0..hn], snap_kdb[0..kf_len])\n            return 200\n        }\n        let since_rev = parseSinceRev(req)\n        var sse_buf: [16384]u8\n        let slen = EncodeSseReplay(&gReactive, since_rev, sse_buf[..])\n        if slen == text.Bad() || slen > sse_buf.len {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"sse_overflow\\\"}\")\n            return 500\n        }\n        http.SendBytes(req.fd, 200, b\"text/event-stream\", b\"Cache-Control: no-cache\\r\\n\", sse_buf[0..slen])\n        return 200\n    }\n    if is_post && req.path.len > 12 && text.Equal(req.path[0..12], b\"/api/action/\") {\n        let act_name = req.path[12..req.path.len]\n        let act_id = ActionIdByName(act_name)\n        if act_id < 0 {\n            http.SendJSON(req.fd, 404, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unknown_action\\\"}\")\n            return 404\n        }\n        var tok_buf: [128]u8\n        let tok = auth.CsrfToken(req, tok_buf[..])\n        if !gKeys.Guard(req.Cookies(), tok, now) {\n            http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"csrf_invalid\\\"}\")\n            return 403\n        }\n        let req_role = ActionRequiredRole(act_id as u32)\n        if req_role.len > 0 {\n            var sid: [16]u8\n            if !gKeys.Session(req.Cookies(), now, sid[..]) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n            let trusted_roles = LookupSessionRoles(sid[..])\n            if !auth.RequireRole(trusted_roles, req_role) {\n                http.SendJSON(req.fd, 403, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"forbidden\\\"}\")\n                return 403\n            }\n        }\n        let enc = action.Encoding(req.Header(b\"Content-Type\"))\n        if enc == 0 {\n            http.SendJSON(req.fd, 415, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"unsupported_content_type\\\"}\")\n            return 415\n        }\n        if req.body.len == 0 || req.body.len > MAX_ACTION_BODY {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_body\\\"}\")\n            return 400\n        }\n        var op_buf: [16]u8\n        var op_len: usize = 0\n        var val_buf: [128]u8\n        var vl: usize = 0\n        var tx_buf: [32]u8\n        var tx_len: usize = 0\n        var parsed_ok = false\n        if enc == 2 {\n            parsed_ok = parseActionJsonStrict(req.body, op_buf[..], &mut op_len, val_buf[..], &mut vl, tx_buf[..], &mut tx_len)\n        } else {\n            let fo = action.Field(req.body, enc, b\"op\", op_buf[..])\n            let fv = action.Field(req.body, enc, b\"value\", val_buf[..])\n            let ft = action.Field(req.body, enc, b\"txId\", tx_buf[..])\n            if fo != text.Bad() && fo > 0 && fo <= op_buf.len && fv == text.Bad() {\n                op_len = fo\n                parsed_ok = true\n            } else if fv != text.Bad() && fv > 0 && fv <= 120 && fo == text.Bad() {\n                vl = fv\n                parsed_ok = true\n            }\n            if ft != text.Bad() && ft > 0 && ft <= tx_buf.len {\n                tx_len = ft\n            }\n        }\n        if tx_len == 0 {\n            let tx_hdr = req.Header(b\"X-Shimu-Tx\")\n            if tx_hdr.len > 0 && tx_hdr.len <= tx_buf.len {\n                tx_len = text.Put(tx_buf[..], 0, tx_hdr)\n            }\n        }\n        var mode: u8 = 0u8\n        var val: []u8 = b\"\"\n        if parsed_ok && op_len > 0 {\n            if text.Equal(op_buf[0..op_len], b\"inc\") {\n                mode = ACTION_MODE_INC\n            } else if text.Equal(op_buf[0..op_len], b\"dec\") {\n                mode = ACTION_MODE_DEC\n            } else {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_op\\\"}\")\n                return 400\n            }\n        } else if parsed_ok && vl > 0 && vl <= 120 {\n            mode = ACTION_MODE_SET\n            val = val_buf[0..vl]\n        } else {\n            http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n            return 400\n        }\n        var kdb_buf: [1024]u8\n        var snap_pre: [8192]u8\n        if RenderSnapshotJSON(&gReactive, snap_pre[..]) == text.Bad() {\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_capacity\\\"}\")\n            return 500\n        }\n        // Worst-case escaped snapshot for this plan fits in snap_buf/resp before commit.\n        let est_worst = (SPLIT_GRAPH_QUERY_COUNT + SPLIT_GRAPH_DERIVE_COUNT) * 800 + 64\n        if est_worst > 8192 {\n            http.SendJSON(req.fd, 413, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"snapshot_budget_exceeded\\\"}\")\n            return 413\n        }\n")
         if plan.db_enabled {
             n = text.Put(out, n, b"        let db_cfg = CurrentDbConfig()\n        let kres = ApplyActionDb(&mut gReactive, &db_cfg, act_id as u32, mode, val, kdb_buf[..])\n        if kres.err != 0 {\n            if kres.err == ERR_DB_CONFLICT {\n                http.SendJSON(req.fd, 409, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_conflict\\\",\\\"rolled_back\\\":true}\")\n                return 409\n            }\n            if kres.err == ERR_DB_STALE {\n                http.SendJSON(req.fd, 409, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_stale_conflict\\\",\\\"rolled_back\\\":true}\")\n                return 409\n            }\n            if kres.err == ERR_DB_UNAVAIL_RB {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_error\\\",\\\"rolled_back\\\":true}\")\n                return 503\n            }\n            if kres.err == ERR_DB_ROLLBACK_FAIL {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_rollback_failed\\\",\\\"rolled_back\\\":false}\")\n                return 503\n            }\n            if kres.err == ERR_DB_UNKNOWN {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_outcome_unknown\\\",\\\"rolled_back\\\":false}\")\n                return 503\n            }\n            if kres.err == ERR_DB_PROTO_ERR {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_protocol_error\\\",\\\"rolled_back\\\":false}\")\n                return 503\n            }\n            if kres.err == ERR_DB_UNAVAIL {\n                http.SendJSON(req.fd, 503, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"db_unavailable\\\",\\\"rolled_back\\\":false}\")\n                return 503\n            }\n            if kres.err == ERR_DB_SQL_LEN {\n                http.SendJSON(req.fd, 413, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"sql_too_long\\\"}\")\n                return 413\n            }\n            if kres.err == 22 {\n                http.SendJSON(req.fd, 400, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"invalid_value\\\"}\")\n                return 400\n            }\n            http.SendJSON(req.fd, 500, b\"Cache-Control: no-store\\r\\n\", b\"{\\\"ok\\\":false,\\\"error\\\":\\\"apply_failed\\\"}\")\n            return 500\n        }\n")
         } else {
@@ -4511,7 +5298,7 @@ func EmitIslandGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             n = putJsonStr(out, n, rbk_buf[0..rbk_len])
             n = text.Put(out, n, b" })\n")
         }
-        n = text.Put(out, n, b"    var lastRev: f64 = -1\n    var txSeq: f64 = 0\n    var rolledBack = false\n    var lastStatus: f64 = 0\n    var lastError = \"\"\n    let activeTx = browser.New(browser.Global().Map)\n    let applyOptimistic = |actionName: browser.Value, val: browser.Value| {\n        let rule = rules.get(actionName)\n        if !rule || !rule.target { return 0 }\n        let el = findKdbNode(root, rule.target)\n        if !el { return 0 }\n        let existing = activeTx.get(rule.target)\n        let baseText = if existing { existing.baseText } else { el.textContent }\n        txSeq += 1\n        let tok = browser.Object.{ id: txSeq, action: actionName, target: rule.target, targetId: HashId(rule.target), baseText: baseText, rollbackCfg: rule.rollback, baseRev: lastRev, active: true }\n        activeTx.set(rule.target, tok)\n        el.textContent = if val && val != \"\" { val } else { rule.preview }\n        return tok\n    }\n    let settleTx = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if cur && cur.id == tok.id { activeTx.delete(tok.target) }\n        return true\n    }\n    let doRollback = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if !cur || cur.id != tok.id { return false }\n        activeTx.delete(tok.target)\n        let el = findKdbNode(root, tok.target)\n        if el {\n            el.textContent = if tok.rollbackCfg && tok.rollbackCfg != \"\" && tok.rollbackCfg != \"previous\" { tok.rollbackCfg } else { tok.baseText }\n        }\n        rolledBack = true\n        return true\n    }\n    let applySnapshot = |snap: browser.Value| {\n        if !snap || !snap.nodes || snap.revision < 0 { return false }\n        if lastRev >= 0 && snap.revision < lastRev { return false }\n        let keys = browser.Global().Object.keys(snap.nodes)\n        for k in keys {\n            let el = findKdbNode(root, k)\n            if el { el.textContent = snap.nodes[k] }\n        }\n        if snap.revision > lastRev { lastRev = snap.revision }\n        for entry in activeTx.values() {\n            if snap.revision >= entry.baseRev { settleTx(entry) }\n        }\n        rolledBack = false\n        return true\n    }\n    let resyncSnapshot = |_x: browser.Value| {\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        if !fetchFn { return 0 }\n        return fetchFn(baseUrl + \"/api/state\", browser.Object.{ method: \"GET\" }).then(|r: browser.Value| {\n            if !r || !r.ok { return browser.Object.{ ok: false, error: \"resync_failed\" } }\n            return r.json().then(|snap: browser.Value| {\n                let applied = applySnapshot(snap)\n                return browser.Object.{ ok: applied, resynced: applied, rev: lastRev }\n            }, |_e: browser.Value| { return browser.Object.{ ok: false, error: \"resync_bad_json\" } })\n        }, |_e: browser.Value| { return browser.Object.{ ok: false, error: \"resync_net\" } })\n    }\n    let reconcileKdbWith = |bytes: browser.Value, ownerTxId: browser.Value| {\n        if !bytes { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_b64\" } }\n        let u = browser.New(browser.Global().Uint8Array, bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength)\n        let rev = peekKdbRev(u)\n        if rev < -1 { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_kdb\" } }\n        if rev >= 0 && lastRev >= 0 && rev <= lastRev {\n            return browser.Object.{ ok: true, applied: 0, rev: rev, stale: true }\n        }\n        if rev >= 0 && lastRev >= 0 && rev > lastRev + 1 {\n            let _ = resyncSnapshot(0)\n            return browser.Object.{ ok: true, applied: 0, rev: rev, gap: true, resyncing: true }\n        }\n        let res = ApplyKdb(u, root, cfg)\n        if !res.ok { return res }\n        if rev >= 0 { lastRev = rev }\n        // Only settle the matching txId when called from an action response; on\n        // SSE frames (ownerTxId == \"\"), never clear a tx owned by a different id\n        // unless this frame strictly advances beyond that tx's base revision.\n        if ownerTxId && ownerTxId != \"\" {\n            for entry in activeTx.values() {\n                if (\"\" + entry.id) == ownerTxId {\n                    settleTx(entry)\n                }\n            }\n        } else if res.touched {\n            for tid in res.touched {\n                for entry in activeTx.values() {\n                    if entry.targetId == tid && rev > entry.baseRev {\n                        settleTx(entry)\n                    }\n                }\n            }\n        }\n        rolledBack = false\n        return res\n    }\n    let reconcileKdb = |bytes: browser.Value| {\n        return reconcileKdbWith(bytes, \"\")\n    }\n    let submitAction = |actionName: browser.Value, value: browser.Value, extra: browser.Value| {\n        let tok = applyOptimistic(actionName, value)\n        let txIdStr = if tok { \"\" + tok.id } else { \"\" }\n        let csrf = cfg.csrf ?? \"\"\n        let hdrs = browser.Object.{}\n        hdrs[\"Content-Type\"] = \"application/json\"\n        if csrf { hdrs[\"X-CSRF-Token\"] = csrf }\n        if txIdStr != \"\" { hdrs[\"X-Shimu-Tx\"] = txIdStr }\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        let bodyObj = if extra && extra.op { browser.Object.{ op: extra.op } } else { browser.Object.{ value: value } }\n        if txIdStr != \"\" { bodyObj.txId = txIdStr }\n        let onNetErr = |_e: browser.Value| {\n            lastStatus = 0\n            lastError = \"network_error\"\n            let didRb = doRollback(tok)\n            return browser.Object.{ ok: false, status: 0, rolledBack: didRb }\n        }\n        return fetchFn(baseUrl + \"/api/action/\" + actionName, browser.Object.{ method: \"POST\", headers: hdrs, body: browser.Global().JSON.stringify(bodyObj) }).then(|res: browser.Value| {\n            lastStatus = res.status\n            if !res.ok {\n                lastError = \"http_error\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            }\n            return res.json().then(|data: browser.Value| {\n                if !data || !data.ok {\n                    lastError = \"bad_response\"\n                    let didRb = doRollback(tok)\n                    return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n                }\n                // Strict exact txId match: missing txId NEVER clears any optimistic tx.\n                let hasEcho = data.txId && data.txId != \"\"\n                let txMatch = tok && hasEcho && data.txId == txIdStr\n                if data.kdb_b64 && data.kdb_b64 != \"\" {\n                    let raw = decodeB64(data.kdb_b64)\n                    let rec = reconcileKdbWith(raw, if hasEcho { data.txId } else { \"\" })\n                    if !rec.ok {\n                        lastError = \"reconcile_failed\"\n                        let didRb = if txMatch { doRollback(tok) } else { false }\n                        return browser.Object.{ ok: false, status: res.status, error: rec.error, rolledBack: didRb }\n                    }\n                } else {\n                    if data.revision >= 0 {\n                        if lastRev >= 0 && data.revision > lastRev + 1 {\n                            let _ = resyncSnapshot(0)\n                        } else if lastRev < 0 || data.revision == lastRev + 1 {\n                            lastRev = data.revision\n                        }\n                    }\n                    if txMatch { settleTx(tok) }\n                }\n                if txMatch { settleTx(tok) }\n                lastError = \"\"\n                return browser.Object.{ ok: true, status: res.status, rev: lastRev, txId: if hasEcho { data.txId } else { \"\" }, rolledBack: false }\n            }, |_je: browser.Value| {\n                lastError = \"bad_json\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            })\n        }, onNetErr)\n    }\n    let connectLive = |url: browser.Value| {\n        let es = browser.New(browser.Global().EventSource, url ?? \"/api/live\")\n        es.addEventListener(\"kdb\", |ev: browser.Value| {\n            if ev && ev.data {\n                let raw = decodeB64(ev.data)\n                reconcileKdb(raw)\n            }\n        })\n        return es\n    }\n    let getState = |_x: browser.Value| {\n        return browser.Object.{ rev: lastRev, pending: activeTx.size, rolledBack: rolledBack, lastStatus: lastStatus, lastError: lastError }\n    }\n    return browser.Object.{ optimistic: applyOptimistic, rollback: doRollback, reconcileKdb: reconcileKdb, resyncSnapshot: resyncSnapshot, submitAction: submitAction, connectLive: connectLive, state: getState, rules: rules }\n}\n")
+        n = text.Put(out, n, b"    var lastRev: f64 = -1\n    var txSeq: f64 = 0\n    var rolledBack = false\n    var lastStatus: f64 = 0\n    var lastError = \"\"\n    var wasmExports: browser.Value = if cfg.wasm && cfg.wasm.exports { cfg.wasm.exports } else if cfg.wasm && cfg.wasm.optimistic_reduce { cfg.wasm } else { 0 }\n    let applyWasmReducer = |cur: browser.Value, op: browser.Value, delta: browser.Value| {\n        let bi = browser.Global().BigInt\n        let c = bi(cur)\n        let d = bi(delta)\n        let MAX_I64 = bi(\"9223372036854775807\")\n        let MIN_I64 = bi(\"-9223372036854775808\")\n        if c < MIN_I64 || c > MAX_I64 || d < MIN_I64 || d > MAX_I64 { return \"\" }\n        if wasmExports && wasmExports.optimistic_reduce && wasmExports.optimistic_reduce_ok {\n            let ok = wasmExports.optimistic_reduce_ok(c, op, d)\n            if ok == 0 { return \"\" }\n            return \"\" + wasmExports.optimistic_reduce(c, op, d)\n        }\n        if op == 1 {\n            if (d > bi(0) && c > MAX_I64 - d) || (d < bi(0) && c < MIN_I64 - d) { return \"\" }\n            return \"\" + (c + d)\n        }\n        if op == 2 {\n            if (d > bi(0) && c < MIN_I64 + d) || (d < bi(0) && c > MAX_I64 + d) { return \"\" }\n            return \"\" + (c - d)\n        }\n        return \"\" + d\n    }\n    let loadWasm = |bytes: browser.Value| {\n        return browser.Global().WebAssembly.instantiate(bytes, browser.Object.{}).then(|res: browser.Value| {\n            if res && res.instance && res.instance.exports && res.instance.exports.optimistic_reduce {\n                wasmExports = res.instance.exports\n                return true\n            }\n            return false\n        }, |_e: browser.Value| { return false })\n    }\n    let activeTx = browser.New(browser.Global().Map)\n    let applyOptimistic = |actionName: browser.Value, val: browser.Value, extra: browser.Value| {\n        let rule = rules.get(actionName)\n        if !rule || !rule.target { return 0 }\n        let el = findKdbNode(root, rule.target)\n        if !el { return 0 }\n        let existing = activeTx.get(rule.target)\n        let baseText = if existing { existing.baseText } else { el.textContent }\n        txSeq += 1\n        let tok = browser.Object.{ id: txSeq, action: actionName, target: rule.target, targetId: HashId(rule.target), baseText: baseText, rollbackCfg: rule.rollback, baseRev: lastRev, active: true }\n        activeTx.set(rule.target, tok)\n        if extra && extra.op == \"inc\" {\n            let nextVal = browser.Try(|_t: browser.Value| { return applyWasmReducer(baseText, 1, 1) }, |_e: browser.Value| { return \"\" })\n            el.textContent = if nextVal != \"\" { nextVal } else { rule.preview }\n        } else if extra && extra.op == \"dec\" {\n            let nextVal = browser.Try(|_t: browser.Value| { return applyWasmReducer(baseText, 2, 1) }, |_e: browser.Value| { return \"\" })\n            el.textContent = if nextVal != \"\" { nextVal } else { rule.preview }\n        } else {\n            el.textContent = if val && val != \"\" { val } else { rule.preview }\n        }\n        return tok\n    }\n    let settleTx = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if cur && cur.id == tok.id { activeTx.delete(tok.target) }\n        return true\n    }\n    let doRollback = |tok: browser.Value| {\n        if !tok || !tok.active { return false }\n        tok.active = false\n        let cur = activeTx.get(tok.target)\n        if !cur || cur.id != tok.id { return false }\n        activeTx.delete(tok.target)\n        let el = findKdbNode(root, tok.target)\n        if el {\n            el.textContent = if tok.rollbackCfg && tok.rollbackCfg != \"\" && tok.rollbackCfg != \"previous\" { tok.rollbackCfg } else { tok.baseText }\n        }\n        rolledBack = true\n        return true\n    }\n    let applySnapshot = |snap: browser.Value| {\n        if !snap || !snap.nodes || snap.revision < 0 { return false }\n        if lastRev >= 0 && snap.revision < lastRev { return false }\n        let keys = browser.Global().Object.keys(snap.nodes)\n        for k in keys {\n            let el = findKdbNode(root, k)\n            if el { el.textContent = snap.nodes[k] }\n        }\n        if snap.revision > lastRev { lastRev = snap.revision }\n        for entry in activeTx.values() {\n            if snap.revision >= entry.baseRev { settleTx(entry) }\n        }\n        rolledBack = false\n        return true\n    }\n    let resyncSnapshot = |_x: browser.Value| {\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        if !fetchFn { return 0 }\n        return fetchFn(baseUrl + \"/api/state\", browser.Object.{ method: \"GET\" }).then(|r: browser.Value| {\n            if !r || !r.ok { return browser.Object.{ ok: false, error: \"resync_failed\" } }\n            return r.json().then(|snap: browser.Value| {\n                let applied = applySnapshot(snap)\n                return browser.Object.{ ok: applied, resynced: applied, rev: lastRev }\n            }, |_e: browser.Value| { return browser.Object.{ ok: false, error: \"resync_bad_json\" } })\n        }, |_e: browser.Value| { return browser.Object.{ ok: false, error: \"resync_net\" } })\n    }\n    let reconcileKdbWith = |bytes: browser.Value, ownerTxId: browser.Value| {\n        if !bytes { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_b64\" } }\n        let u = browser.New(browser.Global().Uint8Array, bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength)\n        let rev = peekKdbRev(u)\n        if rev < -1 { return browser.Object.{ ok: false, applied: 0, rev: lastRev, error: \"invalid_kdb\" } }\n        if rev >= 0 && lastRev >= 0 && rev <= lastRev {\n            return browser.Object.{ ok: true, applied: 0, rev: rev, stale: true }\n        }\n        if rev >= 0 && lastRev >= 0 && rev > lastRev + 1 {\n            let _ = resyncSnapshot(0)\n            return browser.Object.{ ok: true, applied: 0, rev: rev, gap: true, resyncing: true }\n        }\n        let res = ApplyKdb(u, root, cfg)\n        if !res.ok { return res }\n        if rev >= 0 { lastRev = rev }\n        // Only settle the matching txId when called from an action response; on\n        // SSE frames (ownerTxId == \"\"), never clear a tx owned by a different id\n        // unless this frame strictly advances beyond that tx's base revision.\n        if ownerTxId && ownerTxId != \"\" {\n            for entry in activeTx.values() {\n                if (\"\" + entry.id) == ownerTxId {\n                    settleTx(entry)\n                }\n            }\n        } else if res.touched {\n            for tid in res.touched {\n                for entry in activeTx.values() {\n                    if entry.targetId == tid && rev > entry.baseRev {\n                        settleTx(entry)\n                    }\n                }\n            }\n        }\n        rolledBack = false\n        return res\n    }\n    let reconcileKdb = |bytes: browser.Value| {\n        return reconcileKdbWith(bytes, \"\")\n    }\n    let submitAction = |actionName: browser.Value, value: browser.Value, extra: browser.Value| {\n        let tok = applyOptimistic(actionName, value, extra)\n        let txIdStr = if tok { \"\" + tok.id } else { \"\" }\n        let csrf = cfg.csrf ?? \"\"\n        let hdrs = browser.Object.{}\n        hdrs[\"Content-Type\"] = \"application/json\"\n        if csrf { hdrs[\"X-CSRF-Token\"] = csrf }\n        if txIdStr != \"\" { hdrs[\"X-Shimu-Tx\"] = txIdStr }\n        let baseUrl = cfg.baseUrl ?? \"\"\n        let fetchFn = cfg.fetch ?? browser.Global().fetch\n        let bodyObj = if extra && extra.op { browser.Object.{ op: extra.op } } else { browser.Object.{ value: value } }\n        if txIdStr != \"\" { bodyObj.txId = txIdStr }\n        let onNetErr = |_e: browser.Value| {\n            lastStatus = 0\n            lastError = \"network_error\"\n            let didRb = doRollback(tok)\n            return browser.Object.{ ok: false, status: 0, rolledBack: didRb }\n        }\n        return fetchFn(baseUrl + \"/api/action/\" + actionName, browser.Object.{ method: \"POST\", headers: hdrs, body: browser.Global().JSON.stringify(bodyObj) }).then(|res: browser.Value| {\n            lastStatus = res.status\n            if !res.ok {\n                lastError = \"http_error\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            }\n            return res.json().then(|data: browser.Value| {\n                if !data || !data.ok {\n                    lastError = \"bad_response\"\n                    let didRb = doRollback(tok)\n                    return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n                }\n                // Strict exact txId match: missing txId NEVER clears any optimistic tx.\n                let hasEcho = data.txId && data.txId != \"\"\n                let txMatch = tok && hasEcho && data.txId == txIdStr\n                if data.kdb_b64 && data.kdb_b64 != \"\" {\n                    let raw = decodeB64(data.kdb_b64)\n                    let rec = reconcileKdbWith(raw, if hasEcho { data.txId } else { \"\" })\n                    if !rec.ok {\n                        lastError = \"reconcile_failed\"\n                        let didRb = if txMatch { doRollback(tok) } else { false }\n                        return browser.Object.{ ok: false, status: res.status, error: rec.error, rolledBack: didRb }\n                    }\n                } else {\n                    if data.revision >= 0 {\n                        if lastRev >= 0 && data.revision > lastRev + 1 {\n                            let _ = resyncSnapshot(0)\n                        } else if lastRev < 0 || data.revision == lastRev + 1 {\n                            lastRev = data.revision\n                        }\n                    }\n                    if txMatch { settleTx(tok) }\n                }\n                if txMatch { settleTx(tok) }\n                lastError = \"\"\n                return browser.Object.{ ok: true, status: res.status, rev: lastRev, txId: if hasEcho { data.txId } else { \"\" }, rolledBack: false }\n            }, |_je: browser.Value| {\n                lastError = \"bad_json\"\n                let didRb = doRollback(tok)\n                return browser.Object.{ ok: false, status: res.status, rolledBack: didRb }\n            })\n        }, onNetErr)\n    }\n    let connectLive = |url: browser.Value| {\n        let es = browser.New(browser.Global().EventSource, url ?? \"/api/live\")\n        es.addEventListener(\"kdb\", |ev: browser.Value| {\n            if ev && ev.data {\n                let raw = decodeB64(ev.data)\n                reconcileKdb(raw)\n            }\n        })\n        return es\n    }\n    let getState = |_x: browser.Value| {\n        return browser.Object.{ rev: lastRev, pending: activeTx.size, rolledBack: rolledBack, lastStatus: lastStatus, lastError: lastError, wasmActive: if wasmExports { true } else { false } }\n    }\n    return browser.Object.{ optimistic: applyOptimistic, rollback: doRollback, reconcileKdb: reconcileKdb, resyncSnapshot: resyncSnapshot, submitAction: submitAction, connectLive: connectLive, loadWasm: loadWasm, applyWasmReducer: applyWasmReducer, state: getState, rules: rules }\n}\n")
     }
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
@@ -4529,12 +5316,16 @@ func EmitWasmGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             ERR_SPLIT_CAP_ESCAPE
         }
     }
+    var needs_text_import = false
     for i in 0..plan.block_count {
         let b = &plan.blocks[i]
         if b.kind == SplitBlockKind.Wasm {
             let allowed = CanEmitClientArtifact(b.caps.cap_fs, b.caps.cap_env, b.caps.cap_proc, b.caps.cap_db_write, b.caps.cap_db_secret, b.leaked_server_symbol, plan.truncated)
             guard MayWriteClientFiles(plan.safe, allowed) else {
                 fail ERR_SPLIT_CAP_ESCAPE
+            }
+            if text.Find(src[b.full_start..b.full_end], b"text.").is_some() {
+                needs_text_import = true
             }
         }
     }
@@ -4544,9 +5335,13 @@ func EmitWasmGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
     } else {
         n = text.Put(out, n, b"pkg wasmgen\n\n")
     }
+    if needs_text_import {
+        n = text.Put(out, n, b"import std.text\n\n")
+    }
     n = emitUsizeConst(out, n, b"SPLIT_WASM_BLOCK_COUNT", plan.wasm_count)
     n = emitU64Const(out, n, b"SPLIT_WASM_JS_BYTES", 0u64)
     var has_dispatch = false
+    var has_opt_reducer = false
     for i in 0..plan.block_count {
         let b = &plan.blocks[i]
         if b.kind != SplitBlockKind.Wasm {
@@ -4554,6 +5349,9 @@ func EmitWasmGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
         }
         if text.Find(src[b.full_start..b.full_end], b"shimu_dispatch").is_some() {
             has_dispatch = true
+        }
+        if text.Find(src[b.full_start..b.full_end], b"optimistic_reduce").is_some() {
+            has_opt_reducer = true
         }
         n = text.Put(out, n, b"\n// wasm: ")
         n = text.Put(out, n, b.symbol[0..b.symbol_len])
@@ -4572,15 +5370,20 @@ func EmitWasmGen(plan: &SplitPlan, src: []u8, mut out: []mut u8) -> !usize {
             guard eok && elen > 0 else {
                 fail ERR_SPLIT_SYNTAX
             }
-            n = text.Put(out, n, b"func wasm_block_")
+            n = text.Put(out, n, b"@export(\"wasm_block_")
+            n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
+            n = text.Put(out, n, b"\")\nfunc wasm_block_")
             n = putSafeIdent(out, n, b.symbol[0..b.symbol_len])
             n = text.Put(out, n, b"(x: u32) -> u32 {\n    return ")
             n = text.Put(out, n, expr_buf[0..elen])
             n = text.Put(out, n, b"\n}\n")
         }
     }
+    if !has_opt_reducer && (plan.optimistic_count > 0 || plan.is_reactive) {
+        n = text.Put(out, n, b"\n// Pure checked i64 @optimistic reducer (op: 0=set, 1=inc, 2=dec)\n@export(\"optimistic_reduce_ok\")\nfunc optimistic_reduce_ok(cur: i64, op: u32, delta: i64) -> i32 {\n    if op == 1u32 {\n        if delta > 0i64 && cur > 9223372036854775807i64 - delta {\n            return 0\n        }\n        if delta < 0i64 && cur < (-9223372036854775807i64 - 1i64) - delta {\n            return 0\n        }\n        return 1\n    }\n    if op == 2u32 {\n        if delta > 0i64 && cur < (-9223372036854775807i64 - 1i64) + delta {\n            return 0\n        }\n        if delta < 0i64 && cur > 9223372036854775807i64 + delta {\n            return 0\n        }\n        return 1\n    }\n    return 1\n}\n\n@export(\"optimistic_reduce\")\nfunc optimistic_reduce(cur: i64, op: u32, delta: i64) -> i64 {\n    if op == 1u32 {\n        if delta > 0i64 && cur > 9223372036854775807i64 - delta {\n            return cur\n        }\n        if delta < 0i64 && cur < (-9223372036854775807i64 - 1i64) - delta {\n            return cur\n        }\n        return cur + delta\n    }\n    if op == 2u32 {\n        if delta > 0i64 && cur < (-9223372036854775807i64 - 1i64) + delta {\n            return cur\n        }\n        if delta < 0i64 && cur > 9223372036854775807i64 + delta {\n            return cur\n        }\n        return cur - delta\n    }\n    return delta\n}\n")
+    }
     if !has_dispatch {
-        n = text.Put(out, n, b"\nfunc shimu_dispatch(action: u32) -> u32 {\n    return action\n}\n")
+        n = text.Put(out, n, b"\n@export(\"shimu_dispatch\")\nfunc shimu_dispatch(action: u32) -> u32 {\n    return action\n}\n")
     }
     guard n <= out.len else {
         fail ERR_SPLIT_NOSPC
@@ -4749,6 +5552,33 @@ func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
     n = putBoolLit(out, n, plan.db_enabled)
     n = text.Put(out, n, b",\"db_table\":")
     n = putJsonStr(out, n, plan.default_table[0..plan.default_table_len])
+    n = text.Put(out, n, b",\"inferred_edges\":")
+    n = putU64(out, n, plan.inferred_edge_count as u64)
+    n = text.Put(out, n, b",\"schemas\":[")
+    for ti in 0..plan.schema_count {
+        if ti > 0 {
+            n = text.Byte(out, n, BYTE_COMMA)
+        }
+        let tbl = &plan.schemas[ti]
+        n = text.Put(out, n, b"{\"table\":")
+        n = putJsonStr(out, n, tbl.name[0..tbl.name_len])
+        n = text.Put(out, n, b",\"cols\":[")
+        for ci in 0..tbl.col_count {
+            if ci > 0 {
+                n = text.Byte(out, n, BYTE_COMMA)
+            }
+            let col = &tbl.cols[ci]
+            n = text.Put(out, n, b"{\"name\":")
+            n = putJsonStr(out, n, col.name[0..col.name_len])
+            n = text.Put(out, n, b",\"type\":")
+            n = putJsonStr(out, n, SqlColTypeName(col.col_type))
+            n = text.Put(out, n, b",\"pk\":")
+            n = putBoolLit(out, n, col.is_pk)
+            n = text.Byte(out, n, 125u8)
+        }
+        n = text.Put(out, n, b"]}")
+    }
+    n = text.Put(out, n, b"]")
     n = text.Put(out, n, b",\"has_dangling_invalidation\":")
     n = putBoolLit(out, n, plan.has_dangling_invalidation)
     n = text.Put(out, n, b",\"has_dangling_optimistic\":")
@@ -4838,6 +5668,8 @@ func FormatSplitManifestJSON(plan: &SplitPlan, mut out: []mut u8) -> !usize {
         n = putJsonStr(out, n, e.target_name[0..e.target_name_len])
         n = text.Put(out, n, b",\"resolved\":")
         n = putBoolLit(out, n, e.resolved)
+        n = text.Put(out, n, b",\"inferred\":")
+        n = putBoolLit(out, n, e.inferred)
         n = text.Byte(out, n, 125u8)
     }
     n = text.Put(out, n, b"],\"artifacts\":[\"static_gen.kd\",\"server_gen.kd\",\"browser/island_gen.kd\",\"wasm_gen.kd\",\"stage_manifest_gen.kd\",\"split_manifest.json\",\"graph_gen.kd\"]}")
@@ -4965,4 +5797,25 @@ verify "DbConflictTriggersRollback enforces rollback and unmutated graph on DB c
     verify.invariant(!(db_enabled && db_conflict && graph_mutated) || !DbConflictTriggersRollback(db_enabled, db_conflict, tx_rolled_back, graph_mutated), "DB conflict must leave graph unmutated")
     verify.invariant(DbConflictTriggersRollback(true, true, true, false), "rolled back conflict with unmutated graph satisfies invariant (witness)")
     verify.invariant(DbConflictTriggersRollback(true, false, false, true), "non-conflict DB commit allows graph mutation (witness)")
+}
+
+verify "SchemaTableValid checks predicate inputs for ident, control-byte, and table/col bounds"(name_valid: bool, col_count: u64, max_cols: u64, table_count: u64, max_tables: u64, has_nul_or_ctrl: bool) {
+    verify.invariant(name_valid || !SchemaTableValid(name_valid, col_count, max_cols, table_count, max_tables, has_nul_or_ctrl), "invalid SQL identifier rejected")
+    verify.invariant(!has_nul_or_ctrl || !SchemaTableValid(name_valid, col_count, max_cols, table_count, max_tables, has_nul_or_ctrl), "NUL or control byte rejected")
+    verify.invariant(!SchemaTableValid(name_valid, col_count, max_cols, table_count, max_tables, has_nul_or_ctrl) || (col_count > 0u64 && col_count <= max_cols), "column count strictly within 1..max_cols")
+    verify.invariant(!SchemaTableValid(name_valid, col_count, max_cols, table_count, max_tables, has_nul_or_ctrl) || (table_count > 0u64 && table_count <= max_tables), "table count strictly within 1..max_tables")
+    verify.invariant(SchemaTableValid(true, 3u64, 16u64, 2u64, 8u64, false), "valid bounded schema table accepted (witness)")
+}
+
+verify "InferredInvalidationComplete gate requires explicit or inferred edge on match"(writes_table_match: bool, explicit_edge_present: bool, inferred_edge_added: bool) {
+    verify.invariant(!(writes_table_match && !explicit_edge_present && !inferred_edge_added) || !InferredInvalidationComplete(writes_table_match, explicit_edge_present, inferred_edge_added), "unmatched writes(T)/from(T) pair rejected")
+    verify.invariant(InferredInvalidationComplete(true, true, false), "explicit edge satisfies completeness (witness)")
+    verify.invariant(InferredInvalidationComplete(true, false, true), "inferred edge satisfies completeness (witness)")
+}
+
+verify "CrossTableRbacSafe gate blocks unguarded cross-table writes and symbol/cap leaks"(cross_table_write: bool, has_role_check: bool, leaked_server_sym: bool, cap_escape: bool) {
+    verify.invariant(!(cross_table_write && !has_role_check) || !CrossTableRbacSafe(cross_table_write, has_role_check, leaked_server_sym, cap_escape), "cross-table write without role check rejected")
+    verify.invariant(!leaked_server_sym || !CrossTableRbacSafe(cross_table_write, has_role_check, leaked_server_sym, cap_escape), "leaked server symbol rejected")
+    verify.invariant(!cap_escape || !CrossTableRbacSafe(cross_table_write, has_role_check, leaked_server_sym, cap_escape), "capability escape rejected")
+    verify.invariant(CrossTableRbacSafe(true, true, false, false), "role-guarded clean cross-table write accepted (witness)")
 }

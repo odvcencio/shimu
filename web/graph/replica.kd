@@ -1,0 +1,687 @@
+// shimu.web.graph — Bounded, zero-alloc cross-replica DeltaDB commit log & sync cursor.
+//
+// Records committed mutations into `shimu_commit_log (seq, origin_id, node_key, val)`
+// using DB-seeded sequence allocation (`ORDER BY seq DESC LIMIT 1`) and two-phase
+// `PendingCommit` finalization (`ConfirmCommitLogSeq` / `AbortCommitLogSeq`) so
+// rollbacks never corrupt cursor state. Polls/ingests remote commits (`origin_id != self`)
+// into local `Graph` + `ScopedHub`, advancing `last_seq` ONLY after propagation succeeds.
+pkg shimu.web.graph
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/client" as deltadb
+)
+
+const MAX_ORIGIN_LEN: usize = 32
+
+const MAX_SYNC_BATCH: usize = 32
+
+const MAX_COMMIT_SQL_LEN: usize = 512
+
+const MAX_COMMIT_ROWS_LEN: usize = 8192
+
+const MAX_COMMIT_SEQ_RETRIES: usize = 4
+
+const COMMIT_LOG_TABLE: []u8 = b"shimu_commit_log"
+
+const COMMIT_LOG_DDL: []u8 = b"CREATE TABLE IF NOT EXISTS shimu_commit_log (seq INT PRIMARY KEY, origin_id TEXT, node_key TEXT, val TEXT)"
+
+// Pure SMT-verified replica sync predicates (called directly by production code).
+func CanIngestCommit(last_seq: u64, entry_seq: u64, is_self_origin: bool) -> bool {
+    return !is_self_origin && entry_seq > last_seq
+}
+
+func ShouldAdvanceCursorOnProp(prop_ok: bool, overflow: bool) -> bool {
+    return prop_ok && !overflow
+}
+
+func CanConfirmCommit(pending_active: bool, pending_seq: u64) -> bool {
+    return pending_active && pending_seq > 0u64
+}
+
+func CursorSeqValid(last_seq: u64, entry_seq: u64, next_seq: u64) -> bool {
+    return next_seq >= last_seq && next_seq >= entry_seq && (next_seq == last_seq || next_seq == entry_seq)
+}
+
+func AdvanceCursorSeq(last_seq: u64, entry_seq: u64) -> u64 {
+    if entry_seq > last_seq {
+        return entry_seq
+    }
+    return last_seq
+}
+
+func CanStageCommitLogEntry(seq: u64, origin_len: u64, key_len: u64) -> bool {
+    return seq > 0u64 && origin_len > 0u64 && origin_len <= 32u64 && key_len > 0u64 && key_len <= 96u64
+}
+
+func ShouldRecordCommitLog(db_committed: bool, seq: u64, origin_len: u64, key_len: u64) -> bool {
+    return db_committed && CanStageCommitLogEntry(seq, origin_len, key_len)
+}
+
+struct CommitLogEntry {
+    seq: u64,
+    origin_len: u16,
+    key_len: u16,
+    val_len: u16,
+    origin_id: [32]u8,
+    node_key: [96]u8,
+    val: [128]u8,
+}
+
+struct PendingCommit {
+    seq: u64,
+    key_hash: u64,
+    active: bool,
+}
+
+struct ReplicaSyncCursor {
+    last_seq: u64,
+    next_local_seq: u64,
+    self_origin_len: u16,
+    self_origin_id: [32]u8,
+    ingested_count: u64,
+    skipped_self: u64,
+    skipped_dup: u64,
+    last_poll_count: usize,
+    key_count: usize,
+    key_hashes: [32]u64,
+    key_seqs: [32]u64,
+}
+
+struct ReplicaPollResult {
+    ok: bool,
+    polled: usize,
+    ingested: usize,
+    skipped_self: usize,
+    skipped_dup: usize,
+    last_seq: u64,
+    frame_bytes: usize,
+    revision: u64,
+    overflow: bool,
+    has_err: bool,
+    db_err: deltadb.ClientErr,
+    ingested_hash_count: usize,
+    ingested_hashes: [32]u64,
+}
+
+func InitReplicaSyncCursor(cur: &mut ReplicaSyncCursor, self_origin_id: []u8) -> bool {
+    guard self_origin_id.len > 0 && self_origin_id.len <= MAX_ORIGIN_LEN else {
+        return false
+    }
+    guard text.FindByte(self_origin_id, 0u8).is_none() else {
+        return false
+    }
+    cur.last_seq = 0u64
+    cur.next_local_seq = 1u64
+    cur.self_origin_len = copyBytes(cur.self_origin_id[..], self_origin_id) as u16
+    cur.ingested_count = 0u64
+    cur.skipped_self = 0u64
+    cur.skipped_dup = 0u64
+    cur.last_poll_count = 0
+    cur.key_count = 0
+    for i in 0..32 {
+        cur.key_hashes[i] = 0u64
+        cur.key_seqs[i] = 0u64
+    }
+    return true
+}
+
+func cursorKeySeq(cur: &ReplicaSyncCursor, kh: u64) -> u64 {
+    for i in 0..cur.key_count {
+        if cur.key_hashes[i] == kh {
+            return cur.key_seqs[i]
+        }
+    }
+    return 0u64
+}
+
+// cursorRecordKeySeq tracks per-key sequences strictly monotonically.
+// When all 32 slots are occupied, it reclaims any slot already covered by the
+// global cursor (`key_seqs[i] <= cur.last_seq`), and returns false (fail closed)
+// only if every slot still holds an active seq strictly above `cur.last_seq`.
+func cursorRecordKeySeq(cur: &mut ReplicaSyncCursor, kh: u64, seq: u64) -> bool {
+    if kh == 0u64 || seq == 0u64 {
+        return true
+    }
+    for i in 0..cur.key_count {
+        if cur.key_hashes[i] == kh {
+            cur.key_seqs[i] = AdvanceCursorSeq(cur.key_seqs[i], seq)
+            return true
+        }
+    }
+    if cur.key_count < 32 {
+        cur.key_hashes[cur.key_count] = kh
+        cur.key_seqs[cur.key_count] = seq
+        cur.key_count += 1
+        return true
+    }
+    for i in 0..32 {
+        if cur.key_seqs[i] <= cur.last_seq {
+            cur.key_hashes[i] = kh
+            cur.key_seqs[i] = seq
+            return true
+        }
+    }
+    return false
+}
+
+func (cur: &ReplicaSyncCursor) SelfOrigin() -> []u8 {
+    return cur.self_origin_id[0..cur.self_origin_len as usize]
+}
+
+func (e: &CommitLogEntry) Origin() -> []u8 {
+    return e.origin_id[0..e.origin_len as usize]
+}
+
+func (e: &CommitLogEntry) NodeKey() -> []u8 {
+    return e.node_key[0..e.key_len as usize]
+}
+
+func (e: &CommitLogEntry) Value() -> []u8 {
+    return e.val[0..e.val_len as usize]
+}
+
+func NewCommitLogEntry(seq: u64, origin_id: []u8, node_key: []u8, val: []u8) -> CommitLogEntry ! deltadb.ClientErr {
+    guard seq > 0u64 else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    guard origin_id.len > 0 && origin_id.len <= MAX_ORIGIN_LEN && text.FindByte(origin_id, 0u8).is_none() else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    guard node_key.len > 0 && node_key.len <= MAX_SOURCE_LEN && text.FindByte(node_key, 0u8).is_none() else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    guard val.len <= MAX_VAL_LEN && text.FindByte(val, 0u8).is_none() else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    var e: CommitLogEntry
+    e.seq = seq
+    e.origin_len = copyBytes(e.origin_id[..], origin_id) as u16
+    e.key_len = copyBytes(e.node_key[..], node_key) as u16
+    e.val_len = copyBytes(e.val[..], val) as u16
+    return e
+}
+
+func BuildCommitLogMaxSeqSQL(mut out: []mut u8) -> usize {
+    return text.Put(out, 0, b"SELECT seq FROM shimu_commit_log ORDER BY seq DESC LIMIT 1")
+}
+
+func BuildCommitLogInsertSQL(entry: &CommitLogEntry, mut out: []mut u8) -> usize ! deltadb.ClientErr {
+    let origin = entry.Origin()
+    let key = entry.NodeKey()
+    let val = entry.Value()
+    guard CanStageCommitLogEntry(entry.seq, origin.len as u64, key.len as u64) else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    guard val.len <= MAX_VAL_LEN && text.FindByte(origin, 0u8).is_none() && text.FindByte(key, 0u8).is_none() && text.FindByte(val, 0u8).is_none() else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    var nb: [24]u8
+    let seq_s = text.FormatU64(entry.seq, nb[..])
+    guard seq_s.is_some() else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    var p = text.Put(out, 0, b"INSERT INTO shimu_commit_log (seq, origin_id, node_key, val) VALUES (")
+    p = text.Put(out, p, seq_s.val)
+    p = text.Put(out, p, b", '")
+    p = deltadb.WriteSQLEsc(out, p, origin)
+    guard p != text.Bad() else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    p = text.Put(out, p, b"', '")
+    p = deltadb.WriteSQLEsc(out, p, key)
+    guard p != text.Bad() else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    p = text.Put(out, p, b"', '")
+    p = deltadb.WriteSQLEsc(out, p, val)
+    guard p != text.Bad() else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    p = text.Put(out, p, b"')")
+    guard p != text.Bad() && p <= out.len else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    return p
+}
+
+func BuildCommitLogPollSQL(cur: &ReplicaSyncCursor, limit: usize, mut out: []mut u8) -> usize ! deltadb.ClientErr {
+    let self_id = cur.SelfOrigin()
+    guard self_id.len > 0 && self_id.len <= MAX_ORIGIN_LEN && text.FindByte(self_id, 0u8).is_none() else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    let lim = if limit == 0 || limit > MAX_SYNC_BATCH {
+        MAX_SYNC_BATCH
+    } else {
+        limit
+    }
+    var sb: [24]u8
+    let seq_s = text.FormatU64(cur.last_seq, sb[..])
+    var lb: [24]u8
+    let lim_s = text.FormatU64(lim as u64, lb[..])
+    guard seq_s.is_some() && lim_s.is_some() else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    var p = text.Put(out, 0, b"SELECT seq, origin_id, node_key, val FROM shimu_commit_log WHERE seq > ")
+    p = text.Put(out, p, seq_s.val)
+    p = text.Put(out, p, b" AND origin_id != '")
+    p = deltadb.WriteSQLEsc(out, p, self_id)
+    guard p != text.Bad() else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    p = text.Put(out, p, b"' ORDER BY seq LIMIT ")
+    p = text.Put(out, p, lim_s.val)
+    guard p != text.Bad() && p <= out.len else {
+        fail deltadb.ClientErr.ShortOutput
+    }
+    return p
+}
+
+func parseU64Strict(raw: []u8) -> (u64, bool) {
+    guard raw.len > 0 else {
+        return (0u64, false)
+    }
+    var acc: u64 = 0u64
+    for b in raw {
+        guard b >= 48u8 && b <= 57u8 else {
+            return (0u64, false)
+        }
+        let d = (b - 48u8) as u64
+        guard acc <= (0xffffffffffffffffu64 - d) / 10u64 else {
+            return (0u64, false)
+        }
+        acc = acc * 10u64 + d
+    }
+    return (acc, true)
+}
+
+func parseMaxSeqRows(rows: []u8) -> u64 ! deltadb.ClientErr {
+    if rows.len == 0 {
+        return 0u64
+    }
+    var row: deltadb.PgRow
+    guard deltadb.PgIterRows(rows, 0, &mut row) && row.count == 1 && row.next == rows.len else {
+        fail deltadb.ClientErr.Malformed
+    }
+    if row.isNull[0] {
+        return 0u64
+    }
+    let (seq, sok) = parseU64Strict(rows[row.start[0]..row.end[0]])
+    guard sok else {
+        fail deltadb.ClientErr.Malformed
+    }
+    return seq
+}
+
+func ParseCommitLogRows(rows: []u8, mut out: []mut CommitLogEntry) -> usize ! deltadb.ClientErr {
+    var pos: usize = 0
+    var count: usize = 0
+    while pos < rows.len {
+        guard count < out.len else {
+            fail deltadb.ClientErr.ShortOutput
+        }
+        var row: deltadb.PgRow
+        guard deltadb.PgIterRows(rows, pos, &mut row) && row.count == 4 else {
+            fail deltadb.ClientErr.Malformed
+        }
+        guard !row.isNull[0] && !row.isNull[1] && !row.isNull[2] && !row.isNull[3] else {
+            fail deltadb.ClientErr.Malformed
+        }
+        let (seq, sok) = parseU64Strict(rows[row.start[0]..row.end[0]])
+        guard sok && seq > 0u64 else {
+            fail deltadb.ClientErr.Malformed
+        }
+        let origin = rows[row.start[1]..row.end[1]]
+        let key = rows[row.start[2]..row.end[2]]
+        let val = rows[row.start[3]..row.end[3]]
+        out[count] = NewCommitLogEntry(seq, origin, key, val)?
+        count += 1
+        pos = row.next
+    }
+    return count
+}
+
+func emptyReplicaPollResult(last_seq: u64, rev: u64) -> ReplicaPollResult {
+    var r: ReplicaPollResult
+    r.ok = true
+    r.polled = 0
+    r.ingested = 0
+    r.skipped_self = 0
+    r.skipped_dup = 0
+    r.last_seq = last_seq
+    r.frame_bytes = 0
+    r.revision = rev
+    r.overflow = false
+    r.has_err = false
+    r.db_err = deltadb.ClientErr.Refused
+    r.ingested_hash_count = 0
+    return r
+}
+
+func QueryCommitLogMaxSeq(cfg: &deltadb.Config) -> u64 ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var sql_buf: [128]u8
+    let sl = BuildCommitLogMaxSeqSQL(sql_buf[..])
+    var rows_buf: [256]u8
+    let n = deltadb.PgQuery(cfg, sql_buf[0..sl], rows_buf[..])?
+    return parseMaxSeqRows(rows_buf[0..n])?
+}
+
+func QueryCommitLogMaxSeqConn(pc: &mut deltadb.PgConn, mut frame: []mut u8) -> u64 ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var sql_buf: [128]u8
+    let sl = BuildCommitLogMaxSeqSQL(sql_buf[..])
+    var rows_buf: [256]u8
+    let n = pc.QueryBuf(sql_buf[0..sl], frame, rows_buf[..])?
+    return parseMaxSeqRows(rows_buf[0..n])?
+}
+
+// SeedReplicaCursorFromDb initializes `cur.last_seq` and `cur.next_local_seq`
+// from the highest committed `seq` in `shimu_commit_log` so restarts never
+// collide on primary keys or replay already-hydrated state.
+func SeedReplicaCursorFromDb(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor) -> bool uses /net:rw, /clock:ro {
+    let max_res = QueryCommitLogMaxSeq(cfg)
+    guard max_res.err == 0 else {
+        return false
+    }
+    let next = AdvanceCursorSeq(cur.last_seq, max_res.val)
+    cur.last_seq = next
+    if cur.last_seq < 0xffffffffffffffffu64 {
+        cur.next_local_seq = cur.last_seq + 1u64
+    }
+    return true
+}
+
+// ConfirmCommitLogSeq advances ONLY the local write-allocation hint
+// (`next_local_seq`) after COMMIT succeeds. It MUST NOT advance `last_seq`
+// (the remote ingestion cursor), otherwise a local write at seq=2 would
+// permanently skip an unpolled remote commit at seq=1.
+func ConfirmCommitLogSeq(cur: &mut ReplicaSyncCursor, pending: &mut PendingCommit) -> bool {
+    guard CanConfirmCommit(pending.active, pending.seq) else {
+        return false
+    }
+    if !cursorRecordKeySeq(cur, pending.key_hash, pending.seq) {
+        return false
+    }
+    if pending.seq < 0xffffffffffffffffu64 {
+        cur.next_local_seq = AdvanceCursorSeq(cur.next_local_seq, pending.seq + 1u64)
+    }
+    pending.active = false
+    return true
+}
+
+// AbortCommitLogSeq discards a pending commit-log sequence on rollback,
+// leaving cursor state strictly unchanged.
+func AbortCommitLogSeq(pending: &mut PendingCommit) {
+    pending.seq = 0u64
+    pending.active = false
+}
+
+// IngestCommitLogEntries propagates remote commits atomically and advances
+// `cur.last_seq` ONLY when propagation succeeds without overflow. Failed or
+// overflowing propagation leaves `cur.last_seq` unchanged so the next poll retries.
+func IngestCommitLogEntries(cur: &mut ReplicaSyncCursor, entries: []CommitLogEntry, mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> ReplicaPollResult {
+    var res = emptyReplicaPollResult(cur.last_seq, g.revision)
+    res.polled = entries.len
+    cur.last_poll_count = entries.len
+    var muts: [32]Mutation
+    var mcount: usize = 0
+    var pending_last_seq = cur.last_seq
+    var pending_self: usize = 0
+    var pending_dup: usize = 0
+    var pending_kh: [32]u64
+    var pending_ks: [32]u64
+    var pending_is_local: [32]bool
+    var pending_kcount: usize = 0
+    let self_id = cur.SelfOrigin()
+    for i in 0..entries.len {
+        let e = &entries[i]
+        let is_self = bytesEq(e.Origin(), self_id)
+        if is_self {
+            pending_self += 1
+            pending_last_seq = AdvanceCursorSeq(pending_last_seq, e.seq)
+            continue
+        }
+        if !CanIngestCommit(pending_last_seq, e.seq, is_self) {
+            pending_dup += 1
+            continue
+        }
+        let is_local = g.FindNode(e.NodeKey()).is_some()
+        let kh = Hash64(e.NodeKey())
+        if is_local {
+            var known_kseq = cursorKeySeq(cur, kh)
+            for pi in 0..mcount {
+                if pending_is_local[pi] && pending_kh[pi] == kh && pending_ks[pi] > known_kseq {
+                    known_kseq = pending_ks[pi]
+                }
+            }
+            if e.seq <= known_kseq {
+                // Per-key LWW guard: never regress a local key with a newer seq.
+                pending_last_seq = AdvanceCursorSeq(pending_last_seq, e.seq)
+                pending_dup += 1
+                continue
+            }
+        }
+        pending_last_seq = AdvanceCursorSeq(pending_last_seq, e.seq)
+        guard mcount < MAX_SYNC_BATCH else {
+            res.overflow = true
+            res.ok = false
+            res.skipped_self = pending_self
+            res.skipped_dup = pending_dup
+            return res
+        }
+        muts[mcount] = NewKvSet(e.NodeKey(), e.Value())
+        res.ingested_hashes[mcount] = kh
+        pending_kh[mcount] = kh
+        pending_ks[mcount] = e.seq
+        pending_is_local[mcount] = is_local
+        if is_local {
+            pending_kcount += 1
+        }
+        mcount += 1
+    }
+    res.skipped_self = pending_self
+    res.skipped_dup = pending_dup
+    // Pre-flight check: verify all distinct new local keys fit (reclaiming covered slots <= pending_last_seq).
+    if pending_kcount > 0 {
+        var extra_needed: usize = 0
+        for pi in 0..mcount {
+            if !pending_is_local[pi] {
+                continue
+            }
+            let kh = pending_kh[pi]
+            var tracked = false
+            for ci in 0..cur.key_count {
+                if cur.key_hashes[ci] == kh {
+                    tracked = true
+                    break
+                }
+            }
+            if !tracked {
+                for pj in 0..pi {
+                    if pending_is_local[pj] && pending_kh[pj] == kh {
+                        tracked = true
+                        break
+                    }
+                }
+            }
+            if !tracked {
+                extra_needed += 1
+            }
+        }
+        var avail: usize = 32 - cur.key_count
+        for ci in 0..cur.key_count {
+            if cur.key_seqs[ci] <= pending_last_seq {
+                avail += 1
+            }
+        }
+        if extra_needed > avail {
+            res.ok = false
+            res.overflow = true
+            res.ingested = 0
+            res.ingested_hash_count = 0
+            res.last_seq = cur.last_seq
+            return res
+        }
+    }
+    if mcount > 0 {
+        let prop = PropagateBatchCommitted(g, hub, muts[0..mcount], now_ms)
+        if !ShouldAdvanceCursorOnProp(!prop.overflow, res.overflow) {
+            // Do NOT advance last_seq on failed/overflowing propagation so caller retries.
+            res.ok = false
+            res.overflow = true
+            res.ingested = 0
+            res.ingested_hash_count = 0
+            res.last_seq = cur.last_seq
+            res.frame_bytes = 0
+            res.revision = g.revision
+            return res
+        }
+        res.ingested = mcount
+        res.ingested_hash_count = mcount
+        res.frame_bytes = prop.frame_bytes
+        res.revision = prop.revision
+        cur.ingested_count = satAddU64(cur.ingested_count, mcount as u64)
+    }
+    cur.skipped_self = satAddU64(cur.skipped_self, pending_self as u64)
+    cur.skipped_dup = satAddU64(cur.skipped_dup, pending_dup as u64)
+    cur.last_seq = pending_last_seq
+    if mcount > 0 {
+        for pi in 0..mcount {
+            if pending_is_local[pi] {
+                let _ = cursorRecordKeySeq(cur, pending_kh[pi], pending_ks[pi])
+            }
+        }
+    }
+    if cur.last_seq >= cur.next_local_seq && cur.last_seq < 0xffffffffffffffffu64 {
+        cur.next_local_seq = cur.last_seq + 1u64
+    }
+    res.last_seq = cur.last_seq
+    return res
+}
+
+// RecordCommitLogEntry allocates the next `seq` from DB state inside the open
+// transaction and inserts into `shimu_commit_log`, returning a `PendingCommit`.
+// Cursor fields are NOT mutated until caller invokes `ConfirmCommitLogSeq` after COMMIT.
+func RecordCommitLogEntry(pc: &mut deltadb.PgConn, cur: &mut ReplicaSyncCursor, node_key: []u8, val: []u8, mut frame: []mut u8) -> PendingCommit ! (deltadb.ClientErr | Errno) uses /net:rw, /clock:ro {
+    let db_max = QueryCommitLogMaxSeqConn(pc, frame)?
+    let base = AdvanceCursorSeq(AdvanceCursorSeq(db_max, cur.last_seq), if cur.next_local_seq > 0u64 {
+        cur.next_local_seq - 1u64
+    } else {
+        0u64
+    })
+    guard base < 0xffffffffffffffffu64 else {
+        fail deltadb.ClientErr.BadArgument
+    }
+    let seq = base + 1u64
+    let entry = NewCommitLogEntry(seq, cur.SelfOrigin(), node_key, val)?
+    var sql_buf: [512]u8
+    let sl = BuildCommitLogInsertSQL(&entry, sql_buf[..])?
+    let aff = pc.ExecBuf(sql_buf[0..sl], frame)?
+    guard aff == 1 else {
+        fail deltadb.ClientErr.Malformed
+    }
+    return PendingCommit.{ seq: seq, key_hash: Hash64(node_key), active: true }
+}
+
+func isShortOutputErr(r: usize ! (deltadb.ClientErr | Errno)) -> bool {
+    return match r {
+        deltadb.ClientErr.ShortOutput => true,
+        _ => false,
+    }
+}
+
+func isShortOutputParseErr(r: usize ! deltadb.ClientErr) -> bool {
+    return match r {
+        deltadb.ClientErr.ShortOutput => true,
+        _ => false,
+    }
+}
+
+func PollAndIngestCommitLog(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor, mut g: &mut Graph, mut hub: &mut ScopedHub, limit: usize, now_ms: u64) -> ReplicaPollResult uses /net:rw, /clock:ro {
+    var sql_buf: [256]u8
+    let sl_res = BuildCommitLogPollSQL(cur, limit, sql_buf[..])
+    if sl_res.err != 0 {
+        var r = emptyReplicaPollResult(cur.last_seq, g.revision)
+        r.ok = false
+        r.has_err = true
+        r.db_err = deltadb.ClientErr.BadArgument
+        return r
+    }
+    var rows_buf: [12288]u8
+    let qr = deltadb.PgQuery(cfg, sql_buf[0..sl_res.val], rows_buf[..])
+    if qr.err != 0 {
+        var r = emptyReplicaPollResult(cur.last_seq, g.revision)
+        r.ok = false
+        r.has_err = true
+        if isShortOutputErr(qr) {
+            r.overflow = true
+            r.db_err = deltadb.ClientErr.ShortOutput
+        } else {
+            r.db_err = deltadb.ClientErr.Refused
+        }
+        return r
+    }
+    if qr.val == 0 {
+        cur.last_poll_count = 0
+        return emptyReplicaPollResult(cur.last_seq, g.revision)
+    }
+    var entries: [32]CommitLogEntry
+    let pr = ParseCommitLogRows(rows_buf[0..qr.val], entries[..])
+    if pr.err != 0 {
+        var r = emptyReplicaPollResult(cur.last_seq, g.revision)
+        r.ok = false
+        r.has_err = true
+        if isShortOutputParseErr(pr) {
+            r.overflow = true
+            r.db_err = deltadb.ClientErr.ShortOutput
+        } else {
+            r.db_err = deltadb.ClientErr.Malformed
+        }
+        return r
+    }
+    return IngestCommitLogEntries(cur, entries[0..pr.val], g, hub, now_ms)
+}
+
+// PollAndIngestAdaptive adaptively halves the batch limit (32 -> 16 -> ... -> 1)
+// whenever propagation overflows, guaranteeing forward progress even when
+// consecutive large updates exceed MAX_FRAME_LEN.
+func PollAndIngestAdaptive(cfg: &deltadb.Config, cur: &mut ReplicaSyncCursor, mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> ReplicaPollResult uses /net:rw, /clock:ro {
+    var limit = MAX_SYNC_BATCH
+    var last_res = emptyReplicaPollResult(cur.last_seq, g.revision)
+    while limit >= 1 {
+        let r = PollAndIngestCommitLog(cfg, cur, g, hub, limit, now_ms)
+        if r.ok {
+            return r
+        }
+        if !r.overflow || limit == 1 {
+            return r
+        }
+        last_res = r
+        limit = limit / 2
+    }
+    return last_res
+}
+
+verify "CanIngestCommit rejects self-echo and stale or duplicate sequences"(last_seq: u64, entry_seq: u64, is_self: bool) {
+    verify.invariant(!is_self || !CanIngestCommit(last_seq, entry_seq, is_self), "self-origin commit is never ingested")
+    verify.invariant(!CanIngestCommit(last_seq, entry_seq, is_self) || entry_seq > last_seq, "only strictly newer seq is ingested")
+    verify.invariant(!CanIngestCommit(last_seq, last_seq, false), "duplicate seq is rejected")
+}
+
+verify "ShouldAdvanceCursorOnProp and CanConfirmCommit guard cursor updates"(prop_ok: bool, overflow: bool, pending_active: bool, pending_seq: u64) {
+    verify.invariant(prop_ok || !ShouldAdvanceCursorOnProp(prop_ok, overflow), "failed propagation never advances cursor")
+    verify.invariant(!overflow || !ShouldAdvanceCursorOnProp(prop_ok, overflow), "overflowing propagation never advances cursor")
+    verify.invariant(pending_active || !CanConfirmCommit(pending_active, pending_seq), "inactive pending commit cannot confirm")
+    verify.invariant(pending_seq > 0u64 || !CanConfirmCommit(pending_active, pending_seq), "zero pending seq cannot confirm")
+    verify.invariant(ShouldAdvanceCursorOnProp(true, false) && CanConfirmCommit(true, 1u64), "valid commit and propagation allowed (witness)")
+}
+
+verify "CursorSeqValid and ShouldRecordCommitLog enforce monotonicity and bounds"(last_seq: u64, entry_seq: u64, next_seq: u64, committed: bool, seq: u64, origin_len: u64, key_len: u64) {
+    verify.invariant(entry_seq > last_seq || CursorSeqValid(last_seq, entry_seq, last_seq), "holding last_seq satisfies CursorSeqValid")
+    verify.invariant(!(entry_seq > last_seq) || CursorSeqValid(last_seq, entry_seq, entry_seq), "advancing to entry_seq satisfies CursorSeqValid")
+    verify.invariant(!CursorSeqValid(last_seq, entry_seq, next_seq) || next_seq >= last_seq, "cursor never regresses")
+    verify.invariant(!CursorSeqValid(last_seq, entry_seq, next_seq) || next_seq >= entry_seq, "cursor covers observed seq")
+    verify.invariant(committed || !ShouldRecordCommitLog(committed, seq, origin_len, key_len), "uncommitted write never logs")
+    verify.invariant(seq > 0u64 || !ShouldRecordCommitLog(committed, seq, origin_len, key_len), "seq must be positive")
+    verify.invariant(origin_len <= 32u64 || !ShouldRecordCommitLog(committed, seq, origin_len, key_len), "origin_id bounded by MAX_ORIGIN_LEN")
+    verify.invariant(key_len <= 96u64 || !ShouldRecordCommitLog(committed, seq, origin_len, key_len), "node_key bounded by MAX_SOURCE_LEN")
+}

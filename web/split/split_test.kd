@@ -979,3 +979,188 @@ test "DeltaDB persistence metadata, escaping codegen, zero client leaks, and fai
     assert(ClassifyDbTxOutcome(false, 4u8, false, false, 0, 1) == ERR_DB_PROTO_ERR)
     assert(ClassifyDbTxOutcome(false, 5u8, false, false, 0, 1) == ERR_DB_UNAVAIL)
 }
+
+func runWasmReducerCompileTest() -> bool uses /env:ro, /fs:rw, /proc:exec {
+    let kdm = b"package pages\nstream component WasmApp() {\n  <main><h1>Wasm</h1></main>\n  @query count { initial: \"2\" }\n  @action bump invalidates(count) role(editor) { update: \"count\" }\n  @optimistic bump {\n    target: \"count\"\n    preview: \"3\"\n    rollback: \"previous\"\n  }\n  @wasm double {\n    x * 2\n  }\n}\n"
+    var dir_buf: [128]u8
+    let dlen = makeTempDir(b"/tmp/shimu-split-wasmred-", dir_buf[..])
+    let out_dir = dir_buf[0..dlen]
+    cleanupSplitDir(out_dir)
+    defer cleanupSplitDir(out_dir)
+
+    var plan: SplitPlan
+    let wr = SplitToDir(b"pages/wasm_app.kdm", kdm, out_dir, &mut plan)
+    guard wr.err == 0 && wr.val == 7 && plan.safe && plan.wasm_count == 1 && plan.optimistic_count == 1 else {
+        return false
+    }
+    var kuda_buf: [4096]u8
+    let kn = findKudaBin(kuda_buf[..])
+    guard kn > 0 && kn <= kuda_buf.len else {
+        return false
+    }
+    let kuda_bin = kuda_buf[0..kn].as_str()
+    var wasm_p: [256]u8
+    let wasm_len = subPath(out_dir, b"wasm_gen.kd", wasm_p[..])
+    var wasm_out_p: [256]u8
+    let wasm_out_len = subPath(out_dir, b"wasm_gen.wasm", wasm_out_p[..])
+    var cmd_out: [4096]u8
+    var cmd_written: usize = 0
+    var build_args: [4]str = ["build", "--target=wasm32", wasm_p[0..wasm_len].as_str(), wasm_out_p[0..wasm_out_len].as_str()]
+    let br = proc.run(kuda_bin, build_args[..], b"", cmd_out[..], &mut cmd_written, 30000)
+    guard br.err == 0 && br.val == 0 && fs.exists(wasm_out_p[0..wasm_out_len].as_str()) else {
+        return false
+    }
+
+    var js_code: [2048]u8
+    var jp = text.Put(js_code[..], 0, b"import fs from 'node:fs'; const bytes = fs.readFileSync('")
+    jp = text.Put(js_code[..], jp, wasm_out_p[0..wasm_out_len])
+    jp = text.Put(js_code[..], jp, b"'); const mod = new WebAssembly.Module(bytes); if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('unexpected imports'); const ex = new WebAssembly.Instance(mod, {}).exports; if (ex.optimistic_reduce(5n, 1, 3n) !== 8n) throw new Error('inc'); if (ex.optimistic_reduce(2147483647n, 1, 1n) !== 2147483648n) throw new Error('i64_inc'); if (ex.optimistic_reduce(0n, 2, 1n) !== -1n) throw new Error('i64_dec'); if (ex.optimistic_reduce_ok(9223372036854775807n, 1, 1n) !== 0) throw new Error('ovf'); if (ex.optimistic_reduce_ok(-9223372036854775808n, 2, 1n) !== 0) throw new Error('udf'); if (ex.optimistic_reduce(2n, 0, 99n) !== 99n) throw new Error('set'); if (ex.wasm_block_double(21) !== 42) throw new Error('double'); if (ex.shimu_dispatch(7) !== 7) throw new Error('dispatch'); console.log('WASM_REDUCER_OK');")
+    guard jp <= js_code.len else {
+        return false
+    }
+    let node_bin = os.env("NODE_BIN") ?? ""
+    var nr_err: i32 = 0
+    var nr_val: i32 = 0
+    if node_bin.len > 0 {
+        var na: [3]str = ["--input-type=module", "-e", js_code[0..jp].as_str()]
+        let nr = proc.run(node_bin, na[..], b"", cmd_out[..], &mut cmd_written, 30000)
+        nr_err = nr.err
+        nr_val = nr.val
+    } else {
+        var na: [4]str = ["node", "--input-type=module", "-e", js_code[0..jp].as_str()]
+        let nr = proc.run("/usr/bin/env", na[..], b"", cmd_out[..], &mut cmd_written, 30000)
+        nr_err = nr.err
+        nr_val = nr.val
+    }
+    return nr_err == 0 && nr_val == 0 && text.Find(cmd_out[0..cmd_written], b"WASM_REDUCER_OK").is_some()
+}
+
+test "Multi-table @schema DDL, from/writes inference, deduplication, RBAC, and fail-closed validation" {
+    var plan: SplitPlan
+    let multi_kdm = b"package pages\nstream component RelationalApp() {\n  @schema users {\n    id: int pk\n    name: text\n    active: bool\n  }\n  @schema tasks { id: int pk, title: text, score: real }\n  @query user_list from(users) { initial: \"alice\" }\n  @query tasks_total from(tasks) { initial: \"2\" }\n  @query tasks_open from(tasks) { initial: \"1\" }\n  @action create_task writes(tasks) invalidates(tasks_total) role(editor) { update: \"tasks_total\" }\n  @live board subscribes(user_list, tasks_total, tasks_open) {}\n}\n"
+    assert(SplitSource(b"pages/relational.kdm", multi_kdm, &mut plan))
+    assert(plan.safe && plan.db_enabled && plan.schema_count == 2)
+    // create_task explicitly invalidates(tasks_total) and writes(tasks), so tasks_open is inferred (1 inferred, 0 dup).
+    assert(plan.inferred_edge_count == 1)
+
+    var sql_buf: [2048]u8
+    let sn = EmitSchemaSql(&plan, sql_buf[..])
+    assert(sn.err == 0)
+    let sql = sql_buf[0..sn.val]
+    let expect_sql = b"CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY, name TEXT, active BOOL);\nCREATE TABLE IF NOT EXISTS tasks (id INT PRIMARY KEY, title TEXT, score REAL);\nCREATE TABLE IF NOT EXISTS shimu_commit_log (seq INT PRIMARY KEY, origin_id TEXT, node_key TEXT, val TEXT);\n"
+    assert(text.Equal(sql, expect_sql))
+
+    var manifest_buf: [16384]u8
+    let mn = FormatSplitManifestJSON(&plan, manifest_buf[..])
+    assert(mn.err == 0)
+    let manifest = manifest_buf[0..mn.val]
+    assert(text.Find(manifest, b"\"inferred_edges\":1").is_some())
+    assert(text.Find(manifest, b"\"inferred\":true").is_some())
+    assert(text.Find(manifest, b"\"table\":\"users\"").is_some())
+    assert(text.Find(manifest, b"\"table\":\"tasks\"").is_some())
+
+    var gbuf: [49152]u8
+    let gn = EmitGraphGen(&plan, multi_kdm, gbuf[..])
+    assert(gn.err == 0)
+    assert(text.Find(gbuf[0..gn.val], b"func SchemaSQL()").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"func PollReplicaUpdates(").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"graph.PollAndIngestAdaptive(").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"isRetryableSeqConflict(").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"guard graph.SeedReplicaCursorFromDb(").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"graph.RecordCommitLogEntry(").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"graph.ConfirmCommitLogSeq(").is_some())
+    // Schema-aware SQL uses declared PK and value columns (not hardcoded k/v).
+    assert(text.Find(gbuf[0..gn.val], b"hydrateQueryFromSchemaDb(cfg, b\"tasks\", b\"id\", b\"title\"").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"buildSchemaUpdateSQL(b\"tasks\", b\"id\", b\"title\"").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"buildSchemaInsertSQL(b\"tasks\", b\"id\", b\"title\"").is_some())
+    assert(text.Find(gbuf[0..gn.val], b"hydrateQueryFromSchemaDb(cfg, b\"users\", b\"id\", b\"name\"").is_some())
+
+    // Reordering queries MUST preserve each query's stable deterministic integer PK.
+    let ord1 = b"@schema tasks { id: int pk, title: text }\n@query alpha from(tasks) { initial: \"0\" }\n@query beta from(tasks) { initial: \"0\" }\n@action save writes(tasks) role(editor) {}\n"
+    let ord2 = b"@schema tasks { id: int pk, title: text }\n@query beta from(tasks) { initial: \"0\" }\n@query alpha from(tasks) { initial: \"0\" }\n@action save writes(tasks) role(editor) {}\n"
+    var g1: [49152]u8
+    var g2: [49152]u8
+    var p1: SplitPlan
+    var p2: SplitPlan
+    assert(SplitSource(b"pages/ord1.kdm", ord1, &mut p1) && SplitSource(b"pages/ord2.kdm", ord2, &mut p2))
+    let n1 = EmitGraphGen(&p1, ord1, g1[..])
+    let n2 = EmitGraphGen(&p2, ord2, g2[..])
+    assert(n1.err == 0 && n2.err == 0)
+    var pk_a_buf: [32]u8
+    let pk_a_len = putU64(pk_a_buf[..], 0, stableQueryIntPk(b"alpha"))
+    var needle_a: [96]u8
+    var na = text.Put(needle_a[..], 0, b"b\"alpha\", b\"")
+    // Search for the stable PK literal in both emitted graphs (order-independent!).
+    var pk_needle: [32]u8
+    var pn = text.Put(pk_needle[..], 0, b"b\"")
+    pn = text.Put(pk_needle[..], pn, pk_a_buf[0..pk_a_len])
+    pn = text.Put(pk_needle[..], pn, b"\", true")
+    assert(text.Find(g1[0..n1.val], pk_needle[0..pn]).is_some() && text.Find(g2[0..n2.val], pk_needle[0..pn]).is_some())
+    let _ = na
+
+    // 1-column @schema and reserved DDL keyword `check` fail closed.
+    let one_col = b"@schema single { id: int pk }\n"
+    assert(!SplitSource(b"pages/one_col.kdm", one_col, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
+    let kw_check = b"@schema check { id: int pk, v: text }\n"
+    assert(!SplitSource(b"pages/kw_check.kdm", kw_check, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
+
+    // FNV-1a integer PK collision rejected across explicit table(...) and inherited bindings too.
+    assert(stableQueryIntPk(b"q1d8yp87") == stableQueryIntPk(b"q19jidtz"))
+    let col_from = b"@schema tasks { id: int pk, title: text }\n@query q1d8yp87 from(tasks) { initial: \"0\" }\n@query q19jidtz from(tasks) { initial: \"0\" }\n@action save writes(tasks) role(editor) {}\n"
+    assert(!SplitSource(b"pages/col_from.kdm", col_from, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
+    let col_tbl = b"@schema tasks { id: int pk, title: text }\n@query q1d8yp87 table(\"tasks\") { initial: \"0\" }\n@query q19jidtz table(\"tasks\") { initial: \"0\" }\n@action save invalidates(q1d8yp87) role(editor) {}\n"
+    assert(!SplitSource(b"pages/col_tbl.kdm", col_tbl, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
+
+    // Inference-only program (no explicit invalidates(), no @derive, no @live) activates reactivity.
+    let infer_only = b"@schema tasks { id: int pk, title: text }\n@query tasks_list from(tasks) { initial: \"0\" }\n@action save_task writes(tasks) role(editor) {}\n"
+    assert(SplitSource(b"pages/infer_only.kdm", infer_only, &mut plan))
+    assert(plan.safe && plan.is_reactive && plan.inferred_edge_count == 1)
+    assert(EmitGraphGen(&plan, infer_only, gbuf[..]).err == 0)
+
+    // Legacy @store deltadb table("key") stays accepted, while @schema key is rejected.
+    let legacy_key = b"@store deltadb table(\"key\")\n@query q { initial: \"0\" }\n@action a invalidates(q) {}\n"
+    assert(SplitSource(b"pages/legacy_key.kdm", legacy_key, &mut plan) && plan.safe)
+    let schema_key = b"@schema key { id: int pk }\n"
+    assert(!SplitSource(b"pages/schema_key.kdm", schema_key, &mut plan) && plan.has_schema_error)
+
+    // Undeclared table in from() and writes() fails closed.
+    let bad_from = b"@schema tasks { id: int pk, title: text }\n@query q from(missing) { initial: \"0\" }\n"
+    assert(!SplitSource(b"pages/bad_from.kdm", bad_from, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
+    let bad_writes = b"@schema tasks { id: int pk, title: text }\n@query q from(tasks) { initial: \"0\" }\n@action a writes(ghost) role(editor) {}\n"
+    assert(!SplitSource(b"pages/bad_writes.kdm", bad_writes, &mut plan) && plan.has_schema_error && plan.error_code == ERR_SPLIT_SCHEMA)
+
+    // Cross-table write without role(...) fails closed with ERR_SPLIT_RBAC.
+    let no_role = b"@schema users { id: int pk, name: text }\n@schema tasks { id: int pk, title: text }\n@query q from(tasks) { initial: \"0\" }\n@action a writes(tasks) {}\n"
+    assert(!SplitSource(b"pages/no_role.kdm", no_role, &mut plan) && plan.has_cross_table_rbac_violation && plan.error_code == ERR_SPLIT_RBAC)
+
+    // Reserved table names (shimu_commit_log, select), empty table, duplicate table/col, multiple PKs rejected.
+    let res_log = b"@schema shimu_commit_log { seq: int pk, v: text }\n"
+    assert(!SplitSource(b"pages/res_log.kdm", res_log, &mut plan) && plan.has_schema_error)
+    let res_sel = b"@schema select { id: int pk, v: text }\n"
+    assert(!SplitSource(b"pages/res_sel.kdm", res_sel, &mut plan) && plan.has_schema_error)
+    let empty_tbl = b"@schema tasks {}\n"
+    assert(!SplitSource(b"pages/empty_tbl.kdm", empty_tbl, &mut plan) && plan.has_schema_error)
+    let dup_tbl = b"@schema tasks { id: int pk, title: text }\n@schema tasks { x: int, y: text }\n"
+    assert(!SplitSource(b"pages/dup_tbl.kdm", dup_tbl, &mut plan) && plan.has_schema_error)
+    let dup_col = b"@schema tasks { id: int pk, id: text }\n"
+    assert(!SplitSource(b"pages/dup_col.kdm", dup_col, &mut plan) && plan.has_schema_error)
+    let two_pk = b"@schema tasks { a: int pk, b: int pk }\n"
+    assert(!SplitSource(b"pages/two_pk.kdm", two_pk, &mut plan) && plan.has_schema_error)
+    let bad_ty = b"@schema tasks { id: uuid }\n"
+    assert(!SplitSource(b"pages/bad_ty.kdm", bad_ty, &mut plan) && plan.has_schema_error)
+    let bad_ctrl = b"@schema bad\x01t { id: int }\n"
+    assert(!SplitSource(b"pages/bad_ctrl.kdm", bad_ctrl, &mut plan) && plan.has_schema_error)
+    let too_long = b"@schema abcdefghijklmnopqrstuvwxyz0123456 { id: int }\n"
+    assert(!SplitSource(b"pages/too_long.kdm", too_long, &mut plan) && plan.has_schema_error)
+
+    // SPLIT_MAX_TABLES (8) and SPLIT_MAX_COLS (16) overflow rejected.
+    let nine_tbl = b"@schema t1 { id: int pk, v: text }\n@schema t2 { id: int pk, v: text }\n@schema t3 { id: int pk, v: text }\n@schema t4 { id: int pk, v: text }\n@schema t5 { id: int pk, v: text }\n@schema t6 { id: int pk, v: text }\n@schema t7 { id: int pk, v: text }\n@schema t8 { id: int pk, v: text }\n@schema t9 { id: int pk, v: text }\n"
+    assert(!SplitSource(b"pages/nine.kdm", nine_tbl, &mut plan) && plan.has_schema_error && plan.truncated)
+    let seventeen_cols = b"@schema wide { c1: int, c2: int, c3: int, c4: int, c5: int, c6: int, c7: int, c8: int, c9: int, c10: int, c11: int, c12: int, c13: int, c14: int, c15: int, c16: int, c17: int }\n"
+    assert(!SplitSource(b"pages/wide.kdm", seventeen_cols, &mut plan) && plan.has_schema_error && plan.truncated)
+}
+
+test "Emitted wasm_gen.kd compiles directly via --target=wasm32 and executes optimistic_reduce + shimu_dispatch in Node" uses /env:ro, /fs:rw, /proc:exec {
+    let ok = runWasmReducerCompileTest()
+    assert(ok)
+}
