@@ -1,0 +1,588 @@
+// Capability-isolated Vulkan compute path-tracing worker.
+//
+// This subpackage is the ONLY manifest in the Shimu repository permitted to
+// declare /gpu:rw (enforced by scripts/ci.kd subsystemBoundaryCheck).
+// Examples and site/ delegate to this worker over loopback HTTP (/net:rw).
+pkg main
+
+import (
+    std.http
+    std.math as smath
+    std.render
+    std.text
+    shimu.bytes.imgdiff
+    shimu.net.server as kserver
+)
+
+const (
+    SpirvMagic: u32 = 0x07230203u32
+    WorkerWorkgroupSize: usize = 64
+    WorkerMaxDim: usize = 256
+    WorkerMaxPixels: usize = 65536
+    WorkerMaxRgbaBytes: usize = 262144
+    WorkerMaxFilmBytes: usize = 1048576
+    WorkerDefaultW: usize = 64
+    WorkerDefaultH: usize = 64
+    WorkerSceneBufCap: usize = 1024
+)
+
+struct WorkerStats {
+    ok: bool,
+    usedVulkan: bool,
+    gpuRc: i32,
+    width: usize,
+    height: usize,
+    rgbaBytes: usize,
+    ssim: f64,
+    mae: f64,
+    rmse: f64,
+    maxDelta: u32,
+    nonFiniteCount: usize,
+    maxHdrPeak: f32,
+}
+
+struct WorkerState {
+    spv: [16384]u8,
+    spvLen: usize,
+    sceneBuf: [1024]u8,
+    spheres: [4]render.GpuSphere,
+    gpuFilm: [1048576]u8,
+    cpuFilm: [1048576]u8,
+    gpuRgba: [262144]u8,
+    cpuRgba: [262144]u8,
+    vulkanReady: bool,
+    lastStats: WorkerStats,
+}
+
+var gWorker: WorkerState
+
+func readU32LE(src: []u8, off: usize) -> u32 {
+    guard off <= src.len && src.len - off >= 4 else {
+        return 0u32
+    }
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func readF32LE(src: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(readU32LE(src, off))
+}
+
+func isFiniteF32(v: f32) -> bool {
+    return (math.f32_bits(v) & 0x7f800000u32) != 0x7f800000u32
+}
+
+func ValidateSpirvHeader(spv: []u8) -> bool {
+    return spv.len >= 20 && (spv.len & 3) == 0 && readU32LE(spv, 0) == SpirvMagic
+}
+
+func readSpvPath(path: str, mut out: []mut u8) -> usize uses /fs:ro {
+    let fdRes = fs.open_ro(path)
+    guard fdRes.err == 0 else {
+        return 0
+    }
+    defer fs.close(fdRes.val)
+    var off: usize = 0
+    while off < out.len {
+        let got = fs.pread(fdRes.val, off as u64, out[off..out.len])
+        if got.err != 0 {
+            return 0
+        }
+        if got.val == 0 {
+            break
+        }
+        off += got.val
+    }
+    if off == out.len {
+        var extra: [1]u8
+        let probe = fs.pread(fdRes.val, off as u64, extra[..])
+        if probe.err != 0 || probe.val > 0 {
+            return 0
+        }
+    }
+    guard ValidateSpirvHeader(out[0..off]) else {
+        return 0
+    }
+    return off
+}
+
+func LoadTraceSpirv(mut out: []mut u8) -> usize uses /fs:ro {
+    let n1 = readSpvPath("trace_main.spv", out)
+    if n1 > 0 {
+        return n1
+    }
+    return readSpvPath("web/cgi/gpuworker/trace_main.spv", out)
+}
+
+func toneMapLinearToSrgbU8(c: f32) -> u8 {
+    let x0 = if isFiniteF32(c) && c > 0.0f32 { c as f64 } else { 0.0 }
+    // ACES-like filmic shoulder mapped to sRGB [0, 255].
+    let mapped = x0 / (1.0 + x0)
+    let srgb = if mapped <= 0.0031308 {
+        mapped * 12.92
+    } else {
+        1.055 * math.sqrt(mapped) - 0.055
+    }
+    let clamped = smath.ClampF64(srgb, 0.0, 1.0)
+    return (clamped * 255.0 + 0.5) as u8
+}
+
+func convertFilmToRgba8(film: []u8, width: usize, height: usize, mut outRgba: []mut u8) -> (usize, f32) {
+    let pixels = width * height
+    var nonFinite: usize = 0
+    var maxPeak: f32 = 0.0f32
+    for i in 0..pixels {
+        let off = i * 16
+        let r = readF32LE(film, off)
+        let g = readF32LE(film, off + 4)
+        let b = readF32LE(film, off + 8)
+        let a = readF32LE(film, off + 12)
+        if !isFiniteF32(r) || !isFiniteF32(g) || !isFiniteF32(b) || !isFiniteF32(a) {
+            nonFinite += 1
+        } else {
+            if r > maxPeak { maxPeak = r }
+            if g > maxPeak { maxPeak = g }
+            if b > maxPeak { maxPeak = b }
+        }
+        let dOff = i * 4
+        outRgba[dOff] = toneMapLinearToSrgbU8(r)
+        outRgba[dOff + 1] = toneMapLinearToSrgbU8(g)
+        outRgba[dOff + 2] = toneMapLinearToSrgbU8(b)
+        outRgba[dOff + 3] = 255u8
+    }
+    return (nonFinite, maxPeak)
+}
+
+func v3Cross(a: [3]f32, b: [3]f32) -> [3]f32 {
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+func v3Unit(a: [3]f32) -> [3]f32 {
+    let l2 = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]) as f64
+    if l2 <= 1.0e-12 {
+        return [0.0f32, 0.0f32, -1.0f32]
+    }
+    let inv = (1.0 / math.sqrt(l2)) as f32
+    return [a[0] * inv, a[1] * inv, a[2] * inv]
+}
+
+func BuildDefaultWorkerScene(width: usize, height: usize, yawDeg: f64, pitchDeg: f64, mut spheres: []mut render.GpuSphere) -> render.GpuSceneDesc {
+    spheres[0] = render.GpuSphere.{
+        center: [-1.15f32, 0.65f32, -0.35f32],
+        radius: 0.65f32,
+        albedo: [0.95f32, 0.72f32, 0.24f32],
+        metallic: 0.92f32,
+        roughness: 0.14f32,
+        emission: [0.0f32, 0.0f32, 0.0f32],
+    }
+    spheres[1] = render.GpuSphere.{
+        center: [0.15f32, 0.55f32, -0.15f32],
+        radius: 0.55f32,
+        albedo: [0.88f32, 0.9f32, 0.95f32],
+        metallic: 0.98f32,
+        roughness: 0.08f32,
+        emission: [0.0f32, 0.0f32, 0.0f32],
+    }
+    spheres[2] = render.GpuSphere.{
+        center: [1.3f32, 0.5f32, -0.6f32],
+        radius: 0.5f32,
+        albedo: [0.76f32, 0.26f32, 0.18f32],
+        metallic: 0.04f32,
+        roughness: 0.58f32,
+        emission: [0.0f32, 0.0f32, 0.0f32],
+    }
+    spheres[3] = render.GpuSphere.{
+        center: [0.0f32, 2.35f32, 0.2f32],
+        radius: 0.28f32,
+        albedo: [1.0f32, 0.92f32, 0.76f32],
+        metallic: 0.0f32,
+        roughness: 0.2f32,
+        emission: [2.8f32, 2.2f32, 1.5f32],
+    }
+    let rad = 3.141592653589793 / 180.0
+    let yaw = smath.ClampF64(yawDeg, -180.0, 180.0) * rad
+    let pitch = smath.ClampF64(pitchDeg, -30.0, 75.0) * rad
+    let dist = 4.6
+    let cosP = smath.CosF64(pitch)
+    let target: [3]f32 = [0.0f32, 0.55f32, -0.35f32]
+    let camPos: [3]f32 = [
+        target[0] + (dist * cosP * smath.SinF64(yaw)) as f32,
+        target[1] + (dist * smath.SinF64(pitch) + 0.85) as f32,
+        target[2] + (dist * cosP * smath.CosF64(yaw)) as f32,
+    ]
+    let fwd = v3Unit([target[0] - camPos[0], target[1] - camPos[1], target[2] - camPos[2]])
+    let right = v3Unit(v3Cross(fwd, [0.0f32, 1.0f32, 0.0f32]))
+    let up = v3Unit(v3Cross(right, fwd))
+    return render.GpuSceneDesc.{
+        camPos: camPos,
+        camForward: fwd,
+        camRight: right,
+        camUp: up,
+        fovYDeg: 46.0f32,
+        width: width as u32,
+        height: height as u32,
+        samples: 1u32,
+        groundY: 0.0f32,
+        groundAlbedoA: [0.68f32, 0.66f32, 0.62f32],
+        groundAlbedoB: [0.22f32, 0.25f32, 0.3f32],
+        groundMetallic: 0.05f32,
+        groundRoughness: 0.38f32,
+        lightPos: [2.4f32, 4.8f32, 2.8f32],
+        lightRadius: 0.0f32,
+        lightColor: [1.0f32, 0.96f32, 0.88f32],
+        lightIntensity: 26.0f32,
+        skyTop: [0.24f32, 0.42f32, 0.78f32],
+        skyBottom: [0.76f32, 0.82f32, 0.9f32],
+        spheres: spheres[0..4],
+    }
+}
+
+// Executes live Vulkan compute path tracing via std.render.GpuTraceDispatchScene
+// and cross-checks against std.render.CpuReferenceTraceChecked via imgdiff.
+// Gracefully falls back to cpu-ref when Vulkan is unavailable or returns non-finite pixels.
+func RenderWorkerFrame(width: usize, height: usize, yawDeg: f64, pitchDeg: f64, mut st: &mut WorkerState) -> WorkerStats uses /gpu:rw {
+    var empty: WorkerStats
+    guard width > 0 && width <= WorkerMaxDim && height > 0 && height <= WorkerMaxDim else {
+        return empty
+    }
+    let pixels = width * height
+    let rgbaLen = pixels * 4
+    let filmLen = pixels * 16
+    guard pixels <= WorkerMaxPixels && rgbaLen <= st.cpuRgba.len && filmLen <= st.cpuFilm.len else {
+        return empty
+    }
+    let scene = BuildDefaultWorkerScene(width, height, yawDeg, pitchDeg, st.spheres[..])
+    let packedLen = render.PackGpuSceneBuf(&scene, st.sceneBuf[..])
+    guard packedLen > 0 else {
+        return empty
+    }
+    let cpuRc = render.CpuReferenceTraceChecked(&scene, width, height, st.cpuFilm[0..filmLen])
+    guard cpuRc == render.GpuTraceOk else {
+        return empty
+    }
+    let (cpuBad, cpuPeak) = convertFilmToRgba8(st.cpuFilm[0..filmLen], width, height, st.cpuRgba[0..rgbaLen])
+    guard cpuBad == 0 else {
+        return empty
+    }
+    var stats = WorkerStats.{
+        ok: true,
+        usedVulkan: false,
+        gpuRc: -1,
+        width: width,
+        height: height,
+        rgbaBytes: rgbaLen,
+        ssim: -1.0,
+        mae: 0.0,
+        rmse: 0.0,
+        maxDelta: 0u32,
+        nonFiniteCount: 0,
+        maxHdrPeak: cpuPeak,
+    }
+    st.vulkanReady = false
+    if ValidateSpirvHeader(st.spv[0..st.spvLen]) {
+        let rc = render.GpuTraceDispatchScene(st.spv[0..st.spvLen], st.sceneBuf[0..packedLen], WorkerWorkgroupSize, 1, st.gpuFilm[0..filmLen])
+        stats.gpuRc = rc
+        if rc == render.GpuTraceOk {
+            let (gpuBad, gpuPeak) = convertFilmToRgba8(st.gpuFilm[0..filmLen], width, height, st.gpuRgba[0..rgbaLen])
+            stats.nonFiniteCount = gpuBad
+            if gpuBad == 0 {
+                let diff = imgdiff.ComputeImageDiff(st.gpuRgba[0..rgbaLen], st.cpuRgba[0..rgbaLen], width as u32, height as u32, 2u8)
+                if diff.valid && diff.ssim >= 0.99 {
+                    stats.usedVulkan = true
+                    stats.ssim = diff.ssim
+                    stats.mae = diff.mae
+                    stats.rmse = diff.rmse
+                    stats.maxDelta = diff.max_channel_delta
+                    stats.maxHdrPeak = gpuPeak
+                    st.vulkanReady = true
+                }
+            }
+        }
+    }
+    st.lastStats = stats
+    return stats
+}
+
+func putU64(mut out: []mut u8, pos: usize, val: u64) -> usize {
+    var tmp: [24]u8
+    let s = text.FormatU64(val, tmp[..]) ?? b"0"
+    return text.Put(out, pos, s)
+}
+
+func putF64(mut out: []mut u8, pos: usize, val: f64) -> usize {
+    var tmp: [32]u8
+    let s = text.FormatF64(val, 4, false, 0, 32u8, tmp[..]) ?? b"0.0000"
+    return text.Put(out, pos, s)
+}
+
+func targetPath(target: []u8) -> []u8 {
+    let qPos = text.Find(target, b"?")
+    if qPos.has_val {
+        return target[0..qPos.val]
+    }
+    return target
+}
+
+func findQueryParam(target: []u8, key: []u8) -> ?[]u8 {
+    let qPos = text.Find(target, b"?")
+    guard qPos.has_val else {
+        return none
+    }
+    let query = target[qPos.val + 1..target.len]
+    var i: usize = 0
+    while i < query.len {
+        var amp = i
+        while amp < query.len && query[amp] != 38u8 {
+            amp += 1
+        }
+        let pair = query[i..amp]
+        if pair.len > key.len && text.Equal(pair[0..key.len], key) && pair[key.len] == 61u8 {
+            return some(pair[key.len + 1..pair.len])
+        }
+        i = amp + 1
+    }
+    return none
+}
+
+func parseUsizeDec(s: []u8) -> ?usize {
+    guard s.len > 0 && s.len <= 8 else {
+        return none
+    }
+    var acc: usize = 0
+    for b in s {
+        guard b >= 48u8 && b <= 57u8 else {
+            return none
+        }
+        acc = acc * 10 + ((b - 48u8) as usize)
+        guard acc <= 65536 else {
+            return none
+        }
+    }
+    return some(acc)
+}
+
+func parseStrictF64(s: []u8) -> ?f64 {
+    guard s.len > 0 && s.len <= 24 else {
+        return none
+    }
+    var i: usize = 0
+    var neg = false
+    if s[0] == 45u8 {
+        neg = true
+        i = 1
+    } else if s[0] == 43u8 {
+        i = 1
+    }
+    var whole: f64 = 0.0
+    var frac: f64 = 0.0
+    var scale: f64 = 0.1
+    var inFrac = false
+    var saw = false
+    while i < s.len {
+        let b = s[i]
+        if b == 46u8 && !inFrac {
+            inFrac = true
+        } else if b >= 48u8 && b <= 57u8 {
+            saw = true
+            let d = (b - 48u8) as f64
+            if inFrac {
+                frac += d * scale
+                scale *= 0.1
+            } else {
+                whole = whole * 10.0 + d
+                guard whole <= 10000.0 else {
+                    return none
+                }
+            }
+        } else {
+            return none
+        }
+        i += 1
+    }
+    guard saw else {
+        return none
+    }
+    let v = whole + frac
+    return some(if neg { -v } else { v })
+}
+
+func writeHttpResp(mut out: []mut u8, status: []u8, ctype: []u8, extraHdr: []u8, body: []u8) -> usize {
+    var p = text.Put(out, 0, b"HTTP/1.1 ")
+    p = text.Put(out, p, status)
+    p = text.Put(out, p, b"\r\nContent-Type: ")
+    p = text.Put(out, p, ctype)
+    p = text.Put(out, p, b"\r\nContent-Length: ")
+    p = putU64(out, p, body.len as u64)
+    if extraHdr.len > 0 {
+        p = text.Put(out, p, b"\r\n")
+        p = text.Put(out, p, extraHdr)
+    }
+    p = text.Put(out, p, b"\r\nConnection: close\r\n\r\n")
+    guard p <= out.len && body.len <= out.len - p else {
+        return 0
+    }
+    return text.Put(out, p, body)
+}
+
+func formatHealthJson(st: &WorkerState, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"{\"ok\":true,\"spirvBytes\":")
+    p = putU64(out, p, st.spvLen as u64)
+    p = text.Put(out, p, b",\"vulkanReady\":")
+    p = text.Put(out, p, if st.vulkanReady { b"true" } else { b"false" })
+    p = text.Put(out, p, b",\"lastDevice\":\"")
+    p = text.Put(out, p, if st.lastStats.usedVulkan { b"vulkan" } else { b"cpu-ref" })
+    p = text.Put(out, p, b"\",\"lastSsim\":")
+    if st.lastStats.usedVulkan {
+        p = putF64(out, p, st.lastStats.ssim)
+    } else {
+        p = text.Put(out, p, b"null")
+    }
+    p = text.Put(out, p, b",\"lastMae\":")
+    p = putF64(out, p, st.lastStats.mae)
+    p = text.Put(out, p, b",\"lastMaxDelta\":")
+    p = putU64(out, p, st.lastStats.maxDelta as u64)
+    p = text.Put(out, p, b",\"gpuRc\":")
+    p = putU64(out, p, if st.lastStats.gpuRc >= 0 { st.lastStats.gpuRc as u64 } else { 0u64 })
+    return text.Put(out, p, b"}")
+}
+
+func handleRequest(mut st: &mut WorkerState, method: []u8, target: []u8, mut respOut: []mut u8) -> (usize, usize) uses /gpu:rw {
+    let path = targetPath(target)
+    if text.Equal(path, b"/health") && text.Equal(method, b"GET") {
+        var j: [512]u8
+        let jn = formatHealthJson(st, j[..])
+        return (200, writeHttpResp(respOut, b"200 OK", b"application/json", b"", j[0..jn]))
+    }
+    if text.Equal(path, b"/render") && text.Equal(method, b"POST") {
+        var w = WorkerDefaultW
+        var h = WorkerDefaultH
+        var yaw = 0.0
+        var pitch = 0.0
+        let wQ = findQueryParam(target, b"w")
+        if wQ.has_val {
+            let pw = parseUsizeDec(wQ.val)
+            guard pw.has_val && pw.val >= 1 && pw.val <= WorkerMaxDim else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid width"))
+            }
+            w = pw.val
+        }
+        let hQ = findQueryParam(target, b"h")
+        if hQ.has_val {
+            let ph = parseUsizeDec(hQ.val)
+            guard ph.has_val && ph.val >= 1 && ph.val <= WorkerMaxDim else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid height"))
+            }
+            h = ph.val
+        }
+        let yawQ = findQueryParam(target, b"yaw")
+        if yawQ.has_val {
+            let py = parseStrictF64(yawQ.val)
+            guard py.has_val && py.val >= -180.0 && py.val <= 180.0 else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid yaw"))
+            }
+            yaw = py.val
+        }
+        let pitchQ = findQueryParam(target, b"pitch")
+        if pitchQ.has_val {
+            let pp = parseStrictF64(pitchQ.val)
+            guard pp.has_val && pp.val >= -30.0 && pp.val <= 75.0 else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid pitch"))
+            }
+            pitch = pp.val
+        }
+        let stats = RenderWorkerFrame(w, h, yaw, pitch, st)
+        guard stats.ok && stats.rgbaBytes > 0 else {
+            return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"render failed"))
+        }
+        var hdr: [256]u8
+        var hp = text.Put(hdr[..], 0, b"X-CGI-Device: ")
+        hp = text.Put(hdr[..], hp, if stats.usedVulkan { b"vulkan" } else { b"cpu-ref" })
+        hp = text.Put(hdr[..], hp, b"\r\nX-CGI-Width: ")
+        hp = putU64(hdr[..], hp, stats.width as u64)
+        hp = text.Put(hdr[..], hp, b"\r\nX-CGI-Height: ")
+        hp = putU64(hdr[..], hp, stats.height as u64)
+        hp = text.Put(hdr[..], hp, b"\r\nX-CGI-Worker-Scene: trace4sphere\r\nX-CGI-SSIM: ")
+        if stats.usedVulkan {
+            hp = putF64(hdr[..], hp, stats.ssim)
+        } else {
+            hp = text.Put(hdr[..], hp, b"n/a")
+        }
+        hp = text.Put(hdr[..], hp, b"\r\nX-CGI-MAE: ")
+        hp = putF64(hdr[..], hp, stats.mae)
+        hp = text.Put(hdr[..], hp, b"\r\nX-CGI-MaxDelta: ")
+        hp = putU64(hdr[..], hp, stats.maxDelta as u64)
+        let body = if stats.usedVulkan { st.gpuRgba[0..stats.rgbaBytes] } else { st.cpuRgba[0..stats.rgbaBytes] }
+        return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", hdr[0..hp], body))
+    }
+    return (404, writeHttpResp(respOut, b"404 Not Found", b"text/plain", b"", b"not found"))
+}
+
+func writeAll(fd: i32, data: []u8) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < data.len {
+        let w = net.write_timeout(fd, data[sent..data.len], 5000)
+        if w.err != 0 || w.val == 0 {
+            return false
+        }
+        sent += w.val
+    }
+    return true
+}
+
+func runServe(port: u16) -> i32 uses /gpu:rw, /fs:ro, /net:rw, /clock:ro, /io/stdout:wo {
+    gWorker.spvLen = LoadTraceSpirv(gWorker.spv[..])
+    let warm = RenderWorkerFrame(32, 32, 0.0, 10.0, &mut gWorker)
+    var addrBuf: [32]u8
+    let p = text.Put(addrBuf[..], 0, b"127.0.0.1:")
+    let alen = putU64(addrBuf[..], p, port as u64)
+    let lnRes = http.Bind(addrBuf[0..alen].as_str())
+    guard lnRes.err == 0 else {
+        println("GPU_WORKER_FAIL: Bind err={}", lnRes.err)
+        return 1
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let boundPortRes = net.local_port(ln.fd)
+    let boundPort = if boundPortRes.err == 0 { boundPortRes.val } else { port }
+    println("GPU_WORKER_READY {} device={} spv={} ssim={}", boundPort, if warm.usedVulkan { "vulkan" } else { "cpu-ref" }, gWorker.spvLen, warm.ssim)
+    let pol = kserver.DefaultConnectionPolicy()
+    var reqBuf: [8192]u8
+    var respBuf: [266240]u8
+    while true {
+        let fdRes = ln.AcceptClient(1000)
+        if fdRes.err != 0 {
+            continue
+        }
+        let fd = fdRes.val
+        let reqOpt = kserver.Receive(fd, reqBuf[..], pol.idle_timeout_ms)
+        if reqOpt.is_some() {
+            let req = reqOpt.val
+            let (_, rLen) = handleRequest(&mut gWorker, req.method, req.target, respBuf[..])
+            if rLen > 0 {
+                let _ = writeAll(fd, respBuf[0..rLen])
+            }
+        }
+        net.close(fd)
+    }
+    return 0
+}
+
+func main() -> i32 uses /env:ro, /gpu:rw, /fs:ro, /net:rw, /clock:ro, /io/stdout:wo {
+    if os.argc() >= 2 && text.Equal(str.as_bytes(os.argv(1)), b"--serve") {
+        var port: u16 = 8088u16
+        if os.argc() >= 3 {
+            let pp = parseUsizeDec(str.as_bytes(os.argv(2)))
+            if pp.has_val && pp.val <= 65535 {
+                port = pp.val as u16
+            }
+        }
+        return runServe(port)
+    }
+    gWorker.spvLen = LoadTraceSpirv(gWorker.spv[..])
+    let st = RenderWorkerFrame(64, 64, 0.0, 12.0, &mut gWorker)
+    println("gpuworker: ok={} device={} gpuRc={} spvBytes={} nonFinite={} peak={} ssim={} mae={} maxDelta={}", st.ok, if st.usedVulkan { "vulkan" } else { "cpu-ref" }, st.gpuRc, gWorker.spvLen, st.nonFiniteCount, st.maxHdrPeak, st.ssim, st.mae, st.maxDelta)
+    return if st.ok { 0 } else { 1 }
+}
