@@ -50,6 +50,52 @@ The arguments of `WriteInstance` after `row` are the position, the size on each 
 
 `WriteTransform` writes only the matrix, 16 numbers, and also takes a roll. `WriteUpright` is for many objects that share one turn around the vertical axis, with colors from 0 to 255. All three return `false` and write nothing when the row is too short.
 
+## Refine a fluid or rigid contact step with NeDO
+
+Use `web/scene3d/nedo_fluid.mjs` to move a periodic velocity field and remove divergence. Start with the conventional solver by passing `null` for the model. Pass an Eos NeDO v4 model to try one extra pressure direction after the final iteration.
+
+```js
+import { loadNedo } from './nedo.mjs'
+import { createFluid, stepFluid } from './nedo_fluid.mjs'
+
+const response = await fetch('/models/eos-nedo-v4-32-q8.mll')
+if (!response.ok) throw new Error('Missing NeDO model')
+const model = await loadNedo(await response.arrayBuffer())
+const fluid = createFluid(model, 16, 16, 16, 4)
+const velocity = new Float32Array(16 * 16 * 16 * 3)
+velocity[0] = 1
+const report = stepFluid(fluid, velocity, 1 / 120, 8)
+```
+
+Serve the modules together on localhost or HTTPS. Supply your own `eos-nedo-v4-32-q8.mll` or `eos-nedo-v4-96-q8.mll`. The loader verifies each supported file by SHA-256. Shimu ships no weights and makes no network requests for them. Both widths run on the CPU. More conventional iterations can be faster and more accurate. Measure your workload before enabling inference.
+
+The example uses a 16³ grid. Each cell stores the velocities at its positive X, Y and Z faces in that order, with X varying fastest. Use depth 1 for planar flow. Velocity is in cells per second. A step backtraces the faces, interpolates velocity, and projects it in place. Set the time step to zero to project without advection. The grid supports up to 65,536 cells with periodic boundaries.
+
+The optional fifth argument to `createFluid` is the block width. It must tile the active axes and leave at least two cells in X and Y. A width of 4 here averages the residual onto a 4³ graph for inference. The solver interpolates the prediction back to the original grid and accepts it only when it reduces squared divergence. The default width is 1. The report gives RMS divergence before and after projection and the fraction of remaining squared error removed by the learned direction.
+
+### Resolve off-center contacts
+
+```js
+import { createContacts, solveContacts } from './nedo_contacts.mjs'
+
+// Two bodies with unit inverse mass and inverse inertia.
+const contacts = createContacts(model, [1, 1, 1, 1], [
+  0, 1,  0, 1, 0,  1, 0, 0,  -1, 0, 0
+])
+const velocities = Float32Array.of(0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0)
+solveContacts(contacts, velocities, 4)
+```
+
+Each 11-number contact row holds two body indices, a unit normal from the first to the second, and two XYZ world-space offsets from the centers of mass to the contact. Supply pairs of inverse mass and scalar inverse inertia. Zero fixes that degree of freedom. Provide linear XYZ followed by angular XYZ per body. The solver applies impulses in place and reports the projected impulse residual before and after refinement.
+
+Supply 1–512 contacts from your collision detector. Rebuild when contact geometry or masses change. This frictionless, inelastic solver assumes isotropic inertia. It couples contacts that share a dynamic body. The optional learned impulse must preserve nonnegative normal impulses and improve both kinetic energy and the projected residual. Pass `null` for projected Gauss–Seidel alone.
+
+### Use your own graph
+
+`createNedoGraph(model, offsets, neighbors, pins)` takes compressed sparse rows. Node `i` receives neighbors in `[offsets[i], offsets[i + 1])`. Give one pin per node, 1 for fixed and 0 for free. `predictNedo(graph, gradient)` takes a Float32Array of XYZ gradients and returns graph-owned scratch space. Consume or copy the prediction before the next call. This is a cold start with unit diagonal curvature, equal edge weights and zero history. Check the predicted direction against your constraints. `offsetInstances(rows, delta, amount)` adds scaled XYZ offsets to the translations in Shimu’s 20-float instance rows.
+
+Run `node --test web/scene3d/nedo.test.mjs` for the standalone checks. Set `NEDO_MODEL_DIR` to a local directory containing both files to include the two checkpoint tests.
+
 ## Pick a package
 
 | Package | Use it for |
