@@ -1188,3 +1188,99 @@ test('overlapping SSE streams abort/ignore stale stream without double-counting'
     globalThis.fetch = savedFetch;
   }
 });
+
+test('glTF PBR scene switch, 3D transform gizmo drag/reset, and transform 400 error recovery', async () => {
+  const dom = makeFakeDom();
+  const texHud = makeFakeElement('code');
+  const transformHud = makeFakeElement('code');
+  const modeTranslate = makeFakeElement('button');
+  modeTranslate.setAttribute('data-cgi-gizmo-mode', 'translate');
+  const modeRotate = makeFakeElement('button');
+  modeRotate.setAttribute('data-cgi-gizmo-mode', 'rotate');
+  const axisX = makeFakeElement('button');
+  axisX.setAttribute('data-cgi-axis', 'x');
+  const origQs = dom.root.querySelector;
+  dom.root.querySelector = (sel) => {
+    if (sel === '[data-cgi-texture-hud]') return texHud;
+    if (sel === '[data-cgi-transform-hud]') return transformHud;
+    return origQs(sel);
+  };
+  dom.root.querySelectorAll = (sel) => {
+    if (sel === '[data-cgi-gizmo-mode]') return [modeTranslate, modeRotate];
+    if (sel === '[data-cgi-axis]') return [axisX];
+    return [];
+  };
+  const savedFetch = globalThis.fetch;
+  const calls = [];
+  let rejectTransform = false;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url, method: opts?.method || 'GET', body: opts?.body || '' });
+    if (url.includes('/cgi/gltf')) {
+      return {
+        ok: true,
+        json: async () => ({ ok: true, scene: 'gltf', textureSampling: 'factor-modulated-average', embeddedPng: true }),
+      };
+    }
+    if (url.includes('/cgi/transform')) {
+      if (rejectTransform) {
+        return { ok: false, status: 400, json: async () => ({ ok: false }) };
+      }
+      return { ok: true, json: async () => ({ ok: true, transforms: [] }) };
+    }
+    const px = new Uint8Array(4 * 4 * 4);
+    px.fill(120);
+    return {
+      ok: true,
+      headers: { get: (k) => (k === 'X-CGI-Width' || k === 'X-CGI-Height' ? '4' : null) },
+      arrayBuffer: async () => px.buffer,
+    };
+  };
+  try {
+    const vp = mountCgiViewport(dom.root, { apiBase: '/api' });
+    await vp.ready;
+    const gltfRes = await vp.setScene('gltf');
+    assert.equal(gltfRes.scene, 'gltf');
+    assert.equal(vp.state.scene, 'gltf');
+    assert.equal(dom.root.getAttribute('data-cgi-scene'), 'gltf');
+    assert.equal(texHud.textContent, 'textureSampling: factor-modulated-average');
+    assert.ok(calls.some((c) => c.url.includes('scene=gltf')));
+
+    // Error recovery: HTTP 400 sets data-cgi-transform-error without mutating pose.
+    rejectTransform = true;
+    await vp.applyTransform({ instanceIdx: 1, tx: 99 });
+    assert.equal(dom.root.getAttribute('data-cgi-transform-error'), 'rejected');
+    assert.equal(vp.state.tx, 0);
+
+    // Valid transform clears error and syncs state.
+    rejectTransform = false;
+    await vp.applyTransform({ instanceIdx: 1, tx: 1.25, ryDeg: 30, scale: 1.2 });
+    assert.equal(dom.root.getAttribute('data-cgi-transform-error'), '');
+    assert.equal(vp.state.tx, 1.25);
+    assert.equal(vp.state.ryDeg, 30);
+    assert.equal(vp.state.scale, 1.2);
+
+    // Axis handle pointer drag triggers POST /api/cgi/transform with dragged delta.
+    axisX.dispatch('pointerdown', { clientX: 100 });
+    axisX.dispatch('pointermove', { clientX: 150 });
+    axisX.dispatch('pointerup', { clientX: 150 });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(calls.some((c) => c.url.includes('/cgi/transform') && c.body.includes('"tx":2.25')));
+
+    // Mode switch to rotate updates attribute & aria-pressed.
+    modeRotate.dispatch('click', {});
+    assert.equal(vp.state.gizmoMode, 'rotate');
+    assert.equal(dom.root.getAttribute('data-cgi-gizmo-mode'), 'rotate');
+    assert.equal(modeRotate.getAttribute('aria-pressed'), 'true');
+    assert.equal(modeTranslate.getAttribute('aria-pressed'), 'false');
+
+    // Reset pose restores identity.
+    await vp.resetTransforms();
+    assert.equal(vp.state.tx, 0);
+    assert.equal(vp.state.ryDeg, 0);
+    assert.equal(vp.state.scale, 1);
+    assert.ok(calls.some((c) => c.url.includes('/cgi/transform') && c.body.includes('"reset":true')));
+    vp.destroy();
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});

@@ -1,6 +1,10 @@
 # CGI rendering, HTML-in-3D & SHRP replay
 
-Shimu pairs Kuda's native **`std.render`** path-tracing engine (`v0.22.0` + `#511` at `b5afa6d4`) with thin, zero-duplication web-chrome packages for interactive viewports, depth-tested HTML-in-3D surfaces, and deterministic **`SHRP`** time-travel debugging.
+Shimu pairs Kuda's native **`std.render`** path-tracing engine (`kuda 0.23.0`) with thin, zero-duplication web-chrome packages for interactive viewports, glTF 2.0 PBR scene loading (`web/cgi/gltf_bridge.kd`), interactive 3D transform gizmos (`/api/cgi/transform`), capability-isolated Vulkan compute workers (`web/cgi/gpuworker`), depth-tested HTML-in-3D surfaces, and deterministic **`SHRP`** time-travel debugging.
+
+Try the live frontier pages right on this site: [`/cgi`](/cgi), [`/html-in-3d`](/html-in-3d), and [`/kdb`](/kdb).
+
+> **Honest texture-sampling note:** `shimu.web.cgi` preserves glTF 2.0 vertex UVs inside `std.selena.BlasMesh` (reported accurately in `PickResult.uv`) and decodes embedded PNG `baseColorTexture` buffers via `shimu.web.imagepipe` to modulate `baseColorFactor` by the linear-space average (`"textureSampling":"factor-modulated-average"`). Per-texel UV sampling inside `std.render.StudioMaterial` is tracked for Kuda `v0.24.0`.
 
 Every documentation route stays strictly script-free. Interactive demos load only their own compact browser modules.
 

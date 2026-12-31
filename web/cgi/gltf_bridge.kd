@@ -1,0 +1,1022 @@
+// Bounded, zero-allocation glTF 2.0 / GLB scene bridge over shimu.scene3d.gltf
+// and std.render.StudioScene.
+//
+// Preserves node transforms, triangle positions, normals, and per-vertex UVs
+// directly inside std.selena.BlasMesh (so PickResult.uv reports exact
+// interpolated coordinates). Maps metallic-roughness PBR factors into
+// std.render.StudioMaterial (selena.OpenPBRParams + color.SpectrumCoeffs).
+//
+// When embedded PNG baseColorTexture images are present, decodes them with
+// shimu.web.imagepipe.DecodePNG to record real (width, height) and modulate
+// baseColorFactor by the linear-space average color. Honest status is emitted
+// as "textureSampling":"factor-modulated-average" because Kuda v0.23.0
+// std.render.StudioMaterial does not yet provide per-texel sampling hooks.
+pkg shimu.web.cgi
+
+import (
+    std.flate
+    std.math as smath
+    std.render
+    std.selena
+    std.text
+    shimu.scene3d.gltf
+    shimu.web.imagepipe
+)
+
+const (
+    GltfMaxUploadBytes: usize = 65536
+    GltfMaxPrims: usize = 16
+    GltfMaxMaterials: usize = 16
+    GltfMaxVerts: usize = 4096
+    GltfMaxIndices: usize = 12288
+    GltfMaxTris: usize = 4096
+    GltfMaxNodes: usize = 32
+    GltfMaxBlasNodes: usize = 8192
+    GltfMaxTlasNodes: usize = 64
+    GltfMaxTexDim: u32 = 64
+    GltfMaxTexPixels: usize = 4096
+    GltfMaxTexRgbaBytes: usize = 16384
+    GltfMaxTexRawBytes: usize = 16448
+    GltfMaxPngBytes: usize = 16384
+    GltfMagicVal: u32 = 0x46546c67u32
+    GltfVersion2: u32 = 2u32
+    GltfJsonChunkType: u32 = 0x4e4f534au32
+    GltfBinChunkType: u32 = 0x004e4942u32
+)
+
+enum GltfLoadError : u8 {
+    Ok = 0,
+    InvalidHeader = 1,
+    Oversized = 2,
+    ParseFailed = 3,
+    CapacityExceeded = 4,
+    UnsupportedPrimitive = 5,
+    BadImage = 6,
+    BuildFailed = 7,
+}
+
+struct GltfTexInfo {
+    present: bool,
+    mimeType: usize,
+    width: u32,
+    height: u32,
+    avgLinearR: f64,
+    avgLinearG: f64,
+    avgLinearB: f64,
+    usedProceduralFallback: bool,
+}
+
+struct GltfDecodeScratch {
+    asset: gltf.GltfAsset,
+    flateReader: flate.Reader,
+    idatBuf: [16384]u8,
+    rawBuf: [16448]u8,
+    rgbaBuf: [16384]u8,
+    pngScratch: [16448]u8,
+    pngBuf: [16384]u8,
+    binBuf: [32768]u8,
+    jsonBuf: [16384]u8,
+    nodeWorld: [128]selena.TlasMat4,
+    nodeVisited: [128]u8,
+}
+
+struct GltfLoadedScene {
+    pts: [4096]selena.Vec3,
+    nrm: [4096]selena.Vec3,
+    uvs: [4096]selena.Vec3,
+    idx: [12288]u32,
+    blasNodes: [8192]selena.BVHNode,
+    blasOrder: [4096]u32,
+    blas: [16]selena.BlasMesh,
+    inst: [16]selena.TlasInstance,
+    baseXforms: [16]selena.TlasMat4,
+    tlasNodes: [64]selena.BVHNode,
+    tlasOrder: [16]u32,
+    mats: [16]render.StudioMaterial,
+    texInfo: [16]GltfTexInfo,
+    lights: [1]selena.LightPrim,
+    lightNodes: [4]selena.LightTreeNode,
+    lightOrder: [1]u32,
+    scene: render.StudioScene,
+    primCount: usize,
+    matCount: usize,
+    vertCount: usize,
+    indexCount: usize,
+    triCount: usize,
+    texCount: usize,
+    hasEmbeddedPng: bool,
+    valid: bool,
+}
+
+// Integer SMT-verified capacity predicate called directly during GLB loading.
+func GltfBridgeBoundsValid(verts: u64, indices: u64, tris: u64, mats: u64, prims: u64, glbBytes: u64) -> bool {
+    return glbBytes >= 20u64 && glbBytes <= 65536u64 &&
+        verts > 0u64 && verts <= 4096u64 &&
+        indices > 0u64 && indices <= 12288u64 &&
+        tris > 0u64 && tris <= 4096u64 &&
+        tris * 3u64 == indices &&
+        mats <= 16u64 &&
+        prims > 0u64 && prims <= 16u64
+}
+
+func gltfReadU32LE(src: []u8, off: usize) -> u32 {
+    guard off <= src.len && src.len - off >= 4 else {
+        return 0u32
+    }
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func gltfReadU16LE(src: []u8, off: usize) -> u16 {
+    guard off <= src.len && src.len - off >= 2 else {
+        return 0u16
+    }
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func gltfReadF32LE(src: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(gltfReadU32LE(src, off))
+}
+
+func gltfWriteU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    guard off <= dst.len && dst.len - off >= 4 else {
+        return
+    }
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func gltfWriteU16LE(mut dst: []mut u8, off: usize, v: u16) {
+    guard off <= dst.len && dst.len - off >= 2 else {
+        return
+    }
+    dst[off] = (v & 0xffu16) as u8
+    dst[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func gltfWriteF32LE(mut dst: []mut u8, off: usize, v: f32) {
+    gltfWriteU32LE(dst, off, math.f32_bits(v))
+}
+
+// Strict GLB 2.0 envelope check returning (ok, suggestedHttpStatus).
+// Returns 413 for oversized payloads and 400 for malformed magic/version/length/chunk.
+func ValidateGlbEnvelope(glb: []u8) -> (bool, i32) {
+    if glb.len > GltfMaxUploadBytes {
+        return (false, 413)
+    }
+    if glb.len < 20 {
+        return (false, 400)
+    }
+    if gltfReadU32LE(glb, 0) != GltfMagicVal {
+        return (false, 400)
+    }
+    if gltfReadU32LE(glb, 4) != GltfVersion2 {
+        return (false, 400)
+    }
+    let totalLen = gltfReadU32LE(glb, 8) as usize
+    if totalLen != glb.len {
+        return (false, 400)
+    }
+    let jsonLen = gltfReadU32LE(glb, 12) as usize
+    let jsonType = gltfReadU32LE(glb, 16)
+    if jsonType != GltfJsonChunkType || jsonLen == 0 || (jsonLen & 3) != 0 || jsonLen > glb.len - 20 {
+        return (false, 400)
+    }
+    return (true, 0)
+}
+
+func gltfSrgbToLinear(c: u8) -> f64 {
+    let x = (c as f64) / 255.0
+    let lin = selena.SRGBToLinear(selena.Vec3.{ x: x, y: x, z: x })
+    return lin.x
+}
+
+func gltfMatFromNode(node: &gltf.GltfNode) -> selena.TlasMat4 {
+    if node.has_matrix {
+        // glTF matrices are column-major; selena.TlasMat4 is row-major.
+        let m = node.matrix
+        return selena.TlasMat4.{
+            m: [
+                m[0] as f64, m[4] as f64, m[8] as f64, m[12] as f64,
+                m[1] as f64, m[5] as f64, m[9] as f64, m[13] as f64,
+                m[2] as f64, m[6] as f64, m[10] as f64, m[14] as f64,
+                m[3] as f64, m[7] as f64, m[11] as f64, m[15] as f64,
+            ],
+        }
+    }
+    let tx = if smath.IsFiniteF64(node.translation[0] as f64) { node.translation[0] as f64 } else { 0.0 }
+    let ty = if smath.IsFiniteF64(node.translation[1] as f64) { node.translation[1] as f64 } else { 0.0 }
+    let tz = if smath.IsFiniteF64(node.translation[2] as f64) { node.translation[2] as f64 } else { 0.0 }
+    let sx = if smath.IsFiniteF64(node.scale[0] as f64) { node.scale[0] as f64 } else { 1.0 }
+    let sy = if smath.IsFiniteF64(node.scale[1] as f64) { node.scale[1] as f64 } else { 1.0 }
+    let sz = if smath.IsFiniteF64(node.scale[2] as f64) { node.scale[2] as f64 } else { 1.0 }
+    var qx = node.rotation[0] as f64
+    var qy = node.rotation[1] as f64
+    var qz = node.rotation[2] as f64
+    var qw = node.rotation[3] as f64
+    let ql2 = qx * qx + qy * qy + qz * qz + qw * qw
+    if ql2 > 1.0e-12 && smath.IsFiniteF64(ql2) {
+        let inv = 1.0 / math.sqrt(ql2)
+        qx *= inv
+        qy *= inv
+        qz *= inv
+        qw *= inv
+    } else {
+        qx = 0.0
+        qy = 0.0
+        qz = 0.0
+        qw = 1.0
+    }
+    let xx = qx * qx
+    let yy = qy * qy
+    let zz = qz * qz
+    let xy = qx * qy
+    let xz = qx * qz
+    let yz = qy * qz
+    let wx = qw * qx
+    let wy = qw * qy
+    let wz = qw * qz
+    let r00 = 1.0 - 2.0 * (yy + zz)
+    let r01 = 2.0 * (xy - wz)
+    let r02 = 2.0 * (xz + wy)
+    let r10 = 2.0 * (xy + wz)
+    let r11 = 1.0 - 2.0 * (xx + zz)
+    let r12 = 2.0 * (yz - wx)
+    let r20 = 2.0 * (xz - wy)
+    let r21 = 2.0 * (yz + wx)
+    let r22 = 1.0 - 2.0 * (xx + yy)
+    return selena.TlasMat4.{
+        m: [
+            r00 * sx, r01 * sy, r02 * sz, tx,
+            r10 * sx, r11 * sy, r12 * sz, ty,
+            r20 * sx, r21 * sy, r22 * sz, tz,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+func gltfComputeWorldTransforms(mut scratch: &mut GltfDecodeScratch) {
+    let nCount = scratch.asset.node_count
+    for i in 0..nCount {
+        scratch.nodeWorld[i] = selena.TlasIdentity()
+        scratch.nodeVisited[i] = 0u8
+    }
+    // node_order is topological parent-before-child from ParseGLB.
+    for k in 0..nCount {
+        let ni = scratch.asset.node_order[k]
+        if ni >= nCount {
+            continue
+        }
+        let local = gltfMatFromNode(&scratch.asset.nodes[ni])
+        let parent = scratch.asset.nodes[ni].parent
+        if parent >= 0 && (parent as usize) < nCount {
+            scratch.nodeWorld[ni] = selena.TlasMul(scratch.nodeWorld[parent as usize], local)
+        } else {
+            scratch.nodeWorld[ni] = local
+        }
+        scratch.nodeVisited[ni] = 1u8
+    }
+}
+
+func gltfMatSlug(idx: usize) -> str {
+    return match idx {
+        0 => "gltf_mat_0",
+        1 => "gltf_mat_1",
+        2 => "gltf_mat_2",
+        3 => "gltf_mat_3",
+        4 => "gltf_mat_4",
+        5 => "gltf_mat_5",
+        6 => "gltf_mat_6",
+        7 => "gltf_mat_7",
+        8 => "gltf_mat_8",
+        9 => "gltf_mat_9",
+        10 => "gltf_mat_10",
+        11 => "gltf_mat_11",
+        12 => "gltf_mat_12",
+        13 => "gltf_mat_13",
+        14 => "gltf_mat_14",
+        _ => "gltf_mat_15",
+    }
+}
+
+func gltfPrimPath(idx: usize) -> str {
+    return match idx {
+        0 => "/gltf/prim_0",
+        1 => "/gltf/prim_1",
+        2 => "/gltf/prim_2",
+        3 => "/gltf/prim_3",
+        4 => "/gltf/prim_4",
+        5 => "/gltf/prim_5",
+        6 => "/gltf/prim_6",
+        7 => "/gltf/prim_7",
+        8 => "/gltf/prim_8",
+        9 => "/gltf/prim_9",
+        10 => "/gltf/prim_10",
+        11 => "/gltf/prim_11",
+        12 => "/gltf/prim_12",
+        13 => "/gltf/prim_13",
+        14 => "/gltf/prim_14",
+        _ => "/gltf/prim_15",
+    }
+}
+
+func gltfDecodeBaseColorTex(glb: []u8, texIdx: i32, mut scratch: &mut GltfDecodeScratch) -> (GltfTexInfo, GltfLoadError) {
+    var info = GltfTexInfo.{
+        present: false,
+        mimeType: 0,
+        width: 0u32,
+        height: 0u32,
+        avgLinearR: 1.0,
+        avgLinearG: 1.0,
+        avgLinearB: 1.0,
+        usedProceduralFallback: true,
+    }
+    if texIdx < 0 || (texIdx as usize) >= scratch.asset.texture_count {
+        return (info, GltfLoadError.Ok)
+    }
+    let srcIdx = scratch.asset.textures[texIdx as usize].source
+    if srcIdx < 0 || (srcIdx as usize) >= scratch.asset.image_count {
+        return (info, GltfLoadError.Ok)
+    }
+    let img = scratch.asset.images[srcIdx as usize]
+    if img.buffer_view < 0 || (img.buffer_view as usize) >= scratch.asset.view_count {
+        return (info, GltfLoadError.Ok)
+    }
+    let bv = scratch.asset.views[img.buffer_view as usize]
+    guard bv.byte_offset <= scratch.asset.bin_length && bv.byte_length <= scratch.asset.bin_length - bv.byte_offset else {
+        return (info, GltfLoadError.BadImage)
+    }
+    let absOff = scratch.asset.bin_offset + bv.byte_offset
+    guard absOff <= glb.len && bv.byte_length <= glb.len - absOff else {
+        return (info, GltfLoadError.BadImage)
+    }
+    let imgBytes = glb[absOff..absOff + bv.byte_length]
+    info.mimeType = img.mime_type
+    // Decode PNG images with shimu.web.imagepipe.DecodePNG.
+    if img.mime_type == 1 || (imgBytes.len >= 8 && imgBytes[0] == 0x89u8 && imgBytes[1] == 0x50u8) {
+        let limits = imagepipe.Limits.{
+            maxPixels: GltfMaxTexPixels as u64,
+            maxDimension: GltfMaxTexDim,
+        }
+        let decRes = imagepipe.DecodePNG(imgBytes, limits, &mut scratch.flateReader, scratch.idatBuf[..], scratch.rawBuf[..], scratch.rgbaBuf[..])
+        guard decRes.err == 0 else {
+            return (info, GltfLoadError.BadImage)
+        }
+        let dInfo = decRes.val
+        let pixCount = (dInfo.width as usize) * (dInfo.height as usize)
+        guard pixCount > 0 && pixCount <= GltfMaxTexPixels else {
+            return (info, GltfLoadError.BadImage)
+        }
+        var sumR: f64 = 0.0
+        var sumG: f64 = 0.0
+        var sumB: f64 = 0.0
+        for p in 0..pixCount {
+            let off = p * 4
+            sumR += gltfSrgbToLinear(scratch.rgbaBuf[off])
+            sumG += gltfSrgbToLinear(scratch.rgbaBuf[off + 1])
+            sumB += gltfSrgbToLinear(scratch.rgbaBuf[off + 2])
+        }
+        let inv = 1.0 / (pixCount as f64)
+        info.present = true
+        info.mimeType = 1
+        info.width = dInfo.width
+        info.height = dInfo.height
+        info.avgLinearR = sumR * inv
+        info.avgLinearG = sumG * inv
+        info.avgLinearB = sumB * inv
+        info.usedProceduralFallback = false
+        return (info, GltfLoadError.Ok)
+    }
+    return (info, GltfLoadError.Ok)
+}
+
+func gltfReadVec3Attr(glb: []u8, binOff: usize, acc: &gltf.GltfAccessor, idx: usize) -> selena.Vec3 {
+    let off = binOff + acc.bin_offset + idx * acc.stride
+    let x = gltfReadF32LE(glb, off) as f64
+    let y = gltfReadF32LE(glb, off + 4) as f64
+    let z = gltfReadF32LE(glb, off + 8) as f64
+    return selena.Vec3.{
+        x: if smath.IsFiniteF64(x) { x } else { 0.0 },
+        y: if smath.IsFiniteF64(y) { y } else { 0.0 },
+        z: if smath.IsFiniteF64(z) { z } else { 0.0 },
+    }
+}
+
+func gltfReadVec2Attr(glb: []u8, binOff: usize, acc: &gltf.GltfAccessor, idx: usize) -> selena.Vec3 {
+    let off = binOff + acc.bin_offset + idx * acc.stride
+    let u = gltfReadF32LE(glb, off) as f64
+    let v = gltfReadF32LE(glb, off + 4) as f64
+    return selena.Vec3.{
+        x: if smath.IsFiniteF64(u) { u } else { 0.0 },
+        y: if smath.IsFiniteF64(v) { v } else { 0.0 },
+        z: 0.0,
+    }
+}
+
+func gltfReadIndexAttr(glb: []u8, binOff: usize, acc: &gltf.GltfAccessor, idx: usize) -> (u32, bool) {
+    let off = binOff + acc.bin_offset + idx * acc.stride
+    if acc.component_type == gltf.COMP_USHORT {
+        guard off + 2 <= glb.len else { return (0u32, false) }
+        return (gltfReadU16LE(glb, off) as u32, true)
+    }
+    if acc.component_type == gltf.COMP_UINT {
+        guard off + 4 <= glb.len else { return (0u32, false) }
+        return (gltfReadU32LE(glb, off), true)
+    }
+    if acc.component_type == gltf.COMP_UBYTE {
+        guard off + 1 <= glb.len else { return (0u32, false) }
+        return (glb[off] as u32, true)
+    }
+    return (0u32, false)
+}
+
+func gltfVecCross(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+func gltfVecSub(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+func gltfVecUnit(a: selena.Vec3) -> selena.Vec3 {
+    let l2 = a.x * a.x + a.y * a.y + a.z * a.z
+    if l2 <= 1.0e-20 || !smath.IsFiniteF64(l2) {
+        return selena.Vec3.{ x: 0.0, y: 1.0, z: 0.0 }
+    }
+    let inv = 1.0 / math.sqrt(l2)
+    return selena.Vec3.{ x: a.x * inv, y: a.y * inv, z: a.z * inv }
+}
+
+// Loads a validated GLB 2.0 binary into caller-owned GltfLoadedScene using
+// shimu.scene3d.gltf.ParseGLB and shimu.web.imagepipe.DecodePNG.
+func LoadGlbIntoStudioScene(glb: []u8, mut out: &mut GltfLoadedScene, mut scratch: &mut GltfDecodeScratch) -> GltfLoadError {
+    out.valid = false
+    let (envOk, envStatus) = ValidateGlbEnvelope(glb)
+    guard envOk else {
+        return if envStatus == 413 { GltfLoadError.Oversized } else { GltfLoadError.InvalidHeader }
+    }
+    let parseRc = gltf.ParseGLB(glb, &mut scratch.asset)
+    guard parseRc == 0 else {
+        return GltfLoadError.ParseFailed
+    }
+    let asset = &scratch.asset
+    guard asset.material_count <= GltfMaxMaterials && asset.mesh_count > 0 && asset.node_count > 0 else {
+        return GltfLoadError.CapacityExceeded
+    }
+
+    // 1. Convert glTF metallic-roughness PBR materials (+ optional PNG average modulation).
+    let matTotal = if asset.material_count > 0 { asset.material_count } else { 1 }
+    guard matTotal <= GltfMaxMaterials else {
+        return GltfLoadError.CapacityExceeded
+    }
+    var texCount: usize = 0
+    var hasPng = false
+    for mi in 0..matTotal {
+        var p = selena.DefaultOpenPBR()
+        if asset.material_count > 0 {
+            let gm = asset.materials[mi]
+            var br = if smath.IsFiniteF64(gm.base_color_factor[0] as f64) { smath.ClampF64(gm.base_color_factor[0] as f64, 0.0, 1.0) } else { 0.8 }
+            var bg = if smath.IsFiniteF64(gm.base_color_factor[1] as f64) { smath.ClampF64(gm.base_color_factor[1] as f64, 0.0, 1.0) } else { 0.8 }
+            var bb = if smath.IsFiniteF64(gm.base_color_factor[2] as f64) { smath.ClampF64(gm.base_color_factor[2] as f64, 0.0, 1.0) } else { 0.8 }
+            let (tInfo, tErr) = gltfDecodeBaseColorTex(glb, gm.base_color_tex, scratch)
+            guard tErr == GltfLoadError.Ok else {
+                return tErr
+            }
+            out.texInfo[mi] = tInfo
+            if tInfo.present {
+                br *= tInfo.avgLinearR
+                bg *= tInfo.avgLinearG
+                bb *= tInfo.avgLinearB
+                texCount += 1
+                if tInfo.mimeType == 1 {
+                    hasPng = true
+                }
+            }
+            p.baseColor = selena.Vec3.{ x: br, y: bg, z: bb }
+            p.baseMetalness = if smath.IsFiniteF64(gm.metallic_factor as f64) { smath.ClampF64(gm.metallic_factor as f64, 0.0, 1.0) } else { 0.0 }
+            p.specularRoughness = if smath.IsFiniteF64(gm.roughness_factor as f64) { smath.ClampF64(gm.roughness_factor as f64, 0.04, 1.0) } else { 0.5 }
+            let er = if smath.IsFiniteF64(gm.emissive_factor[0] as f64) { math.max(0.0, gm.emissive_factor[0] as f64) } else { 0.0 }
+            let eg = if smath.IsFiniteF64(gm.emissive_factor[1] as f64) { math.max(0.0, gm.emissive_factor[1] as f64) } else { 0.0 }
+            let eb = if smath.IsFiniteF64(gm.emissive_factor[2] as f64) { math.max(0.0, gm.emissive_factor[2] as f64) } else { 0.0 }
+            let eMax = math.max(er, math.max(eg, eb))
+            if eMax > 0.0 {
+                p.emissionColor = selena.Vec3.{ x: er / eMax, y: eg / eMax, z: eb / eMax }
+                p.emissionLuminance = eMax
+            }
+            if gm.alpha_mode == 2 {
+                let alpha = smath.ClampF64(gm.base_color_factor[3] as f64, 0.0, 1.0)
+                if alpha < 0.99 {
+                    p.transmissionWeight = 1.0 - alpha
+                }
+            }
+        } else {
+            p.baseColor = selena.Vec3.{ x: 0.72, y: 0.72, z: 0.74 }
+            p.specularRoughness = 0.45
+            out.texInfo[mi] = GltfTexInfo.{ present: false, mimeType: 0, width: 0u32, height: 0u32, avgLinearR: 1.0, avgLinearG: 1.0, avgLinearB: 1.0, usedProceduralFallback: true }
+        }
+        out.mats[mi] = render.MakeStudioMaterial(gltfMatSlug(mi), p)
+    }
+
+    // 2. Compute hierarchical node world transforms.
+    gltfComputeWorldTransforms(scratch)
+
+    // 3. Extract triangle mesh primitives into flat caller-owned BLAS arrays.
+    var vCursor: usize = 0
+    var iCursor: usize = 0
+    var bNodeCursor: usize = 0
+    var bOrderCursor: usize = 0
+    var pCount: usize = 0
+    let binOff = asset.bin_offset
+
+    for ni in 0..asset.node_count {
+        let node = asset.nodes[ni]
+        if node.mesh < 0 || (node.mesh as usize) >= asset.mesh_count {
+            continue
+        }
+        let mesh = asset.meshes[node.mesh as usize]
+        let xf = scratch.nodeWorld[ni]
+        for pi in 0..mesh.primitive_count {
+            let primIdx = mesh.first_primitive + pi
+            guard primIdx < asset.primitive_count && pCount < GltfMaxPrims else {
+                return GltfLoadError.CapacityExceeded
+            }
+            let prim = asset.primitives[primIdx]
+            // Only GL_TRIANGLES (4) supported.
+            guard prim.mode == 4 && prim.pos >= 0 && (prim.pos as usize) < asset.accessor_count else {
+                return GltfLoadError.UnsupportedPrimitive
+            }
+            let posAcc = &asset.accessors[prim.pos as usize]
+            guard posAcc.component_type == gltf.COMP_FLOAT && posAcc.components == 3 && posAcc.count > 0 else {
+                return GltfLoadError.UnsupportedPrimitive
+            }
+            let vCount = posAcc.count
+            guard vCount <= GltfMaxVerts - vCursor else {
+                return GltfLoadError.CapacityExceeded
+            }
+            let hasNorm = prim.norm >= 0 && (prim.norm as usize) < asset.accessor_count && asset.accessors[prim.norm as usize].count == vCount && asset.accessors[prim.norm as usize].component_type == gltf.COMP_FLOAT
+            let hasUv = prim.uv >= 0 && (prim.uv as usize) < asset.accessor_count && asset.accessors[prim.uv as usize].count == vCount && asset.accessors[prim.uv as usize].component_type == gltf.COMP_FLOAT
+
+            for vi in 0..vCount {
+                guard binOff + posAcc.bin_offset + vi * posAcc.stride + 12 <= glb.len else {
+                    return GltfLoadError.ParseFailed
+                }
+                out.pts[vCursor + vi] = gltfReadVec3Attr(glb, binOff, posAcc, vi)
+                if hasNorm {
+                    let nAcc = &asset.accessors[prim.norm as usize]
+                    guard binOff + nAcc.bin_offset + vi * nAcc.stride + 12 <= glb.len else {
+                        return GltfLoadError.ParseFailed
+                    }
+                    out.nrm[vCursor + vi] = gltfVecUnit(gltfReadVec3Attr(glb, binOff, nAcc, vi))
+                } else {
+                    out.nrm[vCursor + vi] = selena.Vec3.{ x: 0.0, y: 1.0, z: 0.0 }
+                }
+                if hasUv {
+                    let uAcc = &asset.accessors[prim.uv as usize]
+                    guard binOff + uAcc.bin_offset + vi * uAcc.stride + 8 <= glb.len else {
+                        return GltfLoadError.ParseFailed
+                    }
+                    out.uvs[vCursor + vi] = gltfReadVec2Attr(glb, binOff, uAcc, vi)
+                } else {
+                    out.uvs[vCursor + vi] = selena.Vec3.{ x: 0.0, y: 0.0, z: 0.0 }
+                }
+            }
+
+            let idxCount = if prim.indices >= 0 && (prim.indices as usize) < asset.accessor_count {
+                asset.accessors[prim.indices as usize].count
+            } else {
+                vCount
+            }
+            guard idxCount > 0 && (idxCount % 3) == 0 && idxCount <= GltfMaxIndices - iCursor else {
+                return GltfLoadError.CapacityExceeded
+            }
+            if prim.indices >= 0 && (prim.indices as usize) < asset.accessor_count {
+                let iAcc = &asset.accessors[prim.indices as usize]
+                for ii in 0..idxCount {
+                    let (iv, ok) = gltfReadIndexAttr(glb, binOff, iAcc, ii)
+                    guard ok && (iv as usize) < vCount else {
+                        return GltfLoadError.ParseFailed
+                    }
+                    out.idx[iCursor + ii] = iv
+                }
+            } else {
+                for ii in 0..idxCount {
+                    out.idx[iCursor + ii] = ii as u32
+                }
+            }
+
+            // Compute flat face normals if NORMAL accessor was absent.
+            if !hasNorm {
+                var ti: usize = 0
+                while ti + 2 < idxCount {
+                    let a = out.idx[iCursor + ti] as usize
+                    let b = out.idx[iCursor + ti + 1] as usize
+                    let c = out.idx[iCursor + ti + 2] as usize
+                    let fnrm = gltfVecUnit(gltfVecCross(gltfVecSub(out.pts[vCursor + b], out.pts[vCursor + a]), gltfVecSub(out.pts[vCursor + c], out.pts[vCursor + a])))
+                    out.nrm[vCursor + a] = fnrm
+                    out.nrm[vCursor + b] = fnrm
+                    out.nrm[vCursor + c] = fnrm
+                    ti += 3
+                }
+            }
+
+            let triCount = idxCount / 3
+            let bNodeBudget = if triCount * 4 + 4 < GltfMaxBlasNodes - bNodeCursor { triCount * 4 + 4 } else { GltfMaxBlasNodes - bNodeCursor }
+            guard bNodeBudget >= 4 && triCount <= out.blasOrder.len - bOrderCursor else {
+                return GltfLoadError.CapacityExceeded
+            }
+            let ptsSl: []selena.Vec3 = out.pts[vCursor..vCursor + vCount]
+            let idxSl: []u32 = out.idx[iCursor..iCursor + idxCount]
+            let bc = selena.BuildBVH(
+                ptsSl,
+                idxSl,
+                out.blasNodes[bNodeCursor..bNodeCursor + bNodeBudget],
+                out.blasOrder[bOrderCursor..bOrderCursor + triCount],
+            )
+            guard bc > 0 else {
+                return GltfLoadError.BuildFailed
+            }
+            out.blas[pCount] = selena.MakeBlasMesh(
+                out.pts[vCursor..vCursor + vCount],
+                out.nrm[vCursor..vCursor + vCount],
+                out.uvs[vCursor..vCursor + vCount],
+                out.idx[iCursor..iCursor + idxCount],
+                out.blasNodes[bNodeCursor..bNodeCursor + bc],
+                out.blasOrder[bOrderCursor..bOrderCursor + triCount],
+            )
+            let matId: u32 = if prim.material >= 0 && (prim.material as usize) < matTotal {
+                prim.material as u32
+            } else {
+                0u32
+            }
+            let instOpt = selena.MakeTlasInstance(pCount, out.blas[pCount].localBox, xf, xf, matId, (201 + pCount) as u32, gltfPrimPath(pCount))
+            guard instOpt.has_val else {
+                return GltfLoadError.BuildFailed
+            }
+            out.inst[pCount] = instOpt.val
+            out.baseXforms[pCount] = xf
+            vCursor += vCount
+            iCursor += idxCount
+            bNodeCursor += bc
+            bOrderCursor += triCount
+            pCount += 1
+        }
+    }
+
+    let totalTris = iCursor / 3
+    guard GltfBridgeBoundsValid(vCursor as u64, iCursor as u64, totalTris as u64, matTotal as u64, pCount as u64, glb.len as u64) else {
+        return GltfLoadError.CapacityExceeded
+    }
+
+    let instSl: []selena.TlasInstance = out.inst[0..pCount]
+    let tlasCount = selena.BuildTlas(instSl, out.tlasNodes[..], out.tlasOrder[0..pCount])
+    guard tlasCount > 0 else {
+        return GltfLoadError.BuildFailed
+    }
+
+    out.lights[0] = selena.MakeAreaQuadLight(
+        selena.Vec3.{ x: -1.4, y: 2.3, z: -0.6 },
+        selena.Vec3.{ x: 2.8, y: 0.0, z: 0.0 },
+        selena.Vec3.{ x: 0.0, y: 0.0, z: 2.4 },
+        selena.Vec3.{ x: 7.5, y: 7.1, z: 6.4 },
+        0u8,
+        true,
+    )
+    let lightCount = selena.BuildLightTree(out.lights[..], out.lightNodes[..], out.lightOrder[..])
+    guard lightCount > 0 else {
+        return GltfLoadError.BuildFailed
+    }
+
+    out.scene = render.StudioScene.{
+        tlasNodes: out.tlasNodes[0..tlasCount],
+        tlasOrder: out.tlasOrder[0..pCount],
+        instances: out.inst[0..pCount],
+        blasList: out.blas[0..pCount],
+        materials: out.mats[0..matTotal],
+        lights: out.lights[..],
+        lightNodes: out.lightNodes[0..lightCount],
+        lightOrder: out.lightOrder[..],
+        envColor: selena.Vec3.{ x: 0.14, y: 0.2, z: 0.3 },
+    }
+    out.primCount = pCount
+    out.matCount = matTotal
+    out.vertCount = vCursor
+    out.indexCount = iCursor
+    out.triCount = totalTris
+    out.texCount = texCount
+    out.hasEmbeddedPng = hasPng
+    out.valid = true
+    return GltfLoadError.Ok
+}
+
+// Formats honest glTF 2.0 metadata JSON including explicit textureSampling mode.
+func FormatGltfInfoJson(loaded: &GltfLoadedScene, mut out: []mut u8) -> ?usize {
+    var pos: usize = 0
+    guard cgiPutBytes(out, &mut pos, b"{\"ok\":true,\"scene\":\"gltf\",\"prims\":") &&
+        cgiPutU64(out, &mut pos, loaded.primCount as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"vertices\":") &&
+        cgiPutU64(out, &mut pos, loaded.vertCount as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"triangles\":") &&
+        cgiPutU64(out, &mut pos, loaded.triCount as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"materials\":") &&
+        cgiPutU64(out, &mut pos, loaded.matCount as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"textures\":") &&
+        cgiPutU64(out, &mut pos, loaded.texCount as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"embeddedPng\":") &&
+        cgiPutBytes(out, &mut pos, if loaded.hasEmbeddedPng { b"true" } else { b"false" }) &&
+        cgiPutBytes(out, &mut pos, b",\"uvsInBlas\":true,\"textureSampling\":\"factor-modulated-average\"}") else {
+        return none
+    }
+    return some(pos)
+}
+
+func gltfPushVec3(mut bin: []mut u8, off: &mut usize, x: f32, y: f32, z: f32) {
+    gltfWriteF32LE(bin, *off, x)
+    gltfWriteF32LE(bin, *off + 4, y)
+    gltfWriteF32LE(bin, *off + 8, z)
+    *off += 12
+}
+
+func gltfPushVec2(mut bin: []mut u8, off: &mut usize, u: f32, v: f32) {
+    gltfWriteF32LE(bin, *off, u)
+    gltfWriteF32LE(bin, *off + 4, v)
+    *off += 8
+}
+
+func gltfPushQuad(
+    mut bin: []mut u8,
+    off: &mut usize,
+    p0: [3]f32,
+    p1: [3]f32,
+    p2: [3]f32,
+    p3: [3]f32,
+    n: [3]f32,
+) -> (usize, usize, usize, usize) {
+    let posOff = *off
+    gltfPushVec3(bin, off, p0[0], p0[1], p0[2])
+    gltfPushVec3(bin, off, p1[0], p1[1], p1[2])
+    gltfPushVec3(bin, off, p2[0], p2[1], p2[2])
+    gltfPushVec3(bin, off, p3[0], p3[1], p3[2])
+    let nrmOff = *off
+    for _ in 0..4 {
+        gltfPushVec3(bin, off, n[0], n[1], n[2])
+    }
+    let uvOff = *off
+    gltfPushVec2(bin, off, 0.0f32, 0.0f32)
+    gltfPushVec2(bin, off, 1.0f32, 0.0f32)
+    gltfPushVec2(bin, off, 1.0f32, 1.0f32)
+    gltfPushVec2(bin, off, 0.0f32, 1.0f32)
+    let idxOff = *off
+    gltfWriteU16LE(bin, *off, 0u16)
+    gltfWriteU16LE(bin, *off + 2, 1u16)
+    gltfWriteU16LE(bin, *off + 4, 2u16)
+    gltfWriteU16LE(bin, *off + 6, 0u16)
+    gltfWriteU16LE(bin, *off + 8, 2u16)
+    gltfWriteU16LE(bin, *off + 10, 3u16)
+    *off += 12
+    return (posOff, nrmOff, uvOff, idxOff)
+}
+
+func gltfPushBox(mut bin: []mut u8, off: &mut usize, hx: f32, hy: f32, hz: f32) -> (usize, usize, usize, usize) {
+    let posOff = *off
+    // Front (+Z), Back (-Z), Right (+X), Left (-X), Top (+Y), Bottom (-Y)
+    gltfPushVec3(bin, off, -hx, -hy, hz)
+    gltfPushVec3(bin, off, hx, -hy, hz)
+    gltfPushVec3(bin, off, hx, hy, hz)
+    gltfPushVec3(bin, off, -hx, hy, hz)
+    gltfPushVec3(bin, off, hx, -hy, -hz)
+    gltfPushVec3(bin, off, -hx, -hy, -hz)
+    gltfPushVec3(bin, off, -hx, hy, -hz)
+    gltfPushVec3(bin, off, hx, hy, -hz)
+    gltfPushVec3(bin, off, hx, -hy, hz)
+    gltfPushVec3(bin, off, hx, -hy, -hz)
+    gltfPushVec3(bin, off, hx, hy, -hz)
+    gltfPushVec3(bin, off, hx, hy, hz)
+    gltfPushVec3(bin, off, -hx, -hy, -hz)
+    gltfPushVec3(bin, off, -hx, -hy, hz)
+    gltfPushVec3(bin, off, -hx, hy, hz)
+    gltfPushVec3(bin, off, -hx, hy, -hz)
+    gltfPushVec3(bin, off, -hx, hy, hz)
+    gltfPushVec3(bin, off, hx, hy, hz)
+    gltfPushVec3(bin, off, hx, hy, -hz)
+    gltfPushVec3(bin, off, -hx, hy, -hz)
+    gltfPushVec3(bin, off, -hx, -hy, -hz)
+    gltfPushVec3(bin, off, hx, -hy, -hz)
+    gltfPushVec3(bin, off, hx, -hy, hz)
+    gltfPushVec3(bin, off, -hx, -hy, hz)
+    let nrmOff = *off
+    let faces: [6][3]f32 = [
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, -1.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+    ]
+    for f in 0..6 {
+        for _ in 0..4 {
+            gltfPushVec3(bin, off, faces[f][0], faces[f][1], faces[f][2])
+        }
+    }
+    let uvOff = *off
+    for _ in 0..6 {
+        gltfPushVec2(bin, off, 0.0f32, 0.0f32)
+        gltfPushVec2(bin, off, 1.0f32, 0.0f32)
+        gltfPushVec2(bin, off, 1.0f32, 1.0f32)
+        gltfPushVec2(bin, off, 0.0f32, 1.0f32)
+    }
+    let idxOff = *off
+    for f in 0..6 {
+        let base = (f * 4) as u16
+        gltfWriteU16LE(bin, *off, base)
+        gltfWriteU16LE(bin, *off + 2, base + 1u16)
+        gltfWriteU16LE(bin, *off + 4, base + 2u16)
+        gltfWriteU16LE(bin, *off + 6, base)
+        gltfWriteU16LE(bin, *off + 8, base + 2u16)
+        gltfWriteU16LE(bin, *off + 10, base + 3u16)
+        *off += 12
+    }
+    return (posOff, nrmOff, uvOff, idxOff)
+}
+
+func gltfAppendView(mut j: []mut u8, p: &mut usize, byteOff: usize, byteLen: usize, target: usize, comma: bool) -> bool {
+    if comma {
+        guard cgiPutBytes(j, p, b",") else { return false }
+    }
+    guard cgiPutBytes(j, p, b"{\"buffer\":0,\"byteOffset\":") &&
+        cgiPutU64(j, p, byteOff as u64) &&
+        cgiPutBytes(j, p, b",\"byteLength\":") &&
+        cgiPutU64(j, p, byteLen as u64) else {
+        return false
+    }
+    if target > 0 {
+        guard cgiPutBytes(j, p, b",\"target\":") && cgiPutU64(j, p, target as u64) else { return false }
+    }
+    return cgiPutBytes(j, p, b"}")
+}
+
+func gltfAppendAcc(mut j: []mut u8, p: &mut usize, bv: usize, comp: usize, count: usize, typ: []u8, comma: bool) -> bool {
+    if comma {
+        guard cgiPutBytes(j, p, b",") else { return false }
+    }
+    return cgiPutBytes(j, p, b"{\"bufferView\":") &&
+        cgiPutU64(j, p, bv as u64) &&
+        cgiPutBytes(j, p, b",\"componentType\":") &&
+        cgiPutU64(j, p, comp as u64) &&
+        cgiPutBytes(j, p, b",\"count\":") &&
+        cgiPutU64(j, p, count as u64) &&
+        cgiPutBytes(j, p, b",\"type\":\"") &&
+        cgiPutBytes(j, p, typ) &&
+        cgiPutBytes(j, p, b"\"}")
+}
+
+// Builds a spec-compliant multi-material glTF 2.0 binary (.glb) containing:
+//   - Embedded 8x8 RGBA8 PNG baseColorTexture (encoded via shimu.web.imagepipe)
+//   - Mesh 0: Pedestal floor (textured dielectric)
+//   - Mesh 1: Centerpiece brushed gold metallic cube
+//   - Mesh 2: Matte teal side monolith
+//   - Mesh 3: Warm emissive studio beacon bar
+func BuildShowcaseGltfGlb(mut out: []mut u8, mut scratch: &mut GltfDecodeScratch) -> usize {
+    // 1. Encode real 8x8 checkerboard PNG for baseColorTexture.
+    for y in 0..8 {
+        for x in 0..8 {
+            let off = (y * 8 + x) * 4
+            let checker = ((x / 2 + y / 2) & 1) == 0
+            scratch.rgbaBuf[off] = if checker { 215u8 } else { 112u8 }
+            scratch.rgbaBuf[off + 1] = if checker { 205u8 } else { 126u8 }
+            scratch.rgbaBuf[off + 2] = if checker { 190u8 } else { 148u8 }
+            scratch.rgbaBuf[off + 3] = 255u8
+        }
+    }
+    let pngLen = imagepipe.EncodePNG(scratch.rgbaBuf[0..256], 8u32, 8u32, scratch.pngScratch[..], scratch.pngBuf[..])
+    guard pngLen > 0 else {
+        return 0
+    }
+
+    // 2. Pack BIN buffer (geometry + embedded PNG).
+    var bOff: usize = 0
+    let (q0P, q0N, q0U, q0I) = gltfPushQuad(
+        scratch.binBuf[..], &mut bOff,
+        [-2.2f32, -0.9f32, 2.2f32],
+        [2.2f32, -0.9f32, 2.2f32],
+        [2.2f32, -0.9f32, -2.2f32],
+        [-2.2f32, -0.9f32, -2.2f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    let (b1P, b1N, b1U, b1I) = gltfPushBox(scratch.binBuf[..], &mut bOff, 0.52f32, 0.52f32, 0.52f32)
+    let (b2P, b2N, b2U, b2I) = gltfPushBox(scratch.binBuf[..], &mut bOff, 0.34f32, 0.72f32, 0.34f32)
+    let (b3P, b3N, b3U, b3I) = gltfPushBox(scratch.binBuf[..], &mut bOff, 0.48f32, 0.14f32, 0.14f32)
+    // Align PNG offset to 4 bytes.
+    while (bOff & 3) != 0 {
+        scratch.binBuf[bOff] = 0u8
+        bOff += 1
+    }
+    let pngOff = bOff
+    for i in 0..pngLen {
+        scratch.binBuf[bOff] = scratch.pngBuf[i]
+        bOff += 1
+    }
+    while (bOff & 3) != 0 {
+        scratch.binBuf[bOff] = 0u8
+        bOff += 1
+    }
+    let binPaddedLen = bOff
+
+    // 3. Emit glTF 2.0 JSON chunk.
+    var jp: usize = 0
+    guard cgiPutBytes(scratch.jsonBuf[..], &mut jp, b"{\"asset\":{\"version\":\"2.0\",\"generator\":\"shimu-gltf-bridge\"},\"buffers\":[{\"byteLength\":") &&
+        cgiPutU64(scratch.jsonBuf[..], &mut jp, binPaddedLen as u64) &&
+        cgiPutBytes(scratch.jsonBuf[..], &mut jp, b"}],\"bufferViews\":[") else {
+        return 0
+    }
+    guard gltfAppendView(scratch.jsonBuf[..], &mut jp, q0P, 48, 34962, false) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, q0N, 48, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, q0U, 32, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, q0I, 12, 34963, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b1P, 288, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b1N, 288, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b1U, 192, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b1I, 72, 34963, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b2P, 288, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b2N, 288, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b2U, 192, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b2I, 72, 34963, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b3P, 288, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b3N, 288, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b3U, 192, 34962, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, b3I, 72, 34963, true) &&
+        gltfAppendView(scratch.jsonBuf[..], &mut jp, pngOff, pngLen, 0, true) else {
+        return 0
+    }
+    guard cgiPutBytes(scratch.jsonBuf[..], &mut jp, b"],\"accessors\":[") &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 0, 5126, 4, b"VEC3", false) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 1, 5126, 4, b"VEC3", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 2, 5126, 4, b"VEC2", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 3, 5123, 6, b"SCALAR", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 4, 5126, 24, b"VEC3", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 5, 5126, 24, b"VEC3", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 6, 5126, 24, b"VEC2", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 7, 5123, 36, b"SCALAR", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 8, 5126, 24, b"VEC3", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 9, 5126, 24, b"VEC3", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 10, 5126, 24, b"VEC2", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 11, 5123, 36, b"SCALAR", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 12, 5126, 24, b"VEC3", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 13, 5126, 24, b"VEC3", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 14, 5126, 24, b"VEC2", true) &&
+        gltfAppendAcc(scratch.jsonBuf[..], &mut jp, 15, 5123, 36, b"SCALAR", true) else {
+        return 0
+    }
+    let tail = b"],\"images\":[{\"bufferView\":16,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,1.0,1.0,1.0],\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.08,\"roughnessFactor\":0.36}},{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.95,0.72,0.24,1.0],\"metallicFactor\":0.92,\"roughnessFactor\":0.22}},{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.12,0.68,0.66,1.0],\"metallicFactor\":0.05,\"roughnessFactor\":0.52}},{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.98,0.45,0.18,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.25},\"emissiveFactor\":[2.4,0.85,0.28]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0,\"mode\":4}]},{\"primitives\":[{\"attributes\":{\"POSITION\":4,\"NORMAL\":5,\"TEXCOORD_0\":6},\"indices\":7,\"material\":1,\"mode\":4}]},{\"primitives\":[{\"attributes\":{\"POSITION\":8,\"NORMAL\":9,\"TEXCOORD_0\":10},\"indices\":11,\"material\":2,\"mode\":4}]},{\"primitives\":[{\"attributes\":{\"POSITION\":12,\"NORMAL\":13,\"TEXCOORD_0\":14},\"indices\":15,\"material\":3,\"mode\":4}]}],\"nodes\":[{\"mesh\":0,\"translation\":[0.0,0.0,0.0]},{\"mesh\":1,\"translation\":[0.0,-0.38,-0.5],\"rotation\":[0.0,0.382683,0.0,0.92388]},{\"mesh\":2,\"translation\":[-1.02,-0.18,-0.85]},{\"mesh\":3,\"translation\":[0.95,0.45,-0.9]}]}"
+    guard cgiPutBytes(scratch.jsonBuf[..], &mut jp, tail) else {
+        return 0
+    }
+    // Pad JSON chunk with ASCII spaces to 4-byte alignment.
+    while (jp & 3) != 0 {
+        guard jp < scratch.jsonBuf.len else { return 0 }
+        scratch.jsonBuf[jp] = 32u8
+        jp += 1
+    }
+    let totalLen = 12 + 8 + jp + 8 + binPaddedLen
+    guard totalLen <= out.len && totalLen <= GltfMaxUploadBytes else {
+        return 0
+    }
+    gltfWriteU32LE(out, 0, GltfMagicVal)
+    gltfWriteU32LE(out, 4, GltfVersion2)
+    gltfWriteU32LE(out, 8, totalLen as u32)
+    gltfWriteU32LE(out, 12, jp as u32)
+    gltfWriteU32LE(out, 16, GltfJsonChunkType)
+    for i in 0..jp {
+        out[20 + i] = scratch.jsonBuf[i]
+    }
+    let binHdr = 20 + jp
+    gltfWriteU32LE(out, binHdr, binPaddedLen as u32)
+    gltfWriteU32LE(out, binHdr + 4, GltfBinChunkType)
+    for i in 0..binPaddedLen {
+        out[binHdr + 8 + i] = scratch.binBuf[i]
+    }
+    return totalLen
+}
+
+// ---------------------------------------------------------------------------
+// Formal Verification Proofs
+// ---------------------------------------------------------------------------
+
+verify "gltf_bridge_bounds"(verts: u32, indices: u32, tris: u32, mats: u32, prims: u32, glbBytes: u32) {
+    let v = verts as u64
+    let idx = indices as u64
+    let t = tris as u64
+    let m = mats as u64
+    let p = prims as u64
+    let b = glbBytes as u64
+    verify.invariant(!GltfBridgeBoundsValid(v, idx, t, m, p, b) || (b >= 20u64 && b <= 65536u64), "GltfBridgeBoundsValid bounds GLB byte size")
+    verify.invariant(!GltfBridgeBoundsValid(v, idx, t, m, p, b) || (v > 0u64 && v <= 4096u64 && p > 0u64 && p <= 16u64), "GltfBridgeBoundsValid bounds vertices and primitives")
+    verify.invariant(!GltfBridgeBoundsValid(v, idx, t, m, p, b) || (idx <= 12288u64 && t > 0u64 && t <= 4096u64 && t * 3u64 == idx), "GltfBridgeBoundsValid enforces triangle index alignment")
+    verify.invariant(!GltfBridgeBoundsValid(v, idx, t, m, p, b) || m <= 16u64, "GltfBridgeBoundsValid bounds material count")
+    verify.invariant(!GltfBridgeBoundsValid(0u64, 3u64, 1u64, 1u64, 1u64, 64u64), "GltfBridgeBoundsValid rejects zero vertices")
+    verify.invariant(!GltfBridgeBoundsValid(4u64, 4u64, 1u64, 1u64, 1u64, 64u64), "GltfBridgeBoundsValid rejects non-multiple-of-3 indices")
+}
