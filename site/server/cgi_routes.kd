@@ -208,37 +208,30 @@ func siteTryCgiRoutes(res: &http.Response, req: &http.Request) -> bool uses /net
     if text.Equal(path, b"/api/cgi/gltf") {
         let trimmed = text.TrimAscii(req.body)
         if trimmed.len > 0 {
-            let (envOk, envStatus) = cgi.ValidateGlbEnvelope(req.body)
-            guard envOk else {
-                http.SendPlain(res.fd, if envStatus == 413 { 413 } else { 400 }, b"", b"invalid glb")
+            let (stOk, stCode, stMsg) = siteStageAndCommitGlb(app, req.body)
+            guard stOk else {
+                http.SendPlain(res.fd, stCode, b"", stMsg)
                 return true
             }
-            guard cgi.LoadGlbIntoStudioScene(req.body, &mut app.gltfLoaded, &mut app.gltfScratch) == cgi.GltfLoadError.Ok else {
-                http.SendPlain(res.fd, 400, b"", b"glb parse failed")
-                return true
+        } else {
+            if !app.gltfLoaded.valid {
+                let glbLen = cgi.BuildShowcaseGltfGlb(app.gltfBuf[..], &mut app.gltfScratch)
+                guard glbLen > 0 && cgi.LoadGlbIntoStudioScene(app.gltfBuf[0..glbLen], &mut app.gltfLoaded, &mut app.gltfScratch) == cgi.GltfLoadError.Ok else {
+                    http.SendPlain(res.fd, 500, b"", b"gltf load failed")
+                    return true
+                }
+                guard cgi.PreflightPackGltfForGpu(&app.gltfLoaded, &app.gltfCam, &app.cfg.base, app.metaBuf.len, app.bvhBuf.len, app.triBuf.len, app.matBuf.len, app.lightBuf.len) else {
+                    app.gltfLoaded.valid = false
+                    http.SendPlain(res.fd, 422, b"", b"gltf exceeds gpu packing buffers")
+                    return true
+                }
+                app.gltfLen = glbLen
+                for i in 0..app.gltfLoaded.primCount {
+                    app.gltfTransforms[i] = cgi.IdentityInstanceTransform(i)
+                }
             }
-            guard cgi.PreflightPackGltfForGpu(&app.gltfLoaded, &app.gltfCam, &app.cfg.base, app.metaBuf.len, app.bvhBuf.len, app.triBuf.len, app.matBuf.len, app.lightBuf.len) else {
-                app.gltfLoaded.valid = false
-                http.SendPlain(res.fd, 422, b"", b"glb exceeds gpu packing buffers")
-                return true
-            }
-        } else if !app.gltfLoaded.valid {
-            let glbLen = cgi.BuildShowcaseGltfGlb(app.gltfBuf[..], &mut app.gltfScratch)
-            guard glbLen > 0 && cgi.LoadGlbIntoStudioScene(app.gltfBuf[0..glbLen], &mut app.gltfLoaded, &mut app.gltfScratch) == cgi.GltfLoadError.Ok else {
-                http.SendPlain(res.fd, 500, b"", b"gltf load failed")
-                return true
-            }
-            guard cgi.PreflightPackGltfForGpu(&app.gltfLoaded, &app.gltfCam, &app.cfg.base, app.metaBuf.len, app.bvhBuf.len, app.triBuf.len, app.matBuf.len, app.lightBuf.len) else {
-                app.gltfLoaded.valid = false
-                http.SendPlain(res.fd, 422, b"", b"gltf exceeds gpu packing buffers")
-                return true
-            }
-            app.gltfLen = glbLen
+            app.activeScene = 1u8
         }
-        for i in 0..app.gltfLoaded.primCount {
-            app.gltfTransforms[i] = cgi.IdentityInstanceTransform(i)
-        }
-        app.activeScene = 1u8
         guard siteRenderActive(app) == cgi.CgiError.Ok else {
             http.SendPlain(res.fd, 500, b"", b"gltf render failed")
             return true
@@ -540,10 +533,25 @@ turb = vTJ }
         return true
     }
     if text.Equal(path, b"/api/cgi/frame") || text.Equal(path, b"/api/render/frame") {
-        let (scOk, scCode) = siteApplySceneQuery(app, target)
-        guard scOk else {
-            http.SendPlain(res.fd, scCode, b"", b"invalid scene")
+        let beQ = siteQueryParam(target, b"backend")
+        let scOpt = siteQueryParam(target, b"scene")
+        let isWorkerScene = scOpt.has_val && text.Equal(scOpt.val, b"worker")
+        let isWorkerBe = beQ.has_val && text.Equal(beQ.val, b"worker")
+        if beQ.has_val && !isWorkerBe && !text.Equal(beQ.val, b"local") {
+            http.SendPlain(res.fd, 400, b"", b"invalid backend")
             return true
+        }
+        let wantWorker = isWorkerScene || isWorkerBe
+        if wantWorker && scOpt.has_val && !isWorkerScene {
+            http.SendPlain(res.fd, 400, b"", b"worker backend supports trace4sphere only")
+            return true
+        }
+        if !isWorkerScene {
+            let (scOk, scCode) = siteApplySceneQuery(app, target)
+            guard scOk else {
+                http.SendPlain(res.fd, scCode, b"", b"invalid scene")
+                return true
+            }
         }
         var aov = cgi.AovChannel.Beauty
         let aQ = siteQueryParam(target, b"aov")
@@ -566,10 +574,9 @@ return true }
         if evQ.has_val { ev = siteParseF64(evQ.val) ?? 0.0 }
         let dnQ = siteQueryParam(target, b"denoise")
         let wantDn = dnQ.has_val && (text.Equal(dnQ.val, b"1") || text.Equal(dnQ.val, b"true"))
-        // Optional real loopback delegation to gpuworker (when SHIMU_GPU_WORKER_URL is set
-        // and the caller requests the default beauty view on the worker's trace4sphere path).
+        // Opt-in loopback delegation to gpuworker: NEVER hijack default studio/gltf/sky/EV/tonemap frames.
         let workerUrl = os.env("SHIMU_GPU_WORKER_URL") ?? ""
-        if workerUrl.len > 0 && aov == cgi.AovChannel.Beauty && !wantDn {
+        if wantWorker && workerUrl.len > 0 && aov == cgi.AovChannel.Beauty && !wantDn {
             var wResp: [8192]u8
             let (wOk, wLen, wDev) = tryDelegateGpuWorker(workerUrl, wResp[..], app.rgba[..])
             if wOk && wLen == SiteCgiRgba {

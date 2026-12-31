@@ -1213,6 +1213,7 @@ test('glTF PBR scene switch, 3D transform gizmo drag/reset, and transform 400 er
   const savedFetch = globalThis.fetch;
   const calls = [];
   let rejectTransform = false;
+  let serverTransforms = [];
   globalThis.fetch = async (url, opts) => {
     calls.push({ url, method: opts?.method || 'GET', body: opts?.body || '' });
     if (url.includes('/cgi/gltf')) {
@@ -1225,7 +1226,7 @@ test('glTF PBR scene switch, 3D transform gizmo drag/reset, and transform 400 er
       if (rejectTransform) {
         return { ok: false, status: 400, json: async () => ({ ok: false }) };
       }
-      return { ok: true, json: async () => ({ ok: true, transforms: [] }) };
+      return { ok: true, json: async () => ({ ok: true, transforms: serverTransforms }) };
     }
     const px = new Uint8Array(4 * 4 * 4);
     px.fill(120);
@@ -1281,6 +1282,14 @@ test('glTF PBR scene switch, 3D transform gizmo drag/reset, and transform 400 er
     await vp.setScene('studio');
     assert.equal(vp.state.scene, 'studio');
     assert.ok(calls.some((c) => c.url.includes('scene=studio')));
+
+    // Returning to glTF syncs persisted transforms from GET /api/cgi/transform.
+    serverTransforms = [{ instanceIdx: 1, tx: 1.75, ty: 0.25, tz: 0, rxDeg: 0, ryDeg: 15, rzDeg: 0, scale: 1.1 }];
+    await vp.setScene('gltf');
+    assert.equal(vp.state.poses['1'].tx, 1.75);
+    assert.equal(vp.state.poses['1'].ryDeg, 15);
+    assert.equal(vp.state.poses['1'].scale, 1.1);
+    serverTransforms = [];
 
     // Mode switch to rotate updates attribute & aria-pressed.
     modeRotate.dispatch('click', {});
