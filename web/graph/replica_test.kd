@@ -1,0 +1,117 @@
+pkg shimu.web.graph
+
+import (
+    std.text
+    shimu.web.kdb
+    shimu.web.live
+)
+
+func putPgRow4(mut out: []mut u8, pos: usize, c0: []u8, c1: []u8, c2: []u8, c3: []u8) -> usize {
+    // PGWire v3 DataRow framing expected by deltadb.PgIterRows:
+    //   ['D':u8][len:u32 BE (includes len itself)][ncols:u16 BE][len0:u32 BE][b0]...
+    let payload_len = 4 + 2 + (4 + c0.len) + (4 + c1.len) + (4 + c2.len) + (4 + c3.len)
+    var p = pos
+    out[p] = 68u8
+    out[p + 1] = ((payload_len >> 24) & 255) as u8
+    out[p + 2] = ((payload_len >> 16) & 255) as u8
+    out[p + 3] = ((payload_len >> 8) & 255) as u8
+    out[p + 4] = (payload_len & 255) as u8
+    out[p + 5] = 0u8
+    out[p + 6] = 4u8
+    p += 7
+    let cols: [4][]u8 = [c0, c1, c2, c3]
+    for ci in 0..4 {
+        let col = cols[ci]
+        let n = col.len
+        out[p] = ((n >> 24) & 255) as u8
+        out[p + 1] = ((n >> 16) & 255) as u8
+        out[p + 2] = ((n >> 8) & 255) as u8
+        out[p + 3] = (n & 255) as u8
+        p += 4
+        for bi in 0..n {
+            out[p + bi] = col[bi]
+        }
+        p += n
+    }
+    return p
+}
+
+test "CommitLogEntry SQL escaping and NUL rejection" {
+    var sql: [512]u8
+    let e = NewCommitLogEntry(7u64, b"rep'a", b"tasks_total", b"o'brien")
+    assert(e.err == 0)
+    let sl = BuildCommitLogInsertSQL(&e.val, sql[..])
+    assert(sl.err == 0)
+    assert(text.Equal(sql[0..sl.val], b"INSERT INTO shimu_commit_log (seq, origin_id, node_key, val) VALUES (7, 'rep''a', 'tasks_total', 'o''brien')"))
+
+    let bad_nul = NewCommitLogEntry(8u64, b"rep_a", b"k\x00x", b"v")
+    assert(bad_nul.err != 0)
+    let bad_seq = NewCommitLogEntry(0u64, b"rep_a", b"k", b"v")
+    assert(bad_seq.err != 0)
+
+    var cur: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur, b"rep'b"))
+    var psql: [256]u8
+    let pl = BuildCommitLogPollSQL(&cur, 16, psql[..])
+    assert(pl.err == 0)
+    assert(text.Equal(psql[0..pl.val], b"SELECT seq, origin_id, node_key, val FROM shimu_commit_log WHERE seq > 0 AND origin_id != 'rep''b' ORDER BY seq LIMIT 16"))
+}
+
+test "ReplicaSyncCursor ingests remote commits into Graph+ScopedHub with zero self-echo or duplicates" {
+    var g: Graph
+    var hub: ScopedHub
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceKey(b"src_tasks", b"tasks_total", false)
+    assert(src.is_some())
+    let qn = g.AddQueryNode(b"tasks_total", src.val, b"tasks_total", 60000u64)
+    assert(qn.is_some())
+    let dn = g.AddDerivedNode(b"parity", DERIVE_MOD2)
+    assert(dn.is_some())
+    assert(g.AddEdge(qn.val, dn.val))
+    let s1 = g.AddViewSink(b"sink_tasks", b"tasks_total", kdb.KDB_TEXT, b"", b"", b"")
+    let s2 = g.AddViewSink(b"sink_parity", b"parity", kdb.KDB_TEXT, b"", b"", b"")
+    assert(s1.is_some() && s2.is_some())
+    assert(g.AddEdge(qn.val, s1.val) && g.AddEdge(dn.val, s2.val))
+    assert(g.Compile())
+    let sub = hub.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1)
+    assert(sub.is_some())
+
+    var cur_b: ReplicaSyncCursor
+    assert(InitReplicaSyncCursor(&mut cur_b, b"replica-b"))
+
+    var rows_buf: [1024]u8
+    var rp: usize = 0
+    rp = putPgRow4(rows_buf[..], rp, b"1", b"replica-a", b"tasks_total", b"5")
+    rp = putPgRow4(rows_buf[..], rp, b"2", b"replica-b", b"tasks_total", b"99")
+    rp = putPgRow4(rows_buf[..], rp, b"1", b"replica-a", b"tasks_total", b"77")
+
+    var entries: [8]CommitLogEntry
+    let pn = ParseCommitLogRows(rows_buf[0..rp], entries[..])
+    assert(pn.err == 0 && pn.val == 3)
+
+    let r1 = IngestCommitLogEntries(&mut cur_b, entries[0..pn.val], &mut g, &mut hub, 10u64)
+    assert(r1.ok && r1.ingested == 1 && r1.skipped_self == 1 && r1.skipped_dup == 1)
+    assert(r1.last_seq == 2u64 && cur_b.next_local_seq == 3u64)
+    assert(text.Equal(g.NodeValue(qn.val), b"5"))
+    assert(text.Equal(g.NodeValue(dn.val), b"odd"))
+    assert(r1.frame_bytes > 0)
+    let frame = hub.LastFrame(sub.val)
+    assert(frame.len == r1.frame_bytes)
+    var kr: kdb.Reader
+    assert(kr.ParseHeader(frame) && kr.op_count == 2u16)
+
+    // Replaying the exact same batch produces 0 ingested and 0 frame bytes.
+    let r2 = IngestCommitLogEntries(&mut cur_b, entries[0..pn.val], &mut g, &mut hub, 11u64)
+    assert(r2.ok && r2.ingested == 0 && r2.skipped_self == 1 && r2.skipped_dup == 2)
+    assert(r2.frame_bytes == 0)
+
+    // Verify commit with seq=3 from replica-a updates state and advances cursor.
+    let e3 = NewCommitLogEntry(3u64, b"replica-a", b"tasks_total", b"8")
+    assert(e3.err == 0)
+    var one: [1]CommitLogEntry = [e3.val]
+    let r3 = IngestCommitLogEntries(&mut cur_b, one[..], &mut g, &mut hub, 12u64)
+    assert(r3.ok && r3.ingested == 1 && r3.last_seq == 3u64)
+    assert(text.Equal(g.NodeValue(qn.val), b"8"))
+    assert(text.Equal(g.NodeValue(dn.val), b"even"))
+}

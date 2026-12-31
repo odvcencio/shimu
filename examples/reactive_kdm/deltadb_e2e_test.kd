@@ -3,7 +3,9 @@ pkg main
 import (
     std.text
     "github.com/odvcencio/deltadb/client" as deltadb
+    shimu.web.graph
     shimu.web.kdb
+    shimu.web.live
     shimu.web.split
 )
 
@@ -212,10 +214,11 @@ func runDeltaDbE2e() -> bool uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:r
         guard fs.write_file(pbuf[0..plen].as_str(), art_buf[0..n.val]).err == 0 else { return false }
     }
 
-    let cwd = os.env("PWD") ?? "."
+    var cwd_buf: [512]u8
+    let cwd_len = rkGetCwd(cwd_buf[..])
     var toml_buf: [1024]u8
     var tl = text.Put(toml_buf[..], 0, b"[package]\nname = \"deltadb_gen_e2e\"\nmodule = \"local/deltadb_gen_e2e\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nshimu = \"github.com/odvcencio/shimu@v0.8.1\"\ndeltadb = \"github.com/odvcencio/deltadb@v0.8.0\"\n\n[replace]\n\"github.com/odvcencio/shimu\" = \"")
-    tl = text.Put(toml_buf[..], tl, str.as_bytes(cwd))
+    tl = text.Put(toml_buf[..], tl, cwd_buf[0..cwd_len])
     tl = text.Put(toml_buf[..], tl, b"\"\n\n[targets]\nenabled = [\"bin\"]\n\n[capabilities]\nallow = [\"/env:ro\", \"/fs:ro\", \"/net:rw\", \"/clock:ro\", \"/rand:ro\", \"/io/stdout:wo\"]\n")
     guard tl <= toml_buf.len else { return false }
     let toml_len = rkJoin(pbuf[..], out_dir, b"kuda.toml")
@@ -457,5 +460,178 @@ func runDeltaDbE2e() -> bool uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:r
 
 test "deltadb_app.kdm splits, hydrates, CAS-updates, rejects NUL, survives restart, verifies transcript, and classifies 409/503" uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:ro, /io/stdout:wo {
     let ok = runDeltaDbE2e()
+    assert(ok)
+}
+
+func dbBuildReplicaMockPgScript(mut out: []mut u8) -> usize {
+    var p: usize = 0
+    p = text.Put(out, p, b"import net from 'node:net';")
+    p = text.Put(out, p, b"const clog=[];const seenSeq=new Set();let ddlCount=0;")
+    p = text.Put(out, p, b"function frm(k,pl){const x=Buffer.alloc(5+pl.length);x[0]=k;x.writeUInt32BE(pl.length+4,1);pl.copy(x,5);return x;}")
+    p = text.Put(out, p, b"function rd4(s){const names=['seq','origin_id','node_key','val'];const parts=[Buffer.alloc(2)];parts[0].writeUInt16BE(4,0);for(const nm of names){const nb=Buffer.from(nm+'\\0','utf8');const m=Buffer.alloc(18);m.writeUInt32BE(25,4);m.writeInt16BE(-1,8);parts.push(nb,m);}s.write(frm(84,Buffer.concat(parts)));}")
+    p = text.Put(out, p, b"function row4(s,vals){const parts=[Buffer.alloc(2)];parts[0].writeUInt16BE(4,0);for(const v of vals){const b=Buffer.from(String(v),'utf8');const l=Buffer.alloc(4);l.writeUInt32BE(b.length,0);parts.push(l,b);}s.write(frm(68,Buffer.concat(parts)));}")
+    p = text.Put(out, p, b"function cc(s,t){s.write(frm(67,Buffer.from(t+'\\0','utf8')));}")
+    p = text.Put(out, p, b"function rfq(s,ch){s.write(frm(90,Buffer.from(ch,'ascii')));}")
+    p = text.Put(out, p, b"function err(s,code,msg){s.write(frm(69,Buffer.from('C'+code+'\\0M'+msg+'\\0\\0','utf8')));}")
+    p = text.Put(out, p, b"function rdLit(q,i){if(q[i]!==\"'\")return null;let j=i+1,o='';while(j<q.length){if(q[j]===\"'\"){if(q[j+1]===\"'\"){o+=\"'\";j+=2;continue;}return [o,j+1];}o+=q[j++];}return null;}")
+    p = text.Put(out, p, b"const srv=net.createServer((s)=>{let buf=Buffer.alloc(0),started=false,inTx=false,staged=[];")
+    p = text.Put(out, p, b"s.on('data',(ch)=>{buf=Buffer.concat([buf,ch]);while(true){if(!started){if(buf.length<4)return;const n=buf.readUInt32BE(0);if(buf.length<n)return;buf=buf.subarray(n);started=true;s.write(frm(82,Buffer.alloc(4)));rfq(s,'I');continue;}")
+    p = text.Put(out, p, b"if(buf.length<5)return;const k=buf[0];if(k===88){s.end();return;}const bl=buf.readUInt32BE(1);if(buf.length<bl+1)return;const raw=buf.subarray(5,bl+1);buf=buf.subarray(bl+1);")
+    p = text.Put(out, p, b"const q=raw.toString('utf8').replace(/\\0$/,'').trim();")
+    p = text.Put(out, p, b"if(q===\"SELECT '__CTRL_STOP__'\"){cc(s,'SELECT 0');rfq(s,'I');s.end();srv.close();setTimeout(()=>process.exit(0),10);return;}")
+    p = text.Put(out, p, b"if(q.startsWith('CREATE TABLE IF NOT EXISTS ')){ddlCount++;cc(s,'CREATE TABLE');rfq(s,inTx?'T':'I');continue;}")
+    p = text.Put(out, p, b"if(q==='BEGIN'){inTx=true;staged=[];cc(s,'BEGIN');rfq(s,'T');continue;}")
+    p = text.Put(out, p, b"if(q==='COMMIT'){for(const e of staged){clog.push(e);seenSeq.add(e.seq);}inTx=false;staged=[];cc(s,'COMMIT');rfq(s,'I');continue;}")
+    p = text.Put(out, p, b"if(q==='ROLLBACK'){inTx=false;staged=[];cc(s,'ROLLBACK');rfq(s,'I');continue;}")
+    p = text.Put(out, p, b"const im=q.match(/^INSERT INTO shimu_commit_log \\(seq, origin_id, node_key, val\\) VALUES \\((\\d+), /);")
+    p = text.Put(out, p, b"if(im){const seq=Number(im[1]);let j=im[0].length;const o=rdLit(q,j);if(!o||q.slice(o[1],o[1]+2)!==', '){err(s,'42601','bad orig');rfq(s,inTx?'E':'I');continue;}const kk=rdLit(q,o[1]+2);if(!kk||q.slice(kk[1],kk[1]+2)!==', '){err(s,'42601','bad key');rfq(s,inTx?'E':'I');continue;}const vv=rdLit(q,kk[1]+2);if(!vv||q.slice(vv[1])!==')'){err(s,'42601','bad val');rfq(s,inTx?'E':'I');continue;}if(seenSeq.has(seq)||staged.some(x=>x.seq===seq)){err(s,'23505','dup seq');rfq(s,inTx?'E':'I');continue;}const e={seq,origin:o[0],key:kk[0],val:vv[0]};if(inTx)staged.push(e);else{clog.push(e);seenSeq.add(seq);}cc(s,'INSERT 0 1');rfq(s,inTx?'T':'I');continue;}")
+    p = text.Put(out, p, b"const pm=q.match(/^SELECT seq, origin_id, node_key, val FROM shimu_commit_log WHERE seq > (\\d+) AND origin_id != /);")
+    p = text.Put(out, p, b"if(pm){const after=Number(pm[1]);const self=rdLit(q,pm[0].length);if(!self){err(s,'42601','bad self');rfq(s,'I');continue;}const lm=q.slice(self[1]).match(/^ ORDER BY seq LIMIT (\\d+)$/);if(!lm){err(s,'42601','bad lim');rfq(s,'I');continue;}const lim=Number(lm[1]);const rows=clog.filter(e=>e.seq>after&&e.origin!==self[0]).sort((a,b)=>a.seq-b.seq).slice(0,lim);rd4(s);for(const e of rows){row4(s,[e.seq,e.origin,e.key,e.val]);}cc(s,'SELECT '+rows.length);rfq(s,'I');continue;}")
+    p = text.Put(out, p, b"err(s,'42601','unsupported: '+q);rfq(s,inTx?'E':'I');}});s.on('error',()=>{});});")
+    p = text.Put(out, p, b"srv.listen(0,'127.0.0.1',()=>console.log('PG_REPL_READY 127.0.0.1:'+srv.address().port));")
+    return p
+}
+
+func initReplicaGraph(mut g: &mut graph.Graph, mut hub: &mut graph.ScopedHub) -> (usize, usize, usize) {
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceKey(b"src_tasks", b"tasks_total", false)
+    guard src.is_some() else { return (99, 99, 99) }
+    let qn = g.AddQueryNode(b"tasks_total", src.val, b"tasks_total", 60000u64)
+    guard qn.is_some() else { return (99, 99, 99) }
+    let dn = g.AddDerivedNode(b"parity", graph.DERIVE_MOD2)
+    guard dn.is_some() else { return (99, 99, 99) }
+    guard g.AddEdge(qn.val, dn.val) else { return (99, 99, 99) }
+    let s1 = g.AddViewSink(b"sink_tasks", b"tasks_total", kdb.KDB_TEXT, b"", b"", b"")
+    let s2 = g.AddViewSink(b"sink_parity", b"parity", kdb.KDB_TEXT, b"", b"", b"")
+    guard s1.is_some() && s2.is_some() else { return (99, 99, 99) }
+    guard g.AddEdge(qn.val, s1.val) && g.AddEdge(dn.val, s2.val) else { return (99, 99, 99) }
+    guard g.Compile() else { return (99, 99, 99) }
+    let sub = hub.Subscribe(b"*", b"*", live.MATCH_PREFIX, b"", b"", -1)
+    guard sub.is_some() else { return (99, 99, 99) }
+    return (qn.val, dn.val, sub.val)
+}
+
+func runReplicaFanoutE2e() -> bool uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:ro, /io/stdout:wo {
+    var dir_buf: [128]u8
+    var dlen = text.Put(dir_buf[..], 0, b"/tmp/shimu-replica-e2e-")
+    var pid_buf: [24]u8
+    dlen = text.Put(dir_buf[..], dlen, text.FormatU64(os.pid() as u64, pid_buf[..]) ?? b"1")
+    let out_dir = dir_buf[0..dlen]
+    var pg_out_p: [256]u8
+    let pg_out_len = rkJoin(pg_out_p[..], out_dir, b"pg.out")
+    let _ = fs.unlink_checked(pg_out_p[0..pg_out_len].as_str())
+    let _ = fs.rmdir(out_dir.as_str())
+    guard fs.mkdir_all(out_dir.as_str()).err == 0 else { return false }
+    defer {
+        let _ = fs.unlink_checked(pg_out_p[0..pg_out_len].as_str())
+        let _ = fs.rmdir(out_dir.as_str())
+    }
+
+    var mock_js: [6144]u8
+    let mj_len = dbBuildReplicaMockPgScript(mock_js[..])
+    guard mj_len > 0 && mj_len <= mock_js.len else { return false }
+    let node_bin = os.env("NODE_BIN") ?? ""
+    var empty_env: [0]str = []
+    var pg_pid: i32 = 0
+    if node_bin.len > 0 {
+        var pa: [3]str = ["--input-type=module", "-e", mock_js[0..mj_len].as_str()]
+        let st = proc.start(node_bin, pa[..], empty_env[..], "", "/dev/null", pg_out_p[0..pg_out_len].as_str(), "/dev/null")
+        guard st.err == 0 else { return false }
+        pg_pid = st.val
+    } else {
+        var pa: [4]str = ["node", "--input-type=module", "-e", mock_js[0..mj_len].as_str()]
+        let st = proc.start("/usr/bin/env", pa[..], empty_env[..], "", "/dev/null", pg_out_p[0..pg_out_len].as_str(), "/dev/null")
+        guard st.err == 0 else { return false }
+        pg_pid = st.val
+    }
+    var pg_reaped = false
+    defer {
+        if !pg_reaped {
+            let _ = dbStopPidBounded(pg_pid, 500u64)
+        }
+    }
+
+    var pg_ready: [256]u8
+    let (prlen, pg_exited) = dbReadReadyLine(pg_out_p[0..pg_out_len].as_str(), pg_pid, 5000u64, pg_ready[..])
+    if pg_exited { pg_reaped = true }
+    guard prlen > 0 && !pg_reaped else { return false }
+    let pg_pos = text.Find(pg_ready[0..prlen], b"127.0.0.1:")
+    guard pg_pos.is_some() else { return false }
+    let pg_cfg = deltadb.Config.{ addr: pg_ready[pg_pos.val..prlen], user: b"root", database: b"default", password: b"" }
+
+    // Bootstrap shimu_commit_log DDL via PGWire.
+    let ddl = deltadb.PgExec(&pg_cfg, graph.COMMIT_LOG_DDL)
+    guard ddl.err == 0 else { return false }
+
+    // Create two independent replicas A and B sharing the same PGWire server.
+    var ga: graph.Graph
+    var huba: graph.ScopedHub
+    var cura: graph.ReplicaSyncCursor
+    let (qa, da, suba) = initReplicaGraph(&mut ga, &mut huba)
+    guard qa != 99 && graph.InitReplicaSyncCursor(&mut cura, b"replica-a") else { return false }
+
+    var gb: graph.Graph
+    var hubb: graph.ScopedHub
+    var curb: graph.ReplicaSyncCursor
+    let (qb, db, subb) = initReplicaGraph(&mut gb, &mut hubb)
+    guard qb != 99 && graph.InitReplicaSyncCursor(&mut curb, b"replica-b") else { return false }
+
+    // Replica A commits tasks_total = "5" inside a PGWire BEGIN..COMMIT transaction.
+    var frame: [4096]u8
+    let pc_res = deltadb.PgOpen(&pg_cfg)
+    guard pc_res.err == 0 else { return false }
+    var pc = pc_res.val
+    guard pc.ExecBuf(b"BEGIN", frame[..]).err == 0 else { pc.Close(); return false }
+    let seq_res = graph.RecordCommitLogEntry(&mut pc, &mut cura, b"tasks_total", b"5", frame[..])
+    guard seq_res.err == 0 && seq_res.val == 1u64 else { pc.Close(); return false }
+    guard pc.ExecBuf(b"COMMIT", frame[..]).err == 0 else { pc.Close(); return false }
+    pc.Close()
+
+    // Replica A polling sees zero self-echo.
+    let pa1 = graph.PollAndIngestCommitLog(&pg_cfg, &mut cura, &mut ga, &mut huba, 16, 10u64)
+    guard pa1.ok && pa1.ingested == 0 && pa1.frame_bytes == 0 && huba.LastFrame(suba).len == 0 else { return false }
+
+    // Replica B polls and ingests Replica A's commit into B's Graph + ScopedHub KDB1 frame.
+    let pb1 = graph.PollAndIngestCommitLog(&pg_cfg, &mut curb, &mut gb, &mut hubb, 16, 11u64)
+    guard pb1.ok && pb1.ingested == 1 && pb1.last_seq == 1u64 && pb1.frame_bytes > 0 else { return false }
+    guard text.Equal(gb.NodeValue(qb), b"5") && text.Equal(gb.NodeValue(db), b"odd") else { return false }
+    let b_frame = hubb.LastFrame(subb)
+    guard b_frame.len == pb1.frame_bytes else { return false }
+    var kr: kdb.Reader
+    guard kr.ParseHeader(b_frame) && kr.op_count == 2u16 else { return false }
+
+    // Polling Replica B again delivers zero duplicates.
+    let pb2 = graph.PollAndIngestCommitLog(&pg_cfg, &mut curb, &mut gb, &mut hubb, 16, 12u64)
+    guard pb2.ok && pb2.ingested == 0 && pb2.frame_bytes == 0 && pb2.last_seq == 1u64 else { return false }
+
+    // Replica B commits tasks_total = "8" (seq=2) -> Replica A replicates it with zero self-echo.
+    let pcb_res = deltadb.PgOpen(&pg_cfg)
+    guard pcb_res.err == 0 else { return false }
+    var pcb = pcb_res.val
+    guard pcb.ExecBuf(b"BEGIN", frame[..]).err == 0 else { pcb.Close(); return false }
+    let seq2 = graph.RecordCommitLogEntry(&mut pcb, &mut curb, b"tasks_total", b"8", frame[..])
+    guard seq2.err == 0 && seq2.val == 2u64 else { pcb.Close(); return false }
+    guard pcb.ExecBuf(b"COMMIT", frame[..]).err == 0 else { pcb.Close(); return false }
+    pcb.Close()
+
+    let pa2 = graph.PollAndIngestCommitLog(&pg_cfg, &mut cura, &mut ga, &mut huba, 16, 13u64)
+    guard pa2.ok && pa2.ingested == 1 && pa2.last_seq == 2u64 && pa2.frame_bytes > 0 else { return false }
+    guard text.Equal(ga.NodeValue(qa), b"8") && text.Equal(ga.NodeValue(da), b"even") else { return false }
+
+    // Replica A duplicate poll = 0.
+    let pa3 = graph.PollAndIngestCommitLog(&pg_cfg, &mut cura, &mut ga, &mut huba, 16, 14u64)
+    guard pa3.ok && pa3.ingested == 0 && pa3.frame_bytes == 0 else { return false }
+
+    var ctrl_buf: [128]u8
+    let _ = dbCtrlQuery(&pg_cfg, b"SELECT '__CTRL_STOP__'", ctrl_buf[..])
+    guard dbStopPidBounded(pg_pid, 2000u64) else { return false }
+    pg_reaped = true
+    println("REPLICA_FANOUT_E2E_OK a_seq={} b_seq={} kdb_frame={}B", cura.last_seq, curb.last_seq, b_frame.len)
+    return true
+}
+
+test "two independent replicas replicate committed mutations via shimu_commit_log without self-echo or duplicates" uses /env:ro, /fs:rw, /proc:exec, /net:rw, /clock:ro, /io/stdout:wo {
+    let ok = runReplicaFanoutE2e()
     assert(ok)
 }

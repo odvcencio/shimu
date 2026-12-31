@@ -1,12 +1,18 @@
-// E2E Node test for generated compact browser/island_gen.kd -> island.js.
-// Usage: node examples/reactive_kdm/client_test.mjs <island.js> <kdb_b64_rev_a> <kdb_b64_rev_b> <sse_b64_snap>
+// E2E Node test for generated compact browser/island_gen.kd -> island.js + wasm_gen.wasm.
+// Supports both:
+//   1. CLI mode (called from reactive_kdm_test.kd):
+//      node examples/reactive_kdm/client_test.mjs <island.js> <kdb_b64_a> <kdb_b64_b> <sse_b64_snap> [wasm_gen.wasm]
+//   2. Standalone `node --test examples/reactive_kdm/client_test.mjs`:
+//      compiles reactive_kdm artifacts with kuda into a temp dir and exercises island.js + wasm_gen.wasm.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-const [islandPath, kdbRevAB64, kdbRevBB64, sseSnapB64] = process.argv.slice(2);
-if (!islandPath || !kdbRevAB64 || !kdbRevBB64 || !sseSnapB64) {
-  throw new Error("usage: client_test.mjs <island.js> <kdb_b64_a> <kdb_b64_b> <sse_b64_snap>");
-}
-
+async function runClientSuite(islandPath, kdbRevAB64, kdbRevBB64, sseSnapB64, wasmPath) {
 const mod = await import(pathToFileURL(islandPath).href);
 for (const fn of ["createReactiveClient", "applyKdb", "hashId"]) {
   if (typeof mod[fn] !== "function") {
@@ -284,4 +290,126 @@ function b64ToBytes(b64) {
   }
 }
 
+// 12. Real freestanding wasm32 @optimistic reducer instantiation & deterministic JS fallback.
+{
+  const { root, get } = makeDom(["2", "2", "even"]);
+  const cFallback = mod.createReactiveClient({
+    root,
+    csrf: "t",
+    fetch: async () => ({ ok: false, status: 409, json: async () => ({ ok: false }) }),
+  });
+  if (cFallback.state().wasmActive !== false) {
+    throw new Error("expected wasmActive=false before loading wasm");
+  }
+  if (cFallback.applyWasmReducer(5, 1, 3) !== 8 || cFallback.applyWasmReducer(2, 2, 5) !== 0 || cFallback.applyWasmReducer(2, 0, 9) !== 9) {
+    throw new Error("deterministic JS fallback mismatch");
+  }
+  if (wasmPath) {
+    const wasmBytes = fs.readFileSync(wasmPath);
+    const compiled = new WebAssembly.Module(wasmBytes);
+    if (WebAssembly.Module.imports(compiled).length !== 0) {
+      throw new Error("wasm_gen.wasm must have zero imports");
+    }
+    const instance = await WebAssembly.instantiate(compiled, {});
+    if (typeof instance.exports.optimistic_reduce !== "function" || typeof instance.exports.shimu_dispatch !== "function") {
+      throw new Error("wasm_gen.wasm missing expected exports");
+    }
+    const loaded = await cFallback.loadWasm(wasmBytes);
+    if (!loaded || cFallback.state().wasmActive !== true) {
+      throw new Error("loadWasm failed to activate wasm reducer");
+    }
+    if (cFallback.applyWasmReducer(5, 1, 3) !== 8 || cFallback.applyWasmReducer(2, 2, 5) !== 0 || cFallback.applyWasmReducer(2, 0, 42) !== 42) {
+      throw new Error("wasm optimistic_reduce mismatch");
+    }
+    // Verify submitAction(..., "", { op: "inc" }) uses Wasm reducer for preview and rolls back on 409.
+    let sawIncPreview = false;
+    const cWasm = mod.createReactiveClient({
+      root,
+      csrf: "t",
+      wasm: instance,
+      fetch: async () => {
+        sawIncPreview = get("tasks_total") === "3";
+        return { ok: false, status: 409, json: async () => ({ ok: false }) };
+      },
+    });
+    if (cWasm.state().wasmActive !== true) throw new Error("expected wasmActive=true with pre-instantiated wasm");
+    const rw = await cWasm.submitAction("create_task", "", { op: "inc" });
+    if (!sawIncPreview || !rw.rolledBack || get("tasks_total") !== "2") {
+      throw new Error("wasm optimistic inc preview/rollback failed: saw=" + sawIncPreview + " dom=" + get("tasks_total"));
+    }
+  }
+}
+
 console.log("REACTIVE_CLIENT_OK");
+}
+
+function makeKdbFrame(rev, ops) {
+  const enc = new TextEncoder();
+  const hashId = (s) => {
+    let h = 2166136261 >>> 0;
+    for (const b of enc.encode(s)) h = Math.imul(h ^ b, 16777619) >>> 0;
+    return h;
+  };
+  let size = 12;
+  const encoded = ops.map(([id, val]) => {
+    const vb = enc.encode(val);
+    size += 12 + vb.length;
+    return [hashId(id), vb];
+  });
+  const buf = new Uint8Array(size);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, 826426443, true);
+  dv.setUint16(4, 1 | (16 << 8), true);
+  dv.setUint16(6, encoded.length, true);
+  dv.setUint32(8, rev, true);
+  let p = 12;
+  for (const [id, vb] of encoded) {
+    dv.setUint32(p, id, true);
+    dv.setUint32(p + 4, vb.length, true);
+    dv.setUint16(p + 8, 0, true);
+    buf[p + 10] = 1;
+    buf[p + 11] = 0;
+    p += 12;
+    buf.set(vb, p);
+    p += vb.length;
+  }
+  return Buffer.from(buf).toString("base64");
+}
+
+const cliArgs = process.argv.slice(2);
+if (cliArgs.length >= 4) {
+  await runClientSuite(cliArgs[0], cliArgs[1], cliArgs[2], cliArgs[3], cliArgs[4]);
+} else {
+  test("generated reactive client and freestanding wasm32 optimistic_reduce run end-to-end", async () => {
+    const kudaBin = process.env.KUDA_BIN || "kuda";
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "shimu-client-test-"));
+    try {
+      const kdmSrc = path.resolve("examples/reactive_kdm/pages/app.kdm");
+      const outDir = path.join(tmp, "out");
+      const driver = path.join(tmp, "emit.kd");
+      fs.mkdirSync(path.join(outDir, "browser"), { recursive: true });
+      fs.writeFileSync(
+        driver,
+        `pkg main\nimport shimu.web.split\nfunc main() -> i32 uses /fs:rw {\n  var buf: [8192]u8\n  let fd = fs.open_ro(${JSON.stringify(kdmSrc)})\n  guard fd.err == 0 else { return 1 }\n  defer fs.close(fd.val)\n  let sz = fs.fsize(fd.val)\n  guard sz.err == 0 else { return 1 }\n  let rd = fs.pread(fd.val, 0u64, buf[0..sz.val as usize])\n  guard rd.err == 0 else { return 1 }\n  var plan: split.SplitPlan\n  guard split.SplitSource(b"app.kdm", buf[0..rd.val], &mut plan) else { return 2 }\n  var art: [49152]u8\n  let iw = split.EmitSplitArtifact(&plan, buf[0..rd.val], 2, art[..])\n  guard iw.err == 0 && fs.write_file(${JSON.stringify(path.join(outDir, "browser/island_gen.kd"))}, art[0..iw.val]).err == 0 else { return 3 }\n  let ww = split.EmitSplitArtifact(&plan, buf[0..rd.val], 3, art[..])\n  guard ww.err == 0 && fs.write_file(${JSON.stringify(path.join(outDir, "wasm_gen.kd"))}, art[0..ww.val]).err == 0 else { return 4 }\n  return 0\n}\n`
+      );
+      const repoRoot = path.resolve(".");
+      fs.writeFileSync(
+        path.join(tmp, "kuda.toml"),
+        `[package]\nname = "emit_client_test"\nmodule = "local/emit_client_test"\nversion = "0.1.0"\nedition = "2026"\n[dependencies]\nshimu = "github.com/odvcencio/shimu@v0.8.1"\n[replace]\n"github.com/odvcencio/shimu" = ${JSON.stringify(repoRoot)}\n[targets]\nenabled = ["bin"]\n[capabilities]\nallow = ["/fs:rw", "/fs:ro"]\n`
+      );
+      const emitBin = path.join(tmp, "emit");
+      execFileSync(kudaBin, ["build", "-o", emitBin, tmp], { stdio: "pipe" });
+      execFileSync(emitBin, [], { stdio: "pipe" });
+      const islandJs = path.join(tmp, "island.js");
+      const wasmOut = path.join(tmp, "wasm_gen.wasm");
+      execFileSync(kudaBin, ["build", "--target=browser", "--compact", "-o", islandJs, path.join(outDir, "browser/island_gen.kd")], { stdio: "pipe" });
+      execFileSync(kudaBin, ["build", "--target=wasm32", path.join(outDir, "wasm_gen.kd"), wasmOut], { stdio: "pipe" });
+      const frameA = makeKdbFrame(2, [["tasks_total", "5"], ["open_count", "5"], ["parity", "odd"]]);
+      const frameB = makeKdbFrame(3, [["tasks_total", "6"], ["open_count", "6"], ["parity", "even"]]);
+      await runClientSuite(islandJs, frameA, frameB, frameB, wasmOut);
+      assert.ok(fs.statSync(wasmOut).size > 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
