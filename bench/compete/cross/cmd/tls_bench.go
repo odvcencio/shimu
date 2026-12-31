@@ -301,12 +301,26 @@ func runTlsH2PersistBench(rs *runningServer, path, expectedCT string, expectedBo
 		PayloadMatch:  true,
 	}
 
+	var dialCount atomic.Int64
 	tlsCfg := makeBenchTLSConfig([]string{"h2"}, rootCAs)
 	tr := &http.Transport{
 		ForceAttemptHTTP2: true,
 		TLSClientConfig:   tlsCfg,
-		MaxIdleConns:      4,
+		MaxIdleConns:      1,
+		MaxIdleConnsPerHost: 1,
 		IdleConnTimeout:   30 * time.Second,
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialCount.Add(1)
+			d := &net.Dialer{Timeout: 5 * time.Second}
+			c, err := tls.DialWithDialer(d, network, addr, tlsCfg)
+			if err != nil {
+				return nil, err
+			}
+			if tcp, ok := c.NetConn().(*net.TCPConn); ok {
+				_ = tcp.SetNoDelay(true)
+			}
+			return c, nil
+		},
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{
@@ -354,6 +368,10 @@ func runTlsH2PersistBench(rs *runningServer, path, expectedCT string, expectedBo
 		}
 	}
 
+	if dialCount.Load() != 1 {
+		res.Error = fmt.Sprintf("h2 warmup: expected 1 TLS connection, got %d", dialCount.Load())
+		return alpn, res
+	}
 	samples := make([]float64, 0, reqs)
 	tStart := time.Now()
 	for i := 0; i < reqs; i++ {
@@ -375,11 +393,18 @@ func runTlsH2PersistBench(rs *runningServer, path, expectedCT string, expectedBo
 			}
 			continue
 		}
-		if resp.TLS == nil || verifyTLS13P256State(*resp.TLS) != nil {
+		if resp.TLS == nil || verifyTLS13P256State(*resp.TLS) != nil || resp.TLS.NegotiatedProtocol != "h2" {
 			res.TLS13Verified = false
 			res.Failed++
 			if res.Error == "" {
-				res.Error = "h2 req: TLS 1.3 verification failed"
+				res.Error = fmt.Sprintf("h2 req %d: TLS 1.3 / ALPN h2 verification failed", i)
+			}
+			continue
+		}
+		if dialCount.Load() != 1 {
+			res.Failed++
+			if res.Error == "" {
+				res.Error = fmt.Sprintf("h2 req %d: unexpected reconnect (dials=%d)", i, dialCount.Load())
 			}
 			continue
 		}
@@ -442,7 +467,7 @@ func runTlsSuite(ctx context.Context, root, nodeBin string, p Payloads, host Hos
 	}
 	defer os.RemoveAll(tmpDir)
 
-	nodeCertPath, nodeKeyPath, nodePool, certErr := generateTempP256CertPEM(tmpDir)
+	nodeCertPath, nodeKeyPath, _, certErr := generateTempP256CertPEM(tmpDir)
 	if certErr != nil {
 		rep.Results = append(rep.Results, TlsServerResult{ID: "tls_setup", Status: "failed", Error: certErr.Error()})
 		return rep, true
@@ -481,7 +506,7 @@ func runTlsSuite(ctx context.Context, root, nodeBin string, p Payloads, host Hos
 				ArtifactPath: filepath.Join("servers", "node_tls", "server.mjs"),
 			},
 			h2:        false,
-			rootCAs:   nodePool,
+			rootCAs:   nil, // equal TLS 1.3 + P-256 VerifyConnection policy across all 3 servers
 			extraArgs: []string{"--cert", nodeCertPath, "--key", nodeKeyPath},
 		},
 	}

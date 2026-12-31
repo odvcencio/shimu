@@ -33,6 +33,7 @@ struct ShardedHub {
     shards: [SHARDED_HUB_SHARDS]HubShard,
     full_shards: u64,
     total: usize,
+    next_lane: usize,
 }
 
 // EncodedFrame stores a single pre-encoded unmasked RFC 6455 server frame so
@@ -128,6 +129,48 @@ func (hub: &mut ShardedHub) Add(fd: i32, room_id: u32) -> ?usize {
         return none
     }
     return hub.AddInShard(shard, fd, room_id)
+}
+
+// AddBalanced inserts fd round-robin across the 8 disjoint 8-shard lanes
+// (0..8, 8..16, ..., 56..64) so concurrent fanout exercises all 8 par lanes
+// even at low client counts (e.g. 64/256/1,024). Existing Add() is preserved.
+func (hub: &mut ShardedHub) AddBalanced(fd: i32, room_id: u32) -> ?usize {
+    guard fd >= 0 && hub.full_shards != SHARDED_HUB_FULL_MASK else {
+        return none
+    }
+    let start_lane = hub.next_lane & 7
+    var off: usize = 0
+    while off < SHARDED_HUB_LANES {
+        let lane = (start_lane + off) & 7
+        let base = lane * SHARDED_HUB_SHARDS_PER_LANE
+        var s: usize = 0
+        while s < SHARDED_HUB_SHARDS_PER_LANE {
+            let shard = base + s
+            if (hub.full_shards & (1u64 << (shard as u64))) == 0u64 {
+                let h = hub.AddInShard(shard, fd, room_id)
+                if h.is_some() {
+                    hub.next_lane = (lane + 1) & 7
+                    return h
+                }
+            }
+            s += 1
+        }
+        off += 1
+    }
+    return none
+}
+
+// LaneCount returns the number of active clients in one 8-shard parallel lane (0..7).
+func (hub: &ShardedHub) LaneCount(lane: usize) -> usize {
+    guard lane < SHARDED_HUB_LANES else {
+        return 0
+    }
+    let base = lane * SHARDED_HUB_SHARDS_PER_LANE
+    var sum: usize = 0
+    for s in 0..SHARDED_HUB_SHARDS_PER_LANE {
+        sum += hub.ShardCount(base + s)
+    }
+    return sum
 }
 
 // AddInShard inserts fd into a specific shard in O(1) time.
@@ -572,16 +615,22 @@ func (hub: &mut ShardedHub) BroadcastEncodedParallel8DropFailed(frame: &EncodedF
 }
 
 func ShardedLaneRangeValid(start_shard: u64, end_shard: u64, total_shards: u64, lane_cap: u64) -> bool {
-    return total_shards == 64u64 && lane_cap == 512u64 && start_shard < end_shard && end_shard <= total_shards
+    return total_shards == 64u64 && lane_cap == 512u64 && ((start_shard == 0u64 && end_shard == 8u64) || (start_shard == 8u64 && end_shard == 16u64) || (start_shard == 16u64 && end_shard == 24u64) || (start_shard == 24u64 && end_shard == 32u64) || (start_shard == 32u64 && end_shard == 40u64) || (start_shard == 40u64 && end_shard == 48u64) || (start_shard == 48u64 && end_shard == 56u64) || (start_shard == 56u64 && end_shard == 64u64))
+}
+
+func ShardedLanesDisjoint(s1: u64, e1: u64, s2: u64, e2: u64) -> bool {
+    return e1 <= s2 || e2 <= s1
 }
 
 // Disjoint 8-lane ranges (0..8, 8..16, ..., 56..64) and 512-slot lane buffers
 // are enforced at call sites in broadcastParallel8Impl / broadcastParallel8AndClose;
-// Kuda v0.23.0's SMT solver proves the pure-comparison bounds below.
-verify "ShardedHub 8-lane partition stays within 64 shards"(start_shard: u64, end_shard: u64) {
-    verify.invariant(!ShardedLaneRangeValid(start_shard, end_shard, 64u64, 512u64) || start_shard < end_shard, "lane span is strictly non-empty")
-    verify.invariant(!ShardedLaneRangeValid(start_shard, end_shard, 64u64, 512u64) || end_shard <= 64u64, "lane end stays within 64 shards")
-    verify.invariant(!ShardedLaneRangeValid(start_shard, end_shard, 64u64, 512u64) || start_shard < 64u64, "lane start strictly below 64")
+// ShardedLaneRangeValid proves exact 8-shard width, lane alignment, upper bound,
+// and pairwise disjointness across distinct lane starts.
+verify "ShardedHub 8-lane partition covers 64 shards in disjoint 8-shard aligned spans"(s1: u64, e1: u64, s2: u64, e2: u64) {
+    verify.invariant(!ShardedLaneRangeValid(s1, e1, 64u64, 512u64) || e1 <= 64u64, "lane end stays within 64 shards")
+    verify.invariant(!ShardedLaneRangeValid(s1, e1, 64u64, 512u64) || s1 < e1, "lane span is strictly non-empty")
+    verify.invariant(!ShardedLaneRangeValid(s1, e1, 64u64, 512u64) || s1 < 64u64, "lane start strictly below 64")
+    verify.invariant(!ShardedLaneRangeValid(s1, e1, 64u64, 512u64) || !ShardedLaneRangeValid(s2, e2, 64u64, 512u64) || s1 == s2 || ShardedLanesDisjoint(s1, e1, s2, e2), "distinct aligned 8-shard lanes are strictly disjoint")
 }
 
 func ShardedFrameBoundsValid(hdr_len: u64, payload_len: u64, total_len: u64, max_cap: u64) -> bool {

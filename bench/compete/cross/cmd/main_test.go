@@ -264,9 +264,9 @@ func TestWsFanoutHelpers(t *testing.T) {
 
 func TestAggregateColdBurstsMedian(t *testing.T) {
 	rounds := []ColdBurstResult{
-		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 1000, ElapsedMS: 128, LaunchSkewMaxUS: 900, Latency: LatencyStats{P99US: 9000}},
-		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 3000, ElapsedMS: 42, LaunchSkewMaxUS: 500, Latency: LatencyStats{P99US: 5000}},
-		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 2000, ElapsedMS: 64, LaunchSkewMaxUS: 700, Latency: LatencyStats{P99US: 7000}},
+		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 1000, ElapsedMS: 128, LaunchSkewMaxUS: 900, Latency: LatencyStats{MinUS: 800, P50US: 5000, P95US: 8000, P99US: 9000, MaxUS: 10000}},
+		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 3000, ElapsedMS: 42, LaunchSkewMaxUS: 500, Latency: LatencyStats{MinUS: 400, P50US: 2000, P95US: 4000, P99US: 5000, MaxUS: 5500}},
+		{Path: "/health", Connections: 128, Attempted: 128, Completed: 128, Complete: true, PayloadMatch: true, ReqPerSec: 2000, ElapsedMS: 64, LaunchSkewMaxUS: 700, Latency: LatencyStats{MinUS: 600, P50US: 3500, P95US: 6000, P99US: 7000, MaxUS: 7500}},
 	}
 	agg := aggregateColdBursts(rounds)
 	if !agg.Complete || agg.Rounds != 3 {
@@ -280,6 +280,12 @@ func TestAggregateColdBurstsMedian(t *testing.T) {
 	}
 	if agg.MedianSkewUS != 700 || agg.LaunchSkewMaxUS != 700 {
 		t.Fatalf("skew median: got %.0f / %.0f want 700", agg.MedianSkewUS, agg.LaunchSkewMaxUS)
+	}
+	if !(agg.Latency.MinUS <= agg.Latency.P50US && agg.Latency.P50US <= agg.Latency.P95US && agg.Latency.P95US <= agg.Latency.P99US && agg.Latency.P99US <= agg.Latency.MaxUS) {
+		t.Fatalf("incoherent median latency percentiles: %+v", agg.Latency)
+	}
+	if agg.Latency.P50US != 3500 || agg.Latency.MaxUS != 7500 {
+		t.Fatalf("expected latency from median throughput round (2000 rps), got %+v", agg.Latency)
 	}
 }
 

@@ -1013,19 +1013,32 @@ func aggregateColdBursts(rounds []ColdBurstResult) ColdBurstResult {
 		}
 	}
 	if agg.Complete && len(rpsVals) == len(rounds) {
+		order := make([]int, len(rounds))
+		for i := range rounds {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			if rounds[a].ReqPerSec < rounds[b].ReqPerSec {
+				return -1
+			}
+			if rounds[a].ReqPerSec > rounds[b].ReqPerSec {
+				return 1
+			}
+			return 0
+		})
+		medRound := rounds[order[len(order)/2]]
 		slices.Sort(rpsVals)
 		slices.Sort(p99Vals)
 		slices.Sort(skewVals)
 		slices.Sort(elapsedVals)
-		agg.ReqPerSec = median(rpsVals)
+		agg.ReqPerSec = medRound.ReqPerSec
 		agg.MinReqPerSec = rpsVals[0]
 		agg.MaxReqPerSec = rpsVals[len(rpsVals)-1]
-		agg.MedianP99US = median(p99Vals)
-		agg.MedianSkewUS = median(skewVals)
-		agg.LaunchSkewMaxUS = agg.MedianSkewUS
-		agg.ElapsedMS = median(elapsedVals)
-		agg.Latency = rounds[0].Latency
-		agg.Latency.P99US = agg.MedianP99US
+		agg.MedianP99US = medRound.Latency.P99US
+		agg.MedianSkewUS = medRound.LaunchSkewMaxUS
+		agg.LaunchSkewMaxUS = medRound.LaunchSkewMaxUS
+		agg.ElapsedMS = medRound.ElapsedMS
+		agg.Latency = medRound.Latency
 	}
 	return agg
 }

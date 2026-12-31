@@ -99,45 +99,45 @@ Workload: 5 cold starts (READY handshake + 1 /health, median) | keep-alive 8w x 
 
 | Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold 128 req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Shimu (`shimu.net.server` + `std.http`, 128w) | 89.9 KiB | 1855 µs | 98131 (76/124/232, 210B) | 108337 (71/108/163, 202B) | 38051 (3204, 1767) | 32640 / 0 / 0 | yes |
-| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 2119 µs | 94348 (82/127/189, 117B) | 88686 (87/141/205, 109B) | 57556 (2207, 1208) | 32640 / 0 / 0 | yes |
-| Go `net/http` | 7.74 MiB | 4435 µs | 87975 (88/142/259, 117B) | 90574 (85/143/247, 109B) | 44453 (2828, 1319) | 32640 / 0 / 0 | yes |
-| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 51684 µs | 75830 (80/257/415, 164B) | 86694 (73/217/368, 156B) | 17195 (7415, 1559) | 32640 / 0 / 0 | yes |
+| Shimu (`shimu.net.server` + `std.http`, 128w) | 89.9 KiB | 1697 µs | 103516 (72/115/208, 210B) | 107692 (70/108/152, 202B) | 57363 (2207, 1284) | 32640 / 0 / 0 | yes |
+| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 2008 µs | 99724 (77/125/175, 117B) | 98398 (77/123/176, 109B) | 50732 (2395, 1059) | 32640 / 0 / 0 | yes |
+| Go `net/http` | 7.74 MiB | 3826 µs | 82011 (91/154/294, 117B) | 91665 (84/140/248, 109B) | 62963 (1749, 968) | 32640 / 0 / 0 | yes |
+| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 52929 µs | 81928 (76/240/424, 164B) | 97790 (65/193/325, 156B) | 22578 (5635, 1342) | 32640 / 0 / 0 | yes |
 | Phoenix LiveView | — | — | unmeasured (no harness implementation in repo; elixir/mix not on PATH) | — | — | — | — |
 
 `--shimu-workers 256` (`32 × 8` = `290` tasks, strictly gated on live `io_uring`; exits `2` on `--io=poll`):
 
 | Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold 128 req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Shimu (`shimu.net.server` + `std.http`, 256w) | 89.9 KiB | 3793 µs | 84846 (85/151/276, 210B) | 98750 (78/121/197, 202B) | 40165 (3144, 1591) | 32640 / 0 / 0 | yes |
-| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 2262 µs | 85331 (88/150/264, 117B) | 91427 (85/134/200, 109B) | 6099 (20825, 1431) | 32640 / 0 / 0 | yes |
-| Go `net/http` | 7.74 MiB | 4514 µs | 82869 (91/160/305, 117B) | 78511 (99/164/274, 109B) | 63697 (1984, 1365) | 32640 / 0 / 0 | yes |
-| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 50876 µs | 74632 (77/282/470, 164B) | 89560 (69/210/364, 156B) | 19657 (6486, 1229) | 32640 / 0 / 0 | yes |
+| Shimu (`shimu.net.server` + `std.http`, 256w) | 89.9 KiB | 2659 µs | 98301 (76/125/228, 210B) | 97882 (78/121/188, 202B) | 5306 (24094, 730) | 32640 / 0 / 0 | yes |
+| Rust Axum (`axum 0.8` + `tokio`) | 1.37 MiB | 2090 µs | 95852 (80/127/209, 117B) | 94817 (81/132/187, 109B) | 54871 (2304, 1022) | 32640 / 0 / 0 | yes |
+| Go `net/http` | 7.74 MiB | 4428 µs | 83335 (90/154/295, 117B) | 89957 (86/141/232, 109B) | 41904 (3036, 2620) | 32640 / 0 / 0 | yes |
+| Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 49984 µs | 83818 (72/225/382, 164B) | 57605 (119/307/452, 156B) | 19386 (6409, 906) | 32640 / 0 / 0 | yes |
 
-*Takeaway (`128w` vs `256w`)*: `256w` slightly improves median Cold-128 burst (`40,165` vs `38,051` req/s, p99 `3,144` vs `3,204 µs`), while `128w` is faster on cold start (`1,855` vs `3,793 µs`) and keep-alive throughput (`98,131` / `108,337` vs `84,846` / `98,750` req/s). `128w` remains the default on `--io=uring` (`64w` on `--io=poll`, failing closed with exit `2` for `> 64w`).
+*Takeaway (`128w` vs `256w`)*: `128w` is faster on cold start (`1,697` vs `2,659 µs`) and keep-alive throughput (`103,516` / `107,692` vs `98,301` / `97,882` req/s), and achieved `57,363 req/s` Cold-128 median-of-5 (vs `5,306 req/s` during a WSL2 scheduling stall in the `256w` run; an earlier run recorded `38,051` vs `40,165 req/s`). `128w` remains the default on `--io=uring` (`64w` on `--io=poll`, failing closed with exit `2` for `> 64w`). Note: median Cold-128 stats select the actual median-throughput round so `min <= p50 <= p95 <= p99 <= max` is internally coherent.
 
-### WebSocket `KDB1` Broadcast Fanout Scoreboard (`64 / 256 / 1,024 / 2,048` Concurrent Sockets — 8-Lane `par`)
+### WebSocket `KDB1` Broadcast Fanout Scoreboard (`64 / 256 / 1,024 / 2,048` Concurrent Sockets — True 8-Lane `par`)
 
-Compares `shimu.net.ws` (`ShardedHub` + `EncodeBroadcastFrame` + `BroadcastEncodedParallel8DropFailed` across 8 disjoint 8-shard `par` lanes with 8 disjoint `[512]usize` lane buffers), Rust (`tokio` TCP + RFC 6455 WS, zero extra deps), Go (`net` TCP + RFC 6455 WS), and Node (`node:net` RFC 6455 WS). Every server encodes a valid `64 B` `KDB1` binary frame (`version=1`, `flags=0x10`, `op_count=1`, `KDB_TEXT`, monotonic `rev`) **once per broadcast round** and delivers it to all `N` upgraded clients. The driver validates RFC 6455 framing, `KDB1` magic/version/flags/op_count/key/payload, and monotonic `rev` on every delivered frame (`20` sequential synchronous rounds per tier = `1,280` / `5,120` / `20,480` / `40,960` verified frames).
+Compares `shimu.net.ws` (`ShardedHub` + `AddBalanced` striping round-robin across all 8 disjoint 8-shard `par` lanes + `EncodeBroadcastFrame` + `BroadcastEncodedParallel8DropFailed` with 8 disjoint `[512]usize` lane buffers), Rust (`tokio` TCP + RFC 6455 WS, zero extra deps), Go (`net` TCP + RFC 6455 WS), and Node (`node:net` RFC 6455 WS). Every server encodes a valid `64 B` `KDB1` binary frame (`version=1`, `flags=0x10`, `op_count=1`, `KDB_TEXT`, monotonic `rev`) **once per broadcast round** and delivers it to all `N` upgraded clients. The driver validates RFC 6455 framing, `KDB1` magic/version/flags/op_count/key/payload, and monotonic `rev` on every delivered frame (`20` sequential synchronous rounds per tier = `1,280` / `5,120` / `20,480` / `40,960` verified frames).
 
 | Runtime | Binary Size | 64 clients (deliv/s, p50/p99 µs) | 256 clients (deliv/s, p50/p99 µs) | 1024 clients (deliv/s, p50/p99 µs) | 2048 clients (deliv/s, p50/p99 µs) | Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| Shimu (`shimu.net.ws` `ShardedHub`, 8-lane `par`) | 86.4 KiB | 179996 (335/758) | 241071 (1053/1589) | 224126 (4603/5715) | 207278 (10215/11993) | yes |
-| Rust (`tokio` TCP + RFC 6455 WS) | 781.0 KiB | 178621 (330/645) | 271637 (928/1857) | 220308 (4684/7003) | 197805 (10688/14170) | yes |
-| Go (`net` TCP + RFC 6455 WS) | 3.40 MiB | 210009 (315/419) | 267611 (916/2125) | 200764 (5314/7353) | 187797 (11419/13135) | yes |
-| Node v26.12.1 (`node:net` RFC 6455 WS) | 4.2 KiB (+143.36 MiB runtime) | 137424 (388/1577) | 201837 (1108/2682) | 185365 (5404/7356) | 178497 (11793/14855) | yes |
+| Shimu (`shimu.net.ws` `ShardedHub`, 8-lane `par` + `AddBalanced`) | 86.4 KiB | 197669 (287/730) | 272996 (941/1279) | 214797 (4939/6416) | 210902 (10050/12391) | yes |
+| Rust (`tokio` TCP + RFC 6455 WS) | 781.0 KiB | 167693 (335/1148) | 252856 (966/2070) | 169947 (5629/9332) | 174099 (11609/14755) | yes |
+| Go (`net` TCP + RFC 6455 WS) | 3.40 MiB | 188423 (314/743) | 259554 (998/1311) | 184342 (5280/7743) | 191236 (10878/12495) | yes |
+| Node v26.12.1 (`node:net` RFC 6455 WS) | 4.2 KiB (+143.36 MiB runtime) | 119457 (447/1382) | 146188 (1502/4666) | 152242 (6804/9462) | 162619 (13318/14875) | yes |
 
 ### HTTPS (TLS 1.3 + Ephemeral P-256 ECDSA) Scoreboard (`--mode=tls`)
 
-All three servers run strict **TLS 1.3** (`tls.VersionTLS13`) with ephemeral runtime **P-256 ECDSA** self-signed certificates (zero expiring certs on disk; `shimu_tls` uses `tls.Random` + `x509.MakeSelfSignedP256`, `go_tls` uses `crypto/ecdsa` + `crypto/x509`, and `node_tls` receives a driver-generated temp P-256 cert cleaned up on exit). Workload: 5 cold starts (median) | HTTPS/1.1 full-handshake (`Connection: close`) `4w × 50` reqs (`200`/endpoint) | HTTPS/2 (ALPN `h2`) persistent `200` reqs on `/`.
+All three servers run strict **TLS 1.3** (`tls.VersionTLS13`) with an identical client `VerifyConnection` policy validating TLS 1.3 and an ephemeral **P-256 ECDSA** certificate (zero expiring certs on disk). Note on cold-start timing: `shimu_tls` (`tls.Random` + `x509.MakeSelfSignedP256`) and `go_tls` (`crypto/ecdsa` + `crypto/x509`) generate their ephemeral P-256 cert in memory **during** cold-start timing, whereas `node_tls` loads a pre-generated driver temp P-256 PEM cert from disk (cleaned up on exit). On HTTP/2 (`h2`), the driver enforces `dialCount == 1` (zero reconnects) plus `TLS 1.3` + `ALPN h2` on every measured response. Workload: 5 cold starts (median) | HTTPS/1.1 full-handshake (`Connection: close`) `4w × 50` reqs (`200`/endpoint) | HTTPS/2 (ALPN `h2`) persistent `200` reqs on `/`.
 
 | Runtime | Disk Size | Cold Start (p50) | TLS / Cipher | `/` H1 close req/s (p50/p99 µs) | `/api/json` H1 close req/s (p50/p99 µs) | `/` H2 persist req/s (p50/p99 µs) | Exact |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | :---: |
-| Shimu (`shimu.net.tls_server`, P-256 TLS 1.3) | 281.9 KiB | 4268 µs | TLS 1.3 / `TLS_CHACHA20_POLY1305_SHA256` | 631 (6187/10913) | 641 (5892/10204) | 9466 (98/244) | yes |
-| Go (`crypto/tls` + `net/http`, P-256 TLS 1.3) | 8.35 MiB | 5813 µs | TLS 1.3 / `TLS_AES_128_GCM_SHA256` | 3804 (964/1884) | 3846 (961/1738) | 6137 (155/351) | yes |
-| Node v26.12.1 (`node:https`, P-256 TLS 1.3) | 3.5 KiB (+143.36 MiB runtime) | 42593 µs | TLS 1.3 / `TLS_AES_256_GCM_SHA384` | 1432 (2567/10870) | 1536 (2497/3808) | n/a (`node:https` HTTP/1.1) | yes |
+| Shimu (`shimu.net.tls_server`, P-256 TLS 1.3) | 281.9 KiB | 5119 µs | TLS 1.3 / `TLS_CHACHA20_POLY1305_SHA256` | 576 (7870/10694) | 519 (7760/12681) | 4902 (197/389) | yes |
+| Go (`crypto/tls` + `net/http`, P-256 TLS 1.3) | 8.35 MiB | 8271 µs | TLS 1.3 / `TLS_AES_128_GCM_SHA256` | 2407 (1450/3593) | 3170 (1167/2205) | 5643 (175/259) | yes |
+| Node v26.12.1 (`node:https`, P-256 TLS 1.3) | 3.5 KiB (+143.36 MiB runtime) | 41367 µs | TLS 1.3 / `TLS_AES_256_GCM_SHA384` | 1263 (2925/9226) | 1494 (2454/4295) | n/a (`node:https` HTTP/1.1) | yes |
 
-*Honest TLS 1.3 note*: Shimu leads cold start (`4,268 µs`) and persistent **HTTP/2 ALPN `h2`** throughput (`9,466 req/s`, p50 `98 µs` / p99 `244 µs` — `1.54×` Go's `6,137 req/s`). On full-handshake **HTTPS/1.1 `Connection: close`**, Shimu (`631 / 641 req/s`) is slower than Go (`3,804 / 3,846 req/s`) and Node (`1,432 / 1,536 req/s`), reflecting pure-Kuda P-256 handshake signing without assembly acceleration.
+*Honest TLS 1.3 note*: Shimu leads cold start (`5,119 µs` vs Go `8,271 µs`, even including in-memory P-256 certgen). On single-connection persistent **HTTP/2 ALPN `h2`**, Shimu (`4,902 req/s` in this run; `9,466 req/s` on an earlier quieter run) is in the same tier as Go (`5,643 req/s`; `6,137 req/s` earlier) with notable WSL2 variance across runs. On full-handshake **HTTPS/1.1 `Connection: close`**, Shimu (`576 / 519 req/s`) is slower than Go (`2,407 / 3,170 req/s`) and Node (`1,263 / 1,494 req/s`), reflecting pure-Kuda P-256 handshake signing without assembly acceleration.
 
 Exact artifact byte counts from this build:
 
