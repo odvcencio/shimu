@@ -19,7 +19,7 @@ export NODE_BIN="$(command -v node)"
 # Full HTTP/1.1 benchmark (default hardened headers, Shimu 128w on --io=uring / 64w on --io=poll)
 ./bench/compete/cross/bin/crossbench --root ./bench/compete/cross
 
-# Equal-header parity comparison (Shimu --minimal-headers: omits 3 default security headers)
+# Minimal-header mode (Shimu --minimal-headers: 104B/96B vs Axum/Go 117B/109B default)
 ./bench/compete/cross/bin/crossbench --root ./bench/compete/cross --minimal-headers
 
 # WebSocket KDB1 broadcast fanout benchmark (64 / 256 / 1,024 concurrent sockets)
@@ -100,9 +100,9 @@ Workload: 5 cold starts (READY handshake + 1 /health, median) | keep-alive 8w x 
 | Node v26.12.1 `node:http` | 2.6 KiB (+143.36 MiB runtime) | 66358 µs | 56755 (105/331/559, 164B) | 64855 (96/289/433, 156B) | 10646 (11929, 1496) | 32128 / 0 / 0 | yes |
 | Phoenix LiveView | — | — | unmeasured (no harness implementation in repo; elixir/mix not on PATH) | — | — | — | — |
 
-### HTTP/1.1 Loopback Scoreboard — Equal-Header Parity (`shimu_srv --workers 128 --minimal-headers`)
+### HTTP/1.1 Loopback Scoreboard — Minimal-Header Mode (`shimu_srv --workers 128 --minimal-headers`)
 
-Omits Shimu's 3 default security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) while retaining strict prepare-time CRLF/MIME/status validation and `Content-Type` / `Content-Length` / `Connection` headers (`104B` `/` and `96B` `/api/json`, smaller than Axum/Go's `117B` / `109B` because `shimu_srv` omits `Date:`):
+Omits Shimu's 3 default security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) while retaining strict prepare-time CRLF/MIME/status validation and `Content-Type` / `Content-Length` / `Connection` headers. Note: this is **minimal-header mode** (`104B` `/` and `96B` `/api/json`), **not** strict equal-header parity, because Go/Axum emit `Date:` (`117B` / `109B` default):
 
 | Framework | Disk Size | Cold Start (p50) | `/` req/s (p50/p95/p99 µs, hdr) | `/api/json` req/s (p50/p95/p99 µs, hdr) | Cold 128 req/s (p99 µs, skew µs) | Ok / Fail / Skip | Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |

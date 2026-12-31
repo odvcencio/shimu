@@ -155,6 +155,11 @@ type Report struct {
 	Results        []ServerResult `json:"results"`
 }
 
+type CombinedReport struct {
+	HTTP     Report         `json:"http"`
+	WsFanout WsFanoutReport `json:"ws_fanout"`
+}
+
 type Payloads struct {
 	IndexHTML []byte
 	APIJSON   []byte
@@ -1129,7 +1134,7 @@ func formatMarkdown(rep Report) string {
 	fmt.Fprintf(&b, "- **Payloads**: `/` = %d B (`text/html; charset=utf-8`), `/api/json` = %d B (`application/json`), `/health` = %d B (`text/plain; charset=utf-8`)\n",
 		rep.PayloadBytes["/"], rep.PayloadBytes["/api/json"], rep.PayloadBytes["/health"])
 	if rep.MinimalHeaders {
-		fmt.Fprintf(&b, "- **Mode**: equal-body verification with parity headers (`shimu_srv --minimal-headers`, omitting baseline security headers; exact header byte counts shown per endpoint)\n")
+		fmt.Fprintf(&b, "- **Mode**: equal-body benchmark in minimal-header mode (`shimu_srv --minimal-headers`: 104B/96B vs Axum/Go 117B/109B default; exact header byte counts shown per endpoint)\n")
 	} else {
 		fmt.Fprintf(&b, "- **Mode**: equal-body verification with framework-default headers (exact response header byte counts shown per endpoint)\n")
 	}
@@ -1207,7 +1212,11 @@ func main() {
 		coldBurst = 32
 		wsRounds = 5
 	}
-	if *wsRoundsFlag > 0 {
+	if *wsRoundsFlag != 0 {
+		if *wsRoundsFlag < 1 || *wsRoundsFlag > maxWsRounds {
+			fmt.Fprintf(os.Stderr, "crossbench: invalid --ws-rounds %d (must be 1..%d)\n", *wsRoundsFlag, maxWsRounds)
+			os.Exit(2)
+		}
 		wsRounds = *wsRoundsFlag
 	}
 
@@ -1292,6 +1301,14 @@ func main() {
 			shimuWorkers = 64
 		}
 	}
+	if shimuWorkers != 64 && shimuWorkers != 128 {
+		fmt.Fprintf(os.Stderr, "crossbench: invalid --shimu-workers %d (must be 64 or 128)\n", shimuWorkers)
+		os.Exit(2)
+	}
+	if manifestOK && shimuIOMode == "poll" && shimuWorkers > 64 {
+		fmt.Fprintf(os.Stderr, "crossbench: shimu_srv built with --io=poll supports max 64 workers (got %d)\n", shimuWorkers)
+		os.Exit(2)
+	}
 	shimuArgs := []string{"--workers", strconv.Itoa(shimuWorkers)}
 	if *minimalHeadersFlag {
 		shimuArgs = append(shimuArgs, "--minimal-headers")
@@ -1368,17 +1385,6 @@ func main() {
 		rep.Results = append(rep.Results, res)
 	}
 
-	if *jsonFlag {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(rep); err != nil {
-			fmt.Fprintf(os.Stderr, "crossbench: encode json: %v\n", err)
-			os.Exit(2)
-		}
-	} else {
-		fmt.Print(formatMarkdown(rep))
-	}
-
 	if mode == "all" {
 		tiers, err := parseClientTiers(*wsClientsFlag)
 		if err != nil {
@@ -1389,10 +1395,27 @@ func main() {
 		if wsFailed {
 			anyFailed = true
 		}
-		if !*jsonFlag {
+		if *jsonFlag {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(CombinedReport{HTTP: rep, WsFanout: wsRep}); err != nil {
+				fmt.Fprintf(os.Stderr, "crossbench: encode json: %v\n", err)
+				os.Exit(2)
+			}
+		} else {
+			fmt.Print(formatMarkdown(rep))
 			fmt.Println()
 			fmt.Print(formatWsFanoutMarkdown(wsRep))
 		}
+	} else if *jsonFlag {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			fmt.Fprintf(os.Stderr, "crossbench: encode json: %v\n", err)
+			os.Exit(2)
+		}
+	} else {
+		fmt.Print(formatMarkdown(rep))
 	}
 
 	if anyFailed {

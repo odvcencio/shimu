@@ -68,10 +68,36 @@ func handleSlot(handle: usize) -> usize {
     return handle & 63
 }
 
+func frameHeaderLen(payload_len: usize) -> usize {
+    if payload_len < 126 {
+        return 2
+    }
+    if payload_len <= 65535 {
+        return 4
+    }
+    return 10
+}
+
 // EncodeBroadcastFrame encodes a single FIN=1 unmasked RFC 6455 server frame
 // into a fixed stack-friendly struct for reuse across all target clients.
+// Rejects continuation opcode, reserved opcodes, control frames >125 B, and
+// payloads exceeding SHARDED_HUB_FRAME_SIZE.
 func EncodeBroadcastFrame(op: u8, data: []u8) -> EncodedFrame {
     var frame: EncodedFrame
+    guard isValidOpcode(op) && op != WS_OP_CONT else {
+        return frame
+    }
+    if isControlOpcode(op) && data.len > 125 {
+        return frame
+    }
+    let hdrLen = frameHeaderLen(data.len)
+    guard hdrLen <= SHARDED_HUB_FRAME_SIZE && data.len <= SHARDED_HUB_FRAME_SIZE - hdrLen else {
+        return frame
+    }
+    let totalLen = hdrLen + data.len
+    guard ShardedFrameBoundsValid(hdrLen as u64, data.len as u64, totalLen as u64, SHARDED_HUB_FRAME_SIZE as u64) else {
+        return frame
+    }
     let n = EncodeFrame(frame.buf[..], true, op, data, b"")
     guard n > 0 && n <= SHARDED_HUB_FRAME_SIZE else {
         return frame
@@ -238,9 +264,10 @@ func (hub: &ShardedHub) BroadcastShardEncoded(shard: usize, frame: &EncodedFrame
     return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
 }
 
-// BroadcastEncodedWithTimeout fans out a single pre-encoded frame to every
-// active client across all shards without re-encoding headers per client.
-func (hub: &ShardedHub) BroadcastEncodedWithTimeout(frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+// BroadcastAllCollectFailed writes a single pre-encoded frame to every active
+// client across all shards, recording failed handles in failed_out so callers
+// can close and Remove broken sockets before sending again.
+func (hub: &ShardedHub) BroadcastAllCollectFailed(frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
     guard frame.IsValid() else {
         return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
     }
@@ -255,6 +282,9 @@ func (hub: &ShardedHub) BroadcastEncodedWithTimeout(frame: &EncodedFrame, timeou
             if writeFrameAll(fd, packet, timeout_ms) {
                 sent += 1
             } else {
+                if failed < failed_out.len {
+                    failed_out[failed] = makeHandle(s, slot)
+                }
                 failed += 1
             }
             mask &= mask - 1u64
@@ -263,15 +293,10 @@ func (hub: &ShardedHub) BroadcastEncodedWithTimeout(frame: &EncodedFrame, timeou
     return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
 }
 
-// BroadcastEncoded writes a single pre-encoded frame to all active clients
-// with a non-blocking immediate write attempt (timeout_ms = 0).
-func (hub: &ShardedHub) BroadcastEncoded(frame: &EncodedFrame) -> BroadcastStats uses /net:rw {
-    return hub.BroadcastEncodedWithTimeout(frame, 0)
-}
-
-// BroadcastRoomEncoded writes a single pre-encoded frame only to active clients
-// belonging to room_id.
-func (hub: &ShardedHub) BroadcastRoomEncoded(room_id: u32, frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+// BroadcastRoomCollectFailed writes a single pre-encoded frame to active clients
+// in room_id, recording failed handles in failed_out so callers can close and
+// Remove broken sockets cleanly.
+func (hub: &ShardedHub) BroadcastRoomCollectFailed(room_id: u32, frame: &EncodedFrame, timeout_ms: i32, mut failed_out: []mut usize) -> BroadcastStats uses /net:rw {
     guard frame.IsValid() else {
         return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
     }
@@ -287,6 +312,9 @@ func (hub: &ShardedHub) BroadcastRoomEncoded(room_id: u32, frame: &EncodedFrame,
                 if writeFrameAll(fd, packet, timeout_ms) {
                     sent += 1
                 } else {
+                    if failed < failed_out.len {
+                        failed_out[failed] = makeHandle(s, slot)
+                    }
                     failed += 1
                 }
             }
@@ -296,20 +324,79 @@ func (hub: &ShardedHub) BroadcastRoomEncoded(room_id: u32, frame: &EncodedFrame,
     return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
 }
 
-func ShardedFrameBoundsValid(hdr_len: u64, payload_len: u64, buf_cap: u64) -> bool {
-    return buf_cap > 0u64 && buf_cap <= 65536u64 && hdr_len <= 14u64 && payload_len <= 4096u64 && hdr_len + payload_len <= buf_cap
+// RemoveAndCloseFailed closes the socket and removes every recorded handle from
+// the hub so subsequent broadcasts never append onto a partial frame.
+func (hub: &mut ShardedHub) RemoveAndCloseFailed(failed_handles: []usize, count: usize) uses /net:rw {
+    var limit = count
+    if limit > failed_handles.len {
+        limit = failed_handles.len
+    }
+    for i in 0..limit {
+        let h = failed_handles[i]
+        let fd = hub.GetFd(h)
+        if fd >= 0 {
+            net.close(fd)
+        }
+        hub.Remove(h)
+    }
 }
 
-verify "ShardedHub frame encoding and capacity bounds"(hdr_len: u64, payload_len: u64, buf_cap: u64) {
-    var hdr = hdr_len
-    if hdr > buf_cap {
-        hdr = buf_cap
+// BroadcastEncodedDropFailed fans out a single pre-encoded frame to all active
+// clients and immediately closes & deregisters any socket whose write fails or
+// is partial, preventing subsequent broadcasts from corrupting framing.
+func (hub: &mut ShardedHub) BroadcastEncodedDropFailed(frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+    guard frame.IsValid() else {
+        return BroadcastStats.{ encode_ok: false, sent: 0, failed: 0 }
     }
-    var avail = buf_cap - hdr
-    if avail > payload_len {
-        avail = payload_len
+    let packet = frame.buf[0..frame.len]
+    var sent: usize = 0
+    var failed: usize = 0
+    for s in 0..SHARDED_HUB_SHARDS {
+        var mask = hub.shards[s].active
+        while mask != 0u64 {
+            let slot = ctzU64(mask)
+            let fd = hub.shards[s].fds[slot]
+            if writeFrameAll(fd, packet, timeout_ms) {
+                sent += 1
+            } else {
+                net.close(fd)
+                hub.Remove(makeHandle(s, slot))
+                failed += 1
+            }
+            mask &= mask - 1u64
+        }
     }
-    verify.invariant(hdr + avail <= buf_cap, "header plus payload never exceeds frame buffer")
-    verify.invariant(avail <= payload_len, "encoded payload never exceeds input length")
-    verify.invariant(hdr <= buf_cap, "header fits in frame buffer")
+    return BroadcastStats.{ encode_ok: true, sent: sent, failed: failed }
+}
+
+// BroadcastEncodedWithTimeout fans out a single pre-encoded frame to every
+// active client across all shards without re-encoding headers per client.
+func (hub: &ShardedHub) BroadcastEncodedWithTimeout(frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+    var empty: [0]usize
+    return hub.BroadcastAllCollectFailed(frame, timeout_ms, empty[..])
+}
+
+// BroadcastEncoded writes a single pre-encoded frame to all active clients
+// with a non-blocking immediate write attempt (timeout_ms = 0).
+func (hub: &ShardedHub) BroadcastEncoded(frame: &EncodedFrame) -> BroadcastStats uses /net:rw {
+    return hub.BroadcastEncodedWithTimeout(frame, 0)
+}
+
+// BroadcastRoomEncoded writes a single pre-encoded frame only to active clients
+// belonging to room_id.
+func (hub: &ShardedHub) BroadcastRoomEncoded(room_id: u32, frame: &EncodedFrame, timeout_ms: i32) -> BroadcastStats uses /net:rw {
+    var empty: [0]usize
+    return hub.BroadcastRoomCollectFailed(room_id, frame, timeout_ms, empty[..])
+}
+
+func ShardedFrameBoundsValid(hdr_len: u64, payload_len: u64, total_len: u64, max_cap: u64) -> bool {
+    return max_cap > 0u64 && max_cap <= 65536u64 && hdr_len >= 2u64 && hdr_len <= 14u64 && hdr_len <= max_cap && payload_len <= max_cap && total_len >= hdr_len && total_len >= payload_len && total_len <= max_cap
+}
+
+verify "ShardedHub frame encoding stays strictly within SHARDED_HUB_FRAME_SIZE"(hdr_len: u64, payload_len: u64, total_len: u64) {
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || hdr_len >= 2u64, "RFC 6455 header >= 2 bytes")
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || hdr_len <= 14u64, "RFC 6455 header <= 14 bytes")
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || total_len >= hdr_len, "no overflow past header")
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || total_len >= payload_len, "no overflow past payload")
+    verify.invariant(!ShardedFrameBoundsValid(hdr_len, payload_len, total_len, 4096u64) || total_len <= 4096u64, "encoded frame never overflows SHARDED_HUB_FRAME_SIZE")
 }

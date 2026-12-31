@@ -65,8 +65,25 @@ func isSafeMime(mime: []u8) -> bool {
     return true
 }
 
+// isReservedFramingHeader rejects header names that conflict with framing or
+// content headers emitted unconditionally by FormatKeepAliveResponseWithMode.
+func isReservedFramingHeader(name: []u8) -> bool {
+    return text.EqIgnoreCaseASCII(name, b"content-length") ||
+        text.EqIgnoreCaseASCII(name, b"transfer-encoding") ||
+        text.EqIgnoreCaseASCII(name, b"connection") ||
+        text.EqIgnoreCaseASCII(name, b"content-type")
+}
+
+// isBodylessStatus reports HTTP status codes that MUST NOT carry a response body
+// (1xx informational, 204 No Content, 304 Not Modified).
+func isBodylessStatus(status: usize) -> bool {
+    return (status >= 100 && status <= 199) || status == 204 || status == 304
+}
+
 // validateExtraHeaders enforces strict CRLF-terminated `Name: value\r\n` lines,
-// rejecting bare CR/LF, empty lines (response splitting), and control chars.
+// rejecting bare CR/LF, empty lines (response splitting), control chars, and
+// conflicting framing headers (Content-Length, Transfer-Encoding, Connection,
+// Content-Type).
 func validateExtraHeaders(extra: []u8) -> bool {
     if extra.len == 0 {
         return true
@@ -80,6 +97,9 @@ func validateExtraHeaders(extra: []u8) -> bool {
             if colon == extra.len {
                 if b == 58u8 {
                     if i == lineStart {
+                        return false
+                    }
+                    if isReservedFramingHeader(extra[lineStart..i]) {
                         return false
                     }
                     colon = i
@@ -181,6 +201,7 @@ func FormatKeepAliveResponseWithMode(status: usize, mime: []u8, extraHeaders: []
     guard isSafeMime(mime) && validateExtraHeaders(extraHeaders) else {
         return 0
     }
+    let bodyless = isBodylessStatus(status)
     var pos: usize = 0
     pos = appendBytes(out, pos, b"HTTP/1.1 ")
     pos = appendUsize(out, pos, status)
@@ -192,19 +213,22 @@ func FormatKeepAliveResponseWithMode(status: usize, mime: []u8, extraHeaders: []
         pos = appendBytes(out, pos, b"\r\n")
     }
     pos = appendBytes(out, pos, extraHeaders)
-    pos = appendBytes(out, pos, b"Content-Type: ")
-    pos = appendBytes(out, pos, mime)
-    pos = appendBytes(out, pos, b"\r\nContent-Length: ")
-    pos = appendUsize(out, pos, body.len)
+    if !bodyless {
+        pos = appendBytes(out, pos, b"Content-Type: ")
+        pos = appendBytes(out, pos, mime)
+        pos = appendBytes(out, pos, b"\r\nContent-Length: ")
+        pos = appendUsize(out, pos, body.len)
+        pos = appendBytes(out, pos, b"\r\n")
+    }
     if keep_alive {
-        pos = appendBytes(out, pos, b"\r\nConnection: keep-alive\r\n\r\n")
+        pos = appendBytes(out, pos, b"Connection: keep-alive\r\n\r\n")
     } else {
-        pos = appendBytes(out, pos, b"\r\nConnection: close\r\n\r\n")
+        pos = appendBytes(out, pos, b"Connection: close\r\n\r\n")
     }
     guard pos <= out.len else {
         return 0
     }
-    if include_body {
+    if include_body && !bodyless {
         pos = appendBytes(out, pos, body)
         guard pos <= out.len else {
             return 0
@@ -227,11 +251,8 @@ func FormatKeepAliveResponse(status: usize, mime: []u8, extraHeaders: []u8, body
 func PrepareKeepAliveResponseWithMode(status: usize, mime: []u8, extraHeaders: []u8, body: []u8, mode: HeaderMode) -> PreparedResponse {
     var resp: PreparedResponse
     let keepLen = FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, true, mode, resp.keep_buf[..], true)
-    guard keepLen > 0 && keepLen <= KEEPALIVE_BUF_CAP else {
-        return resp
-    }
     let closeLen = FormatKeepAliveResponseWithMode(status, mime, extraHeaders, body, false, mode, resp.close_buf[..], true)
-    guard closeLen > 0 && closeLen <= KEEPALIVE_BUF_CAP else {
+    guard PreparedBoundsValid(keepLen as u64, closeLen as u64, KEEPALIVE_BUF_CAP as u64) else {
         return resp
     }
     resp.keep_len = keepLen
@@ -247,7 +268,7 @@ func PrepareKeepAliveResponse(status: usize, mime: []u8, extraHeaders: []u8, bod
 }
 
 func (resp: &PreparedResponse) IsValid() -> bool {
-    return resp.valid && resp.keep_len > 0 && resp.keep_len <= KEEPALIVE_BUF_CAP && resp.close_len > 0 && resp.close_len <= KEEPALIVE_BUF_CAP
+    return resp.valid && PreparedBoundsValid(resp.keep_len as u64, resp.close_len as u64, KEEPALIVE_BUF_CAP as u64)
 }
 
 func (resp: &PreparedResponse) WireLen(keep_alive: bool) -> usize {
@@ -291,10 +312,48 @@ func SendKeepAliveBytes(fd: i32, status: usize, mime: []u8, extraHeaders: []u8, 
     guard writeAllTimeout(fd, buf[0..hdrLen], KEEPALIVE_WRITE_TIMEOUT_MS) else {
         return false
     }
-    if body.len > 0 {
+    // Bodyless statuses (1xx/204/304) and HEAD never write a body over the wire.
+    if body.len > 0 && !isBodylessStatus(status) {
         return writeAllTimeout(fd, body, KEEPALIVE_WRITE_TIMEOUT_MS)
     }
     return true
+}
+
+// SendKeepAliveHead writes HTTP/1.1 headers for a HEAD request, preserving the
+// representation's Content-Length (except for bodyless statuses) without
+// sending a response body.
+func SendKeepAliveHead(fd: i32, status: usize, mime: []u8, extraHeaders: []u8, body_len: usize, keep_alive: bool) -> bool uses /net:rw {
+    var buf: [KEEPALIVE_BUF_CAP]u8
+    guard status >= 100 && status <= 999 else {
+        return false
+    }
+    guard isSafeMime(mime) && validateExtraHeaders(extraHeaders) else {
+        return false
+    }
+    let bodyless = isBodylessStatus(status)
+    var pos: usize = 0
+    pos = appendBytes(buf[..], pos, b"HTTP/1.1 ")
+    pos = appendUsize(buf[..], pos, status)
+    pos = appendBytes(buf[..], pos, b" ")
+    pos = appendBytes(buf[..], pos, statusReason(status))
+    pos = appendBytes(buf[..], pos, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n")
+    pos = appendBytes(buf[..], pos, extraHeaders)
+    if !bodyless {
+        pos = appendBytes(buf[..], pos, b"Content-Type: ")
+        pos = appendBytes(buf[..], pos, mime)
+        pos = appendBytes(buf[..], pos, b"\r\nContent-Length: ")
+        pos = appendUsize(buf[..], pos, body_len)
+        pos = appendBytes(buf[..], pos, b"\r\n")
+    }
+    if keep_alive {
+        pos = appendBytes(buf[..], pos, b"Connection: keep-alive\r\n\r\n")
+    } else {
+        pos = appendBytes(buf[..], pos, b"Connection: close\r\n\r\n")
+    }
+    guard pos <= buf.len else {
+        return false
+    }
+    return writeAllTimeout(fd, buf[0..pos], KEEPALIVE_WRITE_TIMEOUT_MS)
 }
 
 // SendKeepAlivePlain writes a text/plain; charset=utf-8 HTTP/1.1 response with
@@ -622,10 +681,9 @@ func PreparedBoundsValid(keep_len: u64, close_len: u64, max_cap: u64) -> bool {
     return max_cap > 0u64 && max_cap <= 65536u64 && keep_len > 0u64 && keep_len <= max_cap && close_len > 0u64 && close_len <= max_cap
 }
 
-verify "PreparedResponse wire lengths stay strictly within KEEPALIVE_BUF_CAP"(keep_len: u64, close_len: u64, max_cap: u64) {
-    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || max_cap > 0u64, "prepared buffer cap is positive")
-    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || keep_len <= max_cap, "keep_len bounded by cap")
-    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || close_len <= max_cap, "close_len bounded by cap")
-    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || keep_len > 0u64, "keep_len is non-empty")
-    verify.invariant(!PreparedBoundsValid(keep_len, close_len, max_cap) || close_len > 0u64, "close_len is non-empty")
+verify "PreparedResponse wire lengths stay strictly within KEEPALIVE_BUF_CAP"(keep_len: u64, close_len: u64) {
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, 2048u64) || keep_len > 0u64, "keep_len is non-empty")
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, 2048u64) || keep_len <= 2048u64, "keep_len bounded by KEEPALIVE_BUF_CAP")
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, 2048u64) || close_len > 0u64, "close_len is non-empty")
+    verify.invariant(!PreparedBoundsValid(keep_len, close_len, 2048u64) || close_len <= 2048u64, "close_len bounded by KEEPALIVE_BUF_CAP")
 }

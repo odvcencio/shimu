@@ -199,25 +199,16 @@ func TestFormatMarkdownShowsBuildFlagsWithoutKudaVersion(t *testing.T) {
 
 func TestWsFanoutHelpers(t *testing.T) {
 	// RFC 6455 test vector accept key.
-	if got := expectedWsAccept(wsTestKey); got != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+	wantAccept := "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+	if got := expectedWsAccept(wsTestKey); got != wantAccept {
 		t.Fatalf("unexpected accept key: %q", got)
 	}
-	// Valid KDB1 binary frame round-trip through readWsBinaryFrame + validateKdb1Payload.
+	// Canonical KDB1 binary frame round-trip through readWsBinaryFrame + validateKdb1Payload.
+	payload := buildCanonicalKdb1Payload(7)
 	var frame [2 + kdb1PayloadLen]byte
-	frame[0] = 0x82
+	frame[0] = 0x82 // FIN + binary opcode 2
 	frame[1] = kdb1PayloadLen
-	frame[2] = 0x4b
-	frame[3] = 0x44
-	frame[4] = 0x42
-	frame[5] = 0x31
-	frame[6] = 1
-	frame[7] = 0x10
-	frame[8] = 1
-	frame[10] = 7 // rev = 7
-	copy(frame[26:30], "node")
-	for i := 0; i < 36; i++ {
-		frame[30+i] = byte(65 + (i % 26))
-	}
+	copy(frame[2:], payload[:])
 	var out [128]byte
 	n, err := readWsBinaryFrame(bufio.NewReader(strings.NewReader(string(frame[:]))), out[:])
 	if err != nil || n != kdb1PayloadLen {
@@ -228,6 +219,31 @@ func TestWsFanoutHelpers(t *testing.T) {
 	}
 	if err := validateKdb1Payload(out[:n], 8); err == nil {
 		t.Fatalf("expected rev mismatch error")
+	}
+	// OpHeader corruption must be rejected (no skipped header bytes).
+	corrupt := out
+	corrupt[12] ^= 0x01
+	if err := validateKdb1Payload(corrupt[:n], 7); err == nil {
+		t.Fatalf("expected OpHeader mismatch error")
+	}
+	// Non-minimal 16-bit extended length must be rejected.
+	nonMinimal := []byte{0x82, 126, 0, 64}
+	nonMinimal = append(nonMinimal, payload[:]...)
+	if _, err := readWsBinaryFrame(bufio.NewReader(strings.NewReader(string(nonMinimal))), out[:]); err == nil {
+		t.Fatalf("expected error for non-minimal 16-bit ws length")
+	}
+	// Upgrade response validation requires Upgrade: websocket, Connection: Upgrade, and Sec-WebSocket-Accept.
+	goodUpgrade := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wantAccept + "\r\n\r\n"
+	if err := validateWsUpgradeResponse(bufio.NewReader(strings.NewReader(goodUpgrade)), wantAccept); err != nil {
+		t.Fatalf("good upgrade rejected: %v", err)
+	}
+	noUpgrade := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wantAccept + "\r\n\r\n"
+	if err := validateWsUpgradeResponse(bufio.NewReader(strings.NewReader(noUpgrade)), wantAccept); err == nil {
+		t.Fatalf("expected error for missing Upgrade header")
+	}
+	noConn := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " + wantAccept + "\r\n\r\n"
+	if err := validateWsUpgradeResponse(bufio.NewReader(strings.NewReader(noConn)), wantAccept); err == nil {
+		t.Fatalf("expected error for missing Connection header")
 	}
 	tiers, err := parseClientTiers("64,256,1024")
 	if err != nil || len(tiers) != 3 || tiers[0] != 64 || tiers[2] != 1024 {

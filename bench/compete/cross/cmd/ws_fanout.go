@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -22,6 +23,7 @@ const (
 	wsTestKey      = "dGhlIHNhbXBsZSBub25jZQ=="
 	kdb1Magic      = uint32(0x3142444b)
 	kdb1PayloadLen = 64
+	maxWsRounds    = 10000
 )
 
 type WsFanoutTierResult struct {
@@ -62,29 +64,32 @@ func expectedWsAccept(key string) string {
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
-func validateKdb1Payload(payload []byte, wantRev uint32) error {
-	if len(payload) != kdb1PayloadLen {
-		return fmt.Errorf("KDB1 length mismatch: got %d want %d", len(payload), kdb1PayloadLen)
-	}
-	if magic := binary.LittleEndian.Uint32(payload[0:4]); magic != kdb1Magic {
-		return fmt.Errorf("KDB1 bad magic: 0x%x", magic)
-	}
-	if payload[4] != 1 || payload[5] != 0x10 {
-		return fmt.Errorf("KDB1 bad version/flags: %d/%#x", payload[4], payload[5])
-	}
-	if opCount := binary.LittleEndian.Uint16(payload[6:8]); opCount != 1 {
-		return fmt.Errorf("KDB1 bad op_count: %d", opCount)
-	}
-	if rev := binary.LittleEndian.Uint32(payload[8:12]); rev != wantRev {
-		return fmt.Errorf("KDB1 rev mismatch: got %d want %d", rev, wantRev)
-	}
-	if string(payload[24:28]) != "node" {
-		return fmt.Errorf("KDB1 key mismatch: %q", string(payload[24:28]))
-	}
+func buildCanonicalKdb1Payload(rev uint32) [kdb1PayloadLen]byte {
+	var out [kdb1PayloadLen]byte
+	binary.LittleEndian.PutUint32(out[0:4], kdb1Magic)
+	out[4] = 1
+	out[5] = 0x10
+	binary.LittleEndian.PutUint16(out[6:8], 1)
+	binary.LittleEndian.PutUint32(out[8:12], rev)
+	binary.LittleEndian.PutUint32(out[12:16], 0x01020304) // target_id
+	binary.LittleEndian.PutUint32(out[16:20], 36)         // val_len
+	binary.LittleEndian.PutUint16(out[20:22], 4)          // key_len
+	out[22] = 1                                           // KDB_TEXT
+	out[23] = 0                                           // flags
+	copy(out[24:28], "node")
 	for i := 0; i < 36; i++ {
-		if payload[28+i] != byte(65+(i%26)) {
-			return fmt.Errorf("KDB1 value mismatch at byte %d", i)
-		}
+		out[28+i] = byte(65 + (i % 26))
+	}
+	return out
+}
+
+func validateKdb1Payload(payload []byte, wantRev uint32) error {
+	want := buildCanonicalKdb1Payload(wantRev)
+	if len(payload) != len(want) {
+		return fmt.Errorf("KDB1 length mismatch: got %d want %d", len(payload), len(want))
+	}
+	if !bytes.Equal(payload, want[:]) {
+		return fmt.Errorf("KDB1 canonical byte mismatch for rev %d", wantRev)
 	}
 	return nil
 }
@@ -107,6 +112,9 @@ func readWsBinaryFrame(br *bufio.Reader, out []byte) (int, error) {
 			return 0, err
 		}
 		length = int(binary.BigEndian.Uint16(ext[:]))
+		if length < 126 {
+			return 0, fmt.Errorf("non-minimal 16-bit ws length: %d", length)
+		}
 	} else if length == 127 {
 		return 0, fmt.Errorf("unexpected 64-bit ws length in KDB1 fanout")
 	}
@@ -117,6 +125,60 @@ func readWsBinaryFrame(br *bufio.Reader, out []byte) (int, error) {
 		return 0, err
 	}
 	return length, nil
+}
+
+func headerHasToken(val, token string) bool {
+	for _, part := range strings.Split(val, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateWsUpgradeResponse(br *bufio.Reader, wantAccept string) error {
+	status, err := br.ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(strings.TrimSpace(status), "HTTP/1.1 101") {
+		return fmt.Errorf("bad ws upgrade status: %q", strings.TrimSpace(status))
+	}
+	gotAccept := ""
+	gotUpgrade := false
+	gotConnection := false
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		trimmed := strings.TrimSuffix(line, "\r\n")
+		if trimmed == "" {
+			break
+		}
+		if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
+			k := strings.TrimSpace(trimmed[:colon])
+			v := strings.TrimSpace(trimmed[colon+1:])
+			switch {
+			case strings.EqualFold(k, "sec-websocket-accept"):
+				gotAccept = v
+			case strings.EqualFold(k, "upgrade"):
+				gotUpgrade = strings.EqualFold(v, "websocket")
+			case strings.EqualFold(k, "connection"):
+				gotConnection = gotConnection || headerHasToken(v, "upgrade")
+			}
+		}
+	}
+	if !gotUpgrade {
+		return fmt.Errorf("missing or invalid Upgrade: websocket header")
+	}
+	if !gotConnection {
+		return fmt.Errorf("missing or invalid Connection: Upgrade header")
+	}
+	if gotAccept != wantAccept {
+		return fmt.Errorf("bad Sec-WebSocket-Accept: got %q want %q", gotAccept, wantAccept)
+	}
+	return nil
 }
 
 func dialWsUpgrade(addr, wantAccept string, deadline time.Time) (net.Conn, *bufio.Reader, error) {
@@ -134,35 +196,9 @@ func dialWsUpgrade(addr, wantAccept string, deadline time.Time) (net.Conn, *bufi
 		return nil, nil, err
 	}
 	br := bufio.NewReaderSize(conn, 256)
-	status, err := br.ReadString('\n')
-	if err != nil {
+	if err := validateWsUpgradeResponse(br, wantAccept); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
-	}
-	if !strings.HasPrefix(strings.TrimSpace(status), "HTTP/1.1 101") {
-		_ = conn.Close()
-		return nil, nil, fmt.Errorf("bad ws upgrade status: %q", strings.TrimSpace(status))
-	}
-	gotAccept := ""
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			_ = conn.Close()
-			return nil, nil, err
-		}
-		trimmed := strings.TrimSuffix(line, "\r\n")
-		if trimmed == "" {
-			break
-		}
-		if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
-			if strings.EqualFold(strings.TrimSpace(trimmed[:colon]), "sec-websocket-accept") {
-				gotAccept = strings.TrimSpace(trimmed[colon+1:])
-			}
-		}
-	}
-	if gotAccept != wantAccept {
-		_ = conn.Close()
-		return nil, nil, fmt.Errorf("bad Sec-WebSocket-Accept: got %q want %q", gotAccept, wantAccept)
 	}
 	return conn, br, nil
 }
@@ -208,6 +244,10 @@ func runWsFanoutTier(ctx context.Context, spec ServerSpec, root, nodeBin string,
 		ExpectedFrames: clients * rounds,
 		ExactMatch:     true,
 	}
+	if rounds < 1 || rounds > maxWsRounds {
+		res.Error = fmt.Sprintf("invalid ws rounds %d (must be 1..%d)", rounds, maxWsRounds)
+		return res
+	}
 
 	rs, err := startServer(ctx, spec, root, nodeBin, time.Now().Add(readyTimeout))
 	if err != nil {
@@ -248,7 +288,12 @@ func runWsFanoutTier(ctx context.Context, spec ServerSpec, root, nodeBin string,
 	ctrlBR := bufio.NewReaderSize(ctrlConn, 512)
 
 	// Confirm server registered all N upgraded clients via /count before round 1.
-	_, _ = ctrlConn.Write([]byte("GET /count HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+	_ = ctrlConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := ctrlConn.Write([]byte("GET /count HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")); err != nil {
+		_ = ctrlConn.Close()
+		res.Error = fmt.Sprintf("count probe write: %v", err)
+		return res
+	}
 	gotCount, err := readPlainIntResponse(ctrlBR)
 	_ = ctrlConn.Close()
 	if err != nil || gotCount != clients {
