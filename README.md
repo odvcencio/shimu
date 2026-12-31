@@ -197,7 +197,7 @@ Everything a template does comes from ordinary Kuda packages, and you can use ea
 
 ```toml
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.10.0"
+shimu = "github.com/odvcencio/shimu@v0.11.0"
 
 [replace]
 "github.com/odvcencio/shimu" = "../shimu"
