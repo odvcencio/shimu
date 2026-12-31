@@ -6,6 +6,7 @@ pkg shimu.web.cgi
 import (
     std.math as smath
     std.render
+    std.selena
     std.stage
     std.text
 )
@@ -56,6 +57,13 @@ enum CgiError : u8 {
     GpuPackFailed = 9,
 }
 
+struct SkyView {
+    sunElevationDeg: f64,
+    sunAzimuthDeg: f64,
+    turbidity: f64,
+    enabled: bool,
+}
+
 struct CgiSession {
     state: CgiState,
     width: usize,
@@ -72,6 +80,8 @@ struct CgiSession {
     toneMap: render.ToneMapMode,
     exposureEv: f64,
     inputIsACEScg: bool,
+    denoise: bool,
+    sky: SkyView,
     lastError: CgiError,
     lastRgbaBytes: usize,
     lastExrBytes: usize,
@@ -245,6 +255,66 @@ func cgiTileCount(width: usize, height: usize, tileSize: usize) -> u32 {
     return total as u32
 }
 
+const (
+    SkyMinElevationDeg: f64 = -10.0
+    SkyMaxElevationDeg: f64 = 90.0
+    SkyMinTurbidity: f64 = 1.0
+    SkyMaxTurbidity: f64 = 20.0
+    DegToRad: f64 = 0.017453292519943295
+)
+
+@assert_fact(allocates == none)
+func DefaultSkyView() -> SkyView {
+    return SkyView.{
+        sunElevationDeg: 30.0,
+        sunAzimuthDeg: 27.5,
+        turbidity: 2.0,
+        enabled: false,
+    }
+}
+
+@assert_fact(allocates == none)
+func ClampSkyView(elevDeg: f64, azimDeg: f64, turbidity: f64) -> SkyView {
+    let el = if smath.IsFiniteF64(elevDeg) {
+        smath.ClampF64(elevDeg, SkyMinElevationDeg, SkyMaxElevationDeg)
+    } else {
+        30.0
+    }
+    var az = if smath.IsFiniteF64(azimDeg) { azimDeg } else { 27.5 }
+    while az < 0.0 {
+        az += 360.0
+    }
+    while az >= 360.0 {
+        az -= 360.0
+    }
+    let tb = if smath.IsFiniteF64(turbidity) {
+        smath.ClampF64(turbidity, SkyMinTurbidity, SkyMaxTurbidity)
+    } else {
+        2.0
+    }
+    return SkyView.{
+        sunElevationDeg: el,
+        sunAzimuthDeg: az,
+        turbidity: tb,
+        enabled: true,
+    }
+}
+
+func SkyParamsValidShifted(elevShifted: u64, azimMilli: u64, turbMilli: u64) -> bool {
+    return elevShifted <= 100000u64 && azimMilli < 360000u64 &&
+        turbMilli >= 1000u64 && turbMilli <= 20000u64
+}
+
+func SvgfCountsFit(pix: u64, rgbLen: u64, pairLen: u64, scalarLen: u64) -> bool {
+    return pix > 0u64 && pix <= 67108864u64 && rgbLen >= pix * 3u64 && pairLen >= pix * 2u64 && scalarLen >= pix
+}
+
+@assert_fact(allocates == none)
+func SvgfBuffersSufficient(width: u64, height: u64, rgbLen: u64, pairLen: u64, scalarLen: u64) -> bool {
+    return width > 0u64 && height > 0u64 && width <= 8192u64 && height <= 8192u64 &&
+        SvgfCountsFit(width * height, rgbLen, pairLen, scalarLen)
+}
+
 @assert_fact(allocates == none)
 func InitCgiSession(width: usize, height: usize, tileSize: usize, spp: u32) -> CgiSession {
     let effTile = if tileSize > 0 {
@@ -279,6 +349,8 @@ func InitCgiSession(width: usize, height: usize, tileSize: usize, spp: u32) -> C
         toneMap: render.ToneMapMode.Aces2,
         exposureEv: 0.0,
         inputIsACEScg: false,
+        denoise: false,
+        sky: DefaultSkyView(),
         lastError: if valid {
             CgiError.Ok
         } else {
@@ -287,6 +359,221 @@ func InitCgiSession(width: usize, height: usize, tileSize: usize, spp: u32) -> C
         lastRgbaBytes: 0,
         lastExrBytes: 0,
     }
+}
+
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) SetDenoise(enabled: bool) {
+    s.denoise = enabled
+}
+
+// Builds std.render.SkyParams from elevation/azimuth/turbidity view controls.
+@assert_fact(allocates == none)
+func BuildSkyParams(view: &SkyView) -> render.SkyParams {
+    let clamped = ClampSkyView(view.sunElevationDeg, view.sunAzimuthDeg, view.turbidity)
+    let el = clamped.sunElevationDeg * DegToRad
+    let az = clamped.sunAzimuthDeg * DegToRad
+    let cosEl = smath.CosF64(el)
+    var p = render.DefaultSkyParams()
+    p.sunDir = selena.Vec3.{
+        x: cosEl * smath.SinF64(az),
+        y: smath.SinF64(el),
+        z: cosEl * smath.CosF64(az),
+    }
+    p.turbidity = clamped.turbidity
+    return p
+}
+
+// Bakes a physical Nishita-style atmospheric sky envmap via std.render.BakePhysicalSkyEnv
+// and constructs its 2D CDF importance-sampling tables via std.render.EnvMapBuild.
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) BakeSkyEnv(
+    view: &SkyView,
+    width: usize,
+    height: usize,
+    mut outRgb: []mut f32,
+    mut marginalCdf: []mut f64,
+    mut conditionalCdf: []mut f64,
+    mut rowWeights: []mut f64,
+    totalWeight: &mut f64,
+) -> CgiError {
+    let rgbOpt = RgbF32Len(width, height)
+    guard rgbOpt.has_val else {
+        s.lastError = CgiError.InvalidDims
+        return CgiError.InvalidDims
+    }
+    let condNeed = height * (width + 1)
+    guard outRgb.len >= rgbOpt.val && marginalCdf.len >= height + 1 && conditionalCdf.len >= condNeed && rowWeights.len >= height else {
+        s.lastError = CgiError.BufferTooSmall
+        return CgiError.BufferTooSmall
+    }
+    let clamped = ClampSkyView(view.sunElevationDeg, view.sunAzimuthDeg, view.turbidity)
+    let params = BuildSkyParams(&clamped)
+    guard render.BakePhysicalSkyEnv(&params, width, height, outRgb) else {
+        s.lastError = CgiError.RenderFailed
+        return CgiError.RenderFailed
+    }
+    guard render.EnvMapBuild(outRgb, width, height, marginalCdf, conditionalCdf, rowWeights, totalWeight) else {
+        s.lastError = CgiError.RenderFailed
+        return CgiError.RenderFailed
+    }
+    s.sky = clamped
+    s.lastError = CgiError.Ok
+    return CgiError.Ok
+}
+
+// Runs std.render.SvgfDenoiseFrame on caller-owned FilmAovs and SvgfBuffers.
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) DenoiseBeautySvgf(
+    aovs: &render.FilmAovs,
+    mut svgf: &mut render.SvgfBuffers,
+    params: &render.SvgfParams,
+) -> CgiError {
+    guard ValidFrameDims(s.width, s.height) && svgf.width == s.width && svgf.height == s.height else {
+        s.lastError = CgiError.InvalidDims
+        return CgiError.InvalidDims
+    }
+    guard SvgfBuffersSufficient(s.width as u64, s.height as u64, svgf.noisyRgb.len as u64, svgf.motion.len as u64, svgf.depth.len as u64) else {
+        s.lastError = CgiError.BufferTooSmall
+        return CgiError.BufferTooSmall
+    }
+    let rgbOpt = RgbF32Len(s.width, s.height)
+    let pixels = s.width * s.height
+    guard rgbOpt.has_val && aovs.beauty.len >= rgbOpt.val && aovs.albedo.len >= rgbOpt.val && aovs.normal.len >= rgbOpt.val && aovs.depth.len >= pixels && aovs.cryptoId.len >= pixels else {
+        s.lastError = CgiError.BufferTooSmall
+        return CgiError.BufferTooSmall
+    }
+    guard render.SvgfValidateBuffers(svgf, params) else {
+        s.lastError = CgiError.BufferTooSmall
+        return CgiError.BufferTooSmall
+    }
+    for i in 0..rgbOpt.val {
+        svgf.noisyRgb[i] = aovs.beauty[i]
+        svgf.albedo[i] = aovs.albedo[i]
+        svgf.normal[i] = aovs.normal[i]
+    }
+    for i in 0..pixels {
+        svgf.depth[i] = aovs.depth[i]
+        svgf.objectId[i] = math.f32_bits(aovs.cryptoId[i])
+        svgf.motion[i * 2] = 0.0f32
+        svgf.motion[i * 2 + 1] = 0.0f32
+    }
+    guard render.SvgfDenoiseFrame(svgf, params) else {
+        s.lastError = CgiError.RenderFailed
+        return CgiError.RenderFailed
+    }
+    s.lastError = CgiError.Ok
+    return CgiError.Ok
+}
+
+// Encodes SVGF-denoised beauty RGB f32 into caller-owned RGBA8 via render.ApplyOpticalPost.
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) EncodeDenoisedBeautyRgba8(
+    svgf: &render.SvgfBuffers,
+    mode: render.ToneMapMode,
+    exposureEv: f64,
+    inputIsACEScg: bool,
+    mut bloomScratch: []mut f32,
+    mut outRgba8: []mut u8,
+) -> (usize, CgiError) {
+    let rgbOpt = RgbF32Len(s.width, s.height)
+    let rgbaOpt = Rgba8ByteLen(s.width, s.height)
+    guard rgbOpt.has_val && rgbaOpt.has_val && svgf.width == s.width && svgf.height == s.height else {
+        s.lastError = CgiError.InvalidDims
+        return (0, CgiError.InvalidDims)
+    }
+    guard svgf.denoisedRgb.len >= rgbOpt.val && bloomScratch.len >= rgbOpt.val && outRgba8.len >= rgbaOpt.val else {
+        s.lastError = CgiError.BufferTooSmall
+        return (0, CgiError.BufferTooSmall)
+    }
+    let effEv = if smath.IsFiniteF64(exposureEv) {
+        smath.ClampF64(exposureEv, MinExposureEv, MaxExposureEv)
+    } else {
+        0.0
+    }
+    var post = render.DefaultOpticalPostConfig(mode)
+    post.inputIsACEScg = inputIsACEScg
+    post.exposureEv = effEv
+    guard render.ApplyOpticalPost(svgf.denoisedRgb, s.width, s.height, &post, bloomScratch, outRgba8) else {
+        s.lastError = CgiError.BufferTooSmall
+        return (0, CgiError.BufferTooSmall)
+    }
+    s.SetView(AovChannel.Beauty, mode, effEv, inputIsACEScg)
+    s.lastRgbaBytes = rgbaOpt.val
+    s.lastError = CgiError.Ok
+    return (rgbaOpt.val, CgiError.Ok)
+}
+
+// Builds a deterministic chunked tile manifest via std.render.FarmBuildManifestChunked.
+@assert_fact(allocates == none)
+func BuildFarmTileManifest(
+    width: usize,
+    height: usize,
+    tileSize: usize,
+    targetSpp: u32,
+    workers: u32,
+    sampleChunk: u32,
+    mut tasks: []mut render.TileTask,
+) -> usize {
+    guard ValidFrameDims(width, height) && tileSize > 0 && targetSpp > 0u32 && workers > 0u32 else {
+        return 0
+    }
+    let cfg = render.FarmConfig.{
+        width: width as u32,
+        height: height as u32,
+        tileSize: tileSize as u32,
+        targetSamples: targetSpp,
+        workers: workers,
+        seed: 2026u32,
+        frame: 0u32,
+    }
+    return render.FarmBuildManifestChunked(&cfg, sampleChunk, tasks)
+}
+
+// Filters a manifest down to a worker shard via std.render.FarmAssignShard.
+@assert_fact(allocates == none)
+func AssignFarmWorkerShard(tasks: []render.TileTask, workerId: u32, mut out: []mut render.TileTask) -> (usize, CgiError) {
+    let res = render.FarmAssignShard(tasks, workerId, out)
+    if res.err != 0 {
+        return (0, CgiError.BufferTooSmall)
+    }
+    return (res.val, CgiError.Ok)
+}
+
+// Formats one progressive render-farm tile delta JSON payload for SSE streaming.
+func FormatTileDeltaJson(
+    tileIndex: usize,
+    totalTiles: usize,
+    workerId: u32,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    samplesTaken: u32,
+    done: bool,
+    mut out: []mut u8,
+) -> ?usize {
+    var pos: usize = 0
+    guard cgiPutBytes(out, &mut pos, b"{\"tileIndex\":") &&
+        cgiPutU64(out, &mut pos, tileIndex as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"totalTiles\":") &&
+        cgiPutU64(out, &mut pos, totalTiles as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"workerId\":") &&
+        cgiPutU64(out, &mut pos, workerId as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"x\":") &&
+        cgiPutU64(out, &mut pos, x as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"y\":") &&
+        cgiPutU64(out, &mut pos, y as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"w\":") &&
+        cgiPutU64(out, &mut pos, w as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"h\":") &&
+        cgiPutU64(out, &mut pos, h as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"samplesTaken\":") &&
+        cgiPutU64(out, &mut pos, samplesTaken as u64) &&
+        cgiPutBytes(out, &mut pos, b",\"done\":") &&
+        cgiPutBytes(out, &mut pos, if done { b"true}" } else { b"false}" }) else {
+        return none
+    }
+    return some(pos)
 }
 
 @assert_fact(allocates == none)
@@ -962,4 +1249,16 @@ verify "cgi_frame_buffer_bounds"(wIn: u16, hIn: u16, pixIn: u32, bufLenIn: u32) 
 verify "cgi_aov_code_range"(code: u64) {
     verify.invariant(!ValidAovCode(code) || code <= 9u64, "AOV enum bounded to 10 channels")
     verify.invariant(ValidAovCode(code) || code >= 10u64, "AOV out-of-range code rejected")
+}
+
+verify "cgi_svgf_and_sky_bounds"(pixIn: u32, rgbLenIn: u32, pairLenIn: u32, scalarLenIn: u32, elevShifted: u64, azimMilli: u64, turbMilli: u64) {
+    let pix = pixIn as u64
+    let rgbLen = rgbLenIn as u64
+    let pairLen = pairLenIn as u64
+    let scalarLen = scalarLenIn as u64
+    verify.invariant(!SvgfCountsFit(pix, rgbLen, pairLen, scalarLen) || (pix > 0u64 && rgbLen >= pix * 3u64), "SVGF RGB buffer covers pix*3")
+    verify.invariant(!SvgfCountsFit(pix, rgbLen, pairLen, scalarLen) || (pairLen >= pix * 2u64 && scalarLen >= pix), "SVGF pair and scalar buffers cover frame")
+    verify.invariant(!SvgfCountsFit(0u64, rgbLen, pairLen, scalarLen), "SVGF rejects zero pixel count")
+    verify.invariant(!SkyParamsValidShifted(elevShifted, azimMilli, turbMilli) || (elevShifted <= 100000u64 && azimMilli < 360000u64 && turbMilli >= 1000u64 && turbMilli <= 20000u64), "Sky elevation azimuth and turbidity stay clamped")
+    verify.invariant(!SkyParamsValidShifted(101000u64, 0u64, 2000u64), "Sky elevation > 90 deg rejected")
 }

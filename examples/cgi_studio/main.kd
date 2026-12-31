@@ -23,7 +23,15 @@ const (
     StudioH: usize = 32
     StudioPix: usize = 1024
     StudioRgb: usize = 3072
+    StudioPair: usize = 2048
     StudioRgba: usize = 4096
+    StudioSkyW: usize = 32
+    StudioSkyH: usize = 16
+    StudioSkyRgb: usize = 1536
+    StudioSkyEnvBytes: usize = 6144
+    StudioSkyMarg: usize = 17
+    StudioSkyCond: usize = 528
+    StudioSkyRowW: usize = 16
     StudioExrCap: usize = 131072
     StudioWgslCap: usize = 65536
     StudioRespCap: usize = 163840
@@ -69,6 +77,36 @@ struct StudioApp {
     bloom: [3072]f32,
     rgba: [4096]u8,
     exr: [131072]u8,
+    // SVGF denoiser caller-owned buffers (32x32)
+    svgfNoisy: [3072]f32,
+    svgfAlbedo: [3072]f32,
+    svgfNormal: [3072]f32,
+    svgfDepth: [1024]f32,
+    svgfMotion: [2048]f32,
+    svgfObjId: [1024]u32,
+    svgfPrevNormal: [3072]f32,
+    svgfPrevDepth: [1024]f32,
+    svgfPrevObjId: [1024]u32,
+    svgfHistRgb: [3072]f32,
+    svgfPrevHistRgb: [3072]f32,
+    svgfMoments: [2048]f32,
+    svgfPrevMoments: [2048]f32,
+    svgfHistLen: [1024]u32,
+    svgfPrevHistLen: [1024]u32,
+    svgfVar: [1024]f32,
+    svgfVarTmp: [1024]f32,
+    svgfPing: [3072]f32,
+    svgfPong: [3072]f32,
+    svgfDenoised: [3072]f32,
+    svgfDirty: bool,
+    // Physical sky equirectangular HDRI + 2D CDF buffers (32x16)
+    skyRgb: [1536]f32,
+    skyEnvBytes: [6144]u8,
+    skyMargCdf: [17]f64,
+    skyCondCdf: [528]f64,
+    skyRowWeights: [16]f64,
+    skyTotalWeight: f64,
+    skyMeanLum: f64,
     // Packed GPU std430 buffers
     metaBuf: [128]u8,
     bvhBuf: [4096]u8,
@@ -252,8 +290,86 @@ func buildStudioApp(mut app: &mut StudioApp) -> bool {
         return false
     }
     app.gpuSizes = sizes
+    app.svgfDirty = true
     app.initialized = true
     return true
+}
+
+func studioSvgfBuffers(app: &mut StudioApp) -> render.SvgfBuffers {
+    return render.SvgfBuffers.{
+        width: StudioW,
+        height: StudioH,
+        noisyRgb: app.svgfNoisy[..],
+        albedo: app.svgfAlbedo[..],
+        normal: app.svgfNormal[..],
+        depth: app.svgfDepth[..],
+        motion: app.svgfMotion[..],
+        objectId: app.svgfObjId[..],
+        prevNormal: app.svgfPrevNormal[..],
+        prevDepth: app.svgfPrevDepth[..],
+        prevObjectId: app.svgfPrevObjId[..],
+        historyRgb: app.svgfHistRgb[..],
+        prevHistoryRgb: app.svgfPrevHistRgb[..],
+        moments: app.svgfMoments[..],
+        prevMoments: app.svgfPrevMoments[..],
+        historyLen: app.svgfHistLen[..],
+        prevHistoryLen: app.svgfPrevHistLen[..],
+        variance: app.svgfVar[..],
+        varianceTmp: app.svgfVarTmp[..],
+        pingRgb: app.svgfPing[..],
+        pongRgb: app.svgfPong[..],
+        denoisedRgb: app.svgfDenoised[..],
+    }
+}
+
+func writeF32LE(mut out: []mut u8, off: usize, v: f32) {
+    let bits = math.f32_bits(v)
+    out[off] = (bits & 255u32) as u8
+    out[off + 1] = ((bits >> 8u32) & 255u32) as u8
+    out[off + 2] = ((bits >> 16u32) & 255u32) as u8
+    out[off + 3] = ((bits >> 24u32) & 255u32) as u8
+}
+
+func applyStudioSky(mut app: &mut StudioApp, elev: f64, azim: f64, turb: f64) -> cgi.CgiError {
+    let view = cgi.ClampSkyView(elev, azim, turb)
+    let err = app.session.BakeSkyEnv(&view, StudioSkyW, StudioSkyH, app.skyRgb[..], app.skyMargCdf[..], app.skyCondCdf[..], app.skyRowWeights[..], &mut app.skyTotalWeight)
+    guard err == cgi.CgiError.Ok else {
+        return err
+    }
+    var sumLum: f64 = 0.0
+    for i in 0..(StudioSkyW * StudioSkyH) {
+        let r = app.skyRgb[i * 3]
+        let g = app.skyRgb[i * 3 + 1]
+        let b = app.skyRgb[i * 3 + 2]
+        sumLum += (r as f64) * 0.2126 + (g as f64) * 0.7152 + (b as f64) * 0.0722
+        writeF32LE(app.skyEnvBytes[..], i * 12, r)
+        writeF32LE(app.skyEnvBytes[..], i * 12 + 4, g)
+        writeF32LE(app.skyEnvBytes[..], i * 12 + 8, b)
+    }
+    app.skyMeanLum = sumLum / ((StudioSkyW * StudioSkyH) as f64)
+    let envView = render.CgiEnvView.{
+        rgb: app.skyRgb[..],
+        width: StudioSkyW,
+        height: StudioSkyH,
+        marginalCdf: app.skyMargCdf[..],
+        conditionalCdf: app.skyCondCdf[..],
+        rowWeights: app.skyRowWeights[..],
+        totalWeight: app.skyTotalWeight,
+    }
+    app.cfg.hasEnv = true
+    var aovs = studioAovs(app)
+    var rScratch = render.CgiScratch.{ bloomScratch: app.bloom[..] }
+    let rErr = cgi.ExecuteRenderPipeline(&mut app.session, &app.scene, &app.cam, &app.cfg, some(&envView), none, &mut aovs, &mut rScratch, app.rgba[..])
+    guard rErr == cgi.CgiError.Ok else {
+        return rErr
+    }
+    let (sizes, gErr) = cgi.PackGpuScene(&app.scene, &app.cam, &app.cfg.base, StudioSkyW, StudioSkyH, app.metaBuf[..], app.bvhBuf[..], app.triBuf[..], app.matBuf[..], app.lightBuf[..])
+    guard gErr == cgi.CgiError.Ok else {
+        return gErr
+    }
+    app.gpuSizes = sizes
+    app.svgfDirty = true
+    return cgi.CgiError.Ok
 }
 
 func findQueryParam(target: []u8, key: []u8) -> ?[]u8 {
@@ -378,9 +494,15 @@ func writeHttpResp(mut out: []mut u8, status: []u8, ctype: []u8, extraHdr: []u8,
     return text.Put(out, p, body)
 }
 
+func putF64(mut out: []mut u8, pos: usize, val: f64) -> usize {
+    var tmp: [32]u8
+    let s = text.FormatF64(val, 2, false, 0, 32u8, tmp[..]) ?? b"0.00"
+    return text.Put(out, pos, s)
+}
+
 func renderStudioHtml(mut out: []mut u8) -> usize {
-    var p = text.Put(out, 0, b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"/><title>Shimu CGI Studio</title><style>body{margin:0;background:#101216;color:#e8ecf2;font:14px system-ui}header,main,footer{padding:12px 16px}.vp{position:relative;width:512px;height:512px;border:1px solid #2b313c}canvas{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated}canvas[data-cgi-compare]{pointer-events:none}label{margin-right:12px}</style></head><body>")
-    p = text.Put(out, p, b"<header><h1>Shimu CGI Studio</h1><p>std.render path tracer &middot; WebGPU std430 &middot; OpenEXR 2.0+ &middot; std.stage provenance</p></header>")
+    var p = text.Put(out, 0, b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"/><title>Shimu CGI Studio</title><style>body{margin:0;background:#101216;color:#e8ecf2;font:14px system-ui}header,main,footer{padding:12px 16px}.vp{position:relative;width:512px;height:512px;border:1px solid #2b313c}canvas{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated}canvas[data-cgi-compare]{pointer-events:none}label{margin-right:12px}button{margin-right:8px}</style></head><body>")
+    p = text.Put(out, p, b"<header><h1>Shimu CGI Studio</h1><p>std.render path tracer &middot; WebGPU std430 &middot; SVGF &middot; Physical Sky &middot; Farm Stream &middot; OpenEXR 2.0+</p></header>")
     p = text.Put(out, p, b"<main data-cgi-root data-cgi-target=\"0,0,-1\"><div class=\"vp\"><canvas data-cgi-canvas></canvas><canvas data-cgi-canvas-gpu style=\"display:none\"></canvas><canvas data-cgi-compare></canvas></div>")
     p = text.Put(out, p, b"<p><label>AOV <select data-cgi-aov><option value=\"beauty\">Beauty</option><option value=\"albedo\">Albedo</option><option value=\"normal\">Normal</option><option value=\"depth\">Depth</option><option value=\"direct_diffuse\">Direct Diffuse</option><option value=\"indirect_diffuse\">Indirect Diffuse</option><option value=\"direct_glossy\">Direct Glossy</option><option value=\"indirect_glossy\">Indirect Glossy</option><option value=\"transmission\">Transmission</option><option value=\"cryptomatte\">Cryptomatte</option></select></label>")
     p = text.Put(out, p, b"<label>Compare <select data-cgi-compare-aov><option value=\"albedo\">Albedo</option><option value=\"normal\">Normal</option><option value=\"depth\">Depth</option><option value=\"cryptomatte\">Cryptomatte</option></select></label>")
@@ -388,10 +510,56 @@ func renderStudioHtml(mut out: []mut u8) -> usize {
     p = text.Put(out, p, b"<label>EV <input data-cgi-ev type=\"range\" min=\"-4\" max=\"4\" step=\"0.5\" value=\"0\"/><span data-cgi-ev-out>0.0 EV</span></label>")
     p = text.Put(out, p, b"<label>Split <input data-cgi-split type=\"range\" min=\"0\" max=\"100\" value=\"50\"/></label>")
     p = text.Put(out, p, b"<label>SHRP <input data-cgi-shrp-scrub type=\"range\" min=\"0\" max=\"16\" value=\"0\"/><span data-cgi-shrp-out>SHRP #0</span></label></p>")
-    p = text.Put(out, p, b"<p>Pick HUD: <code data-cgi-pick-hud>click viewport to inspect std.stage provenance</code></p>")
-    p = text.Put(out, p, b"<p><a href=\"/api/render/exr\">Download 6-part OpenEXR</a> &middot; <a href=\"/api/gpu/descriptor\">GPU std430 Descriptor</a> &middot; <a href=\"/api/gpu/wgsl\">WGSL Kernel</a></p></main>")
-    p = text.Put(out, p, b"<script type=\"module\">import { mountCgiViewport } from '/cgi_viewport.js'; mountCgiViewport(document.querySelector('[data-cgi-root]'), { apiBase: '/api' });</script></body></html>")
+    p = text.Put(out, p, b"<p><label><input data-cgi-denoise type=\"checkbox\"/> SVGF Denoise</label>")
+    p = text.Put(out, p, b"<label>Sun Elev <input data-cgi-sky-elev type=\"range\" min=\"-5\" max=\"85\" step=\"1\" value=\"30\"/></label>")
+    p = text.Put(out, p, b"<label>Azimuth <input data-cgi-sky-azim type=\"range\" min=\"0\" max=\"360\" step=\"5\" value=\"28\"/></label>")
+    p = text.Put(out, p, b"<label>Turbidity <input data-cgi-sky-turb type=\"range\" min=\"1\" max=\"12\" step=\"0.5\" value=\"2\"/></label>")
+    p = text.Put(out, p, b"<button type=\"button\" data-cgi-sky-apply>Apply Sky</button>")
+    p = text.Put(out, p, b"<button type=\"button\" data-cgi-stream-btn>Stream Tiles</button><code data-cgi-stream-hud>idle</code></p>")
+    p = text.Put(out, p, b"<p>Backend: <code data-cgi-backend-hud>canvas2d</code> &middot; Pick HUD: <code data-cgi-pick-hud>click viewport to inspect std.stage provenance</code></p>")
+    p = text.Put(out, p, b"<p><a href=\"/api/render/exr\">Download 6-part OpenEXR</a> &middot; <a href=\"/api/gpu/descriptor\">GPU std430 Descriptor</a> &middot; <a href=\"/api/gpu/wgsl\">WGSL Kernel</a> &middot; <a href=\"/api/cgi/stream\">SSE Tile Stream</a></p></main>")
+    p = text.Put(out, p, b"<script type=\"module\">import { mountCgiViewport } from '/cgi_viewport.js'; window.__shimuCgi = mountCgiViewport(document.querySelector('[data-cgi-root]'), { apiBase: '/api' });</script></body></html>")
     return p
+}
+
+func formatSkyJson(app: &StudioApp, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"{\"ok\":true,\"enabled\":")
+    p = text.Put(out, p, if app.session.sky.enabled { b"true" } else { b"false" })
+    p = text.Put(out, p, b",\"sunElevationDeg\":")
+    p = putF64(out, p, app.session.sky.sunElevationDeg)
+    p = text.Put(out, p, b",\"sunAzimuthDeg\":")
+    p = putF64(out, p, app.session.sky.sunAzimuthDeg)
+    p = text.Put(out, p, b",\"turbidity\":")
+    p = putF64(out, p, app.session.sky.turbidity)
+    p = text.Put(out, p, b",\"envWidth\":")
+    p = putU64(out, p, if app.session.sky.enabled { StudioSkyW as u64 } else { 0u64 })
+    p = text.Put(out, p, b",\"envHeight\":")
+    p = putU64(out, p, if app.session.sky.enabled { StudioSkyH as u64 } else { 0u64 })
+    p = text.Put(out, p, b",\"meanSkyLum\":")
+    p = putF64(out, p, app.skyMeanLum)
+    p = text.Put(out, p, b",\"totalWeight\":")
+    p = putF64(out, p, app.skyTotalWeight)
+    p = text.Put(out, p, b"}")
+    return p
+}
+
+func findJsonNumber(body: []u8, key: []u8) -> ?f64 {
+    let kpos = text.Find(body, key)
+    guard kpos.has_val else {
+        return none
+    }
+    var i = kpos.val + key.len
+    while i < body.len && (body[i] == 34u8 || body[i] == 58u8 || body[i] == 32u8 || body[i] == 9u8) {
+        i += 1
+    }
+    let start = i
+    while i < body.len && ((body[i] >= 48u8 && body[i] <= 57u8) || body[i] == 46u8 || body[i] == 45u8 || body[i] == 43u8) {
+        i += 1
+    }
+    guard i > start else {
+        return none
+    }
+    return parseStrictF64(body[start..i])
 }
 
 func formatStatusJson(app: &StudioApp, mut out: []mut u8) -> usize {
@@ -459,9 +627,13 @@ func readAssetExact(path: str, mut out: []mut u8) -> (i32, usize) uses /fs:ro {
 }
 
 func dispatchRequest(mut app: &mut StudioApp, target: []u8, mut respOut: []mut u8) -> (usize, usize) uses /fs:ro {
+    return dispatchRequestWithBody(app, target, b"", respOut)
+}
+
+func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, mut respOut: []mut u8) -> (usize, usize) uses /fs:ro {
     let path = targetPath(target)
     if text.Equal(path, b"/") {
-        var html: [4096]u8
+        var html: [8192]u8
         let n = renderStudioHtml(html[..])
         return (200, writeHttpResp(respOut, b"200 OK", b"text/html; charset=utf-8", b"", html[0..n]))
     }
@@ -512,12 +684,38 @@ func dispatchRequest(mut app: &mut StudioApp, target: []u8, mut respOut: []mut u
         if evQ.has_val {
             ev = parseEvF64(evQ.val)
         }
+        var wantDenoise = false
+        let dnQ = findQueryParam(target, b"denoise")
+        if dnQ.has_val && (text.Equal(dnQ.val, b"1") || text.Equal(dnQ.val, b"true")) {
+            wantDenoise = true
+        }
         var aovs = studioAovs(app)
-        let (n, err) = app.session.EncodeAovRgba8(&aovs, aov, tm, ev, app.cfg.base.useSpectral, app.bloom[..], app.rgba[..])
+        var n: usize = 0
+        var err = cgi.CgiError.Ok
+        if wantDenoise && aov == cgi.AovChannel.Beauty {
+            var svgf = studioSvgfBuffers(app)
+            if app.svgfDirty {
+                let sp = render.DefaultSvgfParams()
+                let dErr = app.session.DenoiseBeautySvgf(&aovs, &mut svgf, &sp)
+                guard dErr == cgi.CgiError.Ok else {
+                    return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"svgf denoise failed"))
+                }
+                app.svgfDirty = false
+            }
+            let (dnN, dnErr) = app.session.EncodeDenoisedBeautyRgba8(&svgf, tm, ev, app.cfg.base.useSpectral, app.bloom[..], app.rgba[..])
+            n = dnN
+            err = dnErr
+            app.session.SetDenoise(true)
+        } else {
+            let (rn, rErr) = app.session.EncodeAovRgba8(&aovs, aov, tm, ev, app.cfg.base.useSpectral, app.bloom[..], app.rgba[..])
+            n = rn
+            err = rErr
+            app.session.SetDenoise(false)
+        }
         guard err == cgi.CgiError.Ok && n == StudioRgba else {
             return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"frame encode failed"))
         }
-        var hdr: [160]u8
+        var hdr: [192]u8
         var hp = text.Put(hdr[..], 0, b"X-CGI-Width: ")
         hp = putU64(hdr[..], hp, StudioW as u64)
         hp = text.Put(hdr[..], hp, b"\r\nX-CGI-Height: ")
@@ -526,7 +724,113 @@ func dispatchRequest(mut app: &mut StudioApp, target: []u8, mut respOut: []mut u
         hp = text.Put(hdr[..], hp, str.as_bytes(cgi.AovName(aov)))
         hp = text.Put(hdr[..], hp, b"\r\nX-CGI-ToneMap: ")
         hp = text.Put(hdr[..], hp, str.as_bytes(cgi.ToneMapName(tm)))
+        hp = text.Put(hdr[..], hp, b"\r\nX-CGI-Denoise: ")
+        hp = text.Put(hdr[..], hp, if wantDenoise && aov == cgi.AovChannel.Beauty { b"on" } else { b"off" })
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", hdr[0..hp], app.rgba[0..n]))
+    }
+    if text.Equal(path, b"/api/cgi/sky") {
+        let elevQ = findQueryParam(target, b"elev")
+        let azQ = findQueryParam(target, b"az")
+        let turbQ = findQueryParam(target, b"turbidity")
+        let elevJ = findJsonNumber(body, b"\"sunElevationDeg\"")
+        let azJ = findJsonNumber(body, b"\"sunAzimuthDeg\"")
+        let turbJ = findJsonNumber(body, b"\"turbidity\"")
+        let hasUpdate = elevQ.has_val || azQ.has_val || turbQ.has_val || elevJ.has_val || azJ.has_val || turbJ.has_val
+        if hasUpdate {
+            var elev = app.session.sky.sunElevationDeg
+            var az = app.session.sky.sunAzimuthDeg
+            var turb = app.session.sky.turbidity
+            if elevQ.has_val {
+                let p = parseStrictF64(elevQ.val)
+                if p.has_val { elev = p.val }
+            } else if elevJ.has_val {
+                elev = elevJ.val
+            }
+            if azQ.has_val {
+                let p = parseStrictF64(azQ.val)
+                if p.has_val { az = p.val }
+            } else if azJ.has_val {
+                az = azJ.val
+            }
+            if turbQ.has_val {
+                let p = parseStrictF64(turbQ.val)
+                if p.has_val { turb = p.val }
+            } else if turbJ.has_val {
+                turb = turbJ.val
+            }
+            let sErr = applyStudioSky(app, elev, az, turb)
+            guard sErr == cgi.CgiError.Ok else {
+                return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"sky bake failed"))
+            }
+        }
+        var sj: [512]u8
+        let sn = formatSkyJson(app, sj[..])
+        return (200, writeHttpResp(respOut, b"200 OK", b"application/json", b"", sj[0..sn]))
+    }
+    if text.Equal(path, b"/api/cgi/stream") {
+        var workers: u32 = 2u32
+        let wQ = findQueryParam(target, b"workers")
+        if wQ.has_val {
+            let pw = parseUsizeDec(wQ.val)
+            if pw.has_val && pw.val >= 1 && pw.val <= 16 {
+                workers = pw.val as u32
+            }
+        }
+        var filterShard = false
+        var shardId: u32 = 0u32
+        let shQ = findQueryParam(target, b"shard")
+        if shQ.has_val {
+            let ps = parseUsizeDec(shQ.val)
+            if ps.has_val && (ps.val as u32) < workers {
+                filterShard = true
+                shardId = ps.val as u32
+            }
+        }
+        var allTasks: [64]render.TileTask
+        let totalTasks = cgi.BuildFarmTileManifest(StudioW, StudioH, 16, app.cfg.base.samplesPerPixel, workers, app.cfg.base.samplesPerPixel, allTasks[..])
+        var shardTasks: [64]render.TileTask
+        var taskCount = totalTasks
+        if filterShard && totalTasks > 0 {
+            let (sn, sErr) = cgi.AssignFarmWorkerShard(allTasks[0..totalTasks], shardId, shardTasks[..])
+            guard sErr == cgi.CgiError.Ok else {
+                return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"shard assign failed"))
+            }
+            taskCount = sn
+        }
+        var sse: [8192]u8
+        var sp: usize = 0
+        var streamSess = cgi.InitCgiSession(StudioW, StudioH, 16, app.cfg.base.samplesPerPixel)
+        let _bl = streamSess.BeginLoad()
+        let _br = streamSess.BeginRender(app.cfg.base.frame)
+        var aovs = studioAovs(app)
+        var totalSamples: u64 = 0u64
+        for idx in 0..taskCount {
+            let t = if filterShard { shardTasks[idx] } else { allTasks[idx] }
+            let tx = (t.tileX as usize) * 16
+            let ty = (t.tileY as usize) * 16
+            let cw: usize = if tx + 16 <= StudioW { 16usize } else { StudioW - tx }
+            let ch: usize = if ty + 16 <= StudioH { 16usize } else { StudioH - ty }
+            let (taken, done, tErr) = streamSess.StepTile(&app.scene, &app.cam, &app.cfg, none, none, none, none, &mut aovs)
+            if tErr == cgi.CgiError.Ok {
+                totalSamples += taken as u64
+            }
+            var jtmp: [256]u8
+            let jn = cgi.FormatTileDeltaJson(idx, taskCount, t.workerId, tx, ty, cw, ch, taken, done || idx + 1 == taskCount, jtmp[..])
+            guard jn.has_val && sp + 16 + jn.val + 4 <= sse.len else {
+                break
+            }
+            sp = text.Put(sse[..], sp, b"event: tile\ndata: ")
+            sp = text.Put(sse[..], sp, jtmp[0..jn.val])
+            sp = text.Put(sse[..], sp, b"\n\n")
+        }
+        sp = text.Put(sse[..], sp, b"event: done\ndata: {\"tilesDone\":")
+        sp = putU64(sse[..], sp, taskCount as u64)
+        sp = text.Put(sse[..], sp, b",\"totalTiles\":")
+        sp = putU64(sse[..], sp, totalTasks as u64)
+        sp = text.Put(sse[..], sp, b",\"samplesDone\":")
+        sp = putU64(sse[..], sp, totalSamples)
+        sp = text.Put(sse[..], sp, b",\"complete\":true}\n\n")
+        return (200, writeHttpResp(respOut, b"200 OK", b"text/event-stream; charset=utf-8", b"Cache-Control: no-store", sse[0..sp]))
     }
     if text.Equal(path, b"/api/render/exr") {
         var aovs = studioAovs(app)
@@ -579,6 +883,9 @@ func dispatchRequest(mut app: &mut StudioApp, target: []u8, mut respOut: []mut u
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.lightBuf[0..app.gpuSizes.lightBytes]))
     }
     if text.Equal(path, b"/api/gpu/buf/env") {
+        if app.session.sky.enabled {
+            return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.skyEnvBytes[0..StudioSkyEnvBytes]))
+        }
         return (200, writeHttpResp(respOut, b"200 OK", b"application/octet-stream", b"X-CGI-Layout: std430", app.envDummy[0..cgi.GpuEnvDummyBytes]))
     }
     if text.Equal(path, b"/api/pick") {
@@ -900,7 +1207,7 @@ func runServe(port: u16) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
         let reqOpt = kserver.Receive(fd, reqBuf[..], pol.idle_timeout_ms)
         if reqOpt.is_some() {
             let req = reqOpt.val
-            let (_, rLen) = dispatchRequest(&mut gApp, req.target, respBuf[..])
+            let (_, rLen) = dispatchRequestWithBody(&mut gApp, req.target, req.body, respBuf[..])
             if rLen > 0 {
                 let _ = writeAll(fd, respBuf[0..rLen])
             }
