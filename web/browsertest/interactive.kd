@@ -1,0 +1,293 @@
+// shimu.web.browsertest — Interactive CDP session helpers with persistent
+// frame buffering, continuous console/page/protocol error tracking, strict
+// Runtime.evaluate value extraction, and verified key/mouse input dispatch.
+pkg shimu.web.browsertest
+
+import (
+    std.json
+    std.text
+)
+
+struct CdpReader {
+    rx_buf: [65536]u8,
+    rx_have: usize,
+    console_errors: i64,
+    page_errors: i64,
+    protocol_errors: i64,
+}
+
+func CdpReaderInit(r: &mut CdpReader) {
+    r.rx_have = 0
+    r.console_errors = 0
+    r.page_errors = 0
+    r.protocol_errors = 0
+}
+
+// recordCdpEvent inspects a CDP JSON payload and accumulates console/page errors.
+// Returns true if the message was a tracked runtime error event.
+func recordCdpEvent(msg: []u8, reader: &mut CdpReader) -> bool {
+    if text.Find(msg, b"\"method\":\"Runtime.exceptionThrown\"").is_some() {
+        reader.page_errors += 1
+        return true
+    }
+    if text.Find(msg, b"\"method\":\"Runtime.consoleAPICalled\"").is_some() && text.Find(msg, b"\"type\":\"error\"").is_some() {
+        reader.console_errors += 1
+        return true
+    }
+    return false
+}
+
+// inspectCdpFrame classifies a decoded CDP message for ReadResponse.
+// Returns 1 when it matches want_id (incrementing protocol_errors if !resp.ok),
+// 0 to keep reading (interleaved event, other id, or malformed JSON counted as a
+// protocol error).
+func inspectCdpFrame(msg: []u8, want_id: u32, reader: &mut CdpReader) -> i32 {
+    if recordCdpEvent(msg, reader) {
+        return 0
+    }
+    var resp: CdpResponse
+    if !ParseResponse(msg, &mut resp) {
+        reader.protocol_errors += 1
+        return 0
+    }
+    if resp.has_id && resp.id == want_id {
+        if !resp.ok {
+            reader.protocol_errors += 1
+        }
+        return 1
+    }
+    return 0
+}
+
+// ReadResponse reads CDP frames until want_id arrives, continuously
+// accumulating console, page, and protocol errors across interleaved events.
+// Returns payload length written to payload_out, or 0 on timeout/IO error.
+func ReadResponse(
+    sess: &mut HeadlessSession,
+    want_id: u32,
+    reader: &mut CdpReader,
+    mut payload_out: []mut u8,
+    timeout_ms: i32,
+) -> usize uses /net:rw {
+    var attempts: usize = 0
+    while attempts < 128 {
+        attempts += 1
+        let n = ReadCdpMessage(sess, reader.rx_buf[..], &mut reader.rx_have, payload_out, timeout_ms)
+        if n == 0 {
+            return 0
+        }
+        if inspectCdpFrame(payload_out[0..n], want_id, reader) == 1 {
+            return n
+        }
+    }
+    return 0
+}
+
+// parseEvalResult validates a Runtime.evaluate reply, rejecting protocol errors
+// and JS exceptionDetails, and extracts the returned string or JSON value.
+func parseEvalResult(raw: []u8, mut out: []mut u8) -> (bool, usize) {
+    var resp: CdpResponse
+    guard ParseResponse(raw, &mut resp) && resp.ok else {
+        return (false, 0)
+    }
+    let resObj = raw[resp.result_start..resp.result_end]
+    match json.Field(resObj, b"exceptionDetails") {
+        Result.Ok(_) => {
+            return (false, 0)
+        },
+        _ => {},
+    }
+    let inner = match json.Field(resObj, b"result") {
+        Result.Ok(rsp) => resObj[rsp.start..rsp.end],
+        _ => {
+            return (false, 0)
+        },
+    }
+    match json.Field(inner, b"value") {
+        Result.Ok(vsp) => {
+            let vslice = text.TrimAscii(inner[vsp.start..vsp.end])
+            if vslice.len >= 2 && vslice[0] == 34u8 {
+                return match json.UnescapeString(vslice, out) {
+                    Result.Ok(s) => (true, s.len),
+                    _ => (false, 0),
+                }
+            }
+            if vslice.len > out.len {
+                return (false, 0)
+            }
+            return (true, copyBytes(out, vslice))
+        },
+        _ => {},
+    }
+    var typeBuf: [32]u8
+    let tn = extractFieldStr(inner, b"type", typeBuf[..])
+    if tn > 0 && text.Equal(typeBuf[0..tn], b"undefined") {
+        return (true, 0)
+    }
+    return (false, 0)
+}
+
+// EvalString runs Runtime.evaluate with returnByValue: true, rejects protocol
+// errors and JS exceptionDetails, and extracts the returned string/value cleanly.
+func EvalString(
+    sess: &mut HeadlessSession,
+    reader: &mut CdpReader,
+    expr: []u8,
+    mut out: []mut u8,
+    timeout_ms: i32,
+) -> (bool, usize) uses /net:rw {
+    guard sess.ws_fd >= 0 else {
+        return (false, 0)
+    }
+    var pbuf: [16384]u8
+    var cmdBuf: [16512]u8
+    var frameBuf: [16640]u8
+    var payload: [65536]u8
+    let id = sess.next_id
+    sess.next_id += 1u32
+    let cn = CmdEvaluateInto(id, expr, true, pbuf[..], cmdBuf[..])
+    guard cn > 0 && SendCdpFrameBuf(sess.ws_fd, cmdBuf[0..cn], b"shmu", frameBuf[..]) else {
+        return (false, 0)
+    }
+    let rn = ReadResponse(sess, id, reader, payload[..], timeout_ms)
+    guard rn > 0 else {
+        return (false, 0)
+    }
+    return parseEvalResult(payload[0..rn], out)
+}
+
+// CmdDispatchKeyEvent encodes an Input.dispatchKeyEvent CDP JSON-RPC command.
+func CmdDispatchKeyEvent(
+    id: u32,
+    kind: []u8,
+    key: []u8,
+    code: []u8,
+    text_bytes: []u8,
+    mut out: []mut u8,
+) -> usize {
+    var pbuf: [512]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"type")
+    json.StrVal(&mut pw, pbuf[..], kind)
+    json.Key(&mut pw, pbuf[..], b"key")
+    json.StrVal(&mut pw, pbuf[..], key)
+    json.Key(&mut pw, pbuf[..], b"code")
+    json.StrVal(&mut pw, pbuf[..], code)
+    if text_bytes.len > 0 {
+        json.Key(&mut pw, pbuf[..], b"text")
+        json.StrVal(&mut pw, pbuf[..], text_bytes)
+    }
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Input.dispatchKeyEvent", pbuf[0..pw.pos], out)
+}
+
+// CmdDispatchMouseEvent encodes an Input.dispatchMouseEvent CDP JSON-RPC command.
+func CmdDispatchMouseEvent(
+    id: u32,
+    kind: []u8,
+    x: i64,
+    y: i64,
+    button: []u8,
+    click_count: i64,
+    mut out: []mut u8,
+) -> usize {
+    var pbuf: [256]u8
+    var pw = json.JsonInit(pbuf.len)
+    json.ObjBegin(&mut pw, pbuf[..])
+    json.Key(&mut pw, pbuf[..], b"type")
+    json.StrVal(&mut pw, pbuf[..], kind)
+    json.Key(&mut pw, pbuf[..], b"x")
+    json.I64Val(&mut pw, pbuf[..], x)
+    json.Key(&mut pw, pbuf[..], b"y")
+    json.I64Val(&mut pw, pbuf[..], y)
+    json.Key(&mut pw, pbuf[..], b"button")
+    json.StrVal(&mut pw, pbuf[..], button)
+    json.Key(&mut pw, pbuf[..], b"clickCount")
+    json.I64Val(&mut pw, pbuf[..], click_count)
+    json.ObjEnd(&mut pw, pbuf[..])
+    guard !pw.overflow else {
+        return 0
+    }
+    return EncodeCommand(id, b"Input.dispatchMouseEvent", pbuf[0..pw.pos], out)
+}
+
+func sendAndCheckCmd(
+    sess: &mut HeadlessSession,
+    reader: &mut CdpReader,
+    id: u32,
+    cmd: []u8,
+    timeout_ms: i32,
+) -> bool uses /net:rw {
+    var frameBuf: [1024]u8
+    var payload: [65536]u8
+    guard cmd.len > 0 && SendCdpFrameBuf(sess.ws_fd, cmd, b"shmu", frameBuf[..]) else {
+        return false
+    }
+    let rn = ReadResponse(sess, id, reader, payload[..], timeout_ms)
+    guard rn > 0 else {
+        return false
+    }
+    var resp: CdpResponse
+    return ParseResponse(payload[0..rn], &mut resp) && resp.ok
+}
+
+// DispatchKey sends Input.dispatchKeyEvent rawKeyDown followed by keyUp,
+// verifying both CDP responses via reader.
+func DispatchKey(
+    sess: &mut HeadlessSession,
+    reader: &mut CdpReader,
+    key: []u8,
+    code: []u8,
+    text_bytes: []u8,
+    timeout_ms: i32,
+) -> bool uses /net:rw {
+    guard sess.ws_fd >= 0 else {
+        return false
+    }
+    var cmdBuf: [768]u8
+    let idDown = sess.next_id
+    sess.next_id += 1u32
+    let dn = CmdDispatchKeyEvent(idDown, b"rawKeyDown", key, code, text_bytes, cmdBuf[..])
+    guard dn > 0 && sendAndCheckCmd(sess, reader, idDown, cmdBuf[0..dn], timeout_ms) else {
+        return false
+    }
+    let idUp = sess.next_id
+    sess.next_id += 1u32
+    let un = CmdDispatchKeyEvent(idUp, b"keyUp", key, code, b"", cmdBuf[..])
+    guard un > 0 && sendAndCheckCmd(sess, reader, idUp, cmdBuf[0..un], timeout_ms) else {
+        return false
+    }
+    return true
+}
+
+// DispatchClick sends Input.dispatchMouseEvent mousePressed followed by
+// mouseReleased at (x, y), verifying both CDP responses via reader.
+func DispatchClick(
+    sess: &mut HeadlessSession,
+    reader: &mut CdpReader,
+    x: i64,
+    y: i64,
+    timeout_ms: i32,
+) -> bool uses /net:rw {
+    guard sess.ws_fd >= 0 else {
+        return false
+    }
+    var cmdBuf: [512]u8
+    let idDown = sess.next_id
+    sess.next_id += 1u32
+    let dn = CmdDispatchMouseEvent(idDown, b"mousePressed", x, y, b"left", 1i64, cmdBuf[..])
+    guard dn > 0 && sendAndCheckCmd(sess, reader, idDown, cmdBuf[0..dn], timeout_ms) else {
+        return false
+    }
+    let idUp = sess.next_id
+    sess.next_id += 1u32
+    let un = CmdDispatchMouseEvent(idUp, b"mouseReleased", x, y, b"left", 1i64, cmdBuf[..])
+    guard un > 0 && sendAndCheckCmd(sess, reader, idUp, cmdBuf[0..un], timeout_ms) else {
+        return false
+    }
+    return true
+}

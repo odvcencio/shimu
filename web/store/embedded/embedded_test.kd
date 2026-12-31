@@ -251,3 +251,128 @@ test "EmbeddedStore persists KV, BM25 search, and highlight across Checkpoint/Cl
     let r = runDiskPersistenceRoundTrip(dirBuf[0..dn])
     assert(r.err == 0)
 }
+
+func runLargeValAndDocRoundTrip() -> !void uses /fs:rw {
+    var s = OpenMemory()?
+    defer s.Close()
+
+    // Exact 32 KiB value (EMBEDDED_MAX_VAL_LEN) round-trips; +1 fails closed.
+    var bigVal: [32769]u8
+    for i in 0..bigVal.len {
+        bigVal[i] = (65u8 + ((i % 26) as u8))
+    }
+    s.Put(b"big_kv", bigVal[0..EMBEDDED_MAX_VAL_LEN])?
+    let overVal = s.Put(b"too_big_kv", bigVal[..])
+    guard overVal.err == ERR_EMB_BAD_INPUT else { fail 401 }
+
+    var outVal: [32768]u8
+    let vn = s.Get(b"big_kv", outVal[..])?
+    guard vn == EMBEDDED_MAX_VAL_LEN && text.Equal(outVal[0..vn], bigVal[0..EMBEDDED_MAX_VAL_LEN]) else {
+        fail 402
+    }
+
+    // >4 KiB and exact 32 KiB BM25 doc index, search, substring, and highlight.
+    var bigDoc: [32769]u8
+    var p: usize = 0
+    while p < bigDoc.len {
+        bigDoc[p] = 120u8 // 'x'
+        p += 1
+    }
+    // Insert searchable words separated by spaces so BM25 tokenizes cleanly.
+    let head = b"aurora shimu embedded "
+    for i in 0..head.len {
+        bigDoc[i] = head[i]
+    }
+    // Put a space after the filler near the tail, then unique tail needle.
+    let tailOff: usize = 32700
+    let tail = b" zephyrmarker deltadb "
+    bigDoc[tailOff - 1] = 32u8
+    for i in 0..tail.len {
+        bigDoc[tailOff + i] = tail[i]
+    }
+    bigDoc[tailOff + tail.len] = 32u8
+    let _ = s.IndexDoc(77u64, bigDoc[0..EMBEDDED_MAX_DOC_LEN])?
+    let overDoc = s.IndexDoc(78u64, bigDoc[..])
+    guard overDoc.err == ERR_EMB_BAD_INPUT else { fail 403 }
+
+    var ids: [8]u64
+    var scores: [8]f32
+    let hits = s.SearchBM25(b"zephyrmarker", 5, ids[..], scores[..])?
+    guard hits >= 1 && ids[0] == 77u64 else { fail 404 }
+    let subHits = s.SearchSubstring(b"zephyrmarker", true, 5, ids[..], scores[..])?
+    guard subHits >= 1 && ids[0] == 77u64 else { fail 405 }
+    var hbuf: [512]u8
+    let hl = s.Highlight(77u64, b"zephyrmarker", b"<m>", b"</m>", hbuf.len, hbuf[..])?
+    guard hl > 0 && text.Find(hbuf[0..hl], b"<m>zephyrmarker</m>").is_some() else { fail 406 }
+}
+
+func runCloseAndCheckpointDurabilityAndError(dir: []u8, errDir: []u8) -> !void uses /fs:rw {
+    cleanupDirTree(dir)
+    cleanupDirTree(errDir)
+    defer {
+        cleanupDirTree(dir)
+        cleanupDirTree(errDir)
+    }
+
+    // 1. In-memory CloseAndCheckpoint succeeds and releases gStoreActive.
+    var sm = OpenMemory()?
+    sm.Put(b"m", b"1")?
+    sm.CloseAndCheckpoint()?
+    let reopenMem = sm.CloseAndCheckpoint()
+    guard reopenMem.err == ERR_EMB_NOT_OPEN else { fail 501 }
+
+    // 2. Persistent CloseAndCheckpoint persists large >4 KiB KV + BM25 doc.
+    var bigVal: [16384]u8
+    for i in 0..bigVal.len {
+        bigVal[i] = (48u8 + ((i % 10) as u8))
+    }
+    var s1 = Open(dir)?
+    s1.Put(b"k16k", bigVal[..])?
+    let _ = s1.IndexDoc(91u64, b"checkpoint durable closeandcheckpoint verification token")?
+    s1.CloseAndCheckpoint()?
+
+    var s2 = Open(dir)?
+    var outVal: [16384]u8
+    let vn = s2.Get(b"k16k", outVal[..])?
+    guard vn == bigVal.len && text.Equal(outVal[0..vn], bigVal[..]) else {
+        s2.Close()
+        fail 502
+    }
+    var ids: [8]u64
+    var scores: [8]f32
+    let hits = s2.SearchBM25(b"closeandcheckpoint", 5, ids[..], scores[..])?
+    guard hits >= 1 && ids[0] == 91u64 else {
+        s2.Close()
+        fail 503
+    }
+    s2.Close()
+
+    // 3. On checkpoint failure (directory removed before CloseAndCheckpoint),
+    //    returns ERR_EMB_IO, marks store closed, AND releases gStoreActive so a
+    //    subsequent OpenMemory() succeeds instead of failing with ERR_EMB_BUSY.
+    var sErr = Open(errDir)?
+    sErr.Put(b"lost", b"boom")?
+    cleanupDirTree(errDir)
+    let cpRes = sErr.CloseAndCheckpoint()
+    guard cpRes.err == ERR_EMB_IO else { fail 504 }
+    var probe: [16]u8
+    let closedGet = sErr.Get(b"lost", probe[..])
+    guard closedGet.err == ERR_EMB_NOT_OPEN else { fail 505 }
+    var sAfter = OpenMemory()?
+    sAfter.Close()
+}
+
+test "EmbeddedStore handles 32 KiB values and BM25 documents and rejects >32 KiB" uses /fs:rw {
+    let r = runLargeValAndDocRoundTrip()
+    assert(r.err == 0)
+}
+
+test "CloseAndCheckpoint persists durably and releases lock on checkpoint error" uses /fs:rw {
+    var d1: [64]u8
+    let n1 = makeRelTmpDir(b"tmp_emb_cc_", d1[..])
+    var d2: [64]u8
+    let n2 = makeRelTmpDir(b"tmp_emb_ce_", d2[..])
+    assert(n1 > 0 && n2 > 0)
+    let r = runCloseAndCheckpointDurabilityAndError(d1[0..n1], d2[0..n2])
+    assert(r.err == 0)
+}
