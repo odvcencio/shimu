@@ -1140,3 +1140,51 @@ test('incremental SSE ReadableStream parses chunks and handles event: error with
     globalThis.fetch = savedFetch;
   }
 });
+
+test('overlapping SSE streams abort/ignore stale stream without double-counting', async () => {
+  const dom = makeFakeDom();
+  const streamHudEl = makeFakeElement('code');
+  const origQs = dom.root.querySelector;
+  dom.root.querySelector = (sel) => (sel === '[data-cgi-stream-hud]' ? streamHudEl : origQs(sel));
+  const savedFetch = globalThis.fetch;
+  let releaseFirst = null;
+  const firstReady = new Promise((res) => { releaseFirst = res; });
+  let reqIdx = 0;
+  globalThis.fetch = async (url) => {
+    if (url.includes('/cgi/stream')) {
+      reqIdx += 1;
+      const idx = reqIdx;
+      if (idx === 1) {
+        return {
+          ok: true,
+          text: () => firstReady.then(() => 'event: tile\ndata: {"tileIndex":0,"totalTiles":2}\n\nevent: tile\ndata: {"tileIndex":1,"totalTiles":2}\n\n'),
+        };
+      }
+      return {
+        ok: true,
+        text: async () => 'event: tile\ndata: {"tileIndex":0,"totalTiles":2}\n\nevent: tile\ndata: {"tileIndex":1,"totalTiles":2}\n\nevent: done\ndata: {"tilesDone":2,"totalTiles":2,"complete":true}\n\n',
+      };
+    }
+    const px = new Uint8Array(4 * 4 * 4);
+    px.fill(100);
+    return {
+      ok: true,
+      headers: { get: (k) => (k === 'X-CGI-Width' || k === 'X-CGI-Height' ? '4' : null) },
+      arrayBuffer: async () => px.buffer,
+    };
+  };
+  try {
+    const vp = mountCgiViewport(dom.root, { apiBase: '/api' });
+    await vp.ready;
+    const p1 = vp.startStream();
+    const p2 = vp.startStream();
+    await p2;
+    releaseFirst();
+    await p1;
+    assert.equal(vp.state.streamTiles, 2);
+    assert.equal(streamHudEl.textContent, '2/2 tiles');
+    vp.destroy();
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
