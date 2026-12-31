@@ -1,0 +1,443 @@
+// bench/compete/reactive/servers/shimu_reactive — Full-stack reactive server
+// built on shimu.web.graph (Graph + ScopedHub + PropagateBatchCommitted),
+// KDB1 binary delta frames, shimu.net.ws ShardedHub, and a durable
+// append-only WAL with fs.fsync per commit (WAL-parity mode).
+pkg main
+
+import (
+    std.text
+    shimu.net.server
+    shimu.net.ws
+    shimu.web.graph
+    shimu.web.kdb
+    shimu.web.live
+)
+
+const WAL_REC_LEN: usize = 24
+const WAL_MAGIC: u32 = 0x314c4157u32 // "WAL1"
+const WS_WRITE_TIMEOUT_MS: i32 = 2000
+
+func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos > dst.len || src.len > dst.len - pos {
+        return dst.len + 1
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func appendU64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
+    var digits: [24]u8
+    var n: usize = 0
+    var cur = v
+    if cur == 0u64 {
+        digits[0] = 48u8
+        n = 1
+    } else {
+        while cur > 0u64 {
+            digits[n] = (48u64 + (cur % 10u64)) as u8
+            cur = cur / 10u64
+            n += 1
+        }
+    }
+    if pos > dst.len || n > dst.len - pos {
+        return dst.len + 1
+    }
+    for i in 0..n {
+        dst[pos + i] = digits[n - 1 - i]
+    }
+    return pos + n
+}
+
+func appendI64(mut dst: []mut u8, pos: usize, v: i64) -> usize {
+    if v < 0i64 {
+        if pos >= dst.len {
+            return dst.len + 1
+        }
+        dst[pos] = 45u8 // '-'
+        let mag = (0u64 - (v as u64))
+        return appendU64(dst, pos + 1, mag)
+    }
+    return appendU64(dst, pos, v as u64)
+}
+
+func appendUsize(mut dst: []mut u8, pos: usize, v: usize) -> usize {
+    return appendU64(dst, pos, v as u64)
+}
+
+func putU32LE(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = (v & 0xffu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    out[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    out[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func putU64LE(mut out: []mut u8, off: usize, v: u64) {
+    putU32LE(out, off, (v & 0xffffffffu64) as u32)
+    putU32LE(out, off + 4, (v >> 32u64) as u32)
+}
+
+func parsePort(raw: []u8) -> ?u16 {
+    guard raw.len > 0 && raw.len <= 5 else {
+        return none
+    }
+    var val: u32 = 0u32
+    for b in raw {
+        guard b >= 48u8 && b <= 57u8 else {
+            return none
+        }
+        val = val * 10u32 + ((b - 48u8) as u32)
+    }
+    guard val <= 65535u32 else {
+        return none
+    }
+    return some(val as u16)
+}
+
+func parseI64(raw: []u8) -> ?i64 {
+    guard raw.len > 0 else {
+        return none
+    }
+    var neg = false
+    var i: usize = 0
+    if raw[0] == 45u8 {
+        neg = true
+        i = 1
+    }
+    guard i < raw.len else {
+        return none
+    }
+    var val: u64 = 0u64
+    var digits: usize = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        val = val * 10u64 + ((b - 48u8) as u64)
+        digits += 1
+        i += 1
+    }
+    guard digits > 0 else {
+        return none
+    }
+    if neg {
+        return some((0u64 - val) as i64)
+    }
+    return some(val as i64)
+}
+
+func hasPrefix(s: []u8, prefix: []u8) -> bool {
+    guard s.len >= prefix.len else {
+        return false
+    }
+    return text.Equal(s[0..prefix.len], prefix)
+}
+
+func resolvePort(mut out: []mut u8) -> usize uses /env:ro {
+    let argc = os.argc()
+    var i: usize = 1
+    while i < argc {
+        let arg = str.as_bytes(os.argv(i))
+        if text.Equal(arg, b"--port") && i + 1 < argc {
+            let v = str.as_bytes(os.argv(i + 1))
+            if parsePort(v).is_some() {
+                return appendBytes(out, 0, v)
+            }
+            i += 2
+            continue
+        }
+        if text.Equal(arg, b"--wal") && i + 1 < argc {
+            i += 2
+            continue
+        }
+        if parsePort(arg).is_some() {
+            return appendBytes(out, 0, arg)
+        }
+        i += 1
+    }
+    let envPort = str.as_bytes(os.env("PORT") ?? "")
+    if parsePort(envPort).is_some() {
+        return appendBytes(out, 0, envPort)
+    }
+    return appendBytes(out, 0, b"8080")
+}
+
+func resolveWalPath(mut out: []mut u8) -> usize uses /env:ro {
+    let argc = os.argc()
+    var i: usize = 1
+    while i < argc {
+        let arg = str.as_bytes(os.argv(i))
+        if text.Equal(arg, b"--wal") && i + 1 < argc {
+            return appendBytes(out, 0, str.as_bytes(os.argv(i + 1)))
+        }
+        i += 1
+    }
+    let envWal = str.as_bytes(os.env("WAL_PATH") ?? "")
+    if envWal.len > 0 {
+        return appendBytes(out, 0, envWal)
+    }
+    return appendBytes(out, 0, b"/tmp/shimu_reactive.wal")
+}
+
+func extractDelta(path: []u8) -> i64 {
+    let idx = text.IndexOfSub(path, b"delta=")
+    if idx < 0 {
+        return 1i64
+    }
+    let start = (idx as usize) + 6
+    if start >= path.len {
+        return 1i64
+    }
+    let parsed = parseI64(path[start..path.len])
+    if parsed.is_some() {
+        return parsed.val
+    }
+    return 1i64
+}
+
+func walAppendSync(fd: i32, offset: u64, rev: u64, total: i64, delta: i64) -> bool uses /fs:rw {
+    var rec: [WAL_REC_LEN]u8
+    putU64LE(rec[..], 0, rev)
+    putU64LE(rec[..], 8, total as u64)
+    putU32LE(rec[..], 16, (delta & 0xffffffffi64) as u32)
+    putU32LE(rec[..], 20, WAL_MAGIC)
+    let wr = fs.pwrite(fd, offset, rec[..])
+    if wr.err != 0 || wr.val != WAL_REC_LEN {
+        return false
+    }
+    let sy = fs.fsync(fd)
+    return sy.err == 0
+}
+
+func sendPlainNum(fd: i32, val: usize, keep: bool) -> bool uses /net:rw {
+    var body: [32]u8
+    let n = appendUsize(body[..], 0, val)
+    return server.SendKeepAlivePlain(fd, 200, b"", body[0..n], keep)
+}
+
+func sendJsonState(fd: i32, rev: u64, total: i64, parity: []u8, sent: usize, keep: bool) -> bool uses /net:rw {
+    var body: [160]u8
+    var n = appendBytes(body[..], 0, b"{\"rev\":")
+    n = appendU64(body[..], n, rev)
+    n = appendBytes(body[..], n, b",\"total\":")
+    n = appendI64(body[..], n, total)
+    n = appendBytes(body[..], n, b",\"parity\":\"")
+    n = appendBytes(body[..], n, parity)
+    n = appendBytes(body[..], n, b"\",\"sent\":")
+    n = appendUsize(body[..], n, sent)
+    n = appendBytes(body[..], n, b"}")
+    if n > body.len {
+        return false
+    }
+    return server.SendKeepAliveBytes(fd, 200, b"application/json", b"", body[0..n], keep)
+}
+
+func closeAllHub(hub: &mut ws.ShardedHub) uses /net:rw {
+    for h in 0..ws.SHARDED_HUB_MAX_CLIENTS {
+        let fd = hub.GetFd(h)
+        if fd >= 0 {
+            net.close(fd)
+            hub.Remove(h)
+        }
+    }
+}
+
+func initReactiveGraph(g: &mut graph.Graph, scopedHub: &mut graph.ScopedHub) -> bool {
+    g.Init()
+    let srcTotal = g.AddSourceKey(b"total", b"total", false)
+    let derParity = g.AddDerivedNode(b"parity", graph.DERIVE_MOD2)
+    let sinkTotal = g.AddViewSink(b"sink_total", b"total", kdb.KDB_TEXT, b"", b"", b"")
+    let sinkParity = g.AddViewSink(b"sink_parity", b"parity", kdb.KDB_TEXT, b"", b"", b"")
+    guard srcTotal.is_some() && derParity.is_some() && sinkTotal.is_some() && sinkParity.is_some() else {
+        return false
+    }
+    guard g.AddEdge(srcTotal.val, derParity.val) && g.AddEdge(srcTotal.val, sinkTotal.val) && g.AddEdge(derParity.val, sinkParity.val) else {
+        return false
+    }
+    guard g.Compile() else {
+        return false
+    }
+    guard g.SeedValue(srcTotal.val, b"0", 0u64) && g.SeedValue(derParity.val, b"even", 0u64) && g.SeedValue(sinkTotal.val, b"0", 0u64) && g.SeedValue(sinkParity.val, b"even", 0u64) else {
+        return false
+    }
+    scopedHub.Init()
+    // Logical sink subscriber (fd = -1) verifies tenant/role scope matching
+    // and fused KDB1 frame generation inside shimu.web.graph; actual TCP fanout
+    // runs across up to 4,096 sockets via shimu.net.ws.ShardedHub.
+    return scopedHub.Subscribe(b"*", b"*", live.MATCH_EXACT, b"", b"", -1).is_some()
+}
+
+func main() -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /env:ro {
+    var portBuf: [16]u8
+    let portLen = resolvePort(portBuf[..])
+    guard portLen > 0 && portLen <= portBuf.len else {
+        return 2
+    }
+
+    var walBuf: [512]u8
+    let walLen = resolveWalPath(walBuf[..])
+    guard walLen > 0 && walLen <= walBuf.len else {
+        return 2
+    }
+    let walPath = walBuf[0..walLen].as_str()
+    let initWr = fs.write_file(walPath, b"")
+    guard initWr.err == 0 else {
+        return initWr.err
+    }
+    let walRes = fs.open_rw(walPath)
+    guard walRes.err == 0 else {
+        return walRes.err
+    }
+    let walFd = walRes.val
+    defer fs.close(walFd)
+
+    var g: graph.Graph
+    var scopedHub: graph.ScopedHub
+    guard initReactiveGraph(&mut g, &mut scopedHub) else {
+        return 3
+    }
+
+    var addrBuf: [64]u8
+    var pos = appendBytes(addrBuf[..], 0, b"127.0.0.1:")
+    pos = appendBytes(addrBuf[..], pos, portBuf[0..portLen])
+    guard pos <= addrBuf.len else {
+        return 2
+    }
+
+    let lnRes = net.listen(addrBuf[0..pos].as_str())
+    guard lnRes.err == 0 else {
+        return lnRes.err
+    }
+    let ln = lnRes.val
+    defer net.close(ln)
+
+    let portRes = net.local_port(ln)
+    guard portRes.err == 0 else {
+        return portRes.err
+    }
+    println("READY {}", portRes.val)
+
+    var hub: ws.ShardedHub
+    var reqBuf: [2048]u8
+    var hsBuf: [256]u8
+    var valBuf: [32]u8
+    var total: i64 = 0i64
+    var rev: u64 = 0u64
+    var walOffset: u64 = 0u64
+    var running = true
+
+    while running {
+        let acc = net.accept_timeout(ln, 60000)
+        if acc.err != 0 {
+            break
+        }
+        let fd = acc.val
+        let reqOpt = server.Receive(fd, reqBuf[..], 5000)
+        if reqOpt.is_none() {
+            net.close(fd)
+            continue
+        }
+        let req = reqOpt.val
+        if hasPrefix(req.path, b"/ws") {
+            let reply = ws.Handshake(&req, hsBuf[..])
+            if reply.is_none() || !ws.Send(fd, reply.val) {
+                net.close(fd)
+                continue
+            }
+            let h = hub.Add(fd, 1u32)
+            if h.is_none() {
+                net.close(fd)
+            }
+        } else if hasPrefix(req.path, b"/health") {
+            let _ok = server.SendKeepAlivePlain(fd, 200, b"", b"ok\n", false)
+            net.close(fd)
+        } else if hasPrefix(req.path, b"/count") {
+            let _ok = sendPlainNum(fd, hub.TotalCount(), false)
+            net.close(fd)
+        } else if hasPrefix(req.path, b"/api/mutate") {
+            var ctrlReq = req
+            var first = true
+            while true {
+                if !first {
+                    let nextOpt = server.Receive(fd, reqBuf[..], 30000)
+                    if nextOpt.is_none() {
+                        break
+                    }
+                    ctrlReq = nextOpt.val
+                }
+                first = false
+                if hasPrefix(ctrlReq.path, b"/api/mutate") {
+                    let delta = extractDelta(ctrlReq.path)
+                    let nextTotal = total + delta
+                    let nextRev = rev + 1u64
+                    if !walAppendSync(walFd, walOffset, nextRev, nextTotal, delta) {
+                        let _ok = server.SendKeepAlivePlain(fd, 500, b"", b"wal fsync failed\n", false)
+                        break
+                    }
+                    total = nextTotal
+                    rev = nextRev
+                    walOffset += WAL_REC_LEN as u64
+
+                    let vlen = appendI64(valBuf[..], 0, total)
+                    var ops: [1]graph.Mutation = [graph.NewKvSet(b"total", valBuf[0..vlen])]
+                    let nowMs = (clock.mono_ns() as u64) / 1000000u64
+                    let prop = graph.PropagateBatchCommitted(&mut g, &mut scopedHub, ops[..], nowMs)
+                    if prop.overflow || prop.frame_bytes == 0 {
+                        let _ok = server.SendKeepAlivePlain(fd, 500, b"", b"graph propagate failed\n", false)
+                        break
+                    }
+                    let frame = ws.EncodeBroadcastFrame(ws.WS_OP_BIN, g.last_frame[0..prop.frame_bytes])
+                    let stats = hub.BroadcastEncodedDropFailed(&frame, WS_WRITE_TIMEOUT_MS)
+                    let parity = if (total & 1i64) == 0i64 {
+                        b"even"
+                    } else {
+                        b"odd"
+                    }
+                    if !sendJsonState(fd, rev, total, parity, stats.sent, true) {
+                        break
+                    }
+                } else if hasPrefix(ctrlReq.path, b"/count") {
+                    if !sendPlainNum(fd, hub.TotalCount(), true) {
+                        break
+                    }
+                } else if hasPrefix(ctrlReq.path, b"/state") {
+                    let parity = if (total & 1i64) == 0i64 {
+                        b"even"
+                    } else {
+                        b"odd"
+                    }
+                    if !sendJsonState(fd, rev, total, parity, hub.TotalCount(), true) {
+                        break
+                    }
+                } else if hasPrefix(ctrlReq.path, b"/quit") {
+                    let _ok = server.SendKeepAlivePlain(fd, 200, b"", b"bye\n", false)
+                    running = false
+                    break
+                } else {
+                    let _ok = server.SendKeepAlivePlain(fd, 404, b"", b"not found\n", false)
+                    break
+                }
+            }
+            net.close(fd)
+        } else if hasPrefix(req.path, b"/state") {
+            let parity = if (total & 1i64) == 0i64 {
+                b"even"
+            } else {
+                b"odd"
+            }
+            let _ok = sendJsonState(fd, rev, total, parity, hub.TotalCount(), false)
+            net.close(fd)
+        } else if hasPrefix(req.path, b"/quit") {
+            let _ok = server.SendKeepAlivePlain(fd, 200, b"", b"bye\n", false)
+            net.close(fd)
+            running = false
+        } else {
+            let _ok = server.SendKeepAlivePlain(fd, 404, b"", b"not found\n", false)
+            net.close(fd)
+        }
+    }
+    closeAllHub(&mut hub)
+    return 0
+}
