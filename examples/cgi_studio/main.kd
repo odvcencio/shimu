@@ -77,6 +77,19 @@ struct StudioApp {
     bloom: [3072]f32,
     rgba: [4096]u8,
     exr: [131072]u8,
+    // Dedicated farm-stream film buffers (isolated from shared beauty/SVGF buffers)
+    stBeauty: [3072]f32,
+    stEmission: [3072]f32,
+    stDd: [3072]f32,
+    stId: [3072]f32,
+    stDg: [3072]f32,
+    stIg: [3072]f32,
+    stTr: [3072]f32,
+    stAlbedo: [3072]f32,
+    stNormal: [3072]f32,
+    stDepth: [1024]f32,
+    stCryptoId: [1024]f32,
+    stCryptoCov: [1024]f32,
     // SVGF denoiser caller-owned buffers (32x32)
     svgfNoisy: [3072]f32,
     svgfAlbedo: [3072]f32,
@@ -295,6 +308,23 @@ func buildStudioApp(mut app: &mut StudioApp) -> bool {
     return true
 }
 
+func studioStreamAovs(app: &mut StudioApp) -> render.FilmAovs {
+    return render.FilmAovs.{
+        beauty: app.stBeauty[..],
+        emission: app.stEmission[..],
+        directDiffuse: app.stDd[..],
+        indirectDiffuse: app.stId[..],
+        directGlossy: app.stDg[..],
+        indirectGlossy: app.stIg[..],
+        transmission: app.stTr[..],
+        albedo: app.stAlbedo[..],
+        normal: app.stNormal[..],
+        depth: app.stDepth[..],
+        cryptoId: app.stCryptoId[..],
+        cryptoCov: app.stCryptoCov[..],
+    }
+}
+
 func studioSvgfBuffers(app: &mut StudioApp) -> render.SvgfBuffers {
     return render.SvgfBuffers.{
         width: StudioW,
@@ -341,7 +371,7 @@ func applyStudioSky(mut app: &mut StudioApp, elev: f64, azim: f64, turb: f64) ->
         let r = app.skyRgb[i * 3]
         let g = app.skyRgb[i * 3 + 1]
         let b = app.skyRgb[i * 3 + 2]
-        sumLum += (r as f64) * 0.2126 + (g as f64) * 0.7152 + (b as f64) * 0.0722
+        sumLum += selena.LumaRec709(selena.Vec3.{ x: r as f64, y: g as f64, z: b as f64 })
         writeF32LE(app.skyEnvBytes[..], i * 12, r)
         writeF32LE(app.skyEnvBytes[..], i * 12 + 4, g)
         writeF32LE(app.skyEnvBytes[..], i * 12 + 8, b)
@@ -368,6 +398,8 @@ func applyStudioSky(mut app: &mut StudioApp, elev: f64, azim: f64, turb: f64) ->
         return gErr
     }
     app.gpuSizes = sizes
+    var svgfReset = studioSvgfBuffers(app)
+    cgi.ResetSvgfHistory(&mut svgfReset)
     app.svgfDirty = true
     return cgi.CgiError.Ok
 }
@@ -543,23 +575,37 @@ func formatSkyJson(app: &StudioApp, mut out: []mut u8) -> usize {
     return p
 }
 
-func findJsonNumber(body: []u8, key: []u8) -> ?f64 {
+func findJsonNumber(body: []u8, key: []u8) -> (bool, bool, f64) {
     let kpos = text.Find(body, key)
     guard kpos.has_val else {
-        return none
+        return (false, false, 0.0)
     }
     var i = kpos.val + key.len
-    while i < body.len && (body[i] == 34u8 || body[i] == 58u8 || body[i] == 32u8 || body[i] == 9u8) {
+    while i < body.len && (body[i] == 32u8 || body[i] == 9u8) {
+        i += 1
+    }
+    if i >= body.len || body[i] != 58u8 {
+        return (true, false, 0.0)
+    }
+    i += 1
+    while i < body.len && (body[i] == 32u8 || body[i] == 9u8) {
         i += 1
     }
     let start = i
     while i < body.len && ((body[i] >= 48u8 && body[i] <= 57u8) || body[i] == 46u8 || body[i] == 45u8 || body[i] == 43u8) {
         i += 1
     }
-    guard i > start else {
-        return none
+    if i == start {
+        return (true, false, 0.0)
     }
-    return parseStrictF64(body[start..i])
+    if i < body.len && body[i] != 44u8 && body[i] != 125u8 && body[i] != 32u8 && body[i] != 9u8 && body[i] != 10u8 && body[i] != 13u8 {
+        return (true, false, 0.0)
+    }
+    let p = parseStrictF64(body[start..i])
+    guard p.has_val else {
+        return (true, false, 0.0)
+    }
+    return (true, true, p.val)
 }
 
 func formatStatusJson(app: &StudioApp, mut out: []mut u8) -> usize {
@@ -732,31 +778,49 @@ func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, 
         let elevQ = findQueryParam(target, b"elev")
         let azQ = findQueryParam(target, b"az")
         let turbQ = findQueryParam(target, b"turbidity")
-        let elevJ = findJsonNumber(body, b"\"sunElevationDeg\"")
-        let azJ = findJsonNumber(body, b"\"sunAzimuthDeg\"")
-        let turbJ = findJsonNumber(body, b"\"turbidity\"")
-        let hasUpdate = elevQ.has_val || azQ.has_val || turbQ.has_val || elevJ.has_val || azJ.has_val || turbJ.has_val
+        let (hasEJ, okEJ, valEJ) = findJsonNumber(body, b"\"sunElevationDeg\"")
+        let (hasAJ, okAJ, valAJ) = findJsonNumber(body, b"\"sunAzimuthDeg\"")
+        let (hasTJ, okTJ, valTJ) = findJsonNumber(body, b"\"turbidity\"")
+        let hasUpdate = elevQ.has_val || azQ.has_val || turbQ.has_val || hasEJ || hasAJ || hasTJ
         if hasUpdate {
             var elev = app.session.sky.sunElevationDeg
             var az = app.session.sky.sunAzimuthDeg
             var turb = app.session.sky.turbidity
             if elevQ.has_val {
                 let p = parseStrictF64(elevQ.val)
-                if p.has_val { elev = p.val }
-            } else if elevJ.has_val {
-                elev = elevJ.val
+                guard p.has_val else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid elev"))
+                }
+                elev = p.val
+            } else if hasEJ {
+                guard okEJ else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid sunElevationDeg"))
+                }
+                elev = valEJ
             }
             if azQ.has_val {
                 let p = parseStrictF64(azQ.val)
-                if p.has_val { az = p.val }
-            } else if azJ.has_val {
-                az = azJ.val
+                guard p.has_val else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid az"))
+                }
+                az = p.val
+            } else if hasAJ {
+                guard okAJ else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid sunAzimuthDeg"))
+                }
+                az = valAJ
             }
             if turbQ.has_val {
                 let p = parseStrictF64(turbQ.val)
-                if p.has_val { turb = p.val }
-            } else if turbJ.has_val {
-                turb = turbJ.val
+                guard p.has_val else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid turbidity"))
+                }
+                turb = p.val
+            } else if hasTJ {
+                guard okTJ else {
+                    return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid turbidity"))
+                }
+                turb = valTJ
             }
             let sErr = applyStudioSky(app, elev, az, turb)
             guard sErr == cgi.CgiError.Ok else {
@@ -772,25 +836,30 @@ func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, 
         let wQ = findQueryParam(target, b"workers")
         if wQ.has_val {
             let pw = parseUsizeDec(wQ.val)
-            if pw.has_val && pw.val >= 1 && pw.val <= 16 {
-                workers = pw.val as u32
+            guard pw.has_val && pw.val >= 1 && pw.val <= 16 else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid workers"))
             }
+            workers = pw.val as u32
         }
         var filterShard = false
         var shardId: u32 = 0u32
         let shQ = findQueryParam(target, b"shard")
         if shQ.has_val {
             let ps = parseUsizeDec(shQ.val)
-            if ps.has_val && (ps.val as u32) < workers {
-                filterShard = true
-                shardId = ps.val as u32
+            guard ps.has_val && (ps.val as u32) < workers else {
+                return (400, writeHttpResp(respOut, b"400 Bad Request", b"text/plain", b"", b"invalid shard"))
             }
+            filterShard = true
+            shardId = ps.val as u32
         }
         var allTasks: [64]render.TileTask
         let totalTasks = cgi.BuildFarmTileManifest(StudioW, StudioH, 16, app.cfg.base.samplesPerPixel, workers, app.cfg.base.samplesPerPixel, allTasks[..])
+        guard totalTasks > 0 else {
+            return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"manifest build failed"))
+        }
         var shardTasks: [64]render.TileTask
         var taskCount = totalTasks
-        if filterShard && totalTasks > 0 {
+        if filterShard {
             let (sn, sErr) = cgi.AssignFarmWorkerShard(allTasks[0..totalTasks], shardId, shardTasks[..])
             guard sErr == cgi.CgiError.Ok else {
                 return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"shard assign failed"))
@@ -800,28 +869,50 @@ func dispatchRequestWithBody(mut app: &mut StudioApp, target: []u8, body: []u8, 
         var sse: [8192]u8
         var sp: usize = 0
         var streamSess = cgi.InitCgiSession(StudioW, StudioH, 16, app.cfg.base.samplesPerPixel)
-        let _bl = streamSess.BeginLoad()
-        let _br = streamSess.BeginRender(app.cfg.base.frame)
-        var aovs = studioAovs(app)
+        guard streamSess.BeginLoad() == cgi.CgiError.Ok && streamSess.BeginRender(app.cfg.base.frame) == cgi.CgiError.Ok else {
+            return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/plain", b"", b"stream session init failed"))
+        }
+        let skyEnv = render.CgiEnvView.{
+            rgb: app.skyRgb[..],
+            width: StudioSkyW,
+            height: StudioSkyH,
+            marginalCdf: app.skyMargCdf[..],
+            conditionalCdf: app.skyCondCdf[..],
+            rowWeights: app.skyRowWeights[..],
+            totalWeight: app.skyTotalWeight,
+        }
+        let envOpt: ?&render.CgiEnvView = if app.session.sky.enabled { some(&skyEnv) } else { none }
+        var aovs = studioStreamAovs(app)
         var totalSamples: u64 = 0u64
+        var failed = false
         for idx in 0..taskCount {
             let t = if filterShard { shardTasks[idx] } else { allTasks[idx] }
             let tx = (t.tileX as usize) * 16
             let ty = (t.tileY as usize) * 16
             let cw: usize = if tx + 16 <= StudioW { 16usize } else { StudioW - tx }
             let ch: usize = if ty + 16 <= StudioH { 16usize } else { StudioH - ty }
-            let (taken, done, tErr) = streamSess.StepTile(&app.scene, &app.cam, &app.cfg, none, none, none, none, &mut aovs)
-            if tErr == cgi.CgiError.Ok {
-                totalSamples += taken as u64
+            let (taken, tErr) = streamSess.StepTaskTile(&app.scene, &app.cam, &app.cfg, envOpt, none, &t, none, none, &mut aovs)
+            if tErr != cgi.CgiError.Ok || taken == 0u32 {
+                failed = true
+                break
             }
+            totalSamples += taken as u64
             var jtmp: [256]u8
-            let jn = cgi.FormatTileDeltaJson(idx, taskCount, t.workerId, tx, ty, cw, ch, taken, done || idx + 1 == taskCount, jtmp[..])
-            guard jn.has_val && sp + 16 + jn.val + 4 <= sse.len else {
+            let jn = cgi.FormatTileDeltaJson(idx, taskCount, t.workerId, tx, ty, cw, ch, taken, idx + 1 == taskCount, jtmp[..])
+            if !jn.has_val || sp + 17 + jn.val + 2 > sse.len {
+                failed = true
                 break
             }
             sp = text.Put(sse[..], sp, b"event: tile\ndata: ")
             sp = text.Put(sse[..], sp, jtmp[0..jn.val])
             sp = text.Put(sse[..], sp, b"\n\n")
+        }
+        if failed {
+            let errEv = b"event: error\ndata: {\"error\":\"tile_failed\",\"complete\":false}\n\n"
+            if sp + errEv.len <= sse.len {
+                sp = text.Put(sse[..], sp, errEv)
+            }
+            return (500, writeHttpResp(respOut, b"500 Internal Server Error", b"text/event-stream; charset=utf-8", b"Cache-Control: no-store", sse[0..sp]))
         }
         sp = text.Put(sse[..], sp, b"event: done\ndata: {\"tilesDone\":")
         sp = putU64(sse[..], sp, taskCount as u64)
@@ -1180,6 +1271,136 @@ func writeAll(fd: i32, data: []u8) -> bool uses /net:rw {
     return true
 }
 
+func writeSseChunk(fd: i32, data: []u8) -> bool uses /net:rw {
+    var hdr: [32]u8
+    let hexDigits = b"0123456789abcdef"
+    var tmp: [16]u8
+    var tn: usize = 0
+    var v = data.len
+    if v == 0 {
+        return true
+    }
+    while v > 0 && tn < tmp.len {
+        tmp[tn] = hexDigits[v & 15]
+        tn += 1
+        v >>= 4
+    }
+    var hp: usize = 0
+    while tn > 0 {
+        tn -= 1
+        hdr[hp] = tmp[tn]
+        hp += 1
+    }
+    hdr[hp] = 13u8
+    hp += 1
+    hdr[hp] = 10u8
+    hp += 1
+    return writeAll(fd, hdr[0..hp]) && writeAll(fd, data) && writeAll(fd, b"\r\n")
+}
+
+func streamSseLive(fd: i32, mut app: &mut StudioApp, target: []u8) uses /net:rw {
+    var workers: u32 = 2u32
+    let wQ = findQueryParam(target, b"workers")
+    if wQ.has_val {
+        let pw = parseUsizeDec(wQ.val)
+        guard pw.has_val && pw.val >= 1 && pw.val <= 16 else {
+            let _ = writeAll(fd, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\ninvalid workers")
+            return
+        }
+        workers = pw.val as u32
+    }
+    var filterShard = false
+    var shardId: u32 = 0u32
+    let shQ = findQueryParam(target, b"shard")
+    if shQ.has_val {
+        let ps = parseUsizeDec(shQ.val)
+        guard ps.has_val && (ps.val as u32) < workers else {
+            let _ = writeAll(fd, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\nConnection: close\r\n\r\ninvalid shard")
+            return
+        }
+        filterShard = true
+        shardId = ps.val as u32
+    }
+    var allTasks: [64]render.TileTask
+    let totalTasks = cgi.BuildFarmTileManifest(StudioW, StudioH, 16, app.cfg.base.samplesPerPixel, workers, app.cfg.base.samplesPerPixel, allTasks[..])
+    guard totalTasks > 0 else {
+        let _ = writeAll(fd, b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nmanifest build failed")
+        return
+    }
+    var shardTasks: [64]render.TileTask
+    var taskCount = totalTasks
+    if filterShard {
+        let (sn, sErr) = cgi.AssignFarmWorkerShard(allTasks[0..totalTasks], shardId, shardTasks[..])
+        guard sErr == cgi.CgiError.Ok else {
+            let _ = writeAll(fd, b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 19\r\nConnection: close\r\n\r\nshard assign failed")
+            return
+        }
+        taskCount = sn
+    }
+    var streamSess = cgi.InitCgiSession(StudioW, StudioH, 16, app.cfg.base.samplesPerPixel)
+    guard streamSess.BeginLoad() == cgi.CgiError.Ok && streamSess.BeginRender(app.cfg.base.frame) == cgi.CgiError.Ok else {
+        let _ = writeAll(fd, b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 20\r\nConnection: close\r\n\r\nstream init failed!!")
+        return
+    }
+    guard writeAll(fd, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n") else {
+        return
+    }
+    let skyEnv = render.CgiEnvView.{
+        rgb: app.skyRgb[..],
+        width: StudioSkyW,
+        height: StudioSkyH,
+        marginalCdf: app.skyMargCdf[..],
+        conditionalCdf: app.skyCondCdf[..],
+        rowWeights: app.skyRowWeights[..],
+        totalWeight: app.skyTotalWeight,
+    }
+    let envOpt: ?&render.CgiEnvView = if app.session.sky.enabled { some(&skyEnv) } else { none }
+    var aovs = studioStreamAovs(app)
+    var totalSamples: u64 = 0u64
+    var failed = false
+    for idx in 0..taskCount {
+        let t = if filterShard { shardTasks[idx] } else { allTasks[idx] }
+        let tx = (t.tileX as usize) * 16
+        let ty = (t.tileY as usize) * 16
+        let cw: usize = if tx + 16 <= StudioW { 16usize } else { StudioW - tx }
+        let ch: usize = if ty + 16 <= StudioH { 16usize } else { StudioH - ty }
+        let (taken, tErr) = streamSess.StepTaskTile(&app.scene, &app.cam, &app.cfg, envOpt, none, &t, none, none, &mut aovs)
+        if tErr != cgi.CgiError.Ok || taken == 0u32 {
+            failed = true
+            break
+        }
+        totalSamples += taken as u64
+        var jtmp: [256]u8
+        let jn = cgi.FormatTileDeltaJson(idx, taskCount, t.workerId, tx, ty, cw, ch, taken, idx + 1 == taskCount, jtmp[..])
+        if !jn.has_val {
+            failed = true
+            break
+        }
+        var ev: [320]u8
+        var ep = text.Put(ev[..], 0, b"event: tile\ndata: ")
+        ep = text.Put(ev[..], ep, jtmp[0..jn.val])
+        ep = text.Put(ev[..], ep, b"\n\n")
+        if !writeSseChunk(fd, ev[0..ep]) {
+            return
+        }
+    }
+    if failed {
+        let _ = writeSseChunk(fd, b"event: error\ndata: {\"error\":\"tile_failed\",\"complete\":false}\n\n")
+        let _ = writeAll(fd, b"0\r\n\r\n")
+        return
+    }
+    var doneEv: [160]u8
+    var dp = text.Put(doneEv[..], 0, b"event: done\ndata: {\"tilesDone\":")
+    dp = putU64(doneEv[..], dp, taskCount as u64)
+    dp = text.Put(doneEv[..], dp, b",\"totalTiles\":")
+    dp = putU64(doneEv[..], dp, totalTasks as u64)
+    dp = text.Put(doneEv[..], dp, b",\"samplesDone\":")
+    dp = putU64(doneEv[..], dp, totalSamples)
+    dp = text.Put(doneEv[..], dp, b",\"complete\":true}\n\n")
+    let _ = writeSseChunk(fd, doneEv[0..dp])
+    let _ = writeAll(fd, b"0\r\n\r\n")
+}
+
 func runServe(port: u16) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
     guard buildStudioApp(&mut gApp) else {
         println("CGI_STUDIO_FAIL: buildStudioApp failed")
@@ -1207,9 +1428,13 @@ func runServe(port: u16) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
         let reqOpt = kserver.Receive(fd, reqBuf[..], pol.idle_timeout_ms)
         if reqOpt.is_some() {
             let req = reqOpt.val
-            let (_, rLen) = dispatchRequestWithBody(&mut gApp, req.target, req.body, respBuf[..])
-            if rLen > 0 {
-                let _ = writeAll(fd, respBuf[0..rLen])
+            if text.Equal(targetPath(req.target), b"/api/cgi/stream") {
+                streamSseLive(fd, &mut gApp, req.target)
+            } else {
+                let (_, rLen) = dispatchRequestWithBody(&mut gApp, req.target, req.body, respBuf[..])
+                if rLen > 0 {
+                    let _ = writeAll(fd, respBuf[0..rLen])
+                }
             }
         }
         net.close(fd)

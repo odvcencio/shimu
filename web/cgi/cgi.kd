@@ -281,11 +281,17 @@ func ClampSkyView(elevDeg: f64, azimDeg: f64, turbidity: f64) -> SkyView {
         30.0
     }
     var az = if smath.IsFiniteF64(azimDeg) { azimDeg } else { 27.5 }
-    while az < 0.0 {
-        az += 360.0
-    }
-    while az >= 360.0 {
-        az -= 360.0
+    if smath.IsFiniteF64(az) {
+        let q = math.floor(az / 360.0)
+        az = az - q * 360.0
+        if az < 0.0 {
+            az += 360.0
+        }
+        if az >= 360.0 || !smath.IsFiniteF64(az) {
+            az = 0.0
+        }
+    } else {
+        az = 27.5
     }
     let tb = if smath.IsFiniteF64(turbidity) {
         smath.ClampF64(turbidity, SkyMinTurbidity, SkyMaxTurbidity)
@@ -503,6 +509,41 @@ func (mut s: &mut CgiSession) EncodeDenoisedBeautyRgba8(
     return (rgbaOpt.val, CgiError.Ok)
 }
 
+// Zeroes SVGF temporal history so lighting/sky/camera cuts do not ghost previous frames.
+@assert_fact(allocates == none)
+func ResetSvgfHistory(mut svgf: &mut render.SvgfBuffers) {
+    for i in 0..svgf.prevHistoryRgb.len {
+        svgf.prevHistoryRgb[i] = 0.0f32
+    }
+    for i in 0..svgf.prevNormal.len {
+        svgf.prevNormal[i] = 0.0f32
+    }
+    for i in 0..svgf.prevDepth.len {
+        svgf.prevDepth[i] = 0.0f32
+    }
+    for i in 0..svgf.prevObjectId.len {
+        svgf.prevObjectId[i] = 0u32
+    }
+    for i in 0..svgf.prevMoments.len {
+        svgf.prevMoments[i] = 0.0f32
+    }
+    for i in 0..svgf.moments.len {
+        svgf.moments[i] = 0.0f32
+    }
+    for i in 0..svgf.prevHistoryLen.len {
+        svgf.prevHistoryLen[i] = 0u32
+    }
+    for i in 0..svgf.historyLen.len {
+        svgf.historyLen[i] = 0u32
+    }
+    for i in 0..svgf.variance.len {
+        svgf.variance[i] = 0.0f32
+    }
+    for i in 0..svgf.varianceTmp.len {
+        svgf.varianceTmp[i] = 0.0f32
+    }
+}
+
 // Builds a deterministic chunked tile manifest via std.render.FarmBuildManifestChunked.
 @assert_fact(allocates == none)
 func BuildFarmTileManifest(
@@ -517,6 +558,9 @@ func BuildFarmTileManifest(
     guard ValidFrameDims(width, height) && tileSize > 0 && targetSpp > 0u32 && workers > 0u32 else {
         return 0
     }
+    guard width <= 0xffffffff && height <= 0xffffffff && tileSize <= 0xffffffff else {
+        return 0
+    }
     let cfg = render.FarmConfig.{
         width: width as u32,
         height: height as u32,
@@ -527,6 +571,61 @@ func BuildFarmTileManifest(
         frame: 0u32,
     }
     return render.FarmBuildManifestChunked(&cfg, sampleChunk, tasks)
+}
+
+// Renders a single manifest TileTask at its exact (tileX, tileY, sampleStart, sampleCount)
+// coordinates via render.RenderCGITile. Returns (samplesTaken, err).
+@assert_fact(allocates == none)
+func (mut s: &mut CgiSession) StepTaskTile(
+    scene: &render.StudioScene,
+    cam: &render.StudioCamera,
+    cfg: &render.CgiConfig,
+    env: ?&render.CgiEnvView,
+    vol: ?&render.VolumeMedium,
+    task: &render.TileTask,
+    mut tree: ?&mut render.SdTree,
+    mut adaptive: ?&mut render.AdaptivePixelStats,
+    mut aovs: &mut render.FilmAovs,
+) -> (u32, CgiError) {
+    guard s.state == CgiState.Rendering else {
+        s.lastError = CgiError.InvalidState
+        return (0u32, CgiError.InvalidState)
+    }
+    guard ValidFrameDims(cfg.base.width, cfg.base.height) && cfg.base.width == s.width && cfg.base.height == s.height && task.sampleCount > 0u32 && cfg.base.maxBounces <= 64u32 else {
+        s.MarkFailed(CgiError.InvalidDims)
+        return (0u32, CgiError.InvalidDims)
+    }
+    let rgbOpt = RgbF32Len(s.width, s.height)
+    guard rgbOpt.has_val && aovs.beauty.len >= rgbOpt.val else {
+        s.MarkFailed(CgiError.BufferTooSmall)
+        return (0u32, CgiError.BufferTooSmall)
+    }
+    let tile = if s.tileSize > 0 { s.tileSize } else { DefaultTileSize }
+    let tx64 = (task.tileX as u64) * (tile as u64)
+    let ty64 = (task.tileY as u64) * (tile as u64)
+    guard tx64 < (s.width as u64) && ty64 < (s.height as u64) else {
+        s.MarkFailed(CgiError.InvalidDims)
+        return (0u32, CgiError.InvalidDims)
+    }
+    let tx = tx64 as usize
+    let ty = ty64 as usize
+    let remX = s.width - tx
+    let remY = s.height - ty
+    let cw: usize = if tile < remX { tile } else { remX }
+    let ch: usize = if tile < remY { tile } else { remY }
+    guard (cw as u64) * (ch as u64) <= 0xffffffffu64 / (task.sampleCount as u64) else {
+        s.MarkFailed(CgiError.RenderFailed)
+        return (0u32, CgiError.RenderFailed)
+    }
+    let taken = render.RenderCGITile(scene, cam, cfg, env, vol, tx, ty, cw, ch, task.sampleStart, task.sampleCount, tree, adaptive, aovs)
+    guard taken > 0u32 else {
+        s.MarkFailed(CgiError.RenderFailed)
+        return (0u32, CgiError.RenderFailed)
+    }
+    s.samplesDone += taken as u64
+    s.tilesDone += 1u32
+    s.lastError = CgiError.Ok
+    return (taken, CgiError.Ok)
 }
 
 // Filters a manifest down to a worker shard via std.render.FarmAssignShard.
@@ -1251,14 +1350,16 @@ verify "cgi_aov_code_range"(code: u64) {
     verify.invariant(ValidAovCode(code) || code >= 10u64, "AOV out-of-range code rejected")
 }
 
+// Proves integer capacity/range predicates called directly by DenoiseBeautySvgf
+// and BakeSkyEnv (float clamping in ClampSkyView is covered by unit tests).
 verify "cgi_svgf_and_sky_bounds"(pixIn: u32, rgbLenIn: u32, pairLenIn: u32, scalarLenIn: u32, elevShifted: u64, azimMilli: u64, turbMilli: u64) {
     let pix = pixIn as u64
     let rgbLen = rgbLenIn as u64
     let pairLen = pairLenIn as u64
     let scalarLen = scalarLenIn as u64
-    verify.invariant(!SvgfCountsFit(pix, rgbLen, pairLen, scalarLen) || (pix > 0u64 && rgbLen >= pix * 3u64), "SVGF RGB buffer covers pix*3")
-    verify.invariant(!SvgfCountsFit(pix, rgbLen, pairLen, scalarLen) || (pairLen >= pix * 2u64 && scalarLen >= pix), "SVGF pair and scalar buffers cover frame")
-    verify.invariant(!SvgfCountsFit(0u64, rgbLen, pairLen, scalarLen), "SVGF rejects zero pixel count")
-    verify.invariant(!SkyParamsValidShifted(elevShifted, azimMilli, turbMilli) || (elevShifted <= 100000u64 && azimMilli < 360000u64 && turbMilli >= 1000u64 && turbMilli <= 20000u64), "Sky elevation azimuth and turbidity stay clamped")
-    verify.invariant(!SkyParamsValidShifted(101000u64, 0u64, 2000u64), "Sky elevation > 90 deg rejected")
+    verify.invariant(!SvgfCountsFit(pix, rgbLen, pairLen, scalarLen) || (pix > 0u64 && pix <= 67108864u64 && rgbLen >= pix * 3u64), "SvgfCountsFit enforces RGB capacity")
+    verify.invariant(!SvgfCountsFit(pix, rgbLen, pairLen, scalarLen) || (pairLen >= pix * 2u64 && scalarLen >= pix), "SvgfCountsFit enforces pair and scalar capacity")
+    verify.invariant(!SvgfCountsFit(0u64, rgbLen, pairLen, scalarLen), "SvgfCountsFit rejects zero pixels")
+    verify.invariant(!SkyParamsValidShifted(elevShifted, azimMilli, turbMilli) || (elevShifted <= 100000u64 && azimMilli < 360000u64 && turbMilli >= 1000u64 && turbMilli <= 20000u64), "SkyParamsValidShifted bounds integer sky range")
+    verify.invariant(!SkyParamsValidShifted(101000u64, 0u64, 2000u64), "SkyParamsValidShifted rejects elevation > 90 deg")
 }

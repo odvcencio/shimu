@@ -1069,3 +1069,74 @@ test('SVGF denoise toggle, physical sky POST /api/cgi/sky, and SSE farm tile str
     globalThis.fetch = savedFetch;
   }
 });
+
+test('incremental SSE ReadableStream parses chunks and handles event: error without false completion', async () => {
+  const dom = makeFakeDom();
+  const streamHudEl = makeFakeElement('code');
+  const origQs = dom.root.querySelector;
+  dom.root.querySelector = (sel) => (sel === '[data-cgi-stream-hud]' ? streamHudEl : origQs(sel));
+  const savedFetch = globalThis.fetch;
+  const enc = new TextEncoder();
+  const makeChunkStream = (chunks) => {
+    let i = 0;
+    return {
+      getReader() {
+        return {
+          async read() {
+            if (i >= chunks.length) return { done: true, value: undefined };
+            return { done: false, value: enc.encode(chunks[i++]) };
+          },
+        };
+      },
+    };
+  };
+  let mode = 'ok';
+  globalThis.fetch = async (url) => {
+    if (url.includes('/cgi/stream')) {
+      if (mode === 'ok') {
+        return {
+          ok: true,
+          body: makeChunkStream([
+            'event: tile\ndata: {"tileIndex":0,"totalTiles":2,',
+            '"workerId":0,"x":0,"y":0,"w":16,"h":16,"samplesTaken":512,"done":false}\n\n',
+            'event: tile\ndata: {"tileIndex":1,"totalTiles":2,"workerId":1,"x":16,"y":0,"w":16,"h":16,"samplesTaken":512,"done":true}\n\n',
+            'event: done\ndata: {"tilesDone":2,"totalTiles":2,"samplesDone":1024,"complete":true}\n\n',
+          ]),
+        };
+      }
+      return {
+        ok: true,
+        body: makeChunkStream([
+          'event: tile\ndata: {"tileIndex":0,"totalTiles":2,"workerId":0,"x":0,"y":0,"w":16,"h":16,"samplesTaken":512,"done":false}\n\n',
+          'event: error\ndata: {"error":"tile_failed","complete":false}\n\n',
+        ]),
+      };
+    }
+    const px = new Uint8Array(4 * 4 * 4);
+    px.fill(100);
+    return {
+      ok: true,
+      headers: { get: (k) => (k === 'X-CGI-Width' || k === 'X-CGI-Height' ? '4' : null) },
+      arrayBuffer: async () => px.buffer,
+    };
+  };
+  try {
+    const vp = mountCgiViewport(dom.root, { apiBase: '/api' });
+    await vp.ready;
+    const tOk = await vp.startStream();
+    assert.equal(tOk, 2);
+    assert.equal(vp.state.streamDone, true);
+    assert.equal(vp.state.streamError, false);
+    assert.equal(streamHudEl.textContent, '2/2 tiles');
+
+    mode = 'err';
+    const tErr = await vp.startStream();
+    assert.equal(tErr, 1);
+    assert.equal(vp.state.streamDone, false);
+    assert.equal(vp.state.streamError, true);
+    assert.equal(streamHudEl.textContent, 'error');
+    vp.destroy();
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
