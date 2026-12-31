@@ -15,7 +15,7 @@ mkdir -p "${ROOT}/bin"
 # never leave stale toolchain/build flags beside a newly compiled binary.
 rm -f "${ROOT}/bin/build-manifest.json" "${ROOT}/bin/build-manifest.json.tmp"
 
-echo "[1/4] Building Shimu server (${KUDA_BIN} build ${SHIMU_BUILD_FLAGS})..."
+echo "[1/4] Building Shimu servers (${KUDA_BIN} build ${SHIMU_BUILD_FLAGS})..."
 if ! (cd "${REPO_ROOT}" && "${KUDA_BIN}" build -O2 "--io=${SHIMU_IO_MODE}" -o "${ROOT}/bin/shimu_srv" ./bench/compete/cross/servers/shimu_srv); then
   if [ "${SHIMU_IO_MODE}" = "uring" ]; then
     echo "warning: --io=uring build failed; falling back to --io=poll" >&2
@@ -26,15 +26,18 @@ if ! (cd "${REPO_ROOT}" && "${KUDA_BIN}" build -O2 "--io=${SHIMU_IO_MODE}" -o "$
     exit 1
   fi
 fi
+(cd "${REPO_ROOT}" && "${KUDA_BIN}" build -O2 "--io=${SHIMU_IO_MODE}" -o "${ROOT}/bin/shimu_ws" ./bench/compete/cross/servers/shimu_ws)
 
-echo "[2/4] Building Rust Axum server (cargo build --release --locked)..."
+echo "[2/4] Building Rust Axum + WS servers (cargo build --release --locked)..."
 cargo build --release --locked \
   --manifest-path "${ROOT}/servers/rust_axum/Cargo.toml" \
   --target-dir "${ROOT}/servers/rust_axum/target"
 cp "${ROOT}/servers/rust_axum/target/release/rust_axum" "${ROOT}/bin/rust_axum"
+cp "${ROOT}/servers/rust_axum/target/release/rust_ws" "${ROOT}/bin/rust_ws"
 
-echo "[3/4] Building Go net/http server..."
+echo "[3/4] Building Go net/http + WS servers..."
 (cd "${ROOT}/servers/go_http" && "${GO_BIN}" build -o "${ROOT}/bin/go_http" .)
+(cd "${ROOT}/servers/go_ws" && "${GO_BIN}" build -o "${ROOT}/bin/go_ws" .)
 
 echo "[4/4] Building Go loopback load driver..."
 (cd "${ROOT}" && "${GO_BIN}" build -o "${ROOT}/bin/crossbench" ./cmd)
