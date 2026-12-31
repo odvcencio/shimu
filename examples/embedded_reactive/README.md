@@ -6,7 +6,7 @@ Single-binary reactive `.kdm` app backed by `shimu.web.store.embedded` (in-proce
 
 ```bash
 kuda run . -- --build .split_out
-./.split_out/server_bin --addr 127.0.0.1:8080 --data-dir data/embedded_notes
+SHIMU_ISLAND_JS=.split_out/island.js ./.split_out/server_bin --addr 127.0.0.1:8080 --data-dir data/embedded_notes
 ```
 
 ## Verify

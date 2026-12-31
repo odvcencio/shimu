@@ -28,7 +28,11 @@ const ERR_EMB_IO: i32 = 5
 
 const ERR_EMB_NOT_OPEN: i32 = 9
 
+const ERR_EMB_BUSY: i32 = 16
+
 const ERR_EMB_BAD_INPUT: i32 = 22
+
+const ERR_EMB_SYMLINK: i32 = 40
 
 const ERR_EMB_BAD_PATH: i32 = 2201
 
@@ -37,6 +41,11 @@ const ERR_EMB_BAD_QUERY: i32 = 2202
 const ERR_EMB_FULL: i32 = 28
 
 const ERR_EMB_CORRUPT: i32 = 74
+
+// DeltaDB v0.8.0 uses process-global tables and search state; allow at most
+// one active EmbeddedStore at a time so a second Open/OpenMemory cannot wipe
+// or corrupt the first instance.
+var gStoreActive: bool = false
 
 const BYTE_TAB: u8 = 9u8
 
@@ -122,6 +131,9 @@ func ValidEmbeddedDir(dir: []u8) -> bool {
 }
 
 func ValidSearchQuery(q: []u8) -> bool {
+    guard text.ValidUTF8(q) else {
+        return false
+    }
     var has_ctrl = false
     var has_nul = false
     var has_non_ws = false
@@ -143,6 +155,83 @@ func ValidSearchQuery(q: []u8) -> bool {
         has_nul,
         has_non_ws,
     )
+}
+
+func isNotSymlinkPath(path: []u8) -> bool uses /fs:ro {
+    var linkBuf: [256]u8
+    let rl = fs.readlink(path.as_str(), linkBuf[..])
+    // EINVAL (22) = exists and is not a symlink; ENOENT (2) = does not exist yet.
+    return rl.err == 22 || rl.err == 2
+}
+
+func checkDirNoSymlinks(dir: []u8) -> bool uses /fs:ro {
+    // Check every path prefix component (reject symlinked ancestors or leaf).
+    var i: usize = 0
+    while i < dir.len {
+        if dir[i] == BYTE_SLASH && i > 0 {
+            if !isNotSymlinkPath(dir[0..i]) {
+                return false
+            }
+        }
+        i += 1
+    }
+    if !isNotSymlinkPath(dir) {
+        return false
+    }
+    // Check known DeltaDB embedded snapshot/temp files and search dir.
+    let children: [5]str = ["/tables.snap", "/tables.tmp", "/vectors.snap", "/vectors.tmp", "/search"]
+    for c in children {
+        var fp: [256]u8
+        let p0 = text.Put(fp[..], 0, dir)
+        let p1 = text.Put(fp[..], p0, str.as_bytes(c))
+        guard p1 <= fp.len else {
+            return false
+        }
+        if !isNotSymlinkPath(fp[0..p1]) {
+            return false
+        }
+    }
+    // Also reject any symlink inside <dir>/search/.
+    var sp: [256]u8
+    let s0 = text.Put(sp[..], 0, dir)
+    let s1 = text.Put(sp[..], s0, b"/search")
+    if s1 <= sp.len {
+        var dbuf: [16384]u8
+        let listed = fs.list(sp[0..s1].as_str(), dbuf[..])
+        if listed.err == 0 && listed.val > 0 {
+            let size = listed.val
+            var off: usize = 0
+            while off < size && size - off >= 20 {
+                let width = (dbuf[off + 16] as usize) + (dbuf[off + 17] as usize) * 256
+                if width < 20 || width > size - off {
+                    return false
+                }
+                let kind = dbuf[off + 18]
+                let start = off + 19
+                let next = off + width
+                var end = start
+                while end < next && dbuf[end] != 0u8 {
+                    end += 1
+                }
+                let name = dbuf[start..end]
+                off = next
+                if name.len == 0 || text.Equal(name, b".") || text.Equal(name, b"..") {
+                    continue
+                }
+                if kind == 10 {
+                    return false
+                }
+                var ep: [512]u8
+                var en = text.Put(ep[..], 0, sp[0..s1])
+                en = text.Byte(ep[..], en, BYTE_SLASH)
+                en = text.Put(ep[..], en, name)
+                if en > ep.len || !isNotSymlinkPath(ep[0..en]) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
 }
 
 func validKey(key: []u8) -> bool {
@@ -186,15 +275,23 @@ func mapEmbedErr(err: i32) -> i32 {
 }
 
 // Open opens or creates a persistent embedded DeltaDB directory relative to cwd.
-// Rejects leading '/', '..', backslashes, NUL, control bytes, empty paths, and >64B.
+// Rejects leading '/', '..', backslashes, symlinks (components & inner files),
+// NUL, control bytes, empty paths, >64B, and concurrent double-open.
 func Open(dir: []u8) -> !EmbeddedStore uses /fs:rw {
     guard ValidEmbeddedDir(dir) else {
         fail ERR_EMB_BAD_PATH
+    }
+    guard !gStoreActive else {
+        fail ERR_EMB_BUSY
+    }
+    guard checkDirNoSymlinks(dir) else {
+        fail ERR_EMB_SYMLINK
     }
     let res = dbe.Open(dir.as_str())
     guard res.err == 0 else {
         fail mapEmbedErr(res.err)
     }
+    gStoreActive = true
     return EmbeddedStore.{
         db: res.val,
         open: true,
@@ -203,8 +300,13 @@ func Open(dir: []u8) -> !EmbeddedStore uses /fs:rw {
 }
 
 // OpenMemory opens an in-memory embedded DeltaDB store (zero filesystem access).
-func OpenMemory() -> EmbeddedStore {
+// Fails closed with ERR_EMB_BUSY if another EmbeddedStore is currently open.
+func OpenMemory() -> !EmbeddedStore {
+    guard !gStoreActive else {
+        fail ERR_EMB_BUSY
+    }
     let db = dbe.OpenMemory()
+    gStoreActive = true
     return EmbeddedStore.{
         db: db,
         open: true,
@@ -360,6 +462,7 @@ func (s: &mut EmbeddedStore) Close() uses /fs:rw {
     }
     dbe.Close(&mut s.db)
     s.open = false
+    gStoreActive = false
 }
 
 // ---------------------------------------------------------------------------
