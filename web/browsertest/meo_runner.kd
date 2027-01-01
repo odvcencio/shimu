@@ -18,7 +18,18 @@ import (
 const (
     MEO_DEFAULT_BIN: []u8 = b"/home/draco/work/meo/dist/meo"
     MEO_CMD_TIMEOUT_MS: u64 = 15000u64
+    MEO_REAP_DEADLINE_MS: u64 = 1500u64
+    MEO_SIGKILL: i32 = 9
     MEO_MAX_OUTPUT: usize = 32768
+    MEO_READ_OK: i32 = 0
+    MEO_READ_ERR_OPEN: i32 = 1
+    MEO_READ_ERR_STAT: i32 = 2
+    MEO_READ_ERR_IO: i32 = 3
+    MEO_READ_ERR_TRUNCATED: i32 = 4
+    MEO_RC_SPAWN_ERR: i32 = -2
+    MEO_RC_WAIT_ERR: i32 = -3
+    MEO_RC_TIMEOUT_REAPED: i32 = -4
+    MEO_RC_TIMEOUT_UNREAPED: i32 = -5
 )
 
 struct MeoSmokeReport {
@@ -73,7 +84,7 @@ func FindMeo(mut out: []mut u8) -> usize uses /env:ro, /fs:ro, /proc:exec {
         let dir = pathEnv[start..end]
         if dir.len > 0 && dir.len + 4 <= out.len {
             var n = text.Put(out, 0, dir)
-            if out[n - 1] != 47u8 {
+            if n > 0 && n <= out.len && out[n - 1] != 47u8 {
                 n = text.Byte(out, n, 47u8)
             }
             n = text.Put(out, n, b"meo")
@@ -111,21 +122,61 @@ func meoDefaultHTML() -> []u8 {
 """))
 }
 
-func meoReadFileAll(path: []u8, mut out: []mut u8) -> (bool, usize) uses /fs:ro {
+func meoReadErrLabel(status: i32) -> []u8 {
+    if status == MEO_READ_ERR_OPEN {
+        return b"capture open failed"
+    }
+    if status == MEO_READ_ERR_STAT {
+        return b"capture stat failed"
+    }
+    if status == MEO_READ_ERR_IO {
+        return b"capture read error"
+    }
+    if status == MEO_READ_ERR_TRUNCATED {
+        return b"capture truncated"
+    }
+    return b"capture ok"
+}
+
+func meoReadFileAll(path: []u8, mut out: []mut u8) -> (i32, usize) uses /fs:ro {
     let f = fs.open_ro(path.as_str())
     guard f.err == 0 else {
-        return (false, 0)
+        return (MEO_READ_ERR_OPEN, 0)
     }
     defer fs.close(f.val)
+    let szRes = fs.fsize(f.val)
+    guard szRes.err == 0 else {
+        return (MEO_READ_ERR_STAT, 0)
+    }
+    let fileSize = szRes.val
     var total: usize
     while total < out.len {
         let got = fs.pread(f.val, total as u64, out[total..out.len])
-        if got.err != 0 || got.val == 0 {
+        if got.err != 0 {
+            return (MEO_READ_ERR_IO, total)
+        }
+        if got.val == 0 {
             break
         }
         total += got.val
     }
-    return (true, total)
+    if fileSize > (out.len as u64) {
+        return (MEO_READ_ERR_TRUNCATED, total)
+    }
+    if (total as u64) < fileSize {
+        return (MEO_READ_ERR_IO, total)
+    }
+    if total == out.len {
+        var probe: [1]u8
+        let extra = fs.pread(f.val, total as u64, probe[..])
+        if extra.err != 0 {
+            return (MEO_READ_ERR_IO, total)
+        }
+        if extra.val > 0 {
+            return (MEO_READ_ERR_TRUNCATED, total)
+        }
+    }
+    return (MEO_READ_OK, total)
 }
 
 func meoReadShotHeader(path: []u8, mut header: []mut u8) -> (bool, usize) uses /fs:ro {
@@ -161,20 +212,49 @@ func meoBuildLoopbackURL(port: u16, mut out: []mut u8) -> usize {
     return n
 }
 
-func meoBuildTempPath(prefix: []u8, ext: []u8, port: u16, mut out: []mut u8) -> usize uses /rand:ro {
+func meoBuildTempPath(prefix: []u8, ext: []u8, port: u16, seq: u64, mut out: []mut u8) -> usize uses /clock:ro {
     var digits: [10]u8
-    let d = text.FormatU64(port as u64, digits[..]) ?? b""
-    var rnd: [4]u8
-    let _ = os.random(rnd[..])
-    let rval: u32 = ((rnd[0] as u32) << 24u32) | ((rnd[1] as u32) << 16u32) | ((rnd[2] as u32) << 8u32) | (rnd[3] as u32)
-    var rdigits: [16]u8
-    let rd = text.FormatU64(rval as u64, rdigits[..]) ?? b"0"
+    let d = text.FormatU64(port as u64, digits[..]) ?? b"0"
+    var pdigits: [20]u8
+    let pd = text.FormatU64(os.pid() as u64, pdigits[..]) ?? b"0"
+    var tdigits: [24]u8
+    let td = text.FormatU64(clock.mono_ns(), tdigits[..]) ?? b"0"
+    var sdigits: [20]u8
+    let sd = text.FormatU64(seq, sdigits[..]) ?? b"0"
     var n = text.Put(out, 0, prefix)
     n = text.Put(out, n, d)
     n = text.Byte(out, n, 45u8)
-    n = text.Put(out, n, rd)
+    n = text.Put(out, n, pd)
+    n = text.Byte(out, n, 45u8)
+    n = text.Put(out, n, td)
+    n = text.Byte(out, n, 45u8)
+    n = text.Put(out, n, sd)
     n = text.Put(out, n, ext)
+    guard n <= out.len else {
+        return 0
+    }
     return n
+}
+
+func meoReapChild(pid: i32, deadline_ms: u64, status: &mut i32) -> (bool, i32) uses /clock:ro, /proc:exec {
+    guard pid > 0 else {
+        return (false, 22)
+    }
+    let deadline = clock.mono_ns() + deadline_ms * 1000000u64
+    while true {
+        let waited = proc.wait_nb(pid, status)
+        if waited.err == 0 && waited.val {
+            return (true, 0)
+        }
+        if waited.err != 0 {
+            return (false, waited.err)
+        }
+        if clock.mono_ns() >= deadline {
+            return (false, 110)
+        }
+        clock.sleep_ms(10)
+    }
+    return (false, 110)
 }
 
 func meoServeUntilExit(listen_fd: i32, pid: i32, html_doc: []u8, timeout_ms: u64) -> (bool, i32) uses /clock:ro, /net:rw, /proc:exec {
@@ -182,48 +262,63 @@ func meoServeUntilExit(listen_fd: i32, pid: i32, html_doc: []u8, timeout_ms: u64
     var reqBuf: [8192]u8
     var status: i32
     while clock.mono_ns() < deadline {
-        let cli = net.accept_timeout(listen_fd, 25)
-        if cli.err == 0 {
-            let fd = cli.val
-            let reqRes = http.ReceiveLimit(fd, reqBuf[..], 1000, reqBuf.len)
-            if reqRes.err == 0 {
-                let path = smokeStripQuery(reqRes.val.target)
-                if text.Equal(path, b"/favicon.ico") {
-                    let _ = http.SendPlain(fd, 204, b"Cache-Control: no-store\r\n", b"")
-                } else if text.Equal(path, b"/") || text.Equal(path, b"/index.html") {
-                    let _ = http.SendBytes(fd, 200, b"text/html; charset=utf-8", b"Cache-Control: no-store\r\n", html_doc)
-                } else {
-                    let _ = http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Not found")
+        if listen_fd >= 0 {
+            let cli = net.accept_timeout(listen_fd, 25)
+            if cli.err == 0 {
+                let fd = cli.val
+                let reqRes = http.ReceiveLimit(fd, reqBuf[..], 1000, reqBuf.len)
+                if reqRes.err == 0 {
+                    let path = smokeStripQuery(reqRes.val.target)
+                    if text.Equal(path, b"/favicon.ico") {
+                        let _ = http.SendPlain(fd, 204, b"Cache-Control: no-store\r\n", b"")
+                    } else if text.Equal(path, b"/") || text.Equal(path, b"/index.html") {
+                        let _ = http.SendBytes(fd, 200, b"text/html; charset=utf-8", b"Cache-Control: no-store\r\n", html_doc)
+                    } else {
+                        let _ = http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Not found")
+                    }
                 }
+                net.close(fd)
             }
-            net.close(fd)
+        } else {
+            clock.sleep_ms(10)
         }
         let waited = proc.wait_nb(pid, &mut status)
         if waited.err == 0 && waited.val {
             return (true, status)
         }
+        if waited.err != 0 {
+            return (false, MEO_RC_WAIT_ERR)
+        }
     }
-    let _ = proc.kill(pid, 9)
-    let _ = proc.wait_nb(pid, &mut status)
-    return (false, -1)
+    let _ = proc.kill(pid, MEO_SIGKILL)
+    let (reaped, _) = meoReapChild(pid, MEO_REAP_DEADLINE_MS, &mut status)
+    if reaped {
+        return (false, MEO_RC_TIMEOUT_REAPED)
+    }
+    return (false, MEO_RC_TIMEOUT_UNREAPED)
 }
 
-func meoExecWithServer(exe: str, args: []str, listen_fd: i32, html_doc: []u8, out_path: []u8, mut out_buf: []mut u8, out_len: &mut usize) -> (bool, i32) uses /clock:ro, /fs:ro, /net:rw, /proc:exec {
+func meoExecWithServerStdin(exe: str, args: []str, listen_fd: i32, html_doc: []u8, stdin_path: str, out_path: []u8, mut out_buf: []mut u8, out_len: &mut usize) -> (bool, i32, i32) uses /clock:ro, /fs:ro, /net:rw, /proc:exec {
     *out_len = 0
     var env: [0]str
-    let sp = proc.start(exe, args, env[..], "", "", out_path.as_str(), out_path.as_str())
+    let sp = proc.start(exe, args, env[..], "", stdin_path, out_path.as_str(), out_path.as_str())
     guard sp.err == 0 else {
-        return (false, -1)
+        return (false, MEO_RC_SPAWN_ERR, MEO_READ_OK)
     }
     let (done, rc) = meoServeUntilExit(listen_fd, sp.val, html_doc, MEO_CMD_TIMEOUT_MS)
     guard done else {
-        return (false, -1)
+        return (false, rc, MEO_READ_OK)
     }
-    let (okRead, n) = meoReadFileAll(out_path, out_buf)
-    if okRead {
-        *out_len = n
+    let (readStatus, n) = meoReadFileAll(out_path, out_buf)
+    * out_len = n
+    guard readStatus == MEO_READ_OK else {
+        return (false, rc, readStatus)
     }
-    return (true, rc)
+    return (true, rc, MEO_READ_OK)
+}
+
+func meoExecWithServer(exe: str, args: []str, listen_fd: i32, html_doc: []u8, out_path: []u8, mut out_buf: []mut u8, out_len: &mut usize) -> (bool, i32, i32) uses /clock:ro, /fs:ro, /net:rw, /proc:exec {
+    return meoExecWithServerStdin(exe, args, listen_fd, html_doc, "", out_path, out_buf, out_len)
 }
 
 func meoSetErr(report: &mut MeoSmokeReport, prefix: []u8, rc: i32, sample: []u8) {
@@ -251,7 +346,7 @@ func meoSetErr(report: &mut MeoSmokeReport, prefix: []u8, rc: i32, sample: []u8)
 
 // RunMeoSmoke starts a loopback HTTP fixture server and verifies Mèo's
 // --a11y, --text, --renderer software --shot, and --mcp-stdio flows.
-func RunMeoSmoke(html_doc: []u8, report: &mut MeoSmokeReport) -> bool uses /clock:ro, /env:ro, /fs:ro, /net:rw, /proc:exec, /rand:ro {
+func RunMeoSmoke(html_doc: []u8, report: &mut MeoSmokeReport) -> bool uses /clock:ro, /env:ro, /fs:ro, /net:rw, /proc:exec {
     report.ok = false
     report.meo_found = false
     report.a11y_ok = false
@@ -294,65 +389,110 @@ func RunMeoSmoke(html_doc: []u8, report: &mut MeoSmokeReport) -> bool uses /cloc
     var urlBuf: [128]u8
     let un = meoBuildLoopbackURL(httpPort, urlBuf[..])
     let url = urlBuf[0..un].as_str()
-    var logBuf: [128]u8
-    let lnPathLen = meoBuildTempPath(b"/tmp/shimu-meo-out-", b".log", httpPort, logBuf[..])
+    var logBuf: [160]u8
+    let lnPathLen = meoBuildTempPath(b"/tmp/shimu-meo-out-", b".log", httpPort, 1u64, logBuf[..])
+    guard lnPathLen > 0 else {
+        report.error_msg_len = copyBytes(report.error_msg[..], b"failed to format temp log path")
+        return false
+    }
     let logPath = logBuf[0..lnPathLen]
     defer meoCleanupFile(logPath)
     var outBuf: [MEO_MAX_OUTPUT]u8
     var written: usize
     // 1. Semantic A11y tree via --allow-local --a11y
     var a11yArgs: [3]str = ["--allow-local", "--a11y", url]
-    let (a11yDone, a11yRc) = meoExecWithServer(meoBin, a11yArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
+    let (a11yDone, a11yRc, a11yReadSt) = meoExecWithServer(meoBin, a11yArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
     report.a11y_len = written
-    if a11yDone && a11yRc == 0 {
+    if a11yDone && a11yRc == 0 && a11yReadSt == MEO_READ_OK {
         let out = outBuf[0..written]
         report.a11y_ok = text.Find(out, b"heading \"Hello Shimu\"").is_some() && text.Find(out, b"button \"Submit\"").is_some() && text.Find(out, b"link \"Next page\"").is_some()
     }
     if !report.a11y_ok {
-        meoSetErr(report, b"meo --a11y failed", a11yRc, outBuf[0..written])
+        let lbl = if a11yReadSt != MEO_READ_OK {
+            meoReadErrLabel(a11yReadSt)
+        } else {
+            b"meo --a11y failed"
+        }
+        meoSetErr(report, lbl, a11yRc, outBuf[0..written])
         return false
     }
     // 2. Markdown + semantic refs text output via --allow-local --text
     var textArgs: [3]str = ["--allow-local", "--text", url]
-    let (textDone, textRc) = meoExecWithServer(meoBin, textArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
+    let (textDone, textRc, textReadSt) = meoExecWithServer(meoBin, textArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
     report.text_len = written
-    if textDone && textRc == 0 {
+    if textDone && textRc == 0 && textReadSt == MEO_READ_OK {
         let out = outBuf[0..written]
         report.text_ok = text.Find(out, b"# Hello Shimu").is_some() && text.Find(out, b"Zero-Chrome verification page.").is_some() && text.Find(out, b"--- Semantic Refs ---").is_some()
     }
     if !report.text_ok {
-        meoSetErr(report, b"meo --text failed", textRc, outBuf[0..written])
+        let lbl = if textReadSt != MEO_READ_OK {
+            meoReadErrLabel(textReadSt)
+        } else {
+            b"meo --text failed"
+        }
+        meoSetErr(report, lbl, textRc, outBuf[0..written])
         return false
     }
     // 3. Software-rendered PNG screenshot via --allow-local --renderer software --shot <path>
-    var shotBuf: [128]u8
-    let sn = meoBuildTempPath(b"/tmp/shimu-meo-shot-", b".png", httpPort, shotBuf[..])
+    var shotBuf: [160]u8
+    let sn = meoBuildTempPath(b"/tmp/shimu-meo-shot-", b".png", httpPort, 2u64, shotBuf[..])
+    guard sn > 0 else {
+        report.error_msg_len = copyBytes(report.error_msg[..], b"failed to format temp shot path")
+        return false
+    }
     let shotPath = shotBuf[0..sn]
     defer meoCleanupFile(shotPath)
     var shotArgs: [6]str = ["--allow-local", "--renderer", "software", "--shot", shotPath.as_str(), url]
-    let (shotDone, shotRc) = meoExecWithServer(meoBin, shotArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
-    if shotDone && shotRc == 0 {
+    let (shotDone, shotRc, shotReadSt) = meoExecWithServer(meoBin, shotArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
+    if shotDone && shotRc == 0 && shotReadSt == MEO_READ_OK {
         var hdr: [16]u8
         let (isPng, totalBytes) = meoReadShotHeader(shotPath, hdr[..])
         report.shot_ok = isPng && totalBytes > 8
         report.shot_bytes = totalBytes
     }
     if !report.shot_ok {
-        meoSetErr(report, b"meo --shot failed", shotRc, outBuf[0..written])
+        let lbl = if shotReadSt != MEO_READ_OK {
+            meoReadErrLabel(shotReadSt)
+        } else {
+            b"meo --shot failed"
+        }
+        meoSetErr(report, lbl, shotRc, outBuf[0..written])
         return false
     }
-    // 4. MCP stdio JSON-RPC query + clean EOF teardown via --allow-local --mcp-stdio
-    // Positional args ($1=meo, $2=url, $3=request) avoid any shell interpolation.
+    // 4. MCP stdio JSON-RPC query + clean EOF teardown via --allow-local --mcp-stdio.
+    // Stage the request in a temp file and exec Mèo directly (no shell pipeline,
+    // so a timeout kill always terminates Mèo with no orphaned grandchild).
     let mcpReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_a11y_tree\"}}"
-    var mcpArgs: [6]str = ["-c", "printf '%s\\n' \"$3\" | exec \"$1\" --allow-local --mcp-stdio \"$2\"", "_", meoBin, url, mcpReq]
-    let (mcpDone, mcpRc) = meoExecWithServer("/bin/sh", mcpArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
+    var inBuf: [160]u8
+    let inLen = meoBuildTempPath(b"/tmp/shimu-meo-in-", b".json", httpPort, 3u64, inBuf[..])
+    guard inLen > 0 else {
+        report.error_msg_len = copyBytes(report.error_msg[..], b"failed to format temp mcp input path")
+        return false
+    }
+    let inPath = inBuf[0..inLen]
+    defer meoCleanupFile(inPath)
+    var writeArgs: [5]str = ["-c", "set -C; printf '%s\\n' \"$2\" > \"$1\"", "_", inPath.as_str(), mcpReq]
+    var wOut: [256]u8
+    var wWritten: usize
+    let wr = proc.run("/bin/sh", writeArgs[..], b"", wOut[..], &mut wWritten, 5000)
+    guard wr.err == 0 && wr.val == 0 else {
+        meoSetErr(report, b"meo mcp stdin stage failed", wr.val, wOut[0..wWritten])
+        return false
+    }
+    var mcpArgs: [3]str = ["--allow-local", "--mcp-stdio", url]
+    let (mcpDone, mcpRc, mcpReadSt) = meoExecWithServerStdin(meoBin, mcpArgs[..], listenFd, doc, inPath.as_str(), logPath, outBuf[..], &mut written)
     report.mcp_len = written
-    if mcpDone && mcpRc == 0 {
+    if mcpDone && mcpRc == 0 && mcpReadSt == MEO_READ_OK {
         let out = outBuf[0..written]
         report.mcp_ok = text.Find(out, b"\"jsonrpc\":\"2.0\"").is_some() && text.Find(out, b"\"id\":1").is_some() && text.Find(out, b"\"structuredContent\"").is_some() && text.Find(out, b"Hello Shimu").is_some()
     }
     if !report.mcp_ok {
-        meoSetErr(report, b"meo --mcp-stdio failed", mcpRc, outBuf[0..written])
+        let lbl = if mcpReadSt != MEO_READ_OK {
+            meoReadErrLabel(mcpReadSt)
+        } else {
+            b"meo --mcp-stdio failed"
+        }
+        meoSetErr(report, lbl, mcpRc, outBuf[0..written])
         return false
     }
     report.ok = true
