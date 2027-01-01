@@ -7,7 +7,7 @@ Built and verified on **Kuda `v0.25.0`** (`bf16be6e`, hardening Waves A–E `#70
 ### Added
 - **Browser OpenPBR MaterialX loader (`#151`):** added offline `web/scene3d/browser/openpbr.kd`, `openpbr_fixture.kd`, compiled `web/scene3d/openpbr.mjs`, and `docs/OPENPBR.md` with strict XML/PNG guards and non-premultiplied channel extraction.
 - **Unified Next.js-style full-stack golden path (`#155`):** added `examples/fullstack_app/`, mirrored `cmd/shimu/templates/fullstack_app/`, `shimu new --template app`, and `site/pages/content/fullstack-golden-path.md` combining file-based `app/` routes, reactive `.kdm`, `shimu.ui.*`, signed session/CSRF RBAC, embedded DeltaDB + BM25 search, KDB1/SSE live updates, and colocated `*_test.kd`.
-- **Isolated Linux X11 `std.window` host & zero-Chrome Mèo runner (`#157`):** added capability-isolated `desktop/native/` (`[\"/window:rw\", \"/clock:ro\", \"/io/stdout:wo\", \"/io/stderr:wo\"]`), `shimu desktop run --native [--smoke-frames N]`, and `web/browsertest/meo_runner.kd` (auto-skipping when `MEO_BIN` is absent).
+- **Isolated Linux X11 `std.window` host & zero-Chrome Mèo runner (`#157`):** added capability-isolated `desktop/native/` (`["/window:rw", "/clock:ro", "/io/stdout:wo", "/io/stderr:wo"]`), `shimu desktop run --native [--smoke-frames N]`, and `web/browsertest/meo_runner.kd` (auto-skipping when `MEO_BIN` is absent).
 - **Core package test backfill (`#153`):** added 18 colocated `*_test.kd` suites (+66 tests) across Layer 1 (`web/dom`, `web/highlight`, `web/store`, `net/prediction`), Layer 2 (`scene3d/{math,scene,sync,instance}`), and Layer 3 (`animation/{blend,reach,rotation,support}`, `physics/{contact,impact}`, `input/{device,gesture,prompt,release}`).
 
 ### Changed
