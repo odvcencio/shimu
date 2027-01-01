@@ -1,10 +1,14 @@
 # Compiler gaps
 
-Status verified against **Kuda `v0.24.2`** (`e9e8c9af`, including PRs `#548`, `#552`, `#553`, `#554`, `#555`) and **DeltaDB `v0.9.0`** (`5934d02`) on Linux amd64.
+Status verified against **Kuda `v0.25.0`** (`bf16be6e`, including Waves A–E `#702`–`#706`) and **DeltaDB `v0.9.0`** (`5934d02`) on Linux amd64.
 
-**0 legacy compiler gaps remain open on Kuda `v0.24.2`.**
+**0 legacy compiler gaps remain open on Kuda `v0.25.0`.**
 
-Recent resolutions in **Kuda `v0.24.0`–`v0.24.2`** and **DeltaDB `v0.9.0`**:
+Recent resolutions in **Kuda `v0.25.0`** (on top of `v0.24.0`–`v0.24.2` and **DeltaDB `v0.9.0`**):
+- **Parallel MIR codegen & per-function cache (`kuda#669`, `kuda#675`):** `--jobs=<N>` / `-j <N>` / `KUDA_JOBS=<N>` and `KDFN1` / `.kfc` content-addressed relocatable function cache.
+- **MIR-lowered `@grad` autodiff & portable `@kernel` (`kuda#668`, `kuda#670`):** compile-time reverse-mode SSA AD (`@grad_of`, `@value_and_grad`) and cross-GPU `--target=ptx|wgsl|metal|spirv`.
+- **Browser OpenPBR & 4 MiB module cap (`kuda#690`, `kuda#696`):** expanded browser module limit without enlarging native IR buffers, plus 1440p WebGPU terrain/OpenPBR upgrades.
+- **Proof-carrying receipts & hardening Waves A–E (`kuda#640`, `kuda#644`, `kuda#654`, `kuda#702`–`#706`):** `--proof`/`--require-proof`, static `@requires`/`@ensures` verification, verifier disjunction soundness, `arena`/`rfork` mutation tracking, fail-closed crypto/9P/HTTP/HTTPS/atomic-write fixes, and `fmt` ASI/comment fixes.
 - **Kuda Style Guide & `kuda style` CLI (`kuda#552`):** `docs/KUDA_STYLE_GUIDE.md` + offline `kuda style [--json] [section]`.
 - **Go-style recursive `kuda test ./...` (`kuda#552`):** multi-package discovery, nested `kuda.toml` boundaries, symlink checks, `--list`/`--json`/`--fn`/`--changed`/`--require-tests`, plus `KD7020`/`KD7021` strict-lint rules.
 - **Zero-arg lambdas `|| expr` / `|| { ... }` (`kuda#552`):** native, browser ESM, formatter, and tuple capture preservation.
@@ -24,7 +28,7 @@ kuda test examples/shimu-app
 kuda build --target=wasm32 examples/shimu-app client.wasm
 ```
 
-## By-design target boundaries in Kuda `v0.23.0` (`79871660`)
+## By-design target boundaries in Kuda `v0.25.0` (`bf16be6e`)
 
 ### Host-capability packages on `--target=wasm32` (intentional)
 
@@ -32,9 +36,9 @@ Single-file and directory `--target=wasm32` builds link pure `std.text` and `std
 
 ## Resolved since Kuda `0.18.0`
 
-Every item below was checked against Kuda `v0.23.0` (`79871660`) and is no longer a blocker:
+Every item below was checked against Kuda `v0.25.0` (`bf16be6e`) and is no longer a blocker:
 
-| Former gap / upstream item | Resolution in Kuda `v0.23.0` |
+| Former gap / upstream item | Resolution in Kuda `v0.23.0`–`v0.25.0` |
 | --- | --- |
 | Legacy `--target=js --browser-runtime` / `--gpu-runtime` flags | **RESOLVED**: [`examples/shimu-app`](examples/shimu-app/README.md) migrated to native Kuda `--target=wasm32` + pure-Kuda [`web/runtime/`](web/runtime) (`kuda run cmd/browser -- --check`) with zero Wasm imports; 0 legacy compiler gaps remain |
 | `--target=wasm32` selective imports & aliases | **RESOLVED** (`#515`, `79871660`): `WasmLinkBindSelect`/`lw_select` with aliases, constant-only imports, local `const` shadowing, and aliased error enums in `fail`/`match` (47/47 `test_kudac_wasm_std`) |
