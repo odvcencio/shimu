@@ -114,7 +114,7 @@ test('?devtools=1 auto-opens, drives sliders, mood presets, copy preset, command
   assert.equal(grades.at(-1).mood, 'Custom');
 
   // Mood presets.
-  for (const name of ['Foundry', 'Eclipse', 'Dojo', 'Dusk']) {
+  for (const name of ['Stage', 'Eclipse', 'Moonlit', 'Dusk']) {
     const btn = panel.find((el) => el.getAttribute('data-mood') === name);
     assert.ok(btn);
     btn.click();

@@ -1,15 +1,15 @@
 
-struct EmberRenderFrame {
+struct SparkRenderFrame {
   viewProj : mat4x4<f32>,
   camRight : vec4<f32>,
   camUp    : vec4<f32>,
 };
-struct Ember {
+struct Spark {
   posLife : vec4<f32>,
   velHeat : vec4<f32>,
 };
-@group(0) @binding(0) var<uniform> uFrame : EmberRenderFrame;
-@group(0) @binding(1) var<storage, read> embers : array<Ember>;
+@group(0) @binding(0) var<uniform> uFrame : SparkRenderFrame;
+@group(0) @binding(1) var<storage, read> sparks : array<Spark>;
 
 struct VSOut {
   @builtin(position) pos : vec4<f32>,
@@ -17,7 +17,7 @@ struct VSOut {
   @location(1) color     : vec4<f32>,
 };
 
-const EMBER_CORNERS = array<vec2<f32>, 6>(
+const SPARK_CORNERS = array<vec2<f32>, 6>(
   vec2<f32>(-0.5, -0.5),
   vec2<f32>( 0.5, -0.5),
   vec2<f32>( 0.5,  0.5),
@@ -27,10 +27,10 @@ const EMBER_CORNERS = array<vec2<f32>, 6>(
 );
 
 @vertex
-fn vs_ember(@builtin(vertex_index) vid : u32, @builtin(instance_index) iid : u32) -> VSOut {
+fn vs_spark(@builtin(vertex_index) vid : u32, @builtin(instance_index) iid : u32) -> VSOut {
   var out : VSOut;
-  let e = embers[iid];
-  let corner = EMBER_CORNERS[vid];
+  let e = sparks[iid];
+  let corner = SPARK_CORNERS[vid];
   let life = clamp(e.posLife.w, 0.0, 1.0);
   let fadeIn = smoothstep(0.0, 0.12, life);
   let fadeOut = 1.0 - smoothstep(0.68, 1.0, life);
@@ -47,7 +47,7 @@ fn vs_ember(@builtin(vertex_index) vid : u32, @builtin(instance_index) iid : u32
 }
 
 @fragment
-fn fs_ember(in : VSOut) -> @location(0) vec4<f32> {
+fn fs_spark(in : VSOut) -> @location(0) vec4<f32> {
   let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
   let r = length(p);
   let glow = 1.0 - smoothstep(0.06, 1.0, r);

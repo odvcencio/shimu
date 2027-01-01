@@ -2,11 +2,11 @@
 struct PostUniforms {
   // x=bloomStrength, y=exposure, z=contrast, w=saturation
   grade0      : vec4<f32>,
-  // x=vignette, y=strength (FoundryFilm), z=shockRadius, w=shockStrength
+  // x=vignette, y=strength (StageFilm), z=shockRadius, w=shockStrength
   film0       : vec4<f32>,
-  // xy=shockCenter, z=beastPulse, w=speedLines
+  // xy=shockCenter, z=accentPulse, w=speedLines
   film1       : vec4<f32>,
-  // xyz=beastTint, w=impactFlash
+  // xyz=accentTint, w=impactFlash
   film2       : vec4<f32>,
   // x=heatTime, y=width, z=height, w=bloomThresh
   film3       : vec4<f32>,
@@ -106,9 +106,9 @@ fn fs_post(in : FSOut) -> @location(0) vec4<f32> {
   let shockRadius   = u.film0.z;
   let shockStrength = u.film0.w;
   let shockCenter   = u.film1.xy;
-  let beastPulse    = u.film1.z;
+  let accentPulse   = u.film1.z;
   let speedLines    = u.film1.w;
-  let beastTint     = u.film2.xyz;
+  let accentTint    = u.film2.xyz;
   let impactFlash   = u.film2.w;
   let heatTime      = u.film3.x;
   let res           = vec2<f32>(max(u.film3.y, 1.0), max(u.film3.z, 1.0));
@@ -123,7 +123,7 @@ fn fs_post(in : FSOut) -> @location(0) vec4<f32> {
   let hazeMask = hazeX * hazeY;
   let waveA = sin(uv.y * 55.0 - heatTime * 6.5 + uv.x * 11.0);
   let waveB = sin(uv.y * 89.0 - heatTime * 9.2 - uv.x * 17.0) * 0.45;
-  let heatBoost = 1.0 + clamp(beastPulse, 0.0, 1.0) * 0.72;
+  let heatBoost = 1.0 + clamp(accentPulse, 0.0, 1.0) * 0.72;
   let heatOff = vec2<f32>((waveA + waveB) * 0.0012 * hazeMask * heatBoost, waveB * 0.0005 * hazeMask * heatBoost);
   let hazeUv = clamp(uv + heatOff, vec2<f32>(0.0), vec2<f32>(1.0));
   let sceneHaze = textureSample(tScene, sLinear, hazeUv).rgb;
@@ -169,7 +169,7 @@ fn fs_post(in : FSOut) -> @location(0) vec4<f32> {
   base = mix(base, refrCol, max(waveMix, chromaMix));
 
   let collar = max(ringBand * 0.36, ripple * 0.56) * clamp(abs(shockStrength) * 28.0, 0.0, 1.0) * shockActive;
-  let ringGlow = mix(beastTint, vec3<f32>(1.0, 0.96, 0.88), clamp(ripple, 0.0, 1.0)) * collar;
+  let ringGlow = mix(accentTint, vec3<f32>(1.0, 0.96, 0.88), clamp(ripple, 0.0, 1.0)) * collar;
 
   // Impact exposure + contrast snap.
   let impactSnap = base * (1.0 + impactFlash * 0.28);
@@ -184,7 +184,7 @@ fn fs_post(in : FSOut) -> @location(0) vec4<f32> {
   let hot = smoothstep(0.52, 0.94, luma);
   let split = vec3<f32>(1.0) + shadow * vec3<f32>(-0.12, 0.025, 0.11) + hot * vec3<f32>(0.10, 0.03, -0.07);
 
-  // Anamorphic furnace flare lift.
+  // Anamorphic warm stage flare lift.
   let flareHoriz = smoothstep(0.16, 0.40, uv.y) * (1.0 - smoothstep(0.54, 0.78, uv.y));
   let flareLum = luma709(max((flareL + flareR) * 0.5 - vec3<f32>(0.58), vec3<f32>(0.0)));
   let anamorphicLift = vec3<f32>(1.0, 0.54, 0.18) * (flareLum * flareHoriz * 0.16);
@@ -193,14 +193,14 @@ fn fs_post(in : FSOut) -> @location(0) vec4<f32> {
   let halation = bloomKey * vec3<f32>(1.0, 0.62, 0.30) * 0.26;
   let filmVig = 1.0 - smoothstep(0.24, 0.95, safeLen2((uv - vec2<f32>(0.5)) * vec2<f32>(1.0, 1.15))) * 0.24;
 
-  // Directional corner Beast aura + impact edge glow.
+  // Directional corner accent aura + flash edge glow.
   let cornerVec = (uv - vec2<f32>(0.5)) * vec2<f32>(1.0, 1.22);
   let cornerDist = safeLen2(cornerVec);
   let cornerAngle = atan2(cornerVec.y, cornerVec.x);
   let edgeMask = smoothstep(0.28, 0.88, cornerDist);
   let cornerWave = 0.86 + 0.14 * sin(cornerAngle * 3.0 + heatTime * 7.5);
-  let beastAura = beastTint * (edgeMask * clamp(beastPulse, 0.0, 1.0) * cornerWave * 0.26);
-  let impactEdgeGlow = mix(beastTint, vec3<f32>(1.0, 0.90, 0.68), 0.45) * (edgeMask * clamp(impactFlash, 0.0, 1.0) * 0.22 * impactActive);
+  let accentAura = accentTint * (edgeMask * clamp(accentPulse, 0.0, 1.0) * cornerWave * 0.26);
+  let impactEdgeGlow = mix(accentTint, vec3<f32>(1.0, 0.90, 0.68), 0.45) * (edgeMask * clamp(impactFlash, 0.0, 1.0) * 0.22 * impactActive);
 
   // Radial edge speed lines (pure math, safe in branch, zero texture/derivative ops).
   var streakGlow = vec3<f32>(0.0);
@@ -220,12 +220,12 @@ fn fs_post(in : FSOut) -> @location(0) vec4<f32> {
     let sC2 = sC * sC;
     let layerC = sC2 * sC2 * sC;
     let streakPattern = clamp(layerA * 0.65 + layerB * 0.55 + layerC * 0.40, 0.0, 1.0);
-    let streakTint = mix(beastTint, vec3<f32>(1.0, 0.96, 0.88), 0.55);
+    let streakTint = mix(accentTint, vec3<f32>(1.0, 0.96, 0.88), 0.55);
     streakGlow = streakTint * (streakPattern * radialMask * speedLines * 0.52);
   }
 
   let halated = microBase * split + halation + anamorphicLift + ringGlow;
-  let graded = clamp(halated * filmVig + beastAura + impactEdgeGlow + streakGlow, vec3<f32>(0.0), vec3<f32>(1.0));
+  let graded = clamp(halated * filmVig + accentAura + impactEdgeGlow + streakGlow, vec3<f32>(0.0), vec3<f32>(1.0));
   let dithered = dither8(graded, uv * res);
   let result = mix(source, dithered, clamp(strength, 0.0, 1.0));
   return vec4<f32>(result, 1.0);

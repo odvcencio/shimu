@@ -1,6 +1,6 @@
 // Compiled from web/scene3d/browser/environment.kd. Rebuild with kuda run cmd/browser.
 export {kd_BrdfLut as generateProceduralBrdfLut};
-export {kd_FoundryMip as generateProceduralFoundryCubeMip};
+export {kd_StageCubeMip as generateProceduralStageCubeMip};
 const kd_Samples=32;
 const kd_MaxHalf=31743;
 const kd_Mantissa=8388608;
@@ -138,7 +138,7 @@ return kd_radiance(kd_u,(-kd_v),1,kd_blur);
 }
 return kd_radiance((-kd_u),(-kd_v),(-1),kd_blur);
 }
-function kd_FoundryMip(kd_side,kd_amount){
+function kd_StageCubeMip(kd_side,kd_amount){
 const kd_env=globalThis;
 let kd_size=kd_side;
 let kd_blur=kd_amount;

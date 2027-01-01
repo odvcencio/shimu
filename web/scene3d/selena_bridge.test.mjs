@@ -135,7 +135,7 @@ test('createSelenaPassPipeline builds explicit layouts (zero layout:auto) and sa
   const defaults = new Float32Array([1, 2, 3, 4]);
   const res = createSelenaPassPipeline(mock.device, {
     plan: {
-      name: 'arena-rays',
+      name: 'stage-rays',
       kind: 'compute',
       entryPoint: 'cs_main',
       groups: [{
@@ -171,14 +171,14 @@ test('createSelenaPassPipeline builds explicit layouts (zero layout:auto) and sa
 test('Selena v1 plans supply stage sources, nested groups, entries and vertex attributes', () => {
   const mock = makeMockDevice();
   const compute = {
-    source: SAMPLE_COMPUTE_WGSL.replace('cs_main', 'traceArena'),
-    kernels: [{ name: 'traceArena', workgroupSize: [64, 1, 1] }],
+    source: SAMPLE_COMPUTE_WGSL.replace('cs_main', 'traceStage'),
+    kernels: [{ name: 'traceStage', workgroupSize: [64, 1, 1] }],
     groups: [[{ binding: 0, kind: 'read-only-storage' }, { binding: 1, kind: 'read-only-storage' }, { binding: 2, kind: 'storage' }]],
   };
   const plan = { schema: 'selena.kuda.v1', layout: { kind: 'compute' }, compute };
   const result = createSelenaPassPipeline(mock.device, { plan });
   assert.equal(result.kind, 'compute');
-  assert.equal(mock.pipelines[0].desc.compute.entryPoint, 'traceArena');
+  assert.equal(mock.pipelines[0].desc.compute.entryPoint, 'traceStage');
   assert.deepEqual(mock.bgls[0].entries.map(e => e.buffer.type), ['read-only-storage', 'read-only-storage', 'storage']);
   const render = {
     source: '@vertex fn vertexMain() {} @fragment fn fragmentMain() {}',
