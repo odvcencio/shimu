@@ -1,0 +1,360 @@
+// Pure-Kuda zero-Chrome Mèo browser test runner for Shimu loopback fixtures.
+// Uses Mèo's evolved CLI flags:
+//   --allow-local --a11y <url>
+//   --allow-local --text <url>
+//   --allow-local --renderer software --shot <png_path> <url>
+//   --allow-local --mcp-stdio <url>
+//
+// Runs each Mèo invocation via non-blocking proc.start while serving loopback
+// HTTP on the caller thread (poll accept + wait_nb) so it never deadlocks or
+// races with blocking proc.run inside Kuda `par`.
+pkg shimu.web.browsertest
+
+import (
+    std.http
+    std.text
+)
+
+const (
+    MEO_DEFAULT_BIN: []u8 = b"/home/draco/work/meo/dist/meo"
+    MEO_CMD_TIMEOUT_MS: u64 = 15000u64
+    MEO_MAX_OUTPUT: usize = 32768
+)
+
+struct MeoSmokeReport {
+    ok: bool,
+    meo_found: bool,
+    a11y_ok: bool,
+    text_ok: bool,
+    shot_ok: bool,
+    mcp_ok: bool,
+    shot_bytes: usize,
+    a11y_len: usize,
+    text_len: usize,
+    mcp_len: usize,
+    bin_path: [512]u8,
+    bin_path_len: usize,
+    error_msg: [160]u8,
+    error_msg_len: usize,
+}
+
+func isRunnableMeo(path: []u8) -> bool uses /fs:ro, /proc:exec {
+    guard path.len > 0 && fileExists(path) else {
+        return false
+    }
+    var args: [1]str = ["--help"]
+    var out: [4096]u8
+    var written: usize
+    let r = proc.run(path.as_str(), args[..], b"", out[..], &mut written, 5000)
+    return r.err == 0 && r.val == 0 && text.Find(out[0..written], b"--a11y").is_some()
+}
+
+// FindMeo locates a runnable Mèo binary via MEO_BIN, /home/draco/work/meo/dist/meo,
+// or `meo` on PATH. Returns 0 when absent so CI without Mèo skips cleanly.
+func FindMeo(mut out: []mut u8) -> usize uses /env:ro, /fs:ro, /proc:exec {
+    let envPath = os.env("MEO_BIN") ?? ""
+    if envPath.len > 0 {
+        let bytes = envPath.bytes()
+        if bytes.len <= out.len && isRunnableMeo(bytes) {
+            return copyBytes(out, bytes)
+        }
+        return 0
+    }
+    if MEO_DEFAULT_BIN.len <= out.len && isRunnableMeo(MEO_DEFAULT_BIN) {
+        return copyBytes(out, MEO_DEFAULT_BIN)
+    }
+    let pathEnv = (os.env("PATH") ?? "").bytes()
+    var start: usize
+    while start <= pathEnv.len {
+        var end = start
+        while end < pathEnv.len && pathEnv[end] != 58u8 {
+            end += 1
+        }
+        let dir = pathEnv[start..end]
+        if dir.len > 0 && dir.len + 4 <= out.len {
+            var n = text.Put(out, 0, dir)
+            if out[n - 1] != 47u8 {
+                n = text.Byte(out, n, 47u8)
+            }
+            n = text.Put(out, n, b"meo")
+            if n <= out.len && isRunnableMeo(out[0..n]) {
+                return n
+            }
+        }
+        if end >= pathEnv.len {
+            break
+        }
+        start = end + 1
+    }
+    return 0
+}
+
+func IsPngMagic(data: []u8) -> bool {
+    guard data.len >= 8 else {
+        return false
+    }
+    return data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4eu8 && data[3] == 0x47u8 && data[4] == 0x0du8 && data[5] == 0x0au8 && data[6] == 0x1au8 && data[7] == 0x0au8
+}
+
+func meoDefaultHTML() -> []u8 {
+    return text.TrimAscii(str.as_bytes("""
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Shimu Meo Smoke</title></head>
+<body>
+<h1>Hello Shimu</h1>
+<p>Zero-Chrome verification page.</p>
+<a href="/next">Next page</a>
+<button id="go">Submit</button>
+</body>
+</html>
+"""))
+}
+
+func meoReadFileAll(path: []u8, mut out: []mut u8) -> (bool, usize) uses /fs:ro {
+    let f = fs.open_ro(path.as_str())
+    guard f.err == 0 else {
+        return (false, 0)
+    }
+    defer fs.close(f.val)
+    var total: usize
+    while total < out.len {
+        let got = fs.pread(f.val, total as u64, out[total..out.len])
+        if got.err != 0 || got.val == 0 {
+            break
+        }
+        total += got.val
+    }
+    return (true, total)
+}
+
+func meoReadShotHeader(path: []u8, mut header: []mut u8) -> (bool, usize) uses /fs:ro {
+    let f = fs.open_ro(path.as_str())
+    guard f.err == 0 else {
+        return (false, 0)
+    }
+    defer fs.close(f.val)
+    let szRes = fs.fsize(f.val)
+    guard szRes.err == 0 && szRes.val >= 8u64 else {
+        return (false, 0)
+    }
+    let got = fs.pread(f.val, 0u64, header)
+    guard got.err == 0 && got.val >= 8 else {
+        return (false, 0)
+    }
+    return (IsPngMagic(header[0..got.val]), szRes.val as usize)
+}
+
+func meoCleanupFile(path: []u8) uses /proc:exec {
+    var args: [2]str = ["-f", path.as_str()]
+    var sink: [64]u8
+    var written: usize
+    let _ = proc.run("/bin/rm", args[..], b"", sink[..], &mut written, 3000)
+}
+
+func meoBuildLoopbackURL(port: u16, mut out: []mut u8) -> usize {
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var n = text.Put(out, 0, b"http://127.0.0.1:")
+    n = text.Put(out, n, d)
+    n = text.Byte(out, n, 47u8)
+    return n
+}
+
+func meoBuildTempPath(prefix: []u8, ext: []u8, port: u16, mut out: []mut u8) -> usize uses /rand:ro {
+    var digits: [10]u8
+    let d = text.FormatU64(port as u64, digits[..]) ?? b""
+    var rnd: [4]u8
+    let _ = os.random(rnd[..])
+    let rval: u32 = ((rnd[0] as u32) << 24u32) | ((rnd[1] as u32) << 16u32) | ((rnd[2] as u32) << 8u32) | (rnd[3] as u32)
+    var rdigits: [16]u8
+    let rd = text.FormatU64(rval as u64, rdigits[..]) ?? b"0"
+    var n = text.Put(out, 0, prefix)
+    n = text.Put(out, n, d)
+    n = text.Byte(out, n, 45u8)
+    n = text.Put(out, n, rd)
+    n = text.Put(out, n, ext)
+    return n
+}
+
+func meoServeUntilExit(listen_fd: i32, pid: i32, html_doc: []u8, timeout_ms: u64) -> (bool, i32) uses /clock:ro, /net:rw, /proc:exec {
+    let deadline = clock.mono_ns() + timeout_ms * 1000000u64
+    var reqBuf: [8192]u8
+    var status: i32
+    while clock.mono_ns() < deadline {
+        let cli = net.accept_timeout(listen_fd, 25)
+        if cli.err == 0 {
+            let fd = cli.val
+            let reqRes = http.ReceiveLimit(fd, reqBuf[..], 1000, reqBuf.len)
+            if reqRes.err == 0 {
+                let path = smokeStripQuery(reqRes.val.target)
+                if text.Equal(path, b"/favicon.ico") {
+                    let _ = http.SendPlain(fd, 204, b"Cache-Control: no-store\r\n", b"")
+                } else if text.Equal(path, b"/") || text.Equal(path, b"/index.html") {
+                    let _ = http.SendBytes(fd, 200, b"text/html; charset=utf-8", b"Cache-Control: no-store\r\n", html_doc)
+                } else {
+                    let _ = http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Not found")
+                }
+            }
+            net.close(fd)
+        }
+        let waited = proc.wait_nb(pid, &mut status)
+        if waited.err == 0 && waited.val {
+            return (true, status)
+        }
+    }
+    let _ = proc.kill(pid, 9)
+    let _ = proc.wait_nb(pid, &mut status)
+    return (false, -1)
+}
+
+func meoExecWithServer(exe: str, args: []str, listen_fd: i32, html_doc: []u8, out_path: []u8, mut out_buf: []mut u8, out_len: &mut usize) -> (bool, i32) uses /clock:ro, /fs:ro, /net:rw, /proc:exec {
+    *out_len = 0
+    var env: [0]str
+    let sp = proc.start(exe, args, env[..], "", "", out_path.as_str(), out_path.as_str())
+    guard sp.err == 0 else {
+        return (false, -1)
+    }
+    let (done, rc) = meoServeUntilExit(listen_fd, sp.val, html_doc, MEO_CMD_TIMEOUT_MS)
+    guard done else {
+        return (false, -1)
+    }
+    let (okRead, n) = meoReadFileAll(out_path, out_buf)
+    if okRead {
+        *out_len = n
+    }
+    return (true, rc)
+}
+
+func meoSetErr(report: &mut MeoSmokeReport, prefix: []u8, rc: i32, sample: []u8) {
+    var d: [16]u8
+    var pos = text.Put(report.error_msg[..], 0, prefix)
+    pos = text.Put(report.error_msg[..], pos, b" rc=")
+    if rc < 0 {
+        pos = text.Byte(report.error_msg[..], pos, 45u8)
+        pos = text.Put(report.error_msg[..], pos, text.FormatU64((0 - rc) as u64, d[..]) ?? b"?")
+    } else {
+        pos = text.Put(report.error_msg[..], pos, text.FormatU64(rc as u64, d[..]) ?? b"?")
+    }
+    if sample.len > 0 && pos + 6 < report.error_msg.len {
+        pos = text.Put(report.error_msg[..], pos, b" out=")
+        let avail = report.error_msg.len - pos
+        let take = if sample.len < avail {
+            sample.len
+        } else {
+            avail
+        }
+        pos = text.Put(report.error_msg[..], pos, sample[0..take])
+    }
+    report.error_msg_len = pos
+}
+
+// RunMeoSmoke starts a loopback HTTP fixture server and verifies Mèo's
+// --a11y, --text, --renderer software --shot, and --mcp-stdio flows.
+func RunMeoSmoke(html_doc: []u8, report: &mut MeoSmokeReport) -> bool uses /clock:ro, /env:ro, /fs:ro, /net:rw, /proc:exec, /rand:ro {
+    report.ok = false
+    report.meo_found = false
+    report.a11y_ok = false
+    report.text_ok = false
+    report.shot_ok = false
+    report.mcp_ok = false
+    report.shot_bytes = 0
+    report.a11y_len = 0
+    report.text_len = 0
+    report.mcp_len = 0
+    report.bin_path_len = 0
+    report.error_msg_len = 0
+    let bn = FindMeo(report.bin_path[..])
+    if bn == 0 {
+        report.error_msg_len = copyBytes(report.error_msg[..], b"no runnable meo binary found")
+        return false
+    }
+    report.meo_found = true
+    report.bin_path_len = bn
+    let doc = if html_doc.len > 0 {
+        html_doc
+    } else {
+        meoDefaultHTML()
+    }
+    let lnRes = http.Bind("127.0.0.1:0")
+    guard lnRes.err == 0 else {
+        report.error_msg_len = copyBytes(report.error_msg[..], b"failed to bind loopback HTTP server")
+        return false
+    }
+    let ln = lnRes.val
+    defer ln.Close()
+    let portRes = ln.LocalPort()
+    guard portRes.err == 0 else {
+        report.error_msg_len = copyBytes(report.error_msg[..], b"failed to read loopback HTTP port")
+        return false
+    }
+    let httpPort = portRes.val
+    let listenFd = ln.fd
+    let meoBin = report.bin_path[0..report.bin_path_len].as_str()
+    var urlBuf: [128]u8
+    let un = meoBuildLoopbackURL(httpPort, urlBuf[..])
+    let url = urlBuf[0..un].as_str()
+    var logBuf: [128]u8
+    let lnPathLen = meoBuildTempPath(b"/tmp/shimu-meo-out-", b".log", httpPort, logBuf[..])
+    let logPath = logBuf[0..lnPathLen]
+    defer meoCleanupFile(logPath)
+    var outBuf: [MEO_MAX_OUTPUT]u8
+    var written: usize
+    // 1. Semantic A11y tree via --allow-local --a11y
+    var a11yArgs: [3]str = ["--allow-local", "--a11y", url]
+    let (a11yDone, a11yRc) = meoExecWithServer(meoBin, a11yArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
+    report.a11y_len = written
+    if a11yDone && a11yRc == 0 {
+        let out = outBuf[0..written]
+        report.a11y_ok = text.Find(out, b"heading \"Hello Shimu\"").is_some() && text.Find(out, b"button \"Submit\"").is_some() && text.Find(out, b"link \"Next page\"").is_some()
+    }
+    if !report.a11y_ok {
+        meoSetErr(report, b"meo --a11y failed", a11yRc, outBuf[0..written])
+        return false
+    }
+    // 2. Markdown + semantic refs text output via --allow-local --text
+    var textArgs: [3]str = ["--allow-local", "--text", url]
+    let (textDone, textRc) = meoExecWithServer(meoBin, textArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
+    report.text_len = written
+    if textDone && textRc == 0 {
+        let out = outBuf[0..written]
+        report.text_ok = text.Find(out, b"# Hello Shimu").is_some() && text.Find(out, b"Zero-Chrome verification page.").is_some() && text.Find(out, b"--- Semantic Refs ---").is_some()
+    }
+    if !report.text_ok {
+        meoSetErr(report, b"meo --text failed", textRc, outBuf[0..written])
+        return false
+    }
+    // 3. Software-rendered PNG screenshot via --allow-local --renderer software --shot <path>
+    var shotBuf: [128]u8
+    let sn = meoBuildTempPath(b"/tmp/shimu-meo-shot-", b".png", httpPort, shotBuf[..])
+    let shotPath = shotBuf[0..sn]
+    defer meoCleanupFile(shotPath)
+    var shotArgs: [6]str = ["--allow-local", "--renderer", "software", "--shot", shotPath.as_str(), url]
+    let (shotDone, shotRc) = meoExecWithServer(meoBin, shotArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
+    if shotDone && shotRc == 0 {
+        var hdr: [16]u8
+        let (isPng, totalBytes) = meoReadShotHeader(shotPath, hdr[..])
+        report.shot_ok = isPng && totalBytes > 8
+        report.shot_bytes = totalBytes
+    }
+    if !report.shot_ok {
+        meoSetErr(report, b"meo --shot failed", shotRc, outBuf[0..written])
+        return false
+    }
+    // 4. MCP stdio JSON-RPC query + clean EOF teardown via --allow-local --mcp-stdio
+    // Positional args ($1=meo, $2=url, $3=request) avoid any shell interpolation.
+    let mcpReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_a11y_tree\"}}"
+    var mcpArgs: [6]str = ["-c", "printf '%s\\n' \"$3\" | exec \"$1\" --allow-local --mcp-stdio \"$2\"", "_", meoBin, url, mcpReq]
+    let (mcpDone, mcpRc) = meoExecWithServer("/bin/sh", mcpArgs[..], listenFd, doc, logPath, outBuf[..], &mut written)
+    report.mcp_len = written
+    if mcpDone && mcpRc == 0 {
+        let out = outBuf[0..written]
+        report.mcp_ok = text.Find(out, b"\"jsonrpc\":\"2.0\"").is_some() && text.Find(out, b"\"id\":1").is_some() && text.Find(out, b"\"structuredContent\"").is_some() && text.Find(out, b"Hello Shimu").is_some()
+    }
+    if !report.mcp_ok {
+        meoSetErr(report, b"meo --mcp-stdio failed", mcpRc, outBuf[0..written])
+        return false
+    }
+    report.ok = true
+    return true
+}
