@@ -166,9 +166,24 @@ func (r: &mut ResponseBuf) HTML(status: usize, body: []u8) {
     }
 }
 
-// ---------------------------------------------------------------------------
+func (r: &mut ResponseBuf) HTMLChecked(status: usize, buf: []u8, n: usize) {
+    if n == text.Bad() || n > buf.len {
+        r.Reset()
+        r.JSON(500, b"{\"ok\":false,\"error\":\"render_overflow\"}")
+        return
+    }
+    r.HTML(status, buf[0..n])
+}
+
+func (r: &mut ResponseBuf) AuthErr(errCode: []u8) {
+    var eb: [128]u8
+    var en = text.Put(eb[..], 0, b"{\"ok\":false,\"error\":\"")
+    en = text.Put(eb[..], en, errCode)
+    en = text.Put(eb[..], en, b"\"}")
+    r.JSON(403, eb[0..en])
+}
+
 // Input validation (fail-closed)
-// ---------------------------------------------------------------------------
 func isSlugChar(b: u8) -> bool {
     return (b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z) || (b >= BYTE_ZERO && b <= BYTE_NINE) || b == BYTE_DASH
 }
@@ -368,9 +383,7 @@ func extractQueryParam(target: []u8, key: []u8, mut out: []mut u8) -> (usize, bo
     return (oi, true)
 }
 
-// ---------------------------------------------------------------------------
 // Session / CSRF / RBAC
-// ---------------------------------------------------------------------------
 func (s: &mut AppState) BindSession(sid: []u8, roles: []u8) -> bool {
     guard sid.len == 16 && roles.len > 0 && roles.len <= 32 else {
         return false
@@ -415,9 +428,7 @@ func (s: &AppState) AuthorizeEditor(req: &http.Request, keys: &auth.Keys, now: i
     return (true, b"")
 }
 
-// ---------------------------------------------------------------------------
 // State, embedded DeltaDB persistence, BM25 search, and KDB1/SSE encoding
-// ---------------------------------------------------------------------------
 func (s: &AppState) buildNoteDoc(title: []u8, body: []u8, mut out: []mut u8) -> usize {
     var n = text.Put(out, 0, title)
     n = text.Put(out, n, b" — ")
@@ -552,11 +563,173 @@ func (s: &AppState) EncodeSseReplay(sinceRev: u64, mut out: []mut u8) -> usize {
     return n
 }
 
-func (s: &mut AppState) persistNoteLocked(slug: []u8, title: []u8, body: []u8) -> !u64 uses /fs:rw {
-    var idx = s.findNoteIndexBySlug(slug)
+func (s: &AppState) EncodeSseReplay(sinceRev: u64, mut out: []mut u8) -> usize {
+    var n: usize
+    var revNb: [24]u8
+    var cntNb: [24]u8
+    if s.event_count == 0 {
+        return 0
+    }
+    let start = if s.event_count == MAX_EVENTS {
+        s.event_head
+    } else {
+        0
+    }
+    for idx in 0..s.event_count {
+        let slot = (start + idx) % MAX_EVENTS
+        let ev = &s.events[slot]
+        if ev.rev <= sinceRev {
+            continue
+        }
+        guard ev.note_body_len <= ev.note_body.len else {
+            return text.Bad()
+        }
+        let revBytes = text.FormatU64(ev.rev, revNb[..]) ?? b"0"
+        let cntBytes = text.FormatU64(if ev.notes_count > 0 {
+            ev.notes_count as u64
+        } else {
+            0u64
+        }, cntNb[..]) ?? b"0"
+        n = text.Put(out, n, b"id: ")
+        n = text.Put(out, n, revBytes)
+        n = text.Put(out, n, b"\nevent: state\ndata: {\"revision\":")
+        n = text.Put(out, n, revBytes)
+        n = text.Put(out, n, b",\"note_body\":")
+        n = putJsonEsc(out, n, ev.note_body[0..ev.note_body_len])
+        n = text.Put(out, n, b",\"notes_count\":\"")
+        n = text.Put(out, n, cntBytes)
+        n = text.Put(out, n, b"\",\"has_notes\":\"")
+        n = text.Put(out, n, if ev.has_notes {
+            b"true"
+        } else {
+            b"false"
+        })
+        n = text.Put(out, n, b"\"}\n\n")
+        if n == text.Bad() || n > out.len {
+            return text.Bad()
+        }
+    }
+    return n
+}
+
+struct KvBackup {
+    key: [64]u8,
+    key_len: usize,
+    val: [512]u8,
+    val_len: usize,
+    existed: bool,
+}
+
+func (s: &AppState) backupKV(key: []u8, dst: &mut KvBackup) -> !void {
+    let kl = text.Put(dst.key[..], 0, key)
+    guard kl == key.len else {
+        fail ERR_INVALID
+    }
+    dst.key_len = kl
+    dst.val_len = 0
+    dst.existed = false
+    let res = s.store.Get(key, dst.val[..])
+    if res.err == 0 {
+        guard res.val <= dst.val.len else {
+            fail ERR_STORE
+        }
+        dst.val_len = res.val
+        dst.existed = true
+        return
+    }
+    if res.err == embedded.ERR_EMB_NOT_FOUND {
+        return
+    }
+    fail res.err
+}
+
+func (s: &mut AppState) restoreKV(b: &KvBackup) {
+    if b.key_len == 0 {
+        return
+    }
+    if b.existed {
+        let _ = s.store.Put(b.key[0..b.key_len], b.val[0..b.val_len])
+    } else {
+        let _ = s.store.Del(b.key[0..b.key_len])
+    }
+}
+
+func (s: &mut AppState) restoreKVs(baks: []KvBackup, n: usize) {
+    var i = n
+    while i > 0 {
+        i -= 1
+        s.restoreKV(&baks[i])
+    }
+}
+
+func (s: &mut AppState) putBackedUp(key: []u8, val: []u8, bak: &mut KvBackup) -> !void {
+    s.backupKV(key, bak)?
+    s.store.Put(key, val)?
+}
+
+func buildNoteMetaKey(slot: usize, mut out: []mut u8) -> usize {
+    var nb: [24]u8
+    return text.Put(out, text.Put(out, 0, b"note_meta:"), text.FormatU64(slot as u64, nb[..]) ?? b"0")
+}
+
+func encodeNoteMeta(id: u64, slug: []u8, title: []u8, body: []u8, mut out: []mut u8) -> usize {
+    var nb: [24]u8
+    var p = text.Put(out, 0, text.FormatU64(id, nb[..]) ?? b"0")
+    p = text.Byte(out, p, BYTE_LF)
+    p = text.Put(out, p, slug)
+    p = text.Byte(out, p, BYTE_LF)
+    p = text.Put(out, p, title)
+    p = text.Byte(out, p, BYTE_LF)
+    return text.Put(out, p, body)
+}
+
+func decodeNoteMeta(raw: []u8, rec: &mut NoteRecord) -> bool {
+    let lf1 = text.FindByte(raw, BYTE_LF)
+    guard lf1.is_some() else {
+        return false
+    }
+    let (id, okId) = parseU64Ascii(raw[0..lf1.val])
+    guard okId && id > 0u64 else {
+        return false
+    }
+    let r1 = raw[lf1.val + 1..raw.len]
+    let lf2 = text.FindByte(r1, BYTE_LF)
+    guard lf2.is_some() else {
+        return false
+    }
+    let slug = r1[0..lf2.val]
+    let r2 = r1[lf2.val + 1..r1.len]
+    let lf3 = text.FindByte(r2, BYTE_LF)
+    guard lf3.is_some() else {
+        return false
+    }
+    let title = text.TrimAscii(r2[0..lf3.val])
+    let body = text.TrimAscii(r2[lf3.val + 1..r2.len])
+    guard ValidSlug(slug) && ValidTextField(title, MAX_TITLE_LEN) && ValidTextField(body, MAX_BODY_LEN) else {
+        return false
+    }
+    let sl = text.Put(rec.slug[..], 0, slug)
+    let tl = text.Put(rec.title[..], 0, title)
+    let bl = text.Put(rec.body[..], 0, body)
+    guard sl == slug.len && tl == title.len && bl == body.len else {
+        return false
+    }
+    rec.active = true
+    rec.id = id
+    rec.slug_len = sl
+    rec.title_len = tl
+    rec.body_len = bl
+    return true
+}
+
+func (s: &mut AppState) commitNoteAndState(slug: []u8, title: []u8, body: []u8, updateCnt: bool, nextCnt: i64, nextRev: u64, nextBody: []u8) -> !u64 uses /fs:rw {
+    let idx = s.findNoteIndexBySlug(slug)
+    let existed = idx.is_some()
     var noteId: u64
     var target: usize
-    if idx.is_some() {
+    var nextNc = s.note_count
+    var nextId = s.next_id
+    if existed {
         target = idx.val
         noteId = s.notes[target].id
     } else {
@@ -565,20 +738,111 @@ func (s: &mut AppState) persistNoteLocked(slug: []u8, title: []u8, body: []u8) -
         }
         target = s.note_count
         noteId = s.next_id
-        s.next_id += 1u64
-        s.note_count += 1
+        nextId += 1u64
+        nextNc += 1
     }
     var docBuf: [512]u8
     let docLen = s.buildNoteDoc(title, body, docBuf[..])
     var keyBuf: [64]u8
     let kn = text.Put(keyBuf[..], text.Put(keyBuf[..], 0, b"note:"), slug)
-    s.store.Put(keyBuf[0..kn], docBuf[0..docLen])?
-    let _ = s.store.IndexDoc(noteId, docBuf[0..docLen])?
+    var mkBuf: [32]u8
+    let mkn = buildNoteMetaKey(target, mkBuf[..])
+    var metaBuf: [512]u8
+    let metaLen = encodeNoteMeta(noteId, slug, title, body, metaBuf[..])
+    var bodyCopy: [MAX_BODY_LEN]u8
+    let bcl = text.Put(bodyCopy[..], 0, nextBody)
+    guard docLen <= docBuf.len && kn <= keyBuf.len && mkn <= mkBuf.len && metaLen <= metaBuf.len && bcl == nextBody.len else {
+        fail ERR_INVALID
+    }
+    var nb1: [24]u8
+    var nb2: [24]u8
+    var nb3: [24]u8
+    var nb4: [24]u8
+    let cntB = text.FormatU64(if nextCnt > 0i64 {
+        nextCnt as u64
+    } else {
+        0u64
+    }, nb1[..]) ?? b"0"
+    let revB = text.FormatU64(nextRev, nb2[..]) ?? b"0"
+    let ncB = text.FormatU64(nextNc as u64, nb3[..]) ?? b"0"
+    let nidB = text.FormatU64(nextId, nb4[..]) ?? b"0"
+    var baks: [7]KvBackup
+    var wn: usize
+    var err: i32
+    var indexed = false
+    s.putBackedUp(keyBuf[0..kn], docBuf[0..docLen], &mut baks[wn])?
+    wn += 1
+    var r = s.putBackedUp(mkBuf[0..mkn], metaBuf[0..metaLen], &mut baks[wn])
+    err = r.err
+    if err == 0 {
+        wn += 1
+        let ir = s.store.IndexDoc(noteId, docBuf[0..docLen])
+        err = ir.err
+        indexed = err == 0
+    }
+    if err == 0 {
+        r = s.putBackedUp(b"state:note_body", bodyCopy[0..bcl], &mut baks[wn])
+        err = r.err
+        if err == 0 {
+            wn += 1
+        }
+    }
+    if err == 0 && updateCnt {
+        r = s.putBackedUp(b"state:notes_count", cntB, &mut baks[wn])
+        err = r.err
+        if err == 0 {
+            wn += 1
+        }
+    }
+    if err == 0 {
+        r = s.putBackedUp(b"state:rev", revB, &mut baks[wn])
+        err = r.err
+        if err == 0 {
+            wn += 1
+        }
+    }
+    if err == 0 {
+        r = s.putBackedUp(b"state:note_count", ncB, &mut baks[wn])
+        err = r.err
+        if err == 0 {
+            wn += 1
+        }
+    }
+    if err == 0 {
+        r = s.putBackedUp(b"state:next_id", nidB, &mut baks[wn])
+        err = r.err
+        if err == 0 {
+            wn += 1
+        }
+    }
+    if err == 0 {
+        err = s.store.Checkpoint().err
+    }
+    if err != 0 {
+        if indexed {
+            if existed && baks[0].existed {
+                let _ = s.store.IndexDoc(noteId, baks[0].val[0..baks[0].val_len])
+            } else {
+                let _ = s.store.DeleteDoc(noteId)
+            }
+        }
+        s.restoreKVs(baks[..], wn)
+        fail err
+    }
     s.notes[target].active = true
     s.notes[target].id = noteId
     s.notes[target].slug_len = text.Put(s.notes[target].slug[..], 0, slug)
     s.notes[target].title_len = text.Put(s.notes[target].title[..], 0, title)
     s.notes[target].body_len = text.Put(s.notes[target].body[..], 0, body)
+    s.note_count = nextNc
+    s.next_id = nextId
+    s.note_body_len = text.Put(s.note_body[..], 0, bodyCopy[0..bcl])
+    if updateCnt {
+        s.notes_count = nextCnt
+        s.has_notes = nextCnt > 0i64
+    }
+    s.rev = nextRev
+    s.recordEvent()
     return noteId
 }
 
@@ -589,18 +853,15 @@ func (s: &mut AppState) SaveNote(slug: []u8, title: []u8, body: []u8, mut kdbOut
     let cleanTitle = text.TrimAscii(title)
     let cleanBody = text.TrimAscii(body)
     let existed = s.findNoteIndexBySlug(slug).is_some()
-    let noteId = s.persistNoteLocked(slug, cleanTitle, cleanBody)?
-    s.note_body_len = text.Put(s.note_body[..], 0, cleanBody)
+    var nextNotesCount = s.notes_count
     if !existed {
-        s.notes_count += 1i64
+        guard s.notes_count < 1000000i64 else {
+            fail ERR_INVALID
+        }
+        nextNotesCount = s.notes_count + 1i64
     }
-    s.has_notes = s.notes_count > 0i64
-    s.rev += 1u64
-    s.store.Put(b"state:note_body", s.note_body[0..s.note_body_len])?
-    var nb: [24]u8
-    let cntBytes = text.FormatU64(s.notes_count as u64, nb[..]) ?? b"0"
-    s.store.Put(b"state:notes_count", cntBytes)?
-    s.recordEvent()
+    let nextRev = s.rev + 1u64
+    let noteId = s.commitNoteAndState(slug, cleanTitle, cleanBody, true, nextNotesCount, nextRev, cleanBody)?
     let klen = s.encodeKdbState(kdbOut)
     return (noteId, klen)
 }
@@ -611,11 +872,24 @@ func (s: &mut AppState) ApplyAction(actionId: u8, mode: u8, val: []u8, mut kdbOu
             fail ERR_INVALID
         }
         let clean = text.TrimAscii(val)
-        s.note_body_len = text.Put(s.note_body[..], 0, clean)
-        s.store.Put(b"state:note_body", clean)?
-        let _ = s.persistNoteLocked(b"welcome", b"Welcome to Shimu Full-Stack", clean)?
-        s.rev += 1u64
-        s.recordEvent()
+        let welcomeIdx = s.findNoteIndexBySlug(b"welcome")
+        var titleBuf: [MAX_TITLE_LEN]u8
+        var titleLen: usize
+        if welcomeIdx.is_some() {
+            let rec = &s.notes[welcomeIdx.val]
+            titleLen = text.Put(titleBuf[..], 0, rec.title[0..rec.title_len])
+        } else {
+            titleLen = text.Put(titleBuf[..], 0, b"Welcome to Shimu Full-Stack")
+        }
+        var nextNotesCount = s.notes_count
+        if !welcomeIdx.is_some() {
+            guard s.notes_count < 1000000i64 else {
+                fail ERR_INVALID
+            }
+            nextNotesCount = s.notes_count + 1i64
+        }
+        let nextRev = s.rev + 1u64
+        let _ = s.commitNoteAndState(b"welcome", titleBuf[0..titleLen], clean, !welcomeIdx.is_some(), nextNotesCount, nextRev, clean)?
         return s.encodeKdbState(kdbOut)
     }
     if actionId == ACTION_BUMP_NOTES {
@@ -638,12 +912,27 @@ func (s: &mut AppState) ApplyAction(actionId: u8, mode: u8, val: []u8, mut kdbOu
         } else {
             fail ERR_INVALID
         }
-        s.notes_count = next
-        s.has_notes = next > 0i64
+        let nextHas = next > 0i64
+        let nextRev = s.rev + 1u64
         var nb: [24]u8
         let cntBytes = text.FormatU64(next as u64, nb[..]) ?? b"0"
-        s.store.Put(b"state:notes_count", cntBytes)?
-        s.rev += 1u64
+        var rnb: [24]u8
+        let revBytes = text.FormatU64(nextRev, rnb[..]) ?? b"0"
+        var baks: [2]KvBackup
+        s.putBackedUp(b"state:notes_count", cntBytes, &mut baks[0])?
+        let rRev = s.putBackedUp(b"state:rev", revBytes, &mut baks[1])
+        if rRev.err != 0 {
+            s.restoreKVs(baks[..], 1)
+            fail rRev.err
+        }
+        let rCp = s.store.Checkpoint()
+        if rCp.err != 0 {
+            s.restoreKVs(baks[..], 2)
+            fail rCp.err
+        }
+        s.notes_count = next
+        s.has_notes = nextHas
+        s.rev = nextRev
         s.recordEvent()
         return s.encodeKdbState(kdbOut)
     }
@@ -664,15 +953,106 @@ func (s: &mut AppState) BuildCSSBundle() -> usize {
     return themes.BundleCSS(s.css[..], false, primCSS[0..pn], formsCSS[0..fnLen], layoutCSS[0..ln], pageCSS)
 }
 
+func readU64Key(store: &embedded.EmbeddedStore, key: []u8, fallback: u64) -> !(u64, bool) {
+    var buf: [32]u8
+    let r = store.Get(key, buf[..])
+    if r.err == embedded.ERR_EMB_NOT_FOUND {
+        return (fallback, false)
+    }
+    if r.err != 0 {
+        fail r.err
+    }
+    let (v, ok) = parseU64Ascii(buf[0..r.val])
+    guard ok else {
+        fail embedded.ERR_EMB_CORRUPT
+    }
+    return (v, true)
+}
+
+func restoreStateLocked(s: &mut AppState) -> !bool {
+    let (parsedCount, hasCount) = readU64Key(&s.store, b"state:note_count", 0u64)?
+    if hasCount {
+        guard parsedCount <= MAX_NOTES as u64 else {
+            fail embedded.ERR_EMB_CORRUPT
+        }
+        var maxId: u64
+        var mkBuf: [32]u8
+        var metaBuf: [512]u8
+        for i in 0..parsedCount as usize {
+            let mkn = buildNoteMetaKey(i, mkBuf[..])
+            let mr = s.store.Get(mkBuf[0..mkn], metaBuf[..])
+            guard mr.err == 0 && mr.val <= metaBuf.len && decodeNoteMeta(metaBuf[0..mr.val], &mut s.notes[i]) else {
+                fail embedded.ERR_EMB_CORRUPT
+            }
+            if s.notes[i].id > maxId {
+                maxId = s.notes[i].id
+            }
+        }
+        s.note_count = parsedCount as usize
+        let (nid, _) = readU64Key(&s.store, b"state:next_id", maxId + 1u64)?
+        s.next_id = if nid > maxId {
+            nid
+        } else {
+            maxId + 1u64
+        }
+    }
+    var bodyBuf: [MAX_BODY_LEN]u8
+    let bodyRes = s.store.Get(b"state:note_body", bodyBuf[..])
+    let hasBody = bodyRes.err == 0
+    if !hasBody && bodyRes.err != embedded.ERR_EMB_NOT_FOUND {
+        fail bodyRes.err
+    }
+    let (cntU, hasCnt) = readU64Key(&s.store, b"state:notes_count", s.note_count as u64)?
+    guard hasCount || hasBody || hasCnt else {
+        return false
+    }
+    guard cntU <= 1000000u64 else {
+        fail embedded.ERR_EMB_CORRUPT
+    }
+    if hasBody {
+        guard bodyRes.val <= bodyBuf.len else {
+            fail embedded.ERR_EMB_CORRUPT
+        }
+        s.note_body_len = text.Put(s.note_body[..], 0, bodyBuf[0..bodyRes.val])
+    } else if s.note_count > 0 {
+        let last = &s.notes[s.note_count - 1]
+        s.note_body_len = text.Put(s.note_body[..], 0, last.body[0..last.body_len])
+    }
+    s.notes_count = cntU as i64
+    s.has_notes = s.notes_count > 0i64
+    let (rev, _) = readU64Key(&s.store, b"state:rev", 1u64)?
+    s.rev = rev
+    s.recordEvent()
+    return true
+}
+
+func initStateLocked(s: &mut AppState) -> !void uses /fs:rw {
+    let cssLen = s.BuildCSSBundle()
+    if cssLen != text.Bad() && cssLen <= s.css.len {
+        s.css_len = cssLen
+    } else {
+        s.css_len = 0
+    }
+    if restoreStateLocked(s)? {
+        return
+    }
+    // Seed initial notes only when the store is empty.
+    let seedBody = b"Pure Kuda full-stack workspace with embedded DeltaDB and BM25 search"
+    let _ = s.commitNoteAndState(b"welcome", b"Welcome to Shimu Full-Stack", seedBody, true, 1i64, 1u64, seedBody)?
+    let _ = s.commitNoteAndState(b"architecture", b"Next.js for Kuda Architecture", b"File-based app routes, reactive KDM graph, signed CSRF RBAC, and KDB1 live patches", true, 2i64, 1u64, seedBody)?
+}
+
 func Init(s: &mut AppState, dataDir: []u8) -> !void uses /fs:rw {
     s.note_count = 0
     s.next_id = 1u64
+    s.note_body_len = 0
     s.notes_count = 0i64
     s.has_notes = false
     s.rev = 0u64
     s.event_count = 0
     s.event_head = 0
     s.session_cursor = 0
+    s.initialized = false
     for i in 0..MAX_NOTES {
         s.notes[i].active = false
     }
@@ -684,29 +1064,19 @@ func Init(s: &mut AppState, dataDir: []u8) -> !void uses /fs:rw {
     } else {
         s.store = embedded.Open(dataDir)?
     }
-    let cssLen = s.BuildCSSBundle()
-    if cssLen != text.Bad() && cssLen <= s.css.len {
-        s.css_len = cssLen
-    } else {
-        s.css_len = 0
+    let setupRes = initStateLocked(s)
+    if setupRes.err != 0 {
+        s.store.Close()
+        s.initialized = false
+        fail setupRes.err
     }
-    // Seed initial notes in embedded DeltaDB + BM25 index.
-    let _ = s.persistNoteLocked(b"welcome", b"Welcome to Shimu Full-Stack", b"Pure Kuda full-stack workspace with embedded DeltaDB and BM25 search")?
-    let _ = s.persistNoteLocked(b"architecture", b"Next.js for Kuda Architecture", b"File-based app routes, reactive KDM graph, signed CSRF RBAC, and KDB1 live patches")?
-    s.note_body_len = text.Put(s.note_body[..], 0, b"Pure Kuda full-stack workspace with embedded DeltaDB and BM25 search")
-    s.notes_count = 2i64
-    s.has_notes = true
-    s.rev = 1u64
-    s.store.Put(b"state:note_body", s.note_body[0..s.note_body_len])?
-    s.store.Put(b"state:notes_count", b"2")?
-    s.recordEvent()
     s.initialized = true
 }
 
-func Close(s: &mut AppState) uses /fs:rw {
+func Close(s: &mut AppState) -> !void uses /fs:rw {
     if s.initialized {
-        let _ = s.store.CloseAndCheckpoint()
         s.initialized = false
+        s.store.CloseAndCheckpoint()?
     }
 }
 
@@ -745,7 +1115,7 @@ func (s: &AppState) SearchJSON(query: []u8, mut out: []mut u8) -> (usize, bool) 
         var snipBuf: [512]u8
         let sn = s.store.Highlight(ids[i], query, b"<mark>", b"</mark>", 240, snipBuf[..])
         var snippet: []u8 = b""
-        if sn.err == 0 {
+        if sn.err == 0 && sn.val <= snipBuf.len {
             snippet = snipBuf[0..sn.val]
         }
         n = text.Put(out, n, b"{\"id\":")
@@ -768,12 +1138,13 @@ func (s: &AppState) SearchJSON(query: []u8, mut out: []mut u8) -> (usize, bool) 
     return (n, true)
 }
 
-// ---------------------------------------------------------------------------
 // SSR HTML rendering with shimu.ui.* components
-// ---------------------------------------------------------------------------
 func wrapPageShell(title: []u8, csrf: []u8, inner: []u8, mut out: []mut u8) -> usize {
     var containerBuf: [36864]u8
     let cn = layout.RenderContainer(containerBuf[..], inner, b"", "lg")
+    if cn == text.Bad() || cn > containerBuf.len {
+        return text.Bad()
+    }
     var p = text.Put(out, 0, b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
     p = stream.EscapeSlotText(out, p, title)
     p = text.Put(out, p, b"</title>")
@@ -784,7 +1155,11 @@ func wrapPageShell(title: []u8, csrf: []u8, inner: []u8, mut out: []mut u8) -> u
     }
     p = text.Put(out, p, b"<link rel=\"stylesheet\" href=\"/assets/app.css\"></head><body>")
     p = text.Put(out, p, containerBuf[0..cn])
-    return text.Put(out, p, b"</body></html>")
+    p = text.Put(out, p, b"</body></html>")
+    if p == text.Bad() || p > out.len {
+        return text.Bad()
+    }
+    return p
 }
 
 func renderNav(mut out: []mut u8) -> usize {
@@ -800,7 +1175,7 @@ func (s: &AppState) RenderHomeHTML(csrf: []u8, mut out: []mut u8) -> usize {
     var badgeBuf: [256]u8
     let bdg = primitives.RenderBadge(badgeBuf[..], b"", b"", "Full-Stack Golden Path", "accent")
     sp += primitives.RenderAlert(stackInner[sp..], b"File-based app/ routes, reactive .kdm graph, signed CSRF RBAC, and embedded DeltaDB BM25 search.", b"", "Ready", "success", false)
-    sp += text.Put(stackInner[..], sp, badgeBuf[0..bdg])
+    sp = text.Put(stackInner[..], sp, badgeBuf[0..bdg])
     var statsInner: [4096]u8
     var stp: usize
     var cntNb: [24]u8
@@ -869,7 +1244,13 @@ func (s: &AppState) RenderHomeHTML(csrf: []u8, mut out: []mut u8) -> usize {
     ncp += primitives.RenderCardContent(noteCardBody[ncp..], noteForm[0..nfm], b"")
     sp += primitives.RenderCard(stackInner[sp..], noteCardBody[0..ncp], b"")
     var stackBuf: [32768]u8
+    if sp == text.Bad() || sp > stackInner.len {
+        return text.Bad()
+    }
     let sn = layout.RenderStack(stackBuf[..], stackInner[0..sp], b"", "md", "stretch")
+    if sn == text.Bad() || sn > stackBuf.len {
+        return text.Bad()
+    }
     return wrapPageShell(b"Shimu Full-Stack Workspace", csrf, stackBuf[0..sn], out)
 }
 
@@ -878,6 +1259,9 @@ func (s: &AppState) RenderNotesIndexHTML(csrf: []u8, mut out: []mut u8) -> usize
     var p: usize
     p += renderNav(inner[p..])
     p = text.Put(inner[..], p, b"<h1>Notes</h1><ul class=\"fs-note-list\">")
+    if p == text.Bad() || p > inner.len {
+        return text.Bad()
+    }
     for i in 0..s.note_count {
         if !s.notes[i].active {
             continue
@@ -889,8 +1273,14 @@ func (s: &AppState) RenderNotesIndexHTML(csrf: []u8, mut out: []mut u8) -> usize
         p = text.Put(inner[..], p, b"</strong></a><p>")
         p = stream.EscapeSlotText(inner[..], p, s.notes[i].body[0..s.notes[i].body_len])
         p = text.Put(inner[..], p, b"</p></li>")
+        if p == text.Bad() || p > inner.len {
+            return text.Bad()
+        }
     }
     p = text.Put(inner[..], p, b"</ul>")
+    if p == text.Bad() || p > inner.len {
+        return text.Bad()
+    }
     return wrapPageShell(b"Notes · Shimu Workspace", csrf, inner[0..p], out)
 }
 
@@ -901,6 +1291,9 @@ func (s: &AppState) RenderNoteDetailHTML(slug: []u8, csrf: []u8, mut out: []mut 
     p += renderNav(inner[p..])
     if idx.is_none() {
         p += primitives.RenderAlert(inner[p..], b"No note matched this route slug.", b"", "Not Found", "warning", false)
+        if p == text.Bad() || p > inner.len {
+            return (500, text.Bad())
+        }
         return (404, wrapPageShell(b"Note Not Found · Shimu Workspace", csrf, inner[0..p], out))
     }
     let rec = &s.notes[idx.val]
@@ -909,6 +1302,9 @@ func (s: &AppState) RenderNoteDetailHTML(slug: []u8, csrf: []u8, mut out: []mut 
     p = text.Put(inner[..], p, b"</h1><p>")
     p = stream.EscapeSlotText(inner[..], p, rec.body[0..rec.body_len])
     p = text.Put(inner[..], p, b"</p><p><a href=\"/notes\">Back to all notes</a></p></article>")
+    if p == text.Bad() || p > inner.len {
+        return (500, text.Bad())
+    }
     return (200, wrapPageShell(rec.title[0..rec.title_len], csrf, inner[0..p], out))
 }
 
@@ -923,12 +1319,18 @@ func (s: &AppState) RenderSearchHTML(query: []u8, csrf: []u8, mut out: []mut u8)
     sfp += forms.RenderInput(sf[sfp..], b"", b"", b"", b"", "q", "q", "search", query.as_str(), "Search...", false, false, false, "")
     sfp += primitives.RenderButton(sf[sfp..], b"", b"", "Search", "primary", "md", "submit", false, false, "Search")
     p += forms.RenderForm(inner[p..], sf[0..sfp], b"", "/search", "get", "", false, false, "")
+    if p == text.Bad() || p > inner.len {
+        return text.Bad()
+    }
     if query.len > 0 && embedded.ValidSearchQuery(query) {
         var ids: [16]u64
         var scores: [16]f32
         let res = s.store.SearchBM25(query, 16, ids[..], scores[..])
         if res.err == 0 && res.val > 0 {
             p = text.Put(inner[..], p, b"<ul class=\"fs-note-list\">")
+            if p == text.Bad() || p > inner.len {
+                return text.Bad()
+            }
             for i in 0..res.val {
                 let recIdx = s.findNoteIndexById(ids[i])
                 if recIdx.is_none() {
@@ -942,10 +1344,17 @@ func (s: &AppState) RenderSearchHTML(query: []u8, csrf: []u8, mut out: []mut u8)
                 p = text.Put(inner[..], p, b"\"><strong>")
                 p = stream.EscapeSlotText(inner[..], p, rec.title[0..rec.title_len])
                 p = text.Put(inner[..], p, b"</strong></a><p>")
-                if sn.err == 0 {
-                    // Escape snippet text first, then restore trusted <mark> delimiters only.
-                    var escBuf: [768]u8
+                if p == text.Bad() || p > inner.len {
+                    return text.Bad()
+                }
+                if sn.err == 0 && sn.val <= snipBuf.len {
+                    // Escape snippet text first (worst-case 6x expansion of 240 B = 1,440 B),
+                    // then restore trusted <mark> delimiters only.
+                    var escBuf: [2048]u8
                     let en = stream.EscapeSlotText(escBuf[..], 0, snipBuf[0..sn.val])
+                    if en == text.Bad() || en > escBuf.len {
+                        return text.Bad()
+                    }
                     var pos: usize
                     while pos < en {
                         if pos + 6 <= en && text.Equal(escBuf[pos..pos + 6], b"[[HL]]") {
@@ -958,14 +1367,23 @@ func (s: &AppState) RenderSearchHTML(query: []u8, csrf: []u8, mut out: []mut u8)
                             p = text.Byte(inner[..], p, escBuf[pos])
                             pos += 1
                         }
+                        if p == text.Bad() || p > inner.len {
+                            return text.Bad()
+                        }
                     }
                 }
                 p = text.Put(inner[..], p, b"</p></li>")
+                if p == text.Bad() || p > inner.len {
+                    return text.Bad()
+                }
             }
             p = text.Put(inner[..], p, b"</ul>")
         } else {
             p += primitives.RenderAlert(inner[p..], b"No matching notes found.", b"", "No Results", "info", false)
         }
+    }
+    if p == text.Bad() || p > inner.len {
+        return text.Bad()
     }
     return wrapPageShell(b"Search · Shimu Workspace", csrf, inner[0..p], out)
 }
@@ -975,12 +1393,13 @@ func renderGuideHTML(csrf: []u8, mut out: []mut u8) -> usize {
     var p: usize
     p += renderNav(inner[p..])
     p = text.Put(inner[..], p, b"<article><h1>Architecture Guide</h1><p>Unified pure-Kuda full-stack golden path combining file-based app/ routes, pages/app.kdm reactive split validation, shimu.ui.* components, signed CSRF RBAC, embedded DeltaDB BM25 search, and KDB1/SSE live updates.</p></article>")
+    if p == text.Bad() || p > inner.len {
+        return text.Bad()
+    }
     return wrapPageShell(b"Guide · Shimu Workspace", csrf, inner[0..p], out)
 }
 
-// ---------------------------------------------------------------------------
 // Strict JSON parsers
-// ---------------------------------------------------------------------------
 func parseActionBody(req: &http.Request, mut opOut: []mut u8, opLen: &mut usize, mut valOut: []mut u8, valLen: &mut usize) -> bool {
     *opLen = 0
     * valLen = 0
@@ -1160,9 +1579,7 @@ func parseNoteBody(req: &http.Request, mut slugOut: []mut u8, slugLen: &mut usiz
     return false
 }
 
-// ---------------------------------------------------------------------------
 // Core request dispatcher (pure buffer output for deterministic tests + HTTP)
-// ---------------------------------------------------------------------------
 func parseSinceRev(req: &http.Request) -> u64 {
     let lei = req.Header(b"Last-Event-ID")
     if lei.len > 0 {
@@ -1259,16 +1676,16 @@ func Dispatch(req: &http.Request, cfg: &Config, s: &mut AppState, now: i64, out:
             return
         }
         let sinceRev = parseSinceRev(req)
-        var sseBuf: [16384]u8
-        let slen = s.EncodeSseReplay(sinceRev, sseBuf[..])
-        if slen == text.Bad() {
+        out.SetHeader(b"Cache-Control: no-cache\r\n")
+        let slen = s.EncodeSseReplay(sinceRev, out.body[..])
+        if slen == text.Bad() || slen > out.body.len {
+            out.Reset()
             out.JSON(500, b"{\"ok\":false,\"error\":\"sse_overflow\"}")
             return
         }
-        out.SetHeader(b"Cache-Control: no-cache\r\n")
         out.status = 200
         out.content_type = b"text/event-stream"
-        out.body_len = text.Put(out.body[..], 0, sseBuf[0..slen])
+        out.body_len = slen
         return
     }
     if isPost && text.Equal(req.path, b"/api/session") {
@@ -1318,11 +1735,7 @@ func Dispatch(req: &http.Request, cfg: &Config, s: &mut AppState, now: i64, out:
     if isPost && text.Equal(req.path, b"/api/notes") {
         let (okAuth, errCode) = s.AuthorizeEditor(req, &cfg.keys, now)
         if !okAuth {
-            var eb: [128]u8
-            var en = text.Put(eb[..], 0, b"{\"ok\":false,\"error\":\"")
-            en = text.Put(eb[..], en, errCode)
-            en = text.Put(eb[..], en, b"\"}")
-            out.JSON(403, eb[0..en])
+            out.AuthErr(errCode)
             return
         }
         var slugBuf: [MAX_SLUG_LEN + 8]u8
@@ -1365,11 +1778,7 @@ func Dispatch(req: &http.Request, cfg: &Config, s: &mut AppState, now: i64, out:
         }
         let (okAuth, errCode) = s.AuthorizeEditor(req, &cfg.keys, now)
         if !okAuth {
-            var eb: [128]u8
-            var en = text.Put(eb[..], 0, b"{\"ok\":false,\"error\":\"")
-            en = text.Put(eb[..], en, errCode)
-            en = text.Put(eb[..], en, b"\"}")
-            out.JSON(403, eb[0..en])
+            out.AuthErr(errCode)
             return
         }
         var opBuf: [16]u8
@@ -1421,21 +1830,18 @@ func Dispatch(req: &http.Request, cfg: &Config, s: &mut AppState, now: i64, out:
         }
         if text.Equal(req.path, b"/") || text.Equal(req.path, b"/index.html") {
             var htmlBuf: [40960]u8
-            let hn = s.RenderHomeHTML(csrf, htmlBuf[..])
-            out.HTML(200, htmlBuf[0..hn])
+            out.HTMLChecked(200, htmlBuf[..], s.RenderHomeHTML(csrf, htmlBuf[..]))
             return
         }
         if text.Equal(req.path, b"/notes") {
             var htmlBuf: [32768]u8
-            let hn = s.RenderNotesIndexHTML(csrf, htmlBuf[..])
-            out.HTML(200, htmlBuf[0..hn])
+            out.HTMLChecked(200, htmlBuf[..], s.RenderNotesIndexHTML(csrf, htmlBuf[..]))
             return
         }
         if router.Rank(b"/notes/[slug]", req.path) > 0 && req.path.len > 7 {
-            let slug = req.path[7..req.path.len]
             var htmlBuf: [16384]u8
-            let (st, hn) = s.RenderNoteDetailHTML(slug, csrf, htmlBuf[..])
-            out.HTML(st, htmlBuf[0..hn])
+            let (st, hn) = s.RenderNoteDetailHTML(req.path[7..req.path.len], csrf, htmlBuf[..])
+            out.HTMLChecked(st, htmlBuf[..], hn)
             return
         }
         if text.Equal(req.path, b"/search") {
@@ -1446,14 +1852,12 @@ func Dispatch(req: &http.Request, cfg: &Config, s: &mut AppState, now: i64, out:
                 q = qbuf[0..ql]
             }
             var htmlBuf: [32768]u8
-            let hn = s.RenderSearchHTML(q, csrf, htmlBuf[..])
-            out.HTML(200, htmlBuf[0..hn])
+            out.HTMLChecked(200, htmlBuf[..], s.RenderSearchHTML(q, csrf, htmlBuf[..]))
             return
         }
         if text.Equal(req.path, b"/guide") {
             var htmlBuf: [8192]u8
-            let hn = renderGuideHTML(csrf, htmlBuf[..])
-            out.HTML(200, htmlBuf[0..hn])
+            out.HTMLChecked(200, htmlBuf[..], renderGuideHTML(csrf, htmlBuf[..]))
             return
         }
     }
