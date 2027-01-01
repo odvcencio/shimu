@@ -1,13 +1,14 @@
-# Upstream PR Stack Status (Kuda `v0.21.0` → Shimu Cycle 4)
+# Upstream PR Stack Status (Kuda `v0.25.0` → Shimu)
 
-The original 2-PR vNext stack (`feat/kuda-vnext` → `feat/shimu-vnext`) has **landed**. This document now tracks the verified upstream baseline that Shimu Cycle 1–4 builds against.
+The original 2-PR vNext stack (`feat/kuda-vnext` → `feat/shimu-vnext`) has **landed**. This document now tracks the verified upstream baseline that Shimu builds against.
 
 ## Current Verified Baseline
 
 | Repo | Ref / PRs | Status | Key Capabilities |
 | --- | --- | --- | --- |
-| `odvcencio/kuda` | `v0.21.0` (`c83d12eb`) — `#427–#430`, `#473`, `#484`, `#494`, `#497–#500`, `#502`, `#503` | **Landed** | `std.*` stdlib layout (`std.mdpp`, `std.keyframes`, `std.scene3d`, `std.web`; `x.browser` stays for browser emitter), `--target=browser --compact`, two-stage slim `bootstrap.libs` self-host build, RFC 7301 ALPN (fatal alert `120`), `@constant_time` callee auditing, `&T` ref operator rejection (`KD2015`), `std.plan9` symlink hardening (`P9_ELOOP`), `--tape` `nanosleep` (syscall `35`) + `EINTR`, P-256 stack clearing, generic traits & selective imports, `rfork` / `--seal=strict` / ML-DSA-65 `kuda verify-receipt`, `kuda miri` / `kuda sim`, float-division `verify` precision, and `site` pinned to `shimu@v0.8.1`. |
-| `odvcencio/shimu` | `3f353d9` (`#122`, post-`v0.8.1`) | **Landed** | Waves A–D + Wave 5 (`#105`), Cycle 1 (`#107`), Cycle 2 (`#108`), Cycle 3 (`#116`), `v0.8.0`/`v0.8.1` (`#119–#120`), and Cycle 4 (`#122`): 5-tier `.kdm` splitter, PGWire v3 group-commit & reactive DAG, optimistic KDB1+CRDT (`optimistic.js` 2,501 / 2,560 B), TLS 1.3/mTLS/ALPN/H2 + PQ mesh hub, `SHRP` replay + `--tape`, W3C HTML-in-3D-Canvas + pure-Kuda RGBA8/hit fallback (`canvas_html.js` 8,126 / 8,192 B), and `bench/fullstack` Leg 2b. |
+| `odvcencio/kuda` | `v0.25.0` (`bf16be6e`) — `#668`–`#670`, `#675`, `#690`, `#702`–`#707` (superseding `v0.21.0`–`v0.24.2`) | **Landed** | Parallel per-function MIR codegen (`--jobs=<N>`), content-addressed `.kfc`/`KDFN1` function cache, MIR-lowered `@grad` reverse-mode AD, portable cross-GPU `@kernel` (`ptx\|wgsl\|metal\|spirv`), 4 MiB browser module cap (`#690`), `--proof`/`--require-proof` receipts, static `@requires`/`@ensures` checks, hardening Waves A–E (`#702`–`#706`), Go-style recursive `kuda test ./...` + `kuda style` (`KD7020`/`KD7021`), `std.*` stdlib layout (`std.mtlx`, `std.water`, `std.render`, `std.scene3d`, `std.mdpp`, `std.web`), and `--target=wasm32` pure `std.text`/`std.json` linking. |
+| `odvcencio/deltadb` | `v0.9.0` (`5934d02`, `deltadb#37`) | **Landed** | Non-recursive `SearchFlush`/`SearchCompact`, fail-closed capacity-checked indexing with rollback (`IndexDocChecked`), isolated `cmd/deltadbd/kuda.toml`, and `EMBEDDED_MAX_DOC_LEN = 32768`. |
+| `odvcencio/shimu` | `4545dd4` (`origin/main`) | **Landed** | Waves A–D + Wave 5 (`#105`), Cycles 1–4 (`#107`–`#122`), `v0.8.0`–`v0.11.x` releases, DX templates (`reactive`, `cgi`, `embedded`), benchmarked SIMD/hot-path optimizations (`#146`), and `web/scene3d` / `web/cgi` integrations. |
 
 ## Verification Commands
 
@@ -24,5 +25,5 @@ node --test cmd/shimu/cli.test.mjs
 
 ## Remaining Upstream Follow-ups
 
-- Compiler `std.*` package lowering on `--target=wasm32` (tracked in [`COMPILER_GAPS.md`](../COMPILER_GAPS.md)).
-- Legacy `examples/shimu-app` Facet demo migration off retired `--target=js --browser-runtime`.
+- Legacy `examples/shimu-app` Facet demo migration completed (`kuda run cmd/browser -- --check`, zero legacy compiler gaps open on Kuda `v0.25.0`).
+- Open browser OpenPBR loader PR `#151` (`feat/browser-openpbr-loader`) tracks `web/scene3d/browser/openpbr.kd` and `openpbr_fixture.kd`.
