@@ -10,7 +10,7 @@ export {kd_VkFormatToWebGPU as vkFormatToWebGPU};
 export {kd_PackModelTRS as packModelTRS};
 export {kd_PackLookAt as packLookAt};
 export {kd_GenerateProceduralBrdfLut as generateProceduralBrdfLut};
-export {kd_GenerateProceduralFoundryCubeMip as generateProceduralFoundryCubeMip};
+export {kd_GenerateProceduralStageCubeMip as generateProceduralStageCubeMip};
 export {kd_STAGE_MAGIC as STAGE_MAGIC};
 export {kd_STAGE_VERSION as STAGE_VERSION};
 export {kd_STAGE_HEADER_SIZE as STAGE_HEADER_SIZE};
@@ -39,7 +39,7 @@ const kd_VkFormatToWebGPU=kd_textureApi.vkFormatToWebGPU;
 const kd_PackModelTRS=kd_transformsApi.packModelTRS;
 const kd_PackLookAt=kd_transformsApi.packLookAt;
 const kd_GenerateProceduralBrdfLut=kd_environmentApi.generateProceduralBrdfLut;
-const kd_GenerateProceduralFoundryCubeMip=kd_environmentApi.generateProceduralFoundryCubeMip;
+const kd_GenerateProceduralStageCubeMip=kd_environmentApi.generateProceduralStageCubeMip;
 const kd_STAGE_MAGIC=kd_frames.STAGE_MAGIC;
 const kd_STAGE_VERSION=kd_frames.STAGE_VERSION;
 const kd_STAGE_HEADER_SIZE=kd_frames.STAGE_HEADER_SIZE;
@@ -125,7 +125,7 @@ async function kd_DecodeKtx2(kd_input){
 return (await kd_textureApi.decode(kd_frames.toBytesView(kd_input)));
 }
 function kd_makeEmptyDiagnostics(kd_width,kd_height){
-return ({ready:false,frameCount:0,tick:0,drawCalls:0,activeModels:0,activeLights:0,activeParticles:0,activeRibbonVerts:0,activeDecals:0,activeContactInks:0,activeMorphs:0,fxaaEnabled:true,computeEmbers:kd_SHADER_STRIDES.EMBER_COUNT,width:kd_width,height:kd_height,lastError:null,});
+return ({ready:false,frameCount:0,tick:0,drawCalls:0,activeModels:0,activeLights:0,activeParticles:0,activeRibbonVerts:0,activeDecals:0,activeContactInks:0,activeMorphs:0,fxaaEnabled:true,computeSparks:kd_SHADER_STRIDES.SPARK_COUNT,width:kd_width,height:kd_height,lastError:null,});
 }
 async function kd_CreateStageRenderer(kd_givenOptions){
 const kd_env=globalThis;
@@ -156,7 +156,7 @@ kd_canvas.dataset.shimuActiveParticles=kd_env.String(kd_diag.activeParticles);
 kd_canvas.dataset.shimuActiveContactInks=kd_env.String(kd_diag.activeContactInks);
 kd_canvas.dataset.shimuActiveMorphs=kd_env.String(kd_diag.activeMorphs);
 kd_canvas.dataset.shimuFxaa=kd_env.String(kd_env.Boolean(kd_diag.fxaaEnabled));
-kd_canvas.dataset.shimuComputeEmbers=kd_env.String(kd_diag.computeEmbers);
+kd_canvas.dataset.shimuComputeSparks=kd_env.String(kd_diag.computeSparks);
 kd_canvas.dataset.shimuLastError=(kd_diag.lastError?kd_env.String(kd_diag.lastError):"");
 }
 }
@@ -292,7 +292,7 @@ const kd_tex=kd_trackTex(kd_device.createTexture(({label:kd_label,size:[kd_baseS
 for(let kd_lv=$start;kd_lv<$end;kd_lv++){
 const kd_sz=kd_env.Math.max(1,(kd_baseSize>>kd_lv));
 const kd_blur=((kd_mipCount>1)?(kd_lv/((kd_mipCount-1))):1);
-const kd_bytes=kd_environmentApi.generateProceduralFoundryCubeMip(kd_sz,kd_blur);
+const kd_bytes=kd_environmentApi.generateProceduralStageCubeMip(kd_sz,kd_blur);
 kd_device.queue.writeTexture(({texture:kd_tex,mipLevel:kd_lv,}),kd_bytes,({bytesPerRow:(kd_sz*8),rowsPerImage:kd_sz,}),[kd_sz,kd_sz,6]);
 }
 }
@@ -374,12 +374,12 @@ return kd_mod;
 const kd_modShadow=kd_compileMod("shimu-shadow",kd_SHADERS.shadow);
 const kd_modPbr=kd_compileMod("shimu-pbr",kd_SHADERS.pbr);
 const kd_modSteel=kd_compileMod("shimu-steel",kd_SHADERS.foundrySteel);
-const kd_modArenaFloor=kd_compileMod("shimu-arena-floor",kd_SHADERS.arenaFloor);
+const kd_modStageFloor=kd_compileMod("shimu-stage-floor",kd_SHADERS.stageFloor);
 const kd_modSurge=kd_compileMod("shimu-surge",kd_SHADERS.surgeVfx);
 const kd_modContactShadow=kd_compileMod("shimu-contact-shadow",kd_SHADERS.contactShadow);
 const kd_modContactInk=kd_compileMod("shimu-contact-ink",kd_SHADERS.contactInk);
-const kd_modEmberCompute=(((typeof kd_device.createComputePipeline)==="function")?kd_compileMod("shimu-ember-compute",kd_SHADERS.emberCompute):null);
-const kd_modEmberRender=kd_compileMod("shimu-ember-render",kd_SHADERS.emberRender);
+const kd_modSparkCompute=(((typeof kd_device.createComputePipeline)==="function")?kd_compileMod("shimu-spark-compute",kd_SHADERS.sparkCompute):null);
+const kd_modSparkRender=kd_compileMod("shimu-spark-render",kd_SHADERS.sparkRender);
 const kd_modRibbon=kd_compileMod("shimu-ribbon",kd_SHADERS.ribbon);
 const kd_modParticle=kd_compileMod("shimu-particle",kd_SHADERS.particle);
 const kd_modDecal=kd_compileMod("shimu-decal",kd_SHADERS.decal);
@@ -400,11 +400,11 @@ const kd_bglPbrModelStatic=kd_device.createBindGroupLayout(({label:"bgl-pbr-mode
 const kd_bglPbrModelSkinned=kd_device.createBindGroupLayout(({label:"bgl-pbr-model-skinned",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.VERTEX,"read-only-storage"),kd_textureBinding(2,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(3,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(4,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(5,kd_SHADER_STAGE.FRAGMENT,"float","2d")],}));
 const kd_bglSteelFrame=kd_device.createBindGroupLayout(({label:"bgl-steel-frame",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform"),kd_samplerBinding(2,kd_SHADER_STAGE.FRAGMENT,"comparison"),kd_textureBinding(3,kd_SHADER_STAGE.FRAGMENT,"depth","2d"),kd_textureBinding(4,kd_SHADER_STAGE.FRAGMENT,"depth","2d")],}));
 const kd_bglSteelModel=kd_device.createBindGroupLayout(({label:"bgl-steel-model",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform")],}));
-const kd_bglArenaFloorModel=kd_device.createBindGroupLayout(({label:"bgl-arena-floor-model",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform")],}));
+const kd_bglStageFloorModel=kd_device.createBindGroupLayout(({label:"bgl-stage-floor-model",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform")],}));
 const kd_bglSurge=kd_device.createBindGroupLayout(({label:"bgl-surge",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform")],}));
 const kd_bglContactInk=kd_device.createBindGroupLayout(({label:"bgl-contact-ink",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform")],}));
-const kd_bglEmberCompute=(((typeof kd_device.createComputePipeline)==="function")?kd_device.createBindGroupLayout(({label:"bgl-ember-compute",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.COMPUTE,"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.COMPUTE,"storage")],})):null);
-const kd_bglEmberRender=kd_device.createBindGroupLayout(({label:"bgl-ember-render",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.VERTEX,"read-only-storage")],}));
+const kd_bglSparkCompute=(((typeof kd_device.createComputePipeline)==="function")?kd_device.createBindGroupLayout(({label:"bgl-spark-compute",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.COMPUTE,"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.COMPUTE,"storage")],})):null);
+const kd_bglSparkRender=kd_device.createBindGroupLayout(({label:"bgl-spark-render",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform"),kd_bufferBinding(1,kd_SHADER_STAGE.VERTEX,"read-only-storage")],}));
 const kd_bglRibbon=kd_device.createBindGroupLayout(({label:"bgl-ribbon",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform")],}));
 const kd_bglParticle=kd_device.createBindGroupLayout(({label:"bgl-particle",entries:[kd_bufferBinding(0,kd_SHADER_STAGE.VERTEX,"uniform")],}));
 const kd_bglDecal=kd_device.createBindGroupLayout(({label:"bgl-decal",entries:[kd_bufferBinding(0,(kd_SHADER_STAGE.VERTEX|kd_SHADER_STAGE.FRAGMENT),"uniform"),kd_samplerBinding(1,kd_SHADER_STAGE.FRAGMENT,"filtering"),kd_textureBinding(2,kd_SHADER_STAGE.FRAGMENT,"float","2d"),kd_textureBinding(3,kd_SHADER_STAGE.FRAGMENT,"float","2d")],}));
@@ -416,11 +416,11 @@ const kd_plShadowSkinned=kd_device.createPipelineLayout(({label:"pl-shadow-skinn
 const kd_plPbrStatic=kd_device.createPipelineLayout(({label:"pl-pbr-static",bindGroupLayouts:[kd_bglPbrFrame,kd_bglPbrModelStatic],}));
 const kd_plPbrSkinned=kd_device.createPipelineLayout(({label:"pl-pbr-skinned",bindGroupLayouts:[kd_bglPbrFrame,kd_bglPbrModelSkinned],}));
 const kd_plSteel=kd_device.createPipelineLayout(({label:"pl-steel",bindGroupLayouts:[kd_bglSteelFrame,kd_bglSteelModel],}));
-const kd_plArenaFloor=kd_device.createPipelineLayout(({label:"pl-arena-floor",bindGroupLayouts:[kd_bglSteelFrame,kd_bglArenaFloorModel],}));
+const kd_plStageFloor=kd_device.createPipelineLayout(({label:"pl-stage-floor",bindGroupLayouts:[kd_bglSteelFrame,kd_bglStageFloorModel],}));
 const kd_plSurge=kd_device.createPipelineLayout(({label:"pl-surge",bindGroupLayouts:[kd_bglSurge],}));
 const kd_plContactInk=kd_device.createPipelineLayout(({label:"pl-contact-ink",bindGroupLayouts:[kd_bglContactInk],}));
-const kd_plEmberCompute=(kd_bglEmberCompute?kd_device.createPipelineLayout(({label:"pl-ember-compute",bindGroupLayouts:[kd_bglEmberCompute],})):null);
-const kd_plEmberRender=kd_device.createPipelineLayout(({label:"pl-ember-render",bindGroupLayouts:[kd_bglEmberRender],}));
+const kd_plSparkCompute=(kd_bglSparkCompute?kd_device.createPipelineLayout(({label:"pl-spark-compute",bindGroupLayouts:[kd_bglSparkCompute],})):null);
+const kd_plSparkRender=kd_device.createPipelineLayout(({label:"pl-spark-render",bindGroupLayouts:[kd_bglSparkRender],}));
 const kd_plRibbon=kd_device.createPipelineLayout(({label:"pl-ribbon",bindGroupLayouts:[kd_bglRibbon],}));
 const kd_plParticle=kd_device.createPipelineLayout(({label:"pl-particle",bindGroupLayouts:[kd_bglParticle],}));
 const kd_plDecal=kd_device.createPipelineLayout(({label:"pl-decal",bindGroupLayouts:[kd_bglDecal],}));
@@ -437,7 +437,7 @@ const kd_pipePbrStaticDouble=kd_device.createRenderPipeline(({label:"pipe-pbr-st
 const kd_pipePbrSkinnedDouble=kd_device.createRenderPipeline(({label:"pipe-pbr-skinned-double",layout:kd_plPbrSkinned,vertex:({module:kd_modPbr,entryPoint:"vs_skinned",buffers:kd_pbrSkinnedU16Buffers,}),fragment:({module:kd_modPbr,entryPoint:"fs_main",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
 const kd_pipePbrSkinnedU8Double=kd_device.createRenderPipeline(({label:"pipe-pbr-skinned-u8-double",layout:kd_plPbrSkinned,vertex:({module:kd_modPbr,entryPoint:"vs_skinned",buffers:kd_pbrSkinnedU8Buffers,}),fragment:({module:kd_modPbr,entryPoint:"fs_main",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
 const kd_pipeSteel=kd_device.createRenderPipeline(({label:"pipe-steel",layout:kd_plSteel,vertex:({module:kd_modSteel,entryPoint:"vs_steel",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modSteel,entryPoint:"fs_steel",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
-const kd_pipeArenaFloor=kd_device.createRenderPipeline(({label:"pipe-arena-floor",layout:kd_plArenaFloor,vertex:({module:kd_modArenaFloor,entryPoint:"vs_arena_floor",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modArenaFloor,entryPoint:"fs_arena_floor",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
+const kd_pipeStageFloor=kd_device.createRenderPipeline(({label:"pipe-stage-floor",layout:kd_plStageFloor,vertex:({module:kd_modStageFloor,entryPoint:"vs_stage_floor",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modStageFloor,entryPoint:"fs_stage_floor",targets:[({format:"rgba16float",})],}),primitive:({topology:"triangle-list",cullMode:"back",}),depthStencil:({format:"depth24plus",depthWriteEnabled:true,depthCompare:"less",}),}));
 const kd_makeSurgePipe=((kd_label,kd_entry)=>{
 return kd_device.createRenderPipeline(({label:kd_label,layout:kd_plSurge,vertex:({module:kd_modSurge,entryPoint:"vs_vfx",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modSurge,entryPoint:kd_entry,targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
 }
@@ -447,8 +447,8 @@ const kd_pipeSurgeRing=kd_makeSurgePipe("pipe-surge-ring","fs_surge_ring");
 const kd_pipeFurnaceShaft=kd_makeSurgePipe("pipe-furnace-shaft","fs_furnace_shaft");
 const kd_pipeContactShadow=kd_device.createRenderPipeline(({label:"pipe-contact-shadow",layout:kd_plSurge,vertex:({module:kd_modContactShadow,entryPoint:"vs_contact_shadow",buffers:kd_pbrStaticBuffers,}),fragment:({module:kd_modContactShadow,entryPoint:"fs_contact_shadow",targets:[({format:"rgba16float",blend:kd_alphaBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less-equal",}),}));
 const kd_pipeContactInk=kd_device.createRenderPipeline(({label:"pipe-contact-ink",layout:kd_plContactInk,vertex:({module:kd_modContactInk,entryPoint:"vs_contact_ink",buffers:[({arrayStride:kd_SHADER_STRIDES.CONTACT_INK_BYTES,stepMode:"instance",attributes:[kd_attribute(0,0,"float32x4"),kd_attribute(1,16,"float32x4"),kd_attribute(2,32,"float32x4")],})],}),fragment:({module:kd_modContactInk,entryPoint:"fs_contact_ink",targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"always",}),}));
-const kd_pipeEmberCompute=(((((typeof kd_device.createComputePipeline)==="function")&&kd_modEmberCompute)&&kd_plEmberCompute)?kd_device.createComputePipeline(({label:"pipe-ember-compute",layout:kd_plEmberCompute,compute:({module:kd_modEmberCompute,entryPoint:"simulateEmbers",}),})):null);
-const kd_pipeEmberRender=kd_device.createRenderPipeline(({label:"pipe-ember-render",layout:kd_plEmberRender,vertex:({module:kd_modEmberRender,entryPoint:"vs_ember",}),fragment:({module:kd_modEmberRender,entryPoint:"fs_ember",targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
+const kd_pipeSparkCompute=(((((typeof kd_device.createComputePipeline)==="function")&&kd_modSparkCompute)&&kd_plSparkCompute)?kd_device.createComputePipeline(({label:"pipe-spark-compute",layout:kd_plSparkCompute,compute:({module:kd_modSparkCompute,entryPoint:"simulateSparks",}),})):null);
+const kd_pipeSparkRender=kd_device.createRenderPipeline(({label:"pipe-spark-render",layout:kd_plSparkRender,vertex:({module:kd_modSparkRender,entryPoint:"vs_spark",}),fragment:({module:kd_modSparkRender,entryPoint:"fs_spark",targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
 const kd_pipeRibbon=kd_device.createRenderPipeline(({label:"pipe-ribbon",layout:kd_plRibbon,vertex:({module:kd_modRibbon,entryPoint:"vs_ribbon",buffers:[({arrayStride:kd_SHADER_STRIDES.RIBBON_VERT_BYTES,attributes:[kd_attribute(0,0,"float32x3"),kd_attribute(1,12,"float32x2"),kd_attribute(2,20,"float32x4")],})],}),fragment:({module:kd_modRibbon,entryPoint:"fs_ribbon",targets:[({format:"rgba16float",blend:kd_addBlend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
 const kd_makeParticlePipe=((kd_label,kd_blend)=>{
 return kd_device.createRenderPipeline(({label:kd_label,layout:kd_plParticle,vertex:({module:kd_modParticle,entryPoint:"vs_particle",buffers:[({arrayStride:kd_SHADER_STRIDES.PARTICLE_BYTES,stepMode:"instance",attributes:[kd_attribute(0,0,"float32x4"),kd_attribute(1,16,"float32x4"),kd_attribute(2,32,"float32x4")],})],}),fragment:({module:kd_modParticle,entryPoint:"fs_particle",targets:[({format:"rgba16float",blend:kd_blend,})],}),primitive:({topology:"triangle-list",cullMode:"none",}),depthStencil:({format:"depth24plus",depthWriteEnabled:false,depthCompare:"less",}),}));
@@ -475,17 +475,17 @@ const kd_decalBuf=kd_createBuf((kd_maxDecals*kd_SHADER_STRIDES.DECAL_BYTES),(kd_
 const kd_decalFrameBuf=kd_createBuf(80,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"decal-frame");
 const kd_contactInkBuf=kd_createBuf((kd_SHADER_STRIDES.MAX_CONTACT_INKS*kd_SHADER_STRIDES.CONTACT_INK_BYTES),(kd_BUF_USAGE.VERTEX|kd_BUF_USAGE.COPY_DST),"contact-inks");
 const kd_contactInkFrameBuf=kd_createBuf(kd_SHADER_STRIDES.CONTACT_INK_FRAME_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"contact-ink-frame");
-const kd_emberUniformBuf=kd_createBuf(kd_SHADER_STRIDES.EMBER_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"ember-uniforms");
-const kd_emberBuf=kd_createBuf((kd_SHADER_STRIDES.EMBER_COUNT*kd_SHADER_STRIDES.EMBER_BYTES),(kd_BUF_USAGE.STORAGE|kd_BUF_USAGE.COPY_DST),"ember-storage");
-const kd_emberRenderFrameBuf=kd_createBuf(96,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"ember-render-frame");
+const kd_sparkUniformBuf=kd_createBuf(kd_SHADER_STRIDES.SPARK_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"spark-uniforms");
+const kd_sparkBuf=kd_createBuf((kd_SHADER_STRIDES.SPARK_COUNT*kd_SHADER_STRIDES.SPARK_BYTES),(kd_BUF_USAGE.STORAGE|kd_BUF_USAGE.COPY_DST),"spark-storage");
+const kd_sparkRenderFrameBuf=kd_createBuf(96,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"spark-render-frame");
 const kd_bloomThreshBuf=kd_createBuf(kd_SHADER_STRIDES.BLOOM_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"bloom-thresh-u");
 const kd_bloomBlurHBuf=kd_createBuf(kd_SHADER_STRIDES.BLOOM_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"bloom-h-u");
 const kd_bloomBlurVBuf=kd_createBuf(kd_SHADER_STRIDES.BLOOM_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"bloom-v-u");
 const kd_postBuf=kd_createBuf(kd_SHADER_STRIDES.POST_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"post-u");
 const kd_fxaaBuf=kd_createBuf(kd_SHADER_STRIDES.FXAA_UNIFORM_BYTES,(kd_BUF_USAGE.UNIFORM|kd_BUF_USAGE.COPY_DST),"fxaa-u");
-const kd_seed=new (kd_env.Float32Array)((kd_SHADER_STRIDES.EMBER_COUNT*8));
+const kd_seed=new (kd_env.Float32Array)((kd_SHADER_STRIDES.SPARK_COUNT*8));
 const kd_phi=0.61803398875;
-{const $start=0,$end=kd_SHADER_STRIDES.EMBER_COUNT;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+{const $start=0,$end=kd_SHADER_STRIDES.SPARK_COUNT;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
 for(let kd_i=$start;kd_i<$end;kd_i++){
 const kd_f1=((kd_i*kd_phi)%1);
 const kd_f2=((((kd_i*0.38196601125)+0.173))%1);
@@ -501,7 +501,7 @@ kd_seed[(kd_b+6)]=(((kd_f1-0.5))*0.1);
 kd_seed[(kd_b+7)]=(0.6+(kd_f2*0.8));
 }
 }
-kd_uploadBuf(kd_emberBuf,kd_seed);
+kd_uploadBuf(kd_sparkBuf,kd_seed);
 const kd_identityJoints=new (kd_env.Float32Array)(((kd_maxJoints*4)*16));
 {const $start=0,$end=(kd_maxJoints*4);if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
 for(let kd_i=$start;kd_i<$end;kd_i++){
@@ -523,11 +523,11 @@ const kd_modelUniformU32=new (kd_env.Uint32Array)(kd_modelUniformScratch.buffer)
 const kd_surgeScratch=new (kd_env.Float32Array)((kd_SHADER_STRIDES.SURGE_UNIFORM_BYTES/4));
 const kd_particleFrameData=new (kd_env.Float32Array)(24);
 const kd_contactInkFrameData=new (kd_env.Float32Array)(24);
-const kd_emberUniformData=new (kd_env.Float32Array)((kd_SHADER_STRIDES.EMBER_UNIFORM_BYTES/4));
-const kd_emberUniformU32=new (kd_env.Uint32Array)(kd_emberUniformData.buffer);
-const kd_emberRenderFrameData=new (kd_env.Float32Array)(24);
+const kd_sparkUniformData=new (kd_env.Float32Array)((kd_SHADER_STRIDES.SPARK_UNIFORM_BYTES/4));
+const kd_sparkUniformU32=new (kd_env.Uint32Array)(kd_sparkUniformData.buffer);
+const kd_sparkRenderFrameData=new (kd_env.Float32Array)(24);
 const kd_decalFrameData=new (kd_env.Float32Array)(20);
-let kd_emberTime=0;
+let kd_sparkTime=0;
 const kd_bloomData=new (kd_env.Float32Array)(4);
 const kd_postData=new (kd_env.Float32Array)((kd_SHADER_STRIDES.POST_UNIFORM_BYTES/4));
 const kd_fxaaData=new (kd_env.Float32Array)((kd_SHADER_STRIDES.FXAA_UNIFORM_BYTES/4));
@@ -572,8 +572,8 @@ const kd_bgRibbon=kd_device.createBindGroup(({layout:kd_bglRibbon,entries:[kd_bi
 const kd_bgParticleAlpha=kd_device.createBindGroup(({layout:kd_bglParticle,entries:[kd_bindBuffer(0,kd_particleFrameAlphaBuf)],}));
 const kd_bgParticleAdd=kd_device.createBindGroup(({layout:kd_bglParticle,entries:[kd_bindBuffer(0,kd_particleFrameAddBuf)],}));
 const kd_bgContactInk=kd_device.createBindGroup(({layout:kd_bglContactInk,entries:[kd_bindBuffer(0,kd_contactInkFrameBuf)],}));
-const kd_bgEmberCompute=((kd_bglEmberCompute&&kd_pipeEmberCompute)?kd_device.createBindGroup(({layout:kd_bglEmberCompute,entries:[kd_bindBuffer(0,kd_emberUniformBuf),kd_bindBuffer(1,kd_emberBuf)],})):null);
-const kd_bgEmberRender=kd_device.createBindGroup(({layout:kd_bglEmberRender,entries:[kd_bindBuffer(0,kd_emberRenderFrameBuf),kd_bindBuffer(1,kd_emberBuf)],}));
+const kd_bgSparkCompute=((kd_bglSparkCompute&&kd_pipeSparkCompute)?kd_device.createBindGroup(({layout:kd_bglSparkCompute,entries:[kd_bindBuffer(0,kd_sparkUniformBuf),kd_bindBuffer(1,kd_sparkBuf)],})):null);
+const kd_bgSparkRender=kd_device.createBindGroup(({layout:kd_bglSparkRender,entries:[kd_bindBuffer(0,kd_sparkRenderFrameBuf),kd_bindBuffer(1,kd_sparkBuf)],}));
 const kd_makeDecalBG=((kd_ignored)=>{
 return kd_device.createBindGroup(({layout:kd_bglDecal,entries:[kd_bindBuffer(0,kd_decalFrameBuf),({binding:1,resource:kd_clampSampler,}),({binding:2,resource:kd_decalAlbedo.view,}),({binding:3,resource:kd_decalEmissive.view,})],}));
 }
@@ -652,7 +652,7 @@ kd_texFlags|=4;
 if(kd_mat.emissiveTex){
 kd_texFlags|=8;
 }
-const kd_material=({baseColor:(kd_mat.baseColor||(((kd_kind==="arenaFloor")?[]:[1,1,1,1]))),coreColor:(kd_mat.coreColor||[1,0.95,0.8]),emissive:(kd_mat.emissive||[0,0,0]),metallic:(kd_mat.metallic??0.2),roughness:(kd_mat.roughness??(((kd_kind==="arenaFloor")?(void 0):0.65))),rimColor:(kd_mat.rimColor||(((kd_kind==="arenaFloor")?[]:[0.4,0.85,1]))),rimGain:(kd_mat.rimGain??0.28),texFlags:kd_texFlags,extra:(kd_mat.extra??0),});
+const kd_material=({baseColor:(kd_mat.baseColor||(((kd_kind==="stageFloor")?[]:[1,1,1,1]))),coreColor:(kd_mat.coreColor||[1,0.95,0.8]),emissive:(kd_mat.emissive||[0,0,0]),metallic:(kd_mat.metallic??0.2),roughness:(kd_mat.roughness??(((kd_kind==="stageFloor")?(void 0):0.65))),rimColor:(kd_mat.rimColor||(((kd_kind==="stageFloor")?[]:[0.4,0.85,1]))),rimGain:(kd_mat.rimGain??0.28),texFlags:kd_texFlags,extra:(kd_mat.extra??0),});
 const kd_references=({baseTex:kd_textureKey(kd_mat.baseTex),mrTex:kd_textureKey(kd_mat.mrTex),normalTex:kd_textureKey(kd_mat.normalTex),emissiveTex:kd_textureKey(kd_mat.emissiveTex),rawBase:(kd_mat.baseTex||null),rawMr:(kd_mat.mrTex||null),rawNormal:(kd_mat.normalTex||null),rawEmis:(kd_mat.emissiveTex||null),});
 const kd_shadowGroup=kd_device.createBindGroup(({layout:(kd_skinned?kd_bglShadowModelSkinned:kd_bglShadowModelStatic),entries:(kd_skinned?[kd_bindBuffer(0,kd_uBuf),kd_bindBuffer(1,kd_jointBuf)]:[kd_bindBuffer(0,kd_uBuf)]),}));
 const kd_entry=({idHash:kd_idHash,kind:kd_kind,skinned:kd_skinned,jointsU8:kd_jointsU8,doubleSided:kd_env.Boolean((kd_desc.doubleSided||kd_mat.doubleSided)),castShadow:(kd_desc.castShadow??(kd_kind==="pbr")),posBuf:kd_posBuf,nrmBuf:kd_nrmBuf,uvBuf:kd_uvBuf,jointAttrBuf:kd_jointAttrBuf,weightAttrBuf:kd_weightAttrBuf,idxBuf:kd_idxBuf,idxFormat:kd_idxFormat,idxCount:kd_idxCount,vertexCount:(kd_desc.vertexCount||0),uBuf:kd_uBuf,mat:kd_material,matRefs:kd_references,shadowBG:kd_shadowGroup,mainBG:null,});
@@ -663,8 +663,8 @@ kd_entry.mainBG=kd_device.createBindGroup(({layout:kd_bglSurge,entries:[kd_bindB
 else if((kd_kind==="steel")){
 kd_entry.mainBG=kd_device.createBindGroup(({layout:kd_bglSteelModel,entries:[kd_bindBuffer(0,kd_uBuf)],}));
 }
-else if((kd_kind==="arenaFloor")){
-kd_entry.mainBG=kd_device.createBindGroup(({layout:kd_bglArenaFloorModel,entries:[kd_bindBuffer(0,kd_uBuf)],}));
+else if((kd_kind==="stageFloor")){
+kd_entry.mainBG=kd_device.createBindGroup(({layout:kd_bglStageFloorModel,entries:[kd_bindBuffer(0,kd_uBuf)],}));
 }
 else {
 const kd_bT=kd_resolveTex(kd_entry.matRefs.rawBase,kd_fallbackWhite);
@@ -1192,23 +1192,23 @@ if((!kd_frames.allFiniteF32(kd_cSlice))){
 kd_uploadBuf(kd_contactInkBuf,kd_cSlice);
 }
 const kd_rawDt=(kd_input.dt??(1/60));
-const kd_rawHeat=(kd_input.emberHeat??0.35);
+const kd_rawHeat=(kd_input.sparkHeat??0.35);
 if(((!kd_env.Number.isFinite(kd_rawDt))||(!kd_env.Number.isFinite(kd_rawHeat)))){
-((e)=>{throw e})(new (kd_env.Error)("Invalid non-finite ember dt or emberHeat"));
+((e)=>{throw e})(new (kd_env.Error)("Invalid non-finite spark dt or sparkHeat"));
 }
-const kd_emberDt=kd_env.Math.min(kd_env.Math.max(kd_rawDt,0.001),0.05);
-kd_emberTime+=kd_emberDt;
-const kd_emberHeat=kd_env.Math.min(kd_env.Math.max(kd_rawHeat,0),1);
+const kd_sparkDt=kd_env.Math.min(kd_env.Math.max(kd_rawDt,0.001),0.05);
+kd_sparkTime+=kd_sparkDt;
+const kd_sparkHeat=kd_env.Math.min(kd_env.Math.max(kd_rawHeat,0),1);
 const kd_surgeBoost=kd_env.Math.min(kd_env.Math.max(kd_filmState[5],0),1);
-kd_emberUniformData[0]=kd_emberDt;
-kd_emberUniformData[1]=kd_emberTime;
-kd_emberUniformData[2]=kd_emberHeat;
-kd_emberUniformData[3]=kd_surgeBoost;
-kd_emberUniformU32[4]=kd_SHADER_STRIDES.EMBER_COUNT;
-kd_emberUniformU32[5]=0;
-kd_emberUniformU32[6]=0;
-kd_emberUniformU32[7]=0;
-kd_uploadBuf(kd_emberUniformBuf,kd_emberUniformData);
+kd_sparkUniformData[0]=kd_sparkDt;
+kd_sparkUniformData[1]=kd_sparkTime;
+kd_sparkUniformData[2]=kd_sparkHeat;
+kd_sparkUniformData[3]=kd_surgeBoost;
+kd_sparkUniformU32[4]=kd_SHADER_STRIDES.SPARK_COUNT;
+kd_sparkUniformU32[5]=0;
+kd_sparkUniformU32[6]=0;
+kd_sparkUniformU32[7]=0;
+kd_uploadBuf(kd_sparkUniformBuf,kd_sparkUniformData);
 let kd_visibleCount=0;
 let kd_activeModelCount=0;
 {const $start=0,$end=kd_decodedFrame.models.length;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
@@ -1236,7 +1236,7 @@ kd_visibleModels[kd_visibleCount]=kd_slot;
 kd_slot.m=kd_m;
 kd_slot.mesh=kd_mesh;
 kd_visibleCount+=1;
-if((kd_mesh.kind==="arenaFloor")){
+if((kd_mesh.kind==="stageFloor")){
 const kd_ov=kd_objectUniforms.get(kd_m.idHash);
 kd_modelUniformScratch.fill(0);
 kd_transformsApi.packModelTRS(kd_tmpPos,kd_m.rot,kd_m.scale,kd_modelUniformScratch,0);
@@ -1365,16 +1365,16 @@ kd_contactInkFrameData[21]=kd_basis.up[1];
 kd_contactInkFrameData[22]=kd_basis.up[2];
 kd_contactInkFrameData[23]=kd_height;
 kd_uploadBuf(kd_contactInkFrameBuf,kd_contactInkFrameData);
-kd_emberRenderFrameData.set(kd_viewProj,0);
-kd_emberRenderFrameData[16]=kd_basis.right[0];
-kd_emberRenderFrameData[17]=kd_basis.right[1];
-kd_emberRenderFrameData[18]=kd_basis.right[2];
-kd_emberRenderFrameData[19]=0;
-kd_emberRenderFrameData[20]=kd_basis.up[0];
-kd_emberRenderFrameData[21]=kd_basis.up[1];
-kd_emberRenderFrameData[22]=kd_basis.up[2];
-kd_emberRenderFrameData[23]=0;
-kd_uploadBuf(kd_emberRenderFrameBuf,kd_emberRenderFrameData);
+kd_sparkRenderFrameData.set(kd_viewProj,0);
+kd_sparkRenderFrameData[16]=kd_basis.right[0];
+kd_sparkRenderFrameData[17]=kd_basis.right[1];
+kd_sparkRenderFrameData[18]=kd_basis.right[2];
+kd_sparkRenderFrameData[19]=0;
+kd_sparkRenderFrameData[20]=kd_basis.up[0];
+kd_sparkRenderFrameData[21]=kd_basis.up[1];
+kd_sparkRenderFrameData[22]=kd_basis.up[2];
+kd_sparkRenderFrameData[23]=0;
+kd_uploadBuf(kd_sparkRenderFrameBuf,kd_sparkRenderFrameData);
 const kd_fx=(kd_decodedFrame.postfx||kd_defaultFx);
 kd_bloomData[0]=(1/kd_bloomW);
 kd_bloomData[1]=(1/kd_bloomH);
@@ -1420,11 +1420,11 @@ kd_fxaaData[6]=0;
 kd_fxaaData[7]=0;
 kd_uploadBuf(kd_fxaaBuf,kd_fxaaData);
 const kd_encoder=kd_device.createCommandEncoder(({label:("shimu-frame-"+kd_env.String(kd_decodedFrame.tick)),}));
-if(((kd_pipeEmberCompute&&kd_bgEmberCompute)&&((typeof kd_encoder.beginComputePass)==="function"))){
-const kd_cPass=kd_encoder.beginComputePass(({label:"ember-compute",}));
-kd_cPass.setPipeline(kd_pipeEmberCompute);
-kd_cPass.setBindGroup(0,kd_bgEmberCompute);
-kd_cPass.dispatchWorkgroups((kd_SHADER_STRIDES.EMBER_COUNT/kd_SHADER_STRIDES.EMBER_WORKGROUP_SIZE));
+if(((kd_pipeSparkCompute&&kd_bgSparkCompute)&&((typeof kd_encoder.beginComputePass)==="function"))){
+const kd_cPass=kd_encoder.beginComputePass(({label:"spark-compute",}));
+kd_cPass.setPipeline(kd_pipeSparkCompute);
+kd_cPass.setBindGroup(0,kd_bgSparkCompute);
+kd_cPass.dispatchWorkgroups((kd_SHADER_STRIDES.SPARK_COUNT/kd_SHADER_STRIDES.SPARK_WORKGROUP_SIZE));
 kd_cPass.end();
 }
 const kd_runShadowPass=((kd_label,kd_view,kd_bgFrame)=>{
@@ -1472,8 +1472,8 @@ if((kd_mesh.kind==="steel")){
 kd_mainPass.setPipeline(kd_pipeSteel);
 kd_mainPass.setBindGroup(0,kd_bgSteelFrame);
 }
-else if((kd_mesh.kind==="arenaFloor")){
-kd_mainPass.setPipeline(kd_pipeArenaFloor);
+else if((kd_mesh.kind==="stageFloor")){
+kd_mainPass.setPipeline(kd_pipeStageFloor);
 kd_mainPass.setBindGroup(0,kd_bgSteelFrame);
 }
 else if(kd_mesh.skinned){
@@ -1528,9 +1528,9 @@ kd_drawMeshGeom(kd_mainPass,kd_mesh);
 kd_drawCalls+=1;
 }
 }
-kd_mainPass.setPipeline(kd_pipeEmberRender);
-kd_mainPass.setBindGroup(0,kd_bgEmberRender);
-kd_mainPass.draw(6,kd_SHADER_STRIDES.EMBER_COUNT);
+kd_mainPass.setPipeline(kd_pipeSparkRender);
+kd_mainPass.setBindGroup(0,kd_bgSparkRender);
+kd_mainPass.draw(6,kd_SHADER_STRIDES.SPARK_COUNT);
 kd_drawCalls+=1;
 if((kd_ribbonVertCount>=3)){
 kd_mainPass.setPipeline(kd_pipeRibbon);
@@ -1613,7 +1613,7 @@ kd_diag.activeRibbonVerts=kd_ribbonVertCount;
 kd_diag.activeDecals=kd_decalCount;
 kd_diag.activeContactInks=kd_contactInkCount;
 kd_diag.activeMorphs=kd_morphState.size;
-kd_diag.computeEmbers=kd_SHADER_STRIDES.EMBER_COUNT;
+kd_diag.computeSparks=kd_SHADER_STRIDES.SPARK_COUNT;
 kd_diag.lastError=null;
 kd_publishDiag();
 return kd_diag;

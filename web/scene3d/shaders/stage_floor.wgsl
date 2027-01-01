@@ -15,11 +15,11 @@ struct FrameUniforms {
   lightCounts : vec4<u32>,
   lights      : array<LightData, 8>,
 };
-struct ArenaFloorUniforms {
+struct StageFloorUniforms {
   model           : mat4x4<f32>, // offset 0
   normalMat       : mat4x4<f32>, // offset 64
   floorParams     : vec4<f32>,   // offset 128: x=ringRadius, y=wetness, z=crackGlow, w=hazardPulse
-  furnaceGlowTime : vec4<f32>,   // offset 144: rgb=furnaceColor, w=time
+  glowColorTime   : vec4<f32>,   // offset 144: rgb=glowColor, w=time
   hazardColorPad  : vec4<f32>,   // offset 160: rgb=hazardColor, w=0
   steelBasePad    : vec4<f32>,   // offset 176: rgb=steelBase, w=0
   stoneDarkPad    : vec4<f32>,   // offset 192: rgb=stoneDark, w=0
@@ -30,7 +30,7 @@ struct ArenaFloorUniforms {
 @group(0) @binding(2) var sShadow         : sampler_comparison;
 @group(0) @binding(3) var tShadow0        : texture_depth_2d;
 @group(0) @binding(4) var tShadow1        : texture_depth_2d;
-@group(1) @binding(0) var<uniform> uModel : ArenaFloorUniforms;
+@group(1) @binding(0) var<uniform> uModel : StageFloorUniforms;
 
 struct VSIn {
   @location(0) pos    : vec3<f32>,
@@ -44,7 +44,7 @@ struct VSOut {
 };
 
 @vertex
-fn vs_arena_floor(in : VSIn) -> VSOut {
+fn vs_stage_floor(in : VSIn) -> VSOut {
   var out : VSOut;
   let wp = uModel.model * vec4<f32>(in.pos, 1.0);
   out.worldPos = wp.xyz;
@@ -53,13 +53,13 @@ fn vs_arena_floor(in : VSIn) -> VSOut {
   return out;
 }
 
-fn afSafeLen2(p : vec2<f32>) -> f32 {
+fn sfSafeLen2(p : vec2<f32>) -> f32 {
   let m = max(abs(p.x), abs(p.y));
   let s = p / select(1.0, m, m > 0.0);
   return m * sqrt(dot(s, s));
 }
 
-fn afShadowTap(tex : texture_depth_2d, vp : mat4x4<f32>, wp : vec3<f32>) -> f32 {
+fn sfShadowTap(tex : texture_depth_2d, vp : mat4x4<f32>, wp : vec3<f32>) -> f32 {
   let clip = vp * vec4<f32>(wp, 1.0);
   let ndc = clip.xyz / max(clip.w, 1e-5);
   let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -69,20 +69,20 @@ fn afShadowTap(tex : texture_depth_2d, vp : mat4x4<f32>, wp : vec3<f32>) -> f32 
 }
 
 @fragment
-fn fs_arena_floor(in : VSOut) -> @location(0) vec4<f32> {
+fn fs_stage_floor(in : VSOut) -> @location(0) vec4<f32> {
   let wp = in.worldPos;
-  let dist = afSafeLen2(wp.xz);
+  let dist = sfSafeLen2(wp.xz);
   // Top-level uniform control flow for fwidth & shadow sampling.
-  let fw = max(afSafeLen2(fwidth(wp.xz * 0.65)), 0.001);
-  let sh0 = afShadowTap(tShadow0, uFrame.shadowVP0, wp);
-  let sh1 = afShadowTap(tShadow1, uFrame.shadowVP1, wp);
+  let fw = max(sfSafeLen2(fwidth(wp.xz * 0.65)), 0.001);
+  let sh0 = sfShadowTap(tShadow0, uFrame.shadowVP0, wp);
+  let sh1 = sfShadowTap(tShadow1, uFrame.shadowVP1, wp);
 
   let ringRadius = max(uModel.floorParams.x, 1.5);
   let wetness = clamp(uModel.floorParams.y, 0.0, 1.0);
   let crackGlow = clamp(uModel.floorParams.z, 0.0, 2.0);
   let hazardPulse = clamp(uModel.floorParams.w, 0.0, 2.0);
-  let furnaceGlow = uModel.furnaceGlowTime.rgb;
-  let time = uModel.furnaceGlowTime.w;
+  let glowColor = uModel.glowColorTime.rgb;
+  let time = uModel.glowColorTime.w;
   let hazardColor = uModel.hazardColorPad.rgb;
   let steelBase = uModel.steelBasePad.rgb;
   let stoneDark = uModel.stoneDarkPad.rgb;
@@ -105,7 +105,7 @@ fn fs_arena_floor(in : VSOut) -> @location(0) vec4<f32> {
   let crackB = abs(cos(wp.z * 2.10 - cos(wp.x * 1.65) * 1.15));
   let crackLine = (1.0 - smoothstep(0.0, 0.075, min(crackA, crackB))) * (1.0 - seam * 0.55);
   let crackFlicker = 0.78 + 0.22 * sin(time * 3.8 + dist * 0.65);
-  let molten = furnaceGlow * (crackLine * crackFlicker * crackGlow * (0.35 + 0.65 * smoothstep(2.5, max(ringRadius, 3.0), dist)));
+  let veinGlow = glowColor * (crackLine * crackFlicker * crackGlow * (0.35 + 0.65 * smoothstep(2.5, max(ringRadius, 3.0), dist)));
 
   let edgeBand = smoothstep(ringRadius - 1.15, ringRadius - 0.38, dist) * (1.0 - smoothstep(ringRadius - 0.18, ringRadius + 0.08, dist));
   let angle = atan2(wp.z, wp.x);
@@ -150,7 +150,7 @@ fn fs_arena_floor(in : VSOut) -> @location(0) vec4<f32> {
   let specRim = pow(max(dot(n, hRim), 0.0), mix(64.0, 18.0, rough)) * (0.14 + 0.28 * puddle);
   let fresnel = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 4.0) * (0.10 + 0.22 * puddle);
 
-  let outLit = lit + vec3<f32>(1.0, 0.72, 0.36) * (specKey + specBevel) + rimColor * (specRim + fresnel) + molten + hazard;
+  let outLit = lit + vec3<f32>(1.0, 0.72, 0.36) * (specKey + specBevel) + rimColor * (specRim + fresnel) + veinGlow + hazard;
   let camDist = length(wp - uFrame.cameraPos.xyz);
   let fogAmt = clamp(1.0 - exp(-pow(camDist * uFrame.fogParams.w, 2.0)), 0.0, 0.85);
   return vec4<f32>(mix(outLit, uFrame.fogParams.rgb, fogAmt), 1.0);

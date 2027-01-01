@@ -26,7 +26,7 @@ import {
   KIND_ATMOSPHERE,
   ATMOSPHERE_SIZE,
   generateProceduralBrdfLut,
-  generateProceduralFoundryCubeMip,
+  generateProceduralStageCubeMip,
   hashName,
   decodeStageFrame,
   parseKtx2Header,
@@ -299,8 +299,8 @@ function createMockGPU() {
 // ---------------------------------------------------------------------------
 test('WGSL shader modules are complete, balanced, and obey strict uniform control flow', () => {
   const expectedKeys = [
-    'shadow', 'pbr', 'foundrySteel', 'arenaFloor', 'surgeVfx',
-    'contactShadow', 'contactInk', 'emberCompute', 'emberRender',
+    'shadow', 'pbr', 'foundrySteel', 'stageFloor', 'surgeVfx',
+    'contactShadow', 'contactInk', 'sparkCompute', 'sparkRender',
     'ribbon', 'particle', 'decal', 'bloom', 'post', 'fxaaPost',
   ];
   assert.deepEqual(Object.keys(SHADERS), expectedKeys);
@@ -348,9 +348,9 @@ test('WGSL shader modules are complete, balanced, and obey strict uniform contro
     }
   }
 
-  // Verify FoundryFilm keeps all 9 authored uniform semantics in POST_WGSL.
-  for (const sym of ['strength', 'shockCenter', 'shockRadius', 'shockStrength', 'beastPulse', 'beastTint', 'speedLines', 'impactFlash', 'heatTime']) {
-    assert.ok(SHADERS.post.includes(sym), `POST_WGSL missing FoundryFilm uniform ${sym}`);
+  // Verify StageFilm keeps all 9 authored uniform semantics in POST_WGSL.
+  for (const sym of ['strength', 'shockCenter', 'shockRadius', 'shockStrength', 'accentPulse', 'accentTint', 'speedLines', 'impactFlash', 'heatTime']) {
+    assert.ok(SHADERS.post.includes(sym), `POST_WGSL missing StageFilm uniform ${sym}`);
   }
   assert.ok(SHADERS.post.includes('agxTonemap'));
   assert.ok(SHADERS.surgeVfx.includes('fn fs_surge_vortex'));
@@ -746,7 +746,7 @@ test('Mock-device renderer wires shadow/main/bloom/post passes, KTX2 upload, and
   assert.equal(mockCanvas.dataset.shimuActiveParticles, '4');
   assert.equal(mockCanvas.dataset.shimuActiveContactInks, '0');
   assert.equal(mockCanvas.dataset.shimuFxaa, 'true');
-  assert.equal(mockCanvas.dataset.shimuComputeEmbers, '256');
+  assert.equal(mockCanvas.dataset.shimuComputeSparks, '256');
   assert.equal(mockCanvas.dataset.shimuLastError, '');
 
   // Verify joint buffer was written at offset 0 for numeric hash key
@@ -829,7 +829,7 @@ test('uint8x4 JOINTS_0 (glTF 5121) and multi-primitive submeshes wire to u8 pipe
   const shadow0 = log.passes.find((p) => p.label === 'shadow-0');
   const mainHdr = log.passes.find((p) => p.label === 'main-hdr');
   assert.deepEqual(shadow0.pipelines, ['pipe-shadow-skinned-u8', 'pipe-shadow-skinned-u8']);
-  assert.deepEqual(mainHdr.pipelines, ['pipe-pbr-skinned-u8', 'pipe-pbr-skinned-u8', 'pipe-ember-render']);
+  assert.deepEqual(mainHdr.pipelines, ['pipe-pbr-skinned-u8', 'pipe-pbr-skinned-u8', 'pipe-spark-render']);
 
   // Verify u8 pipeline stride is 4 bytes (uint8x4).
   const u8Pipe = log.pipelines.find((p) => p.label === 'pipe-pbr-skinned-u8');
@@ -990,7 +990,7 @@ test('packLookAt handles collinear up vectors and shadowVP0 picks first directio
   assert.equal(d2.drawCalls, 6);
 });
 
-test('Wave 3: GPU compute embers, contactShadow ordering, and ContactInk instanced draws', async () => {
+test('Wave 3: GPU compute sparks, contactShadow ordering, and ContactInk instanced draws', async () => {
   const { device, context, log } = createMockGPU();
   const win = {};
   const mockCanvas = { width: 1280, height: 720, dataset: {} };
@@ -1004,8 +1004,8 @@ test('Wave 3: GPU compute embers, contactShadow ordering, and ContactInk instanc
     targetWindow: win,
   });
 
-  // Verify 256-ember storage buffer seeded once at init (256 * 32B = 8192B)
-  assert.ok(log.writes.some((w) => w.label === 'ember-storage' && w.size === 256 * 32));
+  // Verify 256-spark storage buffer seeded once at init (256 * 32B = 8192B)
+  assert.ok(log.writes.some((w) => w.label === 'spark-storage' && w.size === 256 * 32));
 
   const floorId = renderer.registerMesh('floor', {
     vertexCount: 3, indexCount: 3,
@@ -1049,33 +1049,33 @@ test('Wave 3: GPU compute embers, contactShadow ordering, and ContactInk instanc
     stageBytes,
     decals: new Float32Array(8),
     contactInks,
-    emberHeat: 0.82,
+    sparkHeat: 0.82,
     dt: 1 / 60,
   });
 
   // Compute pass ran with 4 workgroups (64 * 4 = 256)
   assert.equal(log.computePasses.length, 1);
-  assert.deepEqual(log.computePasses[0].pipelines, ['pipe-ember-compute']);
+  assert.deepEqual(log.computePasses[0].pipelines, ['pipe-spark-compute']);
   assert.deepEqual(log.computePasses[0].dispatches, [[4, 1, 1]]);
 
-  // Verify exact main-hdr draw ordering: steel -> decal -> contactShadow -> surgeVortex -> ember -> contactInk
+  // Verify exact main-hdr draw ordering: steel -> decal -> contactShadow -> surgeVortex -> spark -> contactInk
   const mainPass = log.passes.find((p) => p.label === 'main-hdr');
   assert.deepEqual(mainPass.pipelines, [
     'pipe-steel',
     'pipe-decal',
     'pipe-contact-shadow',
     'pipe-surge-vortex',
-    'pipe-ember-render',
+    'pipe-spark-render',
     'pipe-contact-ink',
   ]);
-  // Ember draw has 256 instances; ContactInk draw has 3 instances
+  // Spark draw has 256 instances; ContactInk draw has 3 instances
   assert.equal(mainPass.draws[4].instCount, 256);
   assert.equal(mainPass.draws[5].instCount, 3);
 
   assert.equal(diag.activeContactInks, 3);
-  assert.equal(diag.computeEmbers, 256);
+  assert.equal(diag.computeSparks, 256);
   assert.equal(mockCanvas.dataset.shimuActiveContactInks, '3');
-  assert.equal(mockCanvas.dataset.shimuComputeEmbers, '256');
+  assert.equal(mockCanvas.dataset.shimuComputeSparks, '256');
 });
 
 test('Hardening: KTX2 validation, NaN/camera guards, resource disposal, and clamped draw counts', async () => {
@@ -1296,9 +1296,9 @@ test('Hardening round 2: KTX2 high-bit width & zero faces, uniform aliasing, sur
   assert.ok(log.bindGroups.length >= bgBefore + 2, 'replacing texture must rebuild both string-key and direct-record mesh bind groups');
   assert.equal(firstTex.destroyed, true);
 
-  // 6. NaN dt / emberHeat / contactInks rejected; Float64Array safely converted within 3072B cap.
+  // 6. NaN dt / sparkHeat / contactInks rejected; Float64Array safely converted within 3072B cap.
   assert.throws(() => renderer.render({ stageBytes: buildKst1Frame(5, []), dt: NaN }));
-  assert.throws(() => renderer.render({ stageBytes: buildKst1Frame(6, []), emberHeat: NaN }));
+  assert.throws(() => renderer.render({ stageBytes: buildKst1Frame(6, []), sparkHeat: NaN }));
   const badInk = new Float32Array(12);
   badInk[4] = NaN;
   assert.throws(() => renderer.render({ stageBytes: buildKst1Frame(7, []), contactInks: badInk }));
@@ -1415,7 +1415,7 @@ test('KIND_MORPH decodes 0..8 weights, rejects invalid payloads, and drives skin
 });
 
 test('procedural cubemap rounds the negative Z green channel up across a half-float exponent', () => {
-  const mip = generateProceduralFoundryCubeMip(1, 1);
+  const mip = generateProceduralStageCubeMip(1, 1);
   // At the centre of -Z, ambient + rim + furnace green is 0.4999101.
   const green = new Uint16Array(mip.buffer, mip.byteOffset)[5 * 4 + 1];
   assert.equal(green, 0x3800); // 0.5
@@ -1434,7 +1434,7 @@ test('Wave 8: KIND_ATMOSPHERE decode/wiring, procedural IBL fallback, Vogel shad
   // Procedural IBL generator dimensions
   const brdf = generateProceduralBrdfLut(32);
   assert.equal(brdf.byteLength, 32 * 32 * 4);
-  const cube = generateProceduralFoundryCubeMip(16, 0.0);
+  const cube = generateProceduralStageCubeMip(16, 0.0);
   assert.equal(cube.byteLength, 16 * 16 * 6 * 8);
 
   // Valid KIND_ATMOSPHERE round-trip decode
@@ -1498,11 +1498,11 @@ test('Wave 8: KIND_ATMOSPHERE decode/wiring, procedural IBL fallback, Vogel shad
   renderer.dispose();
 });
 
-test('Wave 11: arenaFloor pipeline, KIND_UNIFORMS floor packing, setFxaa toggle, resize & destroy', async () => {
+test('Wave 11: stageFloor pipeline, KIND_UNIFORMS floor packing, setFxaa toggle, resize & destroy', async () => {
   assert.equal(SHADER_STRIDES.FXAA_UNIFORM_BYTES, 32);
-  assert.equal(SHADER_STRIDES.ARENA_FLOOR_UNIFORM_BYTES, 224);
+  assert.equal(SHADER_STRIDES.STAGE_FLOOR_UNIFORM_BYTES, 224);
   assert.ok(SHADERS.fxaaPost.includes('fn fs_fxaa') && SHADERS.fxaaPost.includes('fxaaLuma'));
-  assert.ok(SHADERS.arenaFloor.includes('fn fs_arena_floor') && SHADERS.arenaFloor.includes('chevron'));
+  assert.ok(SHADERS.stageFloor.includes('fn fs_stage_floor') && SHADERS.stageFloor.includes('chevron'));
 
   const { device, context, log } = createMockGPU();
   const captured = new Map();
@@ -1519,17 +1519,17 @@ test('Wave 11: arenaFloor pipeline, KIND_UNIFORMS floor packing, setFxaa toggle,
     canvas: mockCanvas, device, context, format: 'bgra8unorm', width: 1280, height: 720, targetWindow: win,
   });
 
-  // Confirm ZERO pipelines use layout: 'auto' (including pipe-arena-floor, pipe-post-ldr, pipe-fxaa).
+  // Confirm ZERO pipelines use layout: 'auto' (including pipe-stage-floor, pipe-post-ldr, pipe-fxaa).
   assert.equal(log.pipelines.some((p) => p.layout === 'auto'), false);
-  assert.ok(log.pipelines.some((p) => p.label === 'pipe-arena-floor'));
+  assert.ok(log.pipelines.some((p) => p.label === 'pipe-stage-floor'));
   assert.ok(log.pipelines.some((p) => p.label === 'pipe-post-ldr'));
   assert.ok(log.pipelines.some((p) => p.label === 'pipe-fxaa'));
 
-  const floorId = renderer.registerMesh('arena-floor', {
+  const floorId = renderer.registerMesh('stage-floor', {
     vertexCount: 4, indexCount: 6, castShadow: false,
     positions: new Float32Array([-10, 0, -10, 10, 0, -10, 10, 0, 10, -10, 0, 10]),
     indices: new Uint16Array([0, 2, 1, 0, 3, 2]),
-    material: { kind: 'arenaFloor', baseColor: [0.09, 0.11, 0.13], rimColor: [0.3, 0.65, 1.0] },
+    material: { kind: 'stageFloor', baseColor: [0.09, 0.11, 0.13], rimColor: [0.3, 0.65, 1.0] },
   });
   const floorVals = [8.5, 0.64, 0.92, 1.25, 2.5, 1.0, 0.42, 0.11, 1.0, 0.22, 0.05];
   const frame = buildKst1Frame(31, [
@@ -1586,7 +1586,7 @@ test('Wave 11: arenaFloor pipeline, KIND_UNIFORMS floor packing, setFxaa toggle,
   assert.ok(Math.abs(fxuResized[0] - 1 / 640) < 1e-7 && Math.abs(fxuResized[1] - 1 / 360) < 1e-7);
 
   const plainId = renderer.registerMesh('plain-floor', {
-    vertexCount: 3, positions: new Float32Array(9), material: { kind: 'arenaFloor' },
+    vertexCount: 3, positions: new Float32Array(9), material: { kind: 'stageFloor' },
   });
   renderer.render({ stageBytes: buildKst1Frame(32, [{
     kind: KIND_MODEL,
@@ -1599,7 +1599,7 @@ test('Wave 11: arenaFloor pipeline, KIND_UNIFORMS floor packing, setFxaa toggle,
   assert.equal(plain[33], Math.fround(0.42));
   assert.deepEqual(plain.slice(44, 47), new Float32Array([0.085, 0.105, 0.120]));
   assert.deepEqual(plain.slice(52, 55), new Float32Array([0.32, 0.66, 1.0]));
-  assert.match(SHADERS.arenaFloor, /for .*i < lCount;/);
+  assert.match(SHADERS.stageFloor, /for .*i < lCount;/);
   renderer.dispose();
   assert.ok(log.textures.every((t) => t.destroyed), 'dispose must destroy every texture incl. ldr-color');
   assert.ok(log.buffers.every((b) => b.destroyed), 'dispose must destroy every buffer incl. fxaa-u');
@@ -1620,13 +1620,13 @@ test('All 15 WGSL shader modules pass real naga validation', { skip: !NAGA_BIN }
 
 test('Selena shader parity tokens, PBR morph discard, SurgeVortex alpha clamp, and morph pool reuse', () => {
   const checks = [
-    ['post', ['fs_post', 'agxTonemap', 'shockCenter', 'beastPulse', 'speedLines', 'impactFlash', 'heatTime']],
+    ['post', ['fs_post', 'agxTonemap', 'shockCenter', 'accentPulse', 'speedLines', 'impactFlash', 'heatTime']],
     ['pbr', ['fs_main', 'morphDissolve', 'morphPulse', 'discard;']],
     ['surgeVfx', ['fs_surge_vortex', 'fs_surge_ring', 'fs_furnace_shaft', '0.56']],
     ['contactShadow', ['vs_contact_shadow', 'fs_contact_shadow']],
     ['contactInk', ['vs_contact_ink', 'fs_contact_ink']],
-    ['emberCompute', ['simulateEmbers', '@workgroup_size(64)']],
-    ['emberRender', ['vs_ember', 'fs_ember']],
+    ['sparkCompute', ['simulateSparks', '@workgroup_size(64)']],
+    ['sparkRender', ['vs_spark', 'fs_spark']],
   ];
   for (const [key, tokens] of checks) {
     assert.ok(SHADERS[key], `missing SHADERS.${key}`);
