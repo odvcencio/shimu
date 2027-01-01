@@ -1,0 +1,250 @@
+pkg server
+
+import (
+    std.http
+    std.text
+    shimu.web.auth
+    shimu.web.kdb
+    shimu.web.split
+)
+
+var tState: AppState
+
+var tResp: ResponseBuf
+
+var tPlan: split.SplitPlan
+
+var tKdmSrc: [16384]u8
+
+func makeReq(method: http.Method, path: []u8, target: []u8, rawHeaders: []u8, body: []u8) -> http.Request {
+    var req: http.Request
+    req.fd = -1
+    req.method = method
+    req.path = path
+    req.target = target
+    req.raw = rawHeaders
+    req.headersOff = 0
+    req.body = body
+    return req
+}
+
+func testConfig(mut keyBuf: []mut u8) -> Config {
+    let keys = auth.FromSecretOrRandom("0123456789abcdef0123456789abcdef", keyBuf, false)
+    assert(keys.is_some())
+    return Config.{ keys: keys.val, editor_token: b"ed-token-secret", viewer_token: b"vw-token-secret", data_dir: b":memory:" }
+}
+
+func extractHeaderValue(headers: []u8, name: []u8) -> []u8 {
+    var pos: usize
+    while pos < headers.len {
+        var end = pos
+        while end < headers.len && headers[end] != 13u8 && headers[end] != 10u8 {
+            end += 1
+        }
+        let line = headers[pos..end]
+        if line.len > name.len + 2 && text.Equal(line[0..name.len], name) && line[name.len] == 58u8 {
+            return text.TrimAscii(line[name.len + 1..line.len])
+        }
+        pos = end
+        while pos < headers.len && (headers[pos] == 13u8 || headers[pos] == 10u8) {
+            pos += 1
+        }
+    }
+    return b""
+}
+
+func extractCookiePair(setCookie: []u8) -> []u8 {
+    let semi = text.FindByte(setCookie, 59u8)
+    if semi.is_some() {
+        return setCookie[0..semi.val]
+    }
+    return setCookie
+}
+
+func extractJsonString(body: []u8, field: []u8) -> []u8 {
+    var pat: [64]u8
+    var pn = text.Put(pat[..], 0, b"\"")
+    pn = text.Put(pat[..], pn, field)
+    pn = text.Put(pat[..], pn, b"\":\"")
+    let hit = text.Find(body, pat[0..pn])
+    guard hit.is_some() else {
+        return b""
+    }
+    let start = hit.val + pn
+    let end = text.FindByte(body[start..body.len], 34u8)
+    guard end.is_some() else {
+        return b""
+    }
+    return body[start..start + end.val]
+}
+
+test "SSR HTML, auth/CSRF RBAC, validation, reactive KDB1/SSE, BM25 search, and .kdm split" uses /fs:rw, /rand:ro, /clock:ro {
+    var keyBuf: [32]u8
+    let cfg = testConfig(keyBuf[..])
+    assert(Init(&mut tState, b":memory:").err == 0)
+    defer Close(&mut tState)
+    let now: i64 = 1700000000i64
+    // 1. Validate CSS bundle uses shimu.ui.* tokens/classes.
+    assert(tState.css_len > 2000)
+    assert(text.Find(tState.css[0..tState.css_len], b".shimu-btn").is_some())
+    assert(text.Find(tState.css[0..tState.css_len], b".shimu-card").is_some())
+    assert(text.Find(tState.css[0..tState.css_len], b".shimu-input").is_some())
+    // 2. SSR HTML routes: /, /notes, /notes/welcome, /guide, /search?q=DeltaDB.
+    let homeReq = makeReq(http.Method.Get, b"/", b"/", b"", b"")
+    Dispatch(&homeReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    let homeHtml = tResp.body[0..tResp.body_len]
+    assert(text.Find(homeHtml, b"shimu-container").is_some())
+    assert(text.Find(homeHtml, b"shimu-card").is_some())
+    assert(text.Find(homeHtml, b"shimu-stat").is_some())
+    assert(text.Find(homeHtml, b"data-kdb=\"note_body\"").is_some())
+    assert(text.Find(homeHtml, b"data-kdb=\"notes_count\"").is_some())
+    assert(text.Find(homeHtml, b"data-kdb=\"has_notes\"").is_some())
+    assert(text.Find(homeHtml, b"name=\"_kd_csrf\"").is_some())
+    let notesReq = makeReq(http.Method.Get, b"/notes", b"/notes", b"", b"")
+    Dispatch(&notesReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"Welcome to Shimu Full-Stack").is_some())
+    let detailReq = makeReq(http.Method.Get, b"/notes/welcome", b"/notes/welcome", b"", b"")
+    Dispatch(&detailReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"Back to all notes").is_some())
+    let missingReq = makeReq(http.Method.Get, b"/notes/does-not-exist", b"/notes/does-not-exist", b"", b"")
+    Dispatch(&missingReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 404)
+    let searchPageReq = makeReq(http.Method.Get, b"/search", b"/search?q=DeltaDB", b"", b"")
+    Dispatch(&searchPageReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"<mark>DeltaDB</mark>").is_some())
+    let guideReq = makeReq(http.Method.Get, b"/guide", b"/guide", b"", b"")
+    Dispatch(&guideReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"Architecture Guide").is_some())
+    // 3. Auth denial: missing bearer -> 401; wrong bearer -> 403.
+    let noAuth = makeReq(http.Method.Post, b"/api/session", b"/api/session", b"", b"")
+    Dispatch(&noAuth, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 401)
+    let badAuth = makeReq(http.Method.Post, b"/api/session", b"/api/session", b"Authorization: Bearer wrong\r\n", b"")
+    Dispatch(&badAuth, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 403)
+    // 4. Viewer session succeeds to mint, but is DENIED on editor mutations.
+    let vwSessReq = makeReq(http.Method.Post, b"/api/session", b"/api/session", b"Authorization: Bearer vw-token-secret\r\n", b"")
+    Dispatch(&vwSessReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    var vwCookieBuf: [256]u8
+    let vwCookieLen = text.Put(vwCookieBuf[..], 0, extractCookiePair(extractHeaderValue(tResp.headers[0..tResp.headers_len], b"Set-Cookie")))
+    var vwCsrfBuf: [128]u8
+    let vwCsrfLen = text.Put(vwCsrfBuf[..], 0, extractJsonString(tResp.body[0..tResp.body_len], b"csrf"))
+    assert(vwCookieLen > 0 && vwCsrfLen > 0)
+    var vwHdrBuf: [512]u8
+    var vhn = text.Put(vwHdrBuf[..], 0, b"Content-Type: application/json\r\nCookie: ")
+    vhn = text.Put(vwHdrBuf[..], vhn, vwCookieBuf[0..vwCookieLen])
+    vhn = text.Put(vwHdrBuf[..], vhn, b"\r\nX-CSRF-Token: ")
+    vhn = text.Put(vwHdrBuf[..], vhn, vwCsrfBuf[0..vwCsrfLen])
+    vhn = text.Put(vwHdrBuf[..], vhn, b"\r\n")
+    let vwMut = makeReq(http.Method.Post, b"/api/action/save_note", b"/api/action/save_note", vwHdrBuf[0..vhn], b"{\"value\":\"nope\"}")
+    Dispatch(&vwMut, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 403)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"forbidden").is_some())
+    // 5. Editor session mints; missing CSRF is DENIED with 403.
+    let edSessReq = makeReq(http.Method.Post, b"/api/session", b"/api/session", b"Authorization: Bearer ed-token-secret\r\n", b"")
+    Dispatch(&edSessReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    var edCookieBuf: [256]u8
+    let edCookieLen = text.Put(edCookieBuf[..], 0, extractCookiePair(extractHeaderValue(tResp.headers[0..tResp.headers_len], b"Set-Cookie")))
+    var edCsrfBuf: [128]u8
+    let edCsrfLen = text.Put(edCsrfBuf[..], 0, extractJsonString(tResp.body[0..tResp.body_len], b"csrf"))
+    assert(edCookieLen > 0 && edCsrfLen > 0)
+    var noCsrfHdr: [384]u8
+    var nchn = text.Put(noCsrfHdr[..], 0, b"Content-Type: application/json\r\nCookie: ")
+    nchn = text.Put(noCsrfHdr[..], nchn, edCookieBuf[0..edCookieLen])
+    nchn = text.Put(noCsrfHdr[..], nchn, b"\r\n")
+    let noCsrfMut = makeReq(http.Method.Post, b"/api/action/bump_notes", b"/api/action/bump_notes", noCsrfHdr[0..nchn], b"{\"op\":\"inc\"}")
+    Dispatch(&noCsrfMut, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 403)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"csrf_invalid").is_some())
+    // 6. Editor session + valid CSRF: validation rejects bad inputs, grants valid note & reactive action.
+    var edHdrBuf: [512]u8
+    var ehn = text.Put(edHdrBuf[..], 0, b"Content-Type: application/json\r\nCookie: ")
+    ehn = text.Put(edHdrBuf[..], ehn, edCookieBuf[0..edCookieLen])
+    ehn = text.Put(edHdrBuf[..], ehn, b"\r\nX-CSRF-Token: ")
+    ehn = text.Put(edHdrBuf[..], ehn, edCsrfBuf[0..edCsrfLen])
+    ehn = text.Put(edHdrBuf[..], ehn, b"\r\n")
+    let badSlugReq = makeReq(http.Method.Post, b"/api/notes", b"/api/notes", edHdrBuf[0..ehn], b"{\"slug\":\"../bad\",\"title\":\"Bad\",\"body\":\"Nope\"}")
+    Dispatch(&badSlugReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 422)
+    let saveNoteReq = makeReq(http.Method.Post, b"/api/notes", b"/api/notes", edHdrBuf[0..ehn], b"{\"slug\":\"kdb-guide\",\"title\":\"KDB1 Wire Guide\",\"body\":\"Binary patch frames stream <script>alert(1)</script> over SSE\"}")
+    Dispatch(&saveNoteReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"\"revision\":2").is_some())
+    assert(text.Find(tResp.body[0..tResp.body_len], b"\"kdb_b64\":\"").is_some())
+    // XSS escaping on dynamic /notes/kdb-guide SSR HTML.
+    let xssDetailReq = makeReq(http.Method.Get, b"/notes/kdb-guide", b"/notes/kdb-guide", b"", b"")
+    Dispatch(&xssDetailReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"<script>").is_none())
+    assert(text.Find(tResp.body[0..tResp.body_len], b"&lt;script&gt;").is_some())
+    // Reactive bump_notes action increments notes_count 3 -> 4.
+    let bumpReq = makeReq(http.Method.Post, b"/api/action/bump_notes", b"/api/action/bump_notes", edHdrBuf[0..ehn], b"{\"op\":\"inc\"}")
+    Dispatch(&bumpReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"\"notes_count\":\"4\"").is_some())
+    assert(text.Find(tResp.body[0..tResp.body_len], b"\"revision\":3").is_some())
+    // 7. KDB1 binary frame decodes cleanly with revision and expected op count.
+    let kdbLiveReq = makeReq(http.Method.Get, b"/api/live", b"/api/live?format=kdb", b"", b"")
+    Dispatch(&kdbLiveReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Equal(tResp.content_type, b"application/vnd.kuda.kdb"))
+    var rdr: kdb.Reader
+    assert(rdr.ParseHeader(tResp.body[0..tResp.body_len]))
+    assert(rdr.revision == 3u32)
+    assert(rdr.op_count == 3u16)
+    var seenOps: usize
+    while true {
+        let opOpt = rdr.NextOp()
+        if !opOpt.is_some() {
+            break
+        }
+        seenOps += 1
+    }
+    assert(seenOps == 3)
+    // 8. SSE replay honors Last-Event-ID and streams only newer revisions.
+    let sseReq = makeReq(http.Method.Get, b"/api/live", b"/api/live", b"Last-Event-ID: 1\r\n", b"")
+    Dispatch(&sseReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    let sse = tResp.body[0..tResp.body_len]
+    assert(text.Find(sse, b"id: 1\n").is_none())
+    assert(text.Find(sse, b"id: 2\n").is_some())
+    assert(text.Find(sse, b"id: 3\n").is_some())
+    // 9. BM25 JSON search finds newly persisted note with highlight snippet.
+    let searchApiReq = makeReq(http.Method.Get, b"/api/search", b"/api/search?q=Binary", b"", b"")
+    Dispatch(&searchApiReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    let sj = tResp.body[0..tResp.body_len]
+    assert(text.Find(sj, b"\"slug\":\"kdb-guide\"").is_some())
+    assert(text.Find(sj, b"<mark>Binary</mark>").is_some())
+    // Empty search query fails closed with 400.
+    let badSearchReq = makeReq(http.Method.Get, b"/api/search", b"/api/search?q=", b"", b"")
+    Dispatch(&badSearchReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 400)
+    // 10. Validate pages/app.kdm reactive split contract.
+    var kdmPath = "pages/app.kdm"
+    var fd = fs.open_ro(kdmPath)
+    if fd.err != 0 {
+        kdmPath = "../pages/app.kdm"
+        fd = fs.open_ro(kdmPath)
+    }
+    if fd.err != 0 {
+        kdmPath = "examples/starter/pages/app.kdm"
+        fd = fs.open_ro(kdmPath)
+    }
+    assert(fd.err == 0)
+    defer fs.close(fd.val)
+    let sz = fs.fsize(fd.val)
+    assert(sz.err == 0 && sz.val > 0 && (sz.val as usize) <= tKdmSrc.len)
+    let got = fs.pread(fd.val, 0u64, tKdmSrc[0..sz.val as usize])
+    assert(got.err == 0 && got.val == (sz.val as usize))
+    assert(split.SplitSource(str.as_bytes(kdmPath), tKdmSrc[0..got.val], &mut tPlan))
+    assert(tPlan.safe && tPlan.is_reactive && tPlan.embedded_enabled && tPlan.search_enabled && !tPlan.db_enabled)
+    assert(tPlan.optimistic_count == 1)
+}

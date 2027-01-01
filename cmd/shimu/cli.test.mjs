@@ -559,8 +559,8 @@ test("deploy checks local ES module imports and optional raw JS and Wasm budgets
 
 test("reactive template scaffolds, tests, builds, splits, and serves live reactive HTTP routes", async () => {
   const help = run(root, "new", "--help")
-  assert.match(help, /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|embedded\|cgi/)
-  assert.match(run(root, "new", "-h"), /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|embedded\|cgi/)
+  assert.match(help, /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|embedded\|cgi\|app/)
+  assert.match(run(root, "new", "-h"), /--template api\|fullstack\|dashboard\|game\|slides\|reactive\|embedded\|cgi\|app/)
   assert.match(run(root, "doctor"), /Found kuda at /)
   assert.throws(() => run(root, "new", join(tmp, "dup"), "--template", "reactive", "--template", "cgi"), error => error.status === 2)
   assert.throws(() => run(root, "new", join(tmp, "flagval"), "--template", "cgi", "--replace", "--with-3d"), error => error.status === 2)
@@ -802,7 +802,7 @@ test("embedded template scaffolds, tests, builds, serves BM25 search, and passes
   assert.ok(existsSync(join(dir, "main.kd")))
   assert.ok(existsSync(join(dir, "embedded_test.kd")))
   assert.ok(existsSync(join(dir, "pages/app.kdm")))
-  assert.match(readFileSync(join(dir, "kuda.toml"), "utf8"), /deltadb = "github\.com\/odvcencio\/deltadb@v0\.8\.0"/)
+  assert.match(readFileSync(join(dir, "kuda.toml"), "utf8"), /deltadb = "github\.com\/odvcencio\/deltadb@v0\.9\.0"/)
   assert.match(readFileSync(join(dir, "kuda.toml"), "utf8"), /"\/fs:rw"/)
 
   run(dir, "check")
@@ -850,6 +850,102 @@ test("embedded template scaffolds, tests, builds, serves BM25 search, and passes
 
     const bad = await fetch(base + "/api/search?q=")
     assert.equal(bad.status, 400)
+  } finally {
+    if (srv.exitCode == null && !srv.signalCode) {
+      const exit = once(srv, "exit")
+      process.kill(-srv.pid, "SIGTERM")
+      await exit
+    }
+  }
+})
+
+test("app template scaffolds unified Next.js-style full-stack app, tests, builds, and serves live routes", async () => {
+  const dir = join(tmp, "fullstack-golden")
+  run(root, "new", dir, "--template", "app", "--name", "workspace")
+  assert.throws(() => run(root, "new", dir))
+  for (const rel of [
+    "main.kd",
+    "server/app.kd",
+    "server/app_test.kd",
+    "pages/data.kd",
+    "pages/app.kdm",
+    "app/layout.kdm",
+    "app/page.kdm",
+    "app/notes/page.kdm",
+    "app/notes/[slug]/page.kdm",
+    "app/search/page.kdm",
+    "app/guide/page.kdm",
+  ]) {
+    assert.ok(existsSync(join(dir, rel)), "missing " + rel)
+  }
+  run(dir, "check")
+  const testOut = run(dir, "test")
+  assert.match(testOut, /PASS SSR HTML, auth\/CSRF RBAC, validation, reactive KDB1\/SSE, BM25 search, and \.kdm split/)
+  assert.match(testOut, /Validating reactive \.kdm in pages/)
+  run(dir, "build")
+  const routesOut = run(dir, "routes")
+  assert.match(routesOut, /\/ kdm-stream/)
+  assert.match(routesOut, /\/notes\/\[slug\] kdm-stream/)
+
+  const editorToken = "cli-test-editor-token"
+  const viewerToken = "cli-test-viewer-token"
+  const srv = spawn("./bin/app", ["--addr", "127.0.0.1:0", "--data-dir", "cli_app_data"], {
+    cwd: dir,
+    env: { ...env, SHIMU_SECRET: "0123456789abcdef0123456789abcdef", SHIMU_EDITOR_TOKEN: editorToken, SHIMU_VIEWER_TOKEN: viewerToken },
+    detached: true,
+  })
+  try {
+    const port = await Promise.race([
+      once(srv.stdout, "data").then(([data]) => /http:\/\/127\.0\.0\.1:(\d+)/.exec(data.toString())[1]),
+      once(srv, "exit").then(([code]) => { throw new Error("App server exited " + code) }),
+    ])
+    const base = "http://127.0.0.1:" + port
+    const home = await fetch(base + "/")
+    assert.equal(home.status, 200)
+    const html = await home.text()
+    assert.match(html, /shimu-container/)
+    assert.match(html, /data-kdb="note_body"/)
+
+    const css = await fetch(base + "/assets/app.css")
+    assert.equal(css.status, 200)
+    assert.match(await css.text(), /\.shimu-btn/)
+
+    assert.equal((await fetch(base + "/api/action/bump_notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "inc" }),
+    })).status, 403)
+
+    const viewerSess = await fetch(base + "/api/session", { method: "POST", headers: { Authorization: "Bearer " + viewerToken } })
+    assert.equal(viewerSess.status, 200)
+    const vCookie = viewerSess.headers.get("set-cookie").split(";")[0]
+    const vBody = await viewerSess.json()
+    assert.equal((await fetch(base + "/api/action/bump_notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: vCookie, "X-CSRF-Token": vBody.csrf },
+      body: JSON.stringify({ op: "inc" }),
+    })).status, 403)
+
+    const edSess = await fetch(base + "/api/session", { method: "POST", headers: { Authorization: "Bearer " + editorToken } })
+    assert.equal(edSess.status, 200)
+    const eCookie = edSess.headers.get("set-cookie").split(";")[0]
+    const eBody = await edSess.json()
+    const mut = await fetch(base + "/api/action/bump_notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: eCookie, "X-CSRF-Token": eBody.csrf },
+      body: JSON.stringify({ op: "inc" }),
+    })
+    assert.equal(mut.status, 200)
+    const mJson = await mut.json()
+    assert.equal(mJson.ok, true)
+    assert.equal(mJson.state.nodes.notes_count, "3")
+    assert.ok(mJson.kdb_b64.length > 0)
+
+    const search = await fetch(base + "/api/search?q=DeltaDB")
+    assert.equal(search.status, 200)
+    const sJson = await search.json()
+    assert.equal(sJson.ok, true)
+    assert.match(sJson.hits[0].snippet, /<mark>DeltaDB<\/mark>/)
   } finally {
     if (srv.exitCode == null && !srv.signalCode) {
       const exit = once(srv, "exit")
