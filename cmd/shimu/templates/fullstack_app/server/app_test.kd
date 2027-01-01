@@ -82,7 +82,10 @@ test "SSR HTML, auth/CSRF RBAC, validation, reactive KDB1/SSE, BM25 search, and 
     var keyBuf: [32]u8
     let cfg = testConfig(keyBuf[..])
     assert(Init(&mut tState, b":memory:").err == 0)
-    defer Close(&mut tState)
+    defer {
+        let closeRes = Close(&mut tState)
+        assert(closeRes.err == 0)
+    }
     let now: i64 = 1700000000i64
     // 1. Validate CSS bundle uses shimu.ui.* tokens/classes.
     assert(tState.css_len > 2000)
@@ -101,6 +104,9 @@ test "SSR HTML, auth/CSRF RBAC, validation, reactive KDB1/SSE, BM25 search, and 
     assert(text.Find(homeHtml, b"data-kdb=\"notes_count\"").is_some())
     assert(text.Find(homeHtml, b"data-kdb=\"has_notes\"").is_some())
     assert(text.Find(homeHtml, b"name=\"_kd_csrf\"").is_some())
+    // Regression (#15): no unwritten NUL gap bytes from sp += text.Put(...)
+    assert(text.FindByte(homeHtml, 0u8).is_none())
+    assert(text.Find(homeHtml, b"Full-Stack Golden Path").is_some())
     let notesReq = makeReq(http.Method.Get, b"/notes", b"/notes", b"", b"")
     Dispatch(&notesReq, &cfg, &mut tState, now, &mut tResp)
     assert(tResp.status == 200)
@@ -235,7 +241,7 @@ test "SSR HTML, auth/CSRF RBAC, validation, reactive KDB1/SSE, BM25 search, and 
         fd = fs.open_ro(kdmPath)
     }
     if fd.err != 0 {
-        kdmPath = "examples/starter/pages/app.kdm"
+        kdmPath = "examples/fullstack_app/pages/app.kdm"
         fd = fs.open_ro(kdmPath)
     }
     assert(fd.err == 0)
@@ -247,4 +253,187 @@ test "SSR HTML, auth/CSRF RBAC, validation, reactive KDB1/SSE, BM25 search, and 
     assert(split.SplitSource(str.as_bytes(kdmPath), tKdmSrc[0..got.val], &mut tPlan))
     assert(tPlan.safe && tPlan.is_reactive && tPlan.embedded_enabled && tPlan.search_enabled && !tPlan.db_enabled)
     assert(tPlan.optimistic_count == 1)
+}
+
+test "regression: worst-case escaped snippet (#4), 32 max SSE events (#14), and notes index overflow (#3)" uses /fs:rw, /rand:ro, /clock:ro {
+    var keyBuf: [32]u8
+    let cfg = testConfig(keyBuf[..])
+    assert(Init(&mut tState, b":memory:").err == 0)
+    defer {
+        let closeRes = Close(&mut tState)
+        assert(closeRes.err == 0)
+    }
+    let now: i64 = 1700000000i64
+    var kdbBuf: [1024]u8
+    // #4: 230 double-quotes + " findme" -> 237 B body, >1,390 B HTML-escaped snippet (>768 B old buffer).
+    var quotBody: [240]u8
+    var qi: usize
+    while qi < 230 {
+        quotBody[qi] = 34u8
+        qi += 1
+    }
+    let qlen = text.Put(quotBody[..], qi, b" findme")
+    let saved = tState.SaveNote(b"esc-heavy", b"Escape Heavy", quotBody[0..qlen], kdbBuf[..])
+    assert(saved.err == 0)
+    let searchEsc = makeReq(http.Method.Get, b"/search", b"/search?q=findme", b"", b"")
+    Dispatch(&searchEsc, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    let escHtml = tResp.body[0..tResp.body_len]
+    assert(text.Find(escHtml, b"<mark>findme</mark>").is_some())
+    assert(text.Find(escHtml, b"&quot;&quot;&quot;").is_some())
+    assert(text.FindByte(escHtml, 0u8).is_none())
+    // #14: 32 max-length escaped events (quotes expand in JSON) must replay with HTTP 200.
+    var sseBody: [256]u8
+    var si: usize
+    while si < 256 {
+        sseBody[si] = 34u8
+        si += 1
+    }
+    var evi: usize
+    while evi < 32 {
+        let act = tState.ApplyAction(ACTION_SAVE_NOTE, MODE_SET, sseBody[..], kdbBuf[..])
+        assert(act.err == 0)
+        evi += 1
+    }
+    let sseReq = makeReq(http.Method.Get, b"/api/live", b"/api/live?since=0", b"", b"")
+    Dispatch(&sseReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(tResp.body_len > 16384)
+    assert(text.Equal(tResp.content_type, b"text/event-stream"))
+    // #3: Fill all 32 note slots with worst-case HTML-escaped bodies so /notes overflows inner[24576].
+    var idx: usize = 3
+    var slugBuf: [16]u8
+    var nb: [16]u8
+    while idx < MAX_NOTES {
+        var sp = text.Put(slugBuf[..], 0, b"big-")
+        sp = text.Put(slugBuf[..], sp, text.FormatU64(idx as u64, nb[..]) ?? b"0")
+        let sr = tState.SaveNote(slugBuf[0..sp], b"Big Note", sseBody[..], kdbBuf[..])
+        assert(sr.err == 0)
+        idx += 1
+    }
+    let notesOverflow = makeReq(http.Method.Get, b"/notes", b"/notes", b"", b"")
+    Dispatch(&notesOverflow, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 500)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"render_overflow").is_some())
+}
+
+test "regression: rollback leaves state unchanged on failed store write (#5)" uses /fs:rw, /rand:ro, /clock:ro {
+    assert(Init(&mut tState, b":memory:").err == 0)
+    let beforeNoteCount = tState.note_count
+    let beforeNextId = tState.next_id
+    let beforeNotesCount = tState.notes_count
+    let beforeHasNotes = tState.has_notes
+    let beforeBodyLen = tState.note_body_len
+    let beforeRev = tState.rev
+    let beforeEventCount = tState.event_count
+    var beforeBody: [MAX_BODY_LEN]u8
+    let _ = text.Put(beforeBody[..], 0, tState.note_body[0..tState.note_body_len])
+    // Induce store write failure by closing the underlying store handle directly.
+    tState.store.Close()
+    tState.initialized = false
+    var kdbBuf: [1024]u8
+    assert(tState.SaveNote(b"should-fail", b"Fail Title", b"Fail Body", kdbBuf[..]).err != 0)
+    assert(tState.ApplyAction(ACTION_SAVE_NOTE, MODE_SET, b"Another Fail", kdbBuf[..]).err != 0)
+    assert(tState.ApplyAction(ACTION_BUMP_NOTES, MODE_INC, b"", kdbBuf[..]).err != 0)
+    assert(tState.note_count == beforeNoteCount)
+    assert(tState.next_id == beforeNextId)
+    assert(tState.notes_count == beforeNotesCount)
+    assert(tState.has_notes == beforeHasNotes)
+    assert(tState.note_body_len == beforeBodyLen)
+    assert(text.Equal(tState.note_body[0..tState.note_body_len], beforeBody[0..beforeBodyLen]))
+    assert(tState.rev == beforeRev)
+    assert(tState.event_count == beforeEventCount)
+}
+
+func cleanupTestDir(dir: []u8) uses /fs:rw {
+    var p: [256]u8
+    let sn = text.Put(p[..], text.Put(p[..], 0, dir), b"/search")
+    if sn <= p.len {
+        let sdir = p[0..sn]
+        var dbuf: [8192]u8
+        let listed = fs.list(sdir.as_str(), dbuf[..])
+        if listed.err == 0 && listed.val > 0 {
+            let size = listed.val
+            var i: usize
+            while i < size && size - i >= 20 {
+                let width = (dbuf[i + 16] as usize) + (dbuf[i + 17] as usize) * 256
+                if width < 20 || width > size - i {
+                    break
+                }
+                let start = i + 19
+                let next = i + width
+                var end = start
+                while end < next && dbuf[end] != 0u8 {
+                    end += 1
+                }
+                let name = dbuf[start..end]
+                i = next
+                if name.len == 0 || text.Equal(name, b".") || text.Equal(name, b"..") {
+                    continue
+                }
+                var fp: [256]u8
+                var n = text.Put(fp[..], 0, sdir)
+                n = text.Byte(fp[..], n, 47u8)
+                n = text.Put(fp[..], n, name)
+                if n <= fp.len {
+                    fs.unlink(fp[0..n].as_str())
+                }
+            }
+        }
+        fs.rmdir(sdir.as_str())
+    }
+    let files: [4]str = ["/tables.snap", "/tables.tmp", "/vectors.snap", "/vectors.tmp"]
+    for f in files {
+        var fp: [256]u8
+        let m = text.Put(fp[..], text.Put(fp[..], 0, dir), str.as_bytes(f))
+        if m <= fp.len {
+            fs.unlink(fp[0..m].as_str())
+        }
+    }
+    fs.rmdir(dir.as_str())
+}
+
+test "regression: persistent reopen retains created note (#6) and failed seed releases lock (#13, #19)" uses /fs:rw, /rand:ro, /clock:ro {
+    var dirBuf: [64]u8
+    var nb: [24]u8
+    var dp = text.Put(dirBuf[..], 0, b"tmp_fs_reopen_")
+    dp = text.Put(dirBuf[..], dp, text.FormatU64(clock.mono_ns() as u64, nb[..]) ?? b"1")
+    let dataDir = dirBuf[0..dp]
+    defer cleanupTestDir(dataDir)
+    let now: i64 = 1700000000i64
+    var keyBuf: [32]u8
+    let cfg = testConfig(keyBuf[..])
+    assert(Init(&mut tState, dataDir).err == 0)
+    var kdbBuf: [1024]u8
+    let saved = tState.SaveNote(b"persisted-note", b"Persisted Title", b"Durable workspace note survive restart", kdbBuf[..])
+    assert(saved.err == 0)
+    let savedRev = tState.rev
+    let savedCount = tState.notes_count
+    let savedNextId = tState.next_id
+    let savedNoteCount = tState.note_count
+    assert(Close(&mut tState).err == 0)
+    // Reopen persistent store and verify created note + counters + rev + BM25 search survived.
+    assert(Init(&mut tState, dataDir).err == 0)
+    assert(tState.note_count == savedNoteCount)
+    assert(tState.notes_count == savedCount)
+    assert(tState.next_id == savedNextId)
+    assert(tState.rev == savedRev)
+    let detailReq = makeReq(http.Method.Get, b"/notes/persisted-note", b"/notes/persisted-note", b"", b"")
+    Dispatch(&detailReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"Persisted Title").is_some())
+    assert(text.Find(tResp.body[0..tResp.body_len], b"Durable workspace note survive restart").is_some())
+    let searchReq = makeReq(http.Method.Get, b"/api/search", b"/api/search?q=Durable", b"", b"")
+    Dispatch(&searchReq, &cfg, &mut tState, now, &mut tResp)
+    assert(tResp.status == 200)
+    assert(text.Find(tResp.body[0..tResp.body_len], b"\"slug\":\"persisted-note\"").is_some())
+    assert(Close(&mut tState).err == 0)
+    // #13: Corrupt persisted metadata causes Init to fail AND release store lock.
+    assert(Init(&mut tState, dataDir).err == 0)
+    assert(tState.store.Put(b"state:note_count", b"corrupt").err == 0)
+    assert(Close(&mut tState).err == 0)
+    assert(Init(&mut tState, dataDir).err != 0)
+    // Lock must be released so a subsequent open succeeds.
+    assert(Init(&mut tState, b":memory:").err == 0)
+    assert(Close(&mut tState).err == 0)
 }
