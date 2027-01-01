@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.12.0 (2027-01-01)
+
+Built and verified on **Kuda `v0.25.0`** (`bf16be6e`, hardening Waves A–E `#702`–`#706`) and **DeltaDB `v0.9.0`** (`5934d02`). Stays on `0.x` until Kuda reaches `v1.0.0`.
+
+### Added
+- **Browser OpenPBR MaterialX loader (`#151`):** added offline `web/scene3d/browser/openpbr.kd`, `openpbr_fixture.kd`, compiled `web/scene3d/openpbr.mjs`, and `docs/OPENPBR.md` with strict XML/PNG guards and non-premultiplied channel extraction.
+- **Unified Next.js-style full-stack golden path (`#155`):** added `examples/fullstack_app/`, mirrored `cmd/shimu/templates/fullstack_app/`, `shimu new --template app`, and `site/pages/content/fullstack-golden-path.md` combining file-based `app/` routes, reactive `.kdm`, `shimu.ui.*`, signed session/CSRF RBAC, embedded DeltaDB + BM25 search, KDB1/SSE live updates, and colocated `*_test.kd`.
+- **Isolated Linux X11 `std.window` host & zero-Chrome Mèo runner (`#157`):** added capability-isolated `desktop/native/` (`[\"/window:rw\", \"/clock:ro\", \"/io/stdout:wo\", \"/io/stderr:wo\"]`), `shimu desktop run --native [--smoke-frames N]`, and `web/browsertest/meo_runner.kd` (auto-skipping when `MEO_BIN` is absent).
+- **Core package test backfill (`#153`):** added 18 colocated `*_test.kd` suites (+66 tests) across Layer 1 (`web/dom`, `web/highlight`, `web/store`, `net/prediction`), Layer 2 (`scene3d/{math,scene,sync,instance}`), and Layer 3 (`animation/{blend,reach,rotation,support}`, `physics/{contact,impact}`, `input/{device,gesture,prompt,release}`).
+
+### Changed
+- **ADR-0017 Kuda/Shimu boundary & shader naming cleanup (`#150`, `#154`):** tightened the Kuda:Shimu charter and moved the root demo to `cmd/shimu-demo/`; renamed 9 legacy Foundry/fighter shader files across `scene3d/shaders/` and `web/scene3d/shaders/` (preserving numeric wire contracts); thinned `scene3d/transform/transform.kd` to delegate math to `std.math3d`; added `docs/KUDA_BOUNDARY_AUDIT.md`.
+- **Kuda `v0.25.0` CI pin & verifier bounds (`#152`):** bumped `.github/workflows/ci.yml` to Kuda `v0.25.0` (`bf16be6e`, tarball SHA-256 `3171e80d54df8d7d850e124f67eabb8ef93334c15aabd559335209480d69a7ee`), updated `COMPILER_GAPS.md`, `docs/UPSTREAM_PR_STACK.md`, and `shimu doctor`, and fixed 3 wraparound/bounds `slice_bounds` counterexamples (`cmd/shimu/graph_gen.kd`, `cmd/shimu/stage_gen.kd`, `web/auth/webauthn.kd`).
+
+### Fixed
+- **`cmd/shimu/generate.kd` path aliasing & CI tail output (`#156`, `#158`):** eliminated `gGeneratePathBuf` aliasing between `generateFindShimuRoot` and `generateCheckGeneratedKd` (which could overwrite/unlink `web/schema/schema.kd` on matching path lengths), added missing `deltadb@v0.9.0` to the temp check manifest, switched `scripts/ci.kd` failure output to the UTF-8-safe last 4096 bytes, and hardened `generate.kd` overflow guards, monotonic migration versioning with duplicate detection, strict 4-digit parsing, `9999` cap, `dirEntry` error propagation, and `ERR_EXIST` distinction.
+- **Mèo runner, X11 poll layout & W3C `html_in_3d` cert (`#159`):** removed `/rand:ro` from `web/browsertest/meo_runner.kd` (fixing `KD4202` in `examples/html_in_3d`), added `SIGKILL` reap loop and file-backed `--mcp-stdio` stdin with explicit read/truncation errors, aligned `desktop/native/window_host.kd` to Kuda `v0.25.0`'s 279-slot X11 poll layout (flag `278`, reports `273..277`), and certified the native W3C `CanvasDrawElement` path in `web/browsertest/frontier_e2e_cdp_test.kd`.
+- **`fullstack_app` reliability & persistence (`#160`):** hardened render/escape overflow guards, `KvBackup` + reverse rollback on failed store/index writes, persistent state restore before seeding + `Checkpoint()` on writes, lock cleanup on failed seed, streaming SSE replay buffer, homepage `text.Put` offset bug, transient-only accept retries, and `!void` `Close` error reporting.
+
+### Verification
+- Local clean-env `scripts/ci.kd` on `2d8015d`: `DISCOVERED: lint=558 verify=37 protocols=16 tests=217 apps=16`, `CI PASSED: all (0 failures, 0 KD7018, 0 KD3002).`
+- `cmd/browser -- --check`: PASS | `node --test cmd/shimu/cli.test.mjs`: `14/14` | WSLg X11 `desktop/native --smoke-frames 3`: PASS | live `RunMeoSmoke`: PASS.
+- Known CI runner note: on GitHub Actions run `53218938658` (`2d8015d`), `web/browsertest` passes (including W3C `html_in_3d` and `site` CDP), while `examples/html_in_3d/html_in_3d_test.kd:700` (fallback mode under GH Chrome 156 runner; W3C mode passes on GH and both modes pass locally) remains a pre-existing GH-runner-only failure.
+
 ## v0.11.0 (2026-12-30)
 
 Built and verified on **Kuda `v0.24.2`** (`e9e8c9af`) and **DeltaDB `v0.9.0`** (`5934d02`). Stays on `0.x` until Kuda reaches `v1.0.0`.
