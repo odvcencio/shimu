@@ -1,7 +1,7 @@
 # Kuda v0.25.0 Boundary Audit (`scene3d/` & Layer 3)
 
-**Branch:** `refactor/adr0017-scene3d-slim`  
-**Base:** `origin/main` (`4545dd4`, ADR-0017 charter)  
+**Branch:** `refactor/adr0017-scene3d-slim`
+**Base:** `origin/main` (`4545dd4`, ADR-0017 charter)
 **Compiler / stdlib inspected:** `kuda 0.25.0` (`/home/draco/work/kuda-vnext/stdlib/`)
 
 This document audits every package under **Layer 2 `scene3d/`** and **Layer 3** (`game/`, `sim/`, `physics/`, `animation/`, `audio/`, `netplay/`, `input/`) against Kuda `v0.25.0` `std.*` modules, records exact line counts, documents real semantic mismatches that prevent blind delegation, and assigns a clear ownership recommendation per package.
