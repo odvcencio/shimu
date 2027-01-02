@@ -9,7 +9,7 @@ in `desktopBuildLayout`). Use `--seal` for the existing general release flow.
 
 Put these files in a new application directory. The example uses Shimu's
 HTML escaping routine, embeds two small public assets and writes to stdout.
-It needs Kuda 0.24.2 or a compatible newer compiler and a locally available
+It needs Kuda 0.26.0 (or 0.24.2+ for legacy stdout-only apps) and a locally available
 Shimu dependency.
 
 `kuda.toml`
@@ -94,7 +94,7 @@ kuda verify-receipt --require-facts --require-ct --require-rt --json dist/app.Ap
   bindings.
 - If `public/` exists, specify `--embed-assets`. Every nonempty regular
   file must appear in the executable. Reference each file by its public path with `@embed_str` or `@embed_bytes`.
-  Kuda 0.25.0 does not emit an embedded-resource manifest in
+  Kuda 0.26.0 does not emit an embedded-resource manifest in
   `verify-receipt`, so Shimu checks that each file's exact bytes appear in the
   executable (tiny files whose bytes already appear in code, literals or proof
   JSON can match by substring). Keep credentials outside `public/`. Hidden
@@ -114,6 +114,30 @@ kuda verify-receipt --require-facts --require-ct --require-rt --json dist/app.Ap
   needs Kuda, the receipt and these files. It does not rebuild the source
   or re-run the prover. The proof inventory records compiler checks.
   Only the declared predicates and covered functions were checked.
+
+## Display flag for pure-GPU desktop releases
+
+Pass `--display=wayland` or `--display=direct` with `--seal=strict` to forward
+`--wayland-display` or `--direct-display` to `kuda build --seal=strict`:
+
+```sh
+shimu release --seal=strict --display=wayland --out dist
+shimu release --seal=strict --display=direct --out dist
+```
+
+The flag is rejected without `--seal=strict`, on `--verify`, when duplicated,
+or with any value other than `wayland` or `direct`. When omitted, web and CLI
+builds keep their existing default without any display flag.
+
+> **Kuda 0.26.0 limitation:** Dynamic-linked Linux Vulkan/Wayland window
+> binaries (7 ELF program headers including `PT_INTERP` and `PT_DYNAMIC`, built
+> with `std.window` and `--wayland-display` or `--direct-display`) and Vulkan
+> compute binaries currently fail inside `kuda build --seal` / `--seal=strict`
+> with `--seal: unexpected ELF header layout`. `shimu release --seal=strict`
+> fails closed and surfaces the compiler error without suppressing it. Static
+> shader-generation binaries that import `shimu.desktop.gpu_ui` without Vulkan
+> execution or `std.window` seal cleanly and verify
+> `"valid":true,"mode":"strict","facts_verified":true`.
 
 ## Pin the native signing key
 
