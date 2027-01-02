@@ -1,0 +1,131 @@
+// Each frame has an independent camera, eight poses and four offsets.
+// The batch shares immutable geometry and the label across all frames.
+pkg batch
+
+import (
+    std.selena
+    std.wire
+    shimu.scene3d.rosette
+    shimu.scene3d.rosette.caption
+    shimu.scene3d.rosette.viewport
+)
+
+const (
+    Capacity: usize = 4
+    Packet: usize = 176 + 8 * 16 + 4 * 8
+    Plane: usize = 4 * viewport.Count
+)
+
+struct Frames {
+    count: usize,
+    shaded: bool,
+    resolved: bool,
+    samples: usize,
+    views: [Capacity * Packet]u8,
+    visible: [Capacity * 4 * Plane]u8,
+    hdr: [Capacity * Plane * 2]u8,
+    output: [Capacity * Plane]u8,
+}
+
+func (b: &mut Frames) Reset() {
+    b.shaded = false
+    b.resolved = false
+    b.count = 0
+    b.samples = 0
+}
+
+// The four offsets form a centered rotated grid. Supply the exact same
+// sample locations to coverage and interpolation, then average HDR RGBA
+// on the device before any nonlinear mapping or title compositing.
+func (b: &mut Frames) Add(frame: &mut viewport.Surface, index: u64, yaw: f64, pitch: f64, zoom: f64, samples: usize) -> bool {
+    guard (samples == 1 || samples == 4) && b.count < Capacity && (b.count == 0 || b.samples == samples) else {
+        return false
+    }
+    let x = [-0.125, 0.375, -0.375, 0.125]
+    let y = [-0.375, -0.125, 0.125, 0.375]
+    let start = b.count * Packet
+    var offsets = wire.NewByteWriter(b.views[start + 304..start + Packet])
+    for lane in 0..samples {
+        let dx = if samples == 1 {
+            0.0
+        } else {
+            x[lane]
+        }
+        let dy = if samples == 1 {
+            0.0
+        } else {
+            y[lane]
+        }
+        if !wire.WriteF32LE(&mut offsets, dx as f32) || !wire.WriteF32LE(&mut offsets, dy as f32) {
+            return false
+        }
+        if !viewport.Sample(frame, (index % 1152) as f64 / 24.0, yaw, pitch, zoom, true, dx, dy) {
+            return false
+        }
+        let pos = (b.count * samples + lane) * Plane
+        var writer = wire.NewByteWriter(b.visible[pos..pos + Plane])
+        for pixel in frame.pixels {
+            if !wire.WriteU32LE(&mut writer, pixel) {
+                return false
+            }
+        }
+    }
+    for i, value in frame.stage.view {
+        b.views[start + i] = value
+    }
+    for i, value in frame.poses {
+        b.views[start + 176 + i] = value
+    }
+    b.shaded = false
+    b.resolved = false
+    b.samples = samples
+    b.count += 1
+    return true
+}
+
+func (b: &mut Frames) Shade(shader: []u8, scene: &rosette.Assets) -> bool uses /gpu:rw, /io/stderr:wo {
+    b.shaded = false
+    b.resolved = false
+    guard b.count > 0 && b.count <= Capacity && (b.samples == 1 || b.samples == 4) else {
+        return false
+    }
+    if scene.vertexBytes > scene.vertices.len || scene.indexBytes > scene.indices.len {
+        return false
+    }
+    let inputs: [4][]u8 = [b.views[..b.count * Packet], scene.vertices[..scene.vertexBytes], scene.indices[..scene.indexBytes], b.visible[..b.count * b.samples * Plane]]
+    let strides: [5]usize = [4, 4, 4, 4, 8]
+    let rc = gpu.dispatch_spirv(shader, "shade", inputs[..], b.hdr[..2 * b.count * Plane], strides[..], b.count * viewport.Count / 64, 64, 1)
+    if rc != 0 {
+        eprintln("Vulkan shading: {} ({})", selena.ComputeMessage(rc), rc)
+        return false
+    }
+    b.shaded = true
+    return true
+}
+
+func (b: &mut Frames) Resolve(shader: []u8, title: []u8) -> bool uses /gpu:rw, /io/stderr:wo {
+    b.resolved = false
+    guard b.shaded && b.count > 0 && b.count <= Capacity && title.len == caption.Bytes else {
+        return false
+    }
+    let inputs: [2][]u8 = [b.hdr[..2 * b.count * Plane], title]
+    let strides: [3]usize = [8, 4, 4]
+    let rc = gpu.dispatch_spirv(shader, "resolve", inputs[..], b.output[..b.count * Plane], strides[..], b.count * viewport.Count / 64, 64, 1)
+    if rc != 0 {
+        eprintln("Vulkan resolve: {} ({})", selena.ComputeMessage(rc), rc)
+        return false
+    }
+    b.resolved = true
+    return true
+}
+
+func (b: &Frames) Read(index: usize, mut pixels: []mut u32) -> bool {
+    guard b.resolved && index < b.count && b.count <= Capacity && pixels.len == viewport.Count else {
+        return false
+    }
+    var reader = wire.NewByteReader(b.output[index * Plane..(index + 1) * Plane])
+    for i in 0..viewport.Count {
+        pixels[i] = wire.ReadU32LE(&mut reader)
+    }
+    return true
+}

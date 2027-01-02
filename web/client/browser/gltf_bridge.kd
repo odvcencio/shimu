@@ -41,6 +41,13 @@ const PRIM_FLAG_EMBEDDED_EMISSIVE_TEX: f64 = 128
 @export("PRIM_FLAG_U8_INDICES")
 const PRIM_FLAG_U8_INDICES: f64 = 256
 
+// A flagged stream is decoded in bounded chunks by the native parser.
+// Bit order matches the six stride bytes in PrimDesc.
+@export("PRIM_DECODE_FIRST")
+const PRIM_DECODE_FIRST: f64 = 512
+
+const decodeBytes: f64 = 16384
+
 func alignUp(n: browser.Value, givenAlign: browser.Value) -> browser.Value {
     let align = if givenAlign == browser.Undefined() {
         16
@@ -152,7 +159,8 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
     let assetsPtr = base
     let descPtr = alignUp(assetsPtr + slotCount * assetBytes, 16)
     let descBytes = maxPrims * PRIM_DESC_BYTES
-    let palettesPtr = alignUp(descPtr + descBytes, 16)
+    let decodePtr = alignUp(descPtr + descBytes, 16)
+    let palettesPtr = decodePtr + decodeBytes
     let palettesBytes = slotCount * JOINT_PALETTE_BYTES
     let scratchPtr = alignUp(palettesPtr + palettesBytes, 16)
     // Animated meshes retain offsets into their original GLB.
@@ -206,16 +214,43 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
         textureCache.set(key, bmp)
         return bmp
     }
-    let extractPrimGeometry = |desc: browser.Value| {
+    let extractPrimGeometry = |desc: browser.Value, primIndex: browser.Value, glbPtr: browser.Value, glbLength: browser.Value, assetPtr: browser.Value| {
         let buf = memory.buffer
-        let attribute = |ptr: f64, width: f64, lanes: browser.Value, stride: f64, givenInteger: browser.Value| {
+        let expanded = |field: browser.Value, lanes: browser.Value, Type: browser.Value| {
+            if browser.Type(wasmExports.ReadPrimAttribute) != "function" || !desc.vertCount || desc.vertCount > glbLength {
+                browser.Throw(browser.New(env.RangeError, "invalid encoded glTF attribute"))
+            }
+            let out = browser.New(Type, desc.vertCount * lanes)
+            let max = env.Math.floor(decodeBytes / (lanes * Type.BYTES_PER_ELEMENT))
+            var first = 0
+            while first < desc.vertCount {
+                let n = wasmExports.ReadPrimAttribute(glbPtr, glbLength, assetPtr, env.BigInt(primIndex), env.BigInt(field), env.BigInt(first), decodePtr, decodeBytes)
+                if !env.Number.isInteger(n) || n <= 0 || n > max || first + n > desc.vertCount {
+                    browser.Throw(browser.New(env.RangeError, "glTF attribute decode failed"))
+                }
+                out.set(browser.New(Type, buf, decodePtr, n * lanes), first * lanes)
+                first += n
+            }
+            // Quantized normal vectors need renormalization. Preserve
+            // tangent handedness in lane four.
+            if field == 1 || field == 5 {
+                for i in 0..desc.vertCount {
+                    let j = i * lanes
+                    let len = env.Math.hypot(out[j], out[j + 1], out[j + 2])
+                    if len > 0 {
+                        for k in 0..3 {
+                            out[j + k] /= len
+                        }
+                    }
+                }
+            }
+            return out
+        }
+        let attribute = |field: f64, ptr: f64, width: f64, lanes: browser.Value, stride: f64, givenInteger: browser.Value| {
             let integer = if givenInteger == browser.Undefined() {
                 false
             } else {
                 givenInteger
-            }
-            if !ptr || !desc.vertCount {
-                return null
             }
             let Type = if width == 1 {
                 env.Uint8Array
@@ -223,6 +258,16 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
                 env.Uint16Array
             } else {
                 env.Float32Array
+            }
+            if (desc.flags & (PRIM_DECODE_FIRST << field)) != 0 {
+                return expanded(field, lanes, if integer {
+                    Type
+                } else {
+                    env.Float32Array
+                })
+            }
+            if !ptr || !desc.vertCount {
+                return null
             }
             let size = Type.BYTES_PER_ELEMENT
             let step = if stride != 0 {
@@ -257,16 +302,16 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
             return out
         }
         let stride = desc.strides
-        let positions = attribute(desc.posPtr, 0, 3, stride[0])
-        let normals = attribute(desc.normPtr, 0, 3, stride[1])
-        let uvs = attribute(desc.uvPtr, desc.uvWidth, 2, stride[2])
-        let tangents = attribute(desc.tangentPtr, 0, 4, stride[5])
-        let joints = attribute(desc.jointsPtr, if desc.u8Joints {
+        let positions = attribute(0, desc.posPtr, 0, 3, stride[0])
+        let normals = attribute(1, desc.normPtr, 0, 3, stride[1])
+        let uvs = attribute(2, desc.uvPtr, desc.uvWidth, 2, stride[2])
+        let tangents = attribute(5, desc.tangentPtr, 0, 4, stride[5])
+        let joints = attribute(3, desc.jointsPtr, if desc.u8Joints {
             1
         } else {
             2
         }, 4, stride[3], true)
-        let weights = attribute(desc.weightsPtr, desc.weightWidth, 4, stride[4])
+        let weights = attribute(4, desc.weightsPtr, desc.weightWidth, 4, stride[4])
         let Index = if desc.u32Indices {
             env.Uint32Array
         } else if desc.u8Indices {
@@ -317,6 +362,9 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
         if disposed {
             browser.Throw(browser.New(env.Error, "gltf bridge has been disposed"))
         }
+        // The old descriptor and its retained animation bytes become
+        // invalid together when a slot is reused, even if parsing fails.
+        slots.delete(slot)
         let glbPtr = scratchPtr + slot * slotBytes
         let glbBytes = browser.New(env.Uint8Array, ab)
         browser.New(env.Uint8Array, memory.buffer, glbPtr, glbBytes.byteLength).set(glbBytes)
@@ -329,6 +377,9 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
         if !env.Number.isInteger(primCount) || primCount > maxPrims {
             browser.Throw(browser.New(env.RangeError, "invalid glTF descriptor count"))
         }
+        if primCount == -16 {
+            browser.Throw(browser.New(env.RangeError, "GLB primitive count exceeds maxPrims=" + env.String(maxPrims)))
+        }
         if primCount < 0 {
             browser.Throw(browser.New(env.Error, "gltf_load_and_pack failed for " + env.String(url) + " (err=" + env.String(primCount) + ")"))
         }
@@ -338,7 +389,7 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
         let rimGain = loadOpts.rimGain ?? 0
         for i in 0..primCount {
             let desc = DecodePrimDesc(browser.New(env.Uint8Array, memory.buffer), descPtr + i * PRIM_DESC_BYTES)
-            let geom = extractPrimGeometry(desc)
+            let geom = extractPrimGeometry(desc, i, glbPtr, glbBytes.byteLength, assetPtr)
             let baseTexture = if (desc.flags & PRIM_FLAG_EMBEDDED_BASE_TEX) != 0 {
                 browser.Await(decodeEmbeddedTexture(desc.baseTexPtr, desc.baseTexLen))
             } else {
@@ -376,7 +427,7 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
                 browser.Object.{ submeshes: prims }
             })
         }
-        let entry = browser.Object.{ slot: slot, id: browser.U32(id), url: url, assetPtr: assetPtr, primCount: primCount, prims: prims }
+        let entry = browser.Object.{ slot: slot, id: browser.U32(id), url: url, glbPtr: glbPtr, glbLength: glbBytes.byteLength, assetPtr: assetPtr, primCount: primCount, prims: prims }
         slots.set(slot, entry)
         return entry
     }
@@ -389,7 +440,7 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
         loadQueue = result.catch(|ignored: browser.Value| {})
         return result
     }
-    let evalSkin = |slot: browser.Value, clipA: browser.Value, timeA: browser.Value, loopA: browser.Value, givenClipB: browser.Value, givenTimeB: browser.Value, givenLoopB: browser.Value, givenBlend: browser.Value| {
+    let evalSkin = |slot: browser.Value, clipA: browser.Value, timeA: browser.Value, loopA: browser.Value, givenClipB: browser.Value, givenTimeB: browser.Value, givenLoopB: browser.Value, givenBlend: browser.Value, givenSkin: browser.Value| {
         let clipB = if givenClipB == browser.Undefined() {
             0
         } else {
@@ -410,14 +461,41 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
         } else {
             givenBlend
         }
+        let skin = if givenSkin == browser.Undefined() {
+            0
+        } else {
+            givenSkin
+        }
+        if !env.Number.isInteger(skin) || skin < 0 {
+            browser.Throw(browser.New(env.RangeError, "skin index must be a non-negative integer"))
+        }
         if disposed {
             return 0
         }
         let entry = slots.get(slot)
-        if !entry || browser.Type(wasmExports.gltf_eval_skin) != "function" {
+        if !entry {
             return 0
         }
         let palPtr = palettesPtr + slot * JOINT_PALETTE_BYTES
+        if native && browser.Type(wasmExports.EvalSkinBlended) == "function" {
+            // The native ABI takes a usize skin index and a float count.
+            // The older wrapper below takes a byte count.
+            return env.Number(wasmExports.EvalSkinBlended(entry.glbPtr, entry.glbLength, entry.assetPtr, env.BigInt(skin), browser.U32(clipA), timeA, if loopA {
+                1
+            } else {
+                0
+            }, browser.U32(clipB), timeB, if loopB {
+                1
+            } else {
+                0
+            }, blend, palPtr, MAX_JOINTS * 16))
+        }
+        if skin != 0 {
+            browser.Throw(browser.New(env.RangeError, "legacy gltf_eval_skin supports only skin index 0"))
+        }
+        if browser.Type(wasmExports.gltf_eval_skin) != "function" {
+            return 0
+        }
         return env.Number(wasmExports.gltf_eval_skin(entry.assetPtr, browser.U32(clipA), timeA, if loopA {
             1
         } else {
@@ -429,7 +507,7 @@ func CreateGltfBridge(wasmExports: browser.Value, renderer: browser.Value, given
         }, blend, palPtr, JOINT_PALETTE_BYTES))
     }
     let getPalette = |idx: browser.Value| {
-        if idx < 0 || idx >= slotCount {
+        if !env.Number.isInteger(idx) || idx < 0 || idx >= slotCount {
             browser.Throw(browser.New(env.RangeError, "palette index " + env.String(idx) + " out of range [0, " + env.String(slotCount) + ")"))
         }
         let palPtr = palettesPtr + idx * JOINT_PALETTE_BYTES

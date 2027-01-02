@@ -14,6 +14,9 @@ const (
     PRIM_FLAG_NORMAL_EMBEDDED: u32 = 64u32
     PRIM_FLAG_EMISSIVE_EMBEDDED: u32 = 128u32
     PRIM_FLAG_U8_INDICES: u32 = 256u32
+    // Bits 9..14 follow the stride table order. Such streams require
+    // ReadPrimAttribute, never a typed view into the unexpanded BIN data.
+    PRIM_DECODE_FIRST: u32 = 512u32
 )
 
 // Host reservation per parsed asset. Keep the slot size stable as fields
@@ -57,8 +60,8 @@ func packTexRef(asset: &GltfAsset, glb_abs: u32, tex_idx: i32, mut desc_out: []m
     return embedded
 }
 
-// Write one 128-byte LE PrimDesc record per primitive up to the capacity of
-// desc_out. Returns the number of packed descriptors.
+// Write one 128-byte LE PrimDesc record per primitive. An undersized
+// descriptor slab fails before any write. Discard output on any error.
 //
 // Layout (bytes, little-endian):
 //   +0   u32 vertex_count        +4   u32 index_count
@@ -77,15 +80,16 @@ func packTexRef(asset: &GltfAsset, glb_abs: u32, tex_idx: i32, mut desc_out: []m
 //   +120..125 u8 strides for pos, norm, uv, joints, weights, tangent
 //   +126..127 u8 normalized uv and weight widths (1 or 2)
 // Zero stride means tightly packed. A zero width means float32.
+// For each PRIM_DECODE_FIRST << j, pointer j is zero. ReadPrimAttribute
+// returns packed floats, except integer joints keep their original width.
 func PackPrimDescs(glb_abs: u32, slot_hash: u32, asset: &GltfAsset, mut desc_out: []mut u8) -> i32 {
     if asset.bin_offset > 0xffffffffusize - (glb_abs as usize) || asset.bin_length > 0xffffffffusize - (glb_abs as usize) - asset.bin_offset {
         return -GLB_LIMIT
     }
     let bin_abs = glb_abs + (asset.bin_offset as u32)
-    var count = asset.primitive_count
-    let max_fit = desc_out.len / PRIM_DESC_BYTES
-    if count > max_fit {
-        count = max_fit
+    let count = asset.primitive_count
+    if count > desc_out.len / PRIM_DESC_BYTES {
+        return -GLB_DESCRIPTOR_CAPACITY
     }
     var i: usize
     while i < count {
@@ -101,11 +105,23 @@ func PackPrimDescs(glb_abs: u32, slot_hash: u32, asset: &GltfAsset, mut desc_out
         if p.mode != 4u32 {
             return -GLB_UNSUPPORTED
         }
+        var flags: u32
         let attrs = [p.pos, p.norm, p.uv, p.joints, p.weights, p.tangent]
+        let pointers = [12, 16, 20, 24, 28, 112]
         for j in 0..6 {
             if attrs[j] >= 0 {
                 let a = asset.accessors[attrs[j] as usize]
                 let width = componentBytes(a.component_type)
+                let skin = j == 3 || j == 4
+                let quantized = j != 3 && j != 4 && j != 2 && a.component_type != COMP_FLOAT
+                if quantized && (!asset.mesh_quantization || !a.normalized || (a.component_type != COMP_BYTE && a.component_type != COMP_SHORT && a.component_type != COMP_UBYTE && a.component_type != COMP_USHORT) || a.stride % 4 != 0 || a.bin_offset % 4 != 0) {
+                    return -GLB_UNSUPPORTED
+                }
+                if quantized || (skin && (a.buffer_view == MAX_VIEWS || a.sparse_slot != 0)) {
+                    flags |= PRIM_DECODE_FIRST << (j as u32)
+                    continue
+                }
+                packPutU32LE(desc_out, o + pointers[j], bin_abs + (a.bin_offset as u32))
                 if a.stride != a.components * width {
                     desc_out[o + 120 + j] = a.stride as u8
                 }
@@ -125,10 +141,6 @@ func PackPrimDescs(glb_abs: u32, slot_hash: u32, asset: &GltfAsset, mut desc_out
                 }
             }
         }
-        if p.tangent >= 0 {
-            packPutU32LE(desc_out, o + 112, bin_abs + (p.tangent_offset as u32))
-        }
-        var flags: u32
         if p.joints >= 0 && p.weights >= 0 {
             flags |= PRIM_FLAG_SKINNED
             if (p.joints as usize) < asset.accessor_count && asset.accessors[p.joints as usize].component_type == COMP_UBYTE {
@@ -140,37 +152,12 @@ func PackPrimDescs(glb_abs: u32, slot_hash: u32, asset: &GltfAsset, mut desc_out
         } else if p.indices >= 0 && (p.indices as usize) < asset.accessor_count && asset.accessors[p.indices as usize].component_type == COMP_UBYTE {
             flags |= PRIM_FLAG_U8_INDICES
         }
-        var pos_abs: u32
-        var norm_abs: u32
-        var uv_abs: u32
-        var joints_abs: u32
-        var weights_abs: u32
         var indices_abs: u32
-        if p.pos >= 0 {
-            pos_abs = bin_abs + (p.pos_offset as u32)
-        }
-        if p.norm >= 0 {
-            norm_abs = bin_abs + (p.norm_offset as u32)
-        }
-        if p.uv >= 0 {
-            uv_abs = bin_abs + (p.uv_offset as u32)
-        }
-        if p.joints >= 0 {
-            joints_abs = bin_abs + (p.joints_offset as u32)
-        }
-        if p.weights >= 0 {
-            weights_abs = bin_abs + (p.weights_offset as u32)
-        }
         if p.indices >= 0 {
             indices_abs = bin_abs + (p.indices_offset as u32)
         }
         packPutU32LE(desc_out, o, p.vertex_count as u32)
         packPutU32LE(desc_out, o + 4, p.index_count as u32)
-        packPutU32LE(desc_out, o + 12, pos_abs)
-        packPutU32LE(desc_out, o + 16, norm_abs)
-        packPutU32LE(desc_out, o + 20, uv_abs)
-        packPutU32LE(desc_out, o + 24, joints_abs)
-        packPutU32LE(desc_out, o + 28, weights_abs)
         packPutU32LE(desc_out, o + 32, indices_abs)
         if p.material >= 0 && (p.material as usize) < asset.material_count {
             let m = asset.materials[p.material as usize]
@@ -214,7 +201,7 @@ func PackPrimDescs(glb_abs: u32, slot_hash: u32, asset: &GltfAsset, mut desc_out
     return count as i32
 }
 
-// Parse GLB bytes into asset and pack up to desc_out.len / 128 PrimDesc records.
+// Parse GLB bytes and pack all primitives, or return a negative error.
 // Returns the packed primitive count (>= 0), or a negative GLB error code.
 func LoadAndPackPrimDescs(glb: []u8, glb_abs: u32, slot_hash: u32, mut asset: &mut GltfAsset, mut desc_out: []mut u8) -> i32 {
     let err = ParseGLB(glb, asset)

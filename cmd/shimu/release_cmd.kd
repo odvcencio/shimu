@@ -1,5 +1,5 @@
 // Zero-alloc release packaging & receipt verification CLI handler for:
-//   shimu release [--platform=<os/arch>] [--seal] [--embed-assets]
+//   shimu release [--platform=<os/arch>] [--seal|--seal=strict] [--seal-key <file> --seal-pub <file>] [--embed-assets]
 //       [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>]
 //       [--verify <receipt.json>]
 //
@@ -67,6 +67,11 @@ struct ReleaseCmdOpts {
     platform: [32]u8,
     platformLen: usize,
     seal: bool,
+    strict: bool,
+    sealKey: [256]u8,
+    sealKeyLen: usize,
+    sealPub: [256]u8,
+    sealPubLen: usize,
     embedAssets: bool,
     ioMode: u8,
     hasOut: bool,
@@ -109,6 +114,9 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
     opts.hasPlatform = false
     opts.platformLen = text.Put(opts.platform[..], 0, b"linux/amd64")
     opts.seal = false
+    opts.strict = false
+    opts.sealKeyLen = 0
+    opts.sealPubLen = 0
     opts.embedAssets = false
     opts.ioMode = RELEASE_CMD_IO_DEFAULT
     opts.hasOut = false
@@ -134,8 +142,32 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
             }
             opts.platformLen = text.Put(opts.platform[..], 0, p)
             opts.hasPlatform = true
-        } else if text.Equal(a, b"--seal") {
+        } else if text.Equal(a, b"--seal") || text.Equal(a, b"--seal=strict") {
+            guard !opts.seal else {
+                return false
+            }
             opts.seal = true
+            opts.strict = text.Equal(a, b"--seal=strict")
+        } else if text.Equal(a, b"--seal-key") || text.Equal(a, b"--seal-pub") {
+            guard i < args.len else {
+                return false
+            }
+            let file = args[i].bytes()
+            i += 1
+            guard releaseCmdValidPath(file, opts.sealKey.len) && file[0] != 64 else {
+                return false
+            }
+            if text.Equal(a, b"--seal-key") {
+                guard opts.sealKeyLen == 0 else {
+                    return false
+                }
+                opts.sealKeyLen = text.Put(opts.sealKey[..], 0, file)
+            } else {
+                guard opts.sealPubLen == 0 else {
+                    return false
+                }
+                opts.sealPubLen = text.Put(opts.sealPub[..], 0, file)
+            }
         } else if text.Equal(a, b"--embed-assets") {
             opts.embedAssets = true
         } else if text.Equal(a, b"--io=uring") {
@@ -221,15 +253,24 @@ func releaseCmdParseArgs(args: []str, opts: &mut ReleaseCmdOpts) -> bool {
             return false
         }
     }
+    if !opts.strict && (opts.sealKeyLen > 0 || opts.sealPubLen > 0) {
+        return false
+    }
+    if opts.strict && !opts.verifyMode && ((opts.sealKeyLen == 0) != (opts.sealPubLen == 0)) {
+        return false
+    }
     if opts.verifyMode {
         // Fail closed when --verify is mixed with build/seal/sbom flags or both --mldsa-key and --mldsa-pub.
         // --sign-key, --mldsa-key, or --mldsa-pub are allowed with --verify to enforce sidecar verification.
-        guard !opts.hasPlatform && !opts.seal && !opts.embedAssets && opts.ioMode == RELEASE_CMD_IO_DEFAULT && !opts.hasOut && !opts.hasSbom && !(opts.hasMldsaKey && opts.hasMldsaPub) else {
+        guard !opts.hasPlatform && (!opts.seal || opts.strict) && opts.sealKeyLen == 0 && !opts.embedAssets && opts.ioMode == RELEASE_CMD_IO_DEFAULT && !opts.hasOut && !opts.hasSbom && !(opts.hasMldsaKey && opts.hasMldsaPub) else {
             return false
         }
         return true
     }
     guard !opts.hasMldsaPub else {
+        return false
+    }
+    if opts.strict && !text.Equal(opts.platform[0..opts.platformLen], b"linux/amd64") {
         return false
     }
     if opts.seal {
@@ -351,7 +392,8 @@ func releaseCmdParseReceiptJSON(raw: []u8, r: &mut release.ReleaseReceipt) -> bo
     guard data.len >= 2 && data[0] == 123u8 && data[data.len - 1] == 125u8 else {
         return false
     }
-    guard json.SkipValue(data, 0) == data.len else {
+    let document = json.ReadValue(data, 0)
+    guard document.err == 0 && document.val.end == data.len else {
         return false
     }
     var schemaVer: u64
@@ -1377,7 +1419,7 @@ func releaseCmdReadKudaVersion(kudaBin: []u8, mut out: []mut u8) -> usize uses /
     return text.Put(out, 0, b"unknown")
 }
 
-func releaseCmdVerifyFile(receiptPath: []u8, hasSignKey: bool, signKeySpec: []u8, hasMldsaKey: bool, mldsaKeySpec: []u8, hasMldsaPub: bool, mldsaPubSpec: []u8) -> i32 uses /env:ro, /fs:ro, /io/stdout:wo {
+func releaseCmdVerifyFile(opts: &ReleaseCmdOpts, receiptPath: []u8, hasSignKey: bool, signKeySpec: []u8, hasMldsaKey: bool, mldsaKeySpec: []u8, hasMldsaPub: bool, mldsaPubSpec: []u8) -> i32 uses /env:ro, /fs:ro, /io/stdout:wo, /proc:exec {
     let rd = releaseCmdReadAll(receiptPath, gReleaseCmdBuf[..])
     if rd.err != 0 {
         println("[FAIL] shimu release --verify: cannot read {} (error {})", receiptPath.as_str(), rd.err)
@@ -1412,8 +1454,28 @@ func releaseCmdVerifyFile(receiptPath: []u8, hasSignKey: bool, signKeySpec: []u8
         println("  platform_ok={} binary_ok={} assets_ok={} (mismatched={}) gates_ok={} seal_ok={}", gReleaseCmdReport.platform_ok, gReleaseCmdReport.binary_ok, gReleaseCmdReport.assets_ok, gReleaseCmdReport.mismatched_assets, gReleaseCmdReport.gates_ok, gReleaseCmdReport.seal_ok)
         return 1
     }
+    if !opts.strict {
+        var proofPath: [192]u8
+        let n = strictPath(gReleaseCmdRec.binary_path[0..gReleaseCmdRec.binary_path_len], b".proofs.json", proofPath[..])
+        if n <= proofPath.len && strictContainsAsset(&gReleaseCmdRec, proofPath[0..n]) {
+            println("[FAIL] strict receipt verification requires --seal=strict and the expected --seal-pub for signed releases")
+            return 1
+        }
+    }
+    if opts.strict {
+        var exe: [4096]u8
+        let n = binary(exe[..], b"kuda")
+        guard n > 0 && n <= exe.len && strictCheck(opts, &gReleaseCmdRec, exe[0..n]) else {
+            println("[FAIL] strict native receipt, proofs, facts or embedded assets do not match")
+            return 1
+        }
+    }
     println("[PASS] shimu release --verify: {}", receiptPath.as_str())
-    println("  platform={} built_at={} assets={} sealed={} sig_verified={} mldsa_verified={}", gReleaseCmdRec.platform[0..gReleaseCmdRec.platform_len].as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, hasSignKey, hasMldsaKey || hasMldsaPub)
+    if opts.strict {
+        println("  platform={} assets={} strict=true native_signature_verified={} receipt_hmac_verified={} receipt_mldsa_verified={}", gReleaseCmdRec.platform[0..gReleaseCmdRec.platform_len].as_str(), gReleaseCmdRec.asset_count, opts.sealPubLen > 0, hasSignKey, hasMldsaKey || hasMldsaPub)
+    } else {
+        println("  platform={} built_at={} assets={} sealed={} sig_verified={} mldsa_verified={}", gReleaseCmdRec.platform[0..gReleaseCmdRec.platform_len].as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, hasSignKey, hasMldsaKey || hasMldsaPub)
+    }
     return 0
 }
 
@@ -1546,6 +1608,10 @@ func releaseCmdBuild(opts: &ReleaseCmdOpts) -> i32 uses /env:ro, /fs:rw, /io/std
         println("[FAIL] shimu release: release output paths must be distinct (normalized)")
         return 1
     }
+    if opts.strict && !strictProject(opts, spec.BinPath(), gReleaseCmdCwdBuf[0..cwdLen]) {
+        println("[FAIL] strict release needs a new output directory and any signing key outside the project")
+        return 1
+    }
     guard fs.mkdir_all(spec.BundleDir().as_str()).err == 0 else {
         println("[FAIL] shimu release: cannot create {}", spec.BundleDir().as_str())
         return 1
@@ -1578,41 +1644,52 @@ func releaseCmdBuild(opts: &ReleaseCmdOpts) -> i32 uses /env:ro, /fs:rw, /io/std
             let _ = desktopBuildWriteFile(apprunPath[0..apn], apprunBody[0..abn])
         }
     }
-    let wantUring = opts.ioMode == RELEASE_CMD_IO_URING
-    var kargs: [12]str
-    let nargs = desktopBuildKudaArgs(&spec, ".", opts.seal, wantUring, false, false, kargs[..])
-    guard nargs <= kargs.len else {
-        return 1
-    }
-    let bres = proc.spawn(kudaBin.as_str(), kargs[0..nargs])
-    guard bres.err == 0 && bres.val == 0 else {
-        println("[FAIL] shimu release: build failed for {}", plat.as_str())
-        return 1
-    }
-    guard desktopBuildVerifyBinaryMagic(target, spec.BinPath()) else {
-        println("[FAIL] shimu release: invalid binary header magic at {}", spec.BinPath().as_str())
-        return 1
-    }
-    var verifyWritten: usize
-    var vargs: [2]str = ["verify", "."]
-    let vres = proc.run(kudaBin.as_str(), vargs[..], b"", gReleaseCmdProcBuf[..], &mut verifyWritten, 60000)
-    let verifyPassed = vres.err == 0 && vres.val == 0
-    var factsPassed = false
-    var zeroAllocMain = false
-    releaseCmdCheckFacts(kudaBin, &mut factsPassed, &mut zeroAllocMain)
     guard release.InitConfig(&mut gReleaseCmdCfg, b"app", b"0.8.1", plat, spec.BinPath(), epochRes.epoch) else {
         println("[FAIL] shimu release: invalid release configuration")
         return 1
     }
-    gReleaseCmdCfg.verify_passed = verifyPassed
-    gReleaseCmdCfg.facts_passed = factsPassed
-    gReleaseCmdCfg.zero_alloc_main = zeroAllocMain
-    gReleaseCmdCfg.seal_requested = opts.seal
-    if opts.embedAssets || exists(b"public") {
-        releaseCmdCollectAssets(b"public", 0, &mut gReleaseCmdCfg)
+    if opts.strict {
+        guard strictBuild(opts, kudaBin, &spec, &mut gReleaseCmdCfg) else {
+            println("[FAIL] strict release build or verifier gate failed")
+            return 1
+        }
+    } else {
+        let wantUring = opts.ioMode == RELEASE_CMD_IO_URING
+        var kargs: [12]str
+        let nargs = desktopBuildKudaArgs(&spec, ".", opts.seal, wantUring, false, false, kargs[..])
+        guard nargs <= kargs.len else {
+            return 1
+        }
+        let bres = proc.spawn(kudaBin.as_str(), kargs[0..nargs])
+        guard bres.err == 0 && bres.val == 0 else {
+            println("[FAIL] shimu release: build failed for {}", plat.as_str())
+            return 1
+        }
+        guard desktopBuildVerifyBinaryMagic(target, spec.BinPath()) else {
+            println("[FAIL] shimu release: invalid binary header magic at {}", spec.BinPath().as_str())
+            return 1
+        }
+        var verifyWritten: usize
+        var vargs: [2]str = ["verify", "."]
+        let vres = proc.run(kudaBin.as_str(), vargs[..], b"", gReleaseCmdProcBuf[..], &mut verifyWritten, 60000)
+        let verifyPassed = vres.err == 0 && vres.val == 0
+        var factsPassed = false
+        var zeroAllocMain = false
+        releaseCmdCheckFacts(kudaBin, &mut factsPassed, &mut zeroAllocMain)
+        gReleaseCmdCfg.verify_passed = verifyPassed
+        gReleaseCmdCfg.facts_passed = factsPassed
+        gReleaseCmdCfg.zero_alloc_main = zeroAllocMain
+        gReleaseCmdCfg.seal_requested = opts.seal
+        if opts.embedAssets || exists(b"public") {
+            releaseCmdCollectAssets(b"public", 0, &mut gReleaseCmdCfg)
+        }
     }
     guard release.BuildReceipt(&gReleaseCmdCfg, &mut gReleaseCmdRec) else {
         println("[FAIL] shimu release: BuildReceipt failed")
+        return 1
+    }
+    if opts.strict && !strictCheck(opts, &gReleaseCmdRec, kudaBin) {
+        println("[FAIL] strict receipt needs verified constant-time and realtime functions, matching facts, proofs and embedded assets")
         return 1
     }
     let jsonLen = release.EmitReceiptJSON(&gReleaseCmdRec, gReleaseCmdBuf[..])
@@ -1771,25 +1848,29 @@ func releaseCmdBuild(opts: &ReleaseCmdOpts) -> i32 uses /env:ro, /fs:rw, /io/std
         println("[WARN] shimu release: published artifacts, but one or more backup files could not be removed")
     }
     println("[PASS] shimu release: {} ({})", receiptPath[0..rpl].as_str(), plat.as_str())
-    println("  binary={} built_at={} assets={} sealed={} signed={} mldsa_signed={}", spec.BinPath().as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, opts.hasSignKey, opts.hasMldsaKey)
+    if opts.strict {
+        println("  binary={} assets={} strict=true native_signed={} receipt_hmac={} receipt_mldsa={}", spec.BinPath().as_str(), gReleaseCmdRec.asset_count, opts.sealKeyLen > 0, opts.hasSignKey, opts.hasMldsaKey)
+    } else {
+        println("  binary={} built_at={} assets={} sealed={} signed={} mldsa_signed={}", spec.BinPath().as_str(), gReleaseCmdRec.built_at[0..gReleaseCmdRec.built_at_len].as_str(), gReleaseCmdRec.asset_count, gReleaseCmdRec.sealed, opts.hasSignKey, opts.hasMldsaKey)
+    }
     if opts.hasSbom {
         println("  sbom={}", sbomPath.as_str())
     }
     return 0
 }
 
-// releaseCmdRun implements `shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--mldsa-key <seed|@env>] [--mldsa-pub <path|@env>] [--verify <receipt.json>]`.
+// releaseCmdRun implements `shimu release [--platform=<os/arch>] [--seal|--seal=strict] [--seal-key <file> --seal-pub <file>] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--mldsa-key <seed|@env>] [--mldsa-pub <path|@env>] [--verify <receipt.json>]`.
 func releaseCmdRun(args: []str) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec {
     var opts: ReleaseCmdOpts
     defer releaseCmdZeroBytes(opts.signKey[..])
     defer releaseCmdZeroBytes(opts.mldsaKey[..])
     defer releaseCmdZeroBytes(opts.mldsaPub[..])
     guard releaseCmdParseArgs(args, &mut opts) else {
-        println("usage: shimu release [--platform=<os/arch>] [--seal] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--mldsa-key <seed|@env>] [--mldsa-pub <path|@env>] [--verify <receipt.json>]")
+        println("usage: shimu release [--platform=<os/arch>] [--seal|--seal=strict] [--seal-key <file> --seal-pub <file>] [--embed-assets] [--io=uring|poll] [--out <dir>] [--sbom <path>] [--sign-key <secret|@env>] [--mldsa-key <seed|@env>] [--mldsa-pub <path|@env>] [--verify <receipt.json>]")
         return 2
     }
     if opts.verifyMode {
-        return releaseCmdVerifyFile(opts.verifyPath[0..opts.verifyPathLen], opts.hasSignKey, opts.signKey[0..opts.signKeyLen], opts.hasMldsaKey, opts.mldsaKey[0..opts.mldsaKeyLen], opts.hasMldsaPub, opts.mldsaPub[0..opts.mldsaPubLen])
+        return releaseCmdVerifyFile(&opts, opts.verifyPath[0..opts.verifyPathLen], opts.hasSignKey, opts.signKey[0..opts.signKeyLen], opts.hasMldsaKey, opts.mldsaKey[0..opts.mldsaKeyLen], opts.hasMldsaPub, opts.mldsaPub[0..opts.mldsaPubLen])
     }
     return releaseCmdBuild(&opts)
 }

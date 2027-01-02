@@ -39,6 +39,7 @@ const (
     GLB_NODE: i32 = 13
     GLB_SKIN: i32 = 14
     GLB_ANIMATION: i32 = 15
+    GLB_DESCRIPTOR_CAPACITY: i32 = 16
     COMP_BYTE: usize = 5120
     COMP_UBYTE: usize = 5121
     COMP_SHORT: usize = 5122
@@ -203,6 +204,7 @@ struct GltfAsset {
     skins: [MAX_SKINS]GltfSkin,
     animations: [MAX_ANIMATIONS]GltfAnimation,
     channels: [MAX_CHANNELS]GltfChannel,
+    mesh_quantization: bool,
 }
 
 func readWord(glb: []u8, off: usize) -> u32 {
@@ -1430,10 +1432,29 @@ func parseAsset(g: []u8, mut c: &mut JsonCursor) {
     c.has_version = has_version
 }
 
-func parseRequiredExtensions(g: []u8, mut c: &mut JsonCursor) {
+func parseRequiredExtensions(g: []u8, mut c: &mut JsonCursor, mut asset: &mut GltfAsset) {
     expectJson(g, c, 91u8)
-    if moreJson(g, c, 93u8) {
-        failJson(c, GLB_UNSUPPORTED)
+    while moreJson(g, c, 93u8) {
+        let name = stringJson(g, c)
+        if c.error != 0 {
+            return
+        }
+        // Match the entire required extension. A hash collision must not
+        // enable an unrelated decoder or bypass the required-extension gate.
+        // Supported subset: normalized BYTE/UBYTE/SHORT/USHORT vertex attributes
+        // with 4-byte-aligned stride and offset (unnormalized integers rejected).
+        let key = b"KHR_mesh_quantization"
+        if name != 0xf495a65cu32 || c.pos - c.start - 1 != key.len {
+            failJson(c, GLB_UNSUPPORTED)
+            return
+        }
+        for i in 0..key.len {
+            if g[c.start + i] != key[i] {
+                failJson(c, GLB_UNSUPPORTED)
+                return
+            }
+        }
+        asset.mesh_quantization = true
     }
 }
 
@@ -1451,7 +1472,7 @@ func parseTables(g: []u8, mut c: &mut JsonCursor, mut asset: &mut GltfAsset) {
             c.has_asset = true
             parseAsset(g, c)
         } else if key == KEY_extensionsRequired {
-            parseRequiredExtensions(g, c)
+            parseRequiredExtensions(g, c, asset)
         } else if key != KEY_buffers && key != KEY_bufferViews && key != KEY_accessors && key != KEY_images && key != KEY_textures && key != KEY_materials && key != KEY_meshes && key != KEY_nodes && key != KEY_skins && key != KEY_animations {
             skipJson(g, c)
         } else {
@@ -1521,6 +1542,21 @@ func resolveAccessors(glb: []u8, mut asset: &mut GltfAsset, length: usize) -> i3
                 continue
             }
         }
+        // A JOINTS_0 accessor without a base view starts with zeroes.
+        // Keep the sentinel so it can never alias the first BIN bytes.
+        if a.buffer_view == MAX_VIEWS && a.byte_offset == 0 && a.count != 0 && jointFormat(a) {
+            var joint = false
+            for p in 0..asset.primitive_count {
+                if asset.primitives[p].joints == (i as i32) {
+                    joint = true
+                    break
+                }
+            }
+            if joint {
+                i += 1
+                continue
+            }
+        }
         if a.buffer_view >= asset.view_count || a.count == 0 || bytes == 0 || a.components == 0 || (a.normalized && bytes == 4) {
             return GLB_ACCESSOR
         }
@@ -1576,12 +1612,32 @@ func checkMaterials(asset: &GltfAsset) -> bool {
     return true
 }
 
+func jointFormat(a: GltfAccessor) -> bool {
+    return a.components == 4 && !a.normalized && (a.component_type == COMP_UBYTE || a.component_type == COMP_USHORT)
+}
+
+func weightFormat(a: GltfAccessor) -> bool {
+    return a.components == 4 && ((a.component_type == COMP_FLOAT && !a.normalized) || (a.normalized && (a.component_type == COMP_UBYTE || a.component_type == COMP_USHORT)))
+}
+
+func validSkinAttributes(asset: &GltfAsset, p: GltfPrimitive, count: usize) -> bool {
+    if p.joints == -1 && p.weights == -1 {
+        return true
+    }
+    if p.joints < 0 || p.weights < 0 || (p.joints as usize) >= asset.accessor_count || (p.weights as usize) >= asset.accessor_count {
+        return false
+    }
+    let joints = asset.accessors[p.joints as usize]
+    let weights = asset.accessors[p.weights as usize]
+    return joints.count == count && weights.count == count && jointFormat(joints) && weightFormat(weights)
+}
+
 func validAttribute(asset: &GltfAsset, idx: i32, size: usize, count: usize) -> bool {
     if idx < 0 {
         return true
     }
     let i = idx as usize
-    return i < asset.accessor_count && asset.accessors[i].sparse_slot == 0 && asset.accessors[i].components == size && asset.accessors[i].count == count
+    return i < asset.accessor_count && asset.accessors[i].buffer_view < asset.view_count && asset.accessors[i].sparse_slot == 0 && asset.accessors[i].components == size && asset.accessors[i].count == count
 }
 
 func attributeOffset(asset: &GltfAsset, idx: i32) -> usize {
@@ -1633,7 +1689,7 @@ func resolvePrimitives(glb: []u8, mut asset: &mut GltfAsset) -> bool {
         if pos.components != 3 || !validAttribute(asset, p.norm, 3, n) || !validAttribute(asset, p.uv, 2, n) || !validAttribute(asset, p.tangent, 4, n) {
             return false
         }
-        if !validAttribute(asset, p.joints, 4, n) || !validAttribute(asset, p.weights, 4, n) || (p.joints < 0) != (p.weights < 0) {
+        if !validSkinAttributes(asset, p, n) {
             return false
         }
         p.vertex_count = n
@@ -1647,7 +1703,7 @@ func resolvePrimitives(glb: []u8, mut asset: &mut GltfAsset) -> bool {
             let a = asset.accessors[p.indices as usize]
             let kind = a.component_type
             let width = componentBytes(kind)
-            if a.components != 1 || a.normalized || (kind != COMP_UBYTE && kind != COMP_USHORT && kind != COMP_UINT) || a.stride != width {
+            if a.buffer_view >= asset.view_count || a.sparse_slot != 0 || a.components != 1 || a.normalized || (kind != COMP_UBYTE && kind != COMP_USHORT && kind != COMP_UINT) || a.stride != width {
                 return false
             }
             if asset.views[a.buffer_view].target == VIEW_ARRAY_BUFFER {
@@ -1827,6 +1883,7 @@ func ParseGLB(glb: []u8, mut asset: &mut GltfAsset) -> i32 {
     if length % 4 != 0 || length != glb.len - end - 8 {
         return GLB_BIN_CHUNK
     }
+    asset.mesh_quantization = false
     asset.bin_offset = end + 8
     asset.bin_length = length
     asset.view_count = 0

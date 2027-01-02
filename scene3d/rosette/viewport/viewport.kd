@@ -1,0 +1,173 @@
+// Portable geometry preview. Shimu's software rasterizer consumes the same
+// streams, poses and camera as SampleFrame, with per-vertex lighting.
+pkg viewport
+
+import (
+    std.wire
+    shimu.scene3d.preview
+    shimu.scene3d.rosette
+    shimu.scene3d.softview
+)
+
+const (
+    Side: usize = 640
+    Count: usize = Side * Side
+    Background: u32 = 0x0d0718
+)
+
+struct Surface {
+    stage: rosette.Assets,
+    poses: [8 * 16]u8,
+    points: [6144]softview.Point,
+    pixels: [Count]u32,
+    depths: [Count]f64,
+}
+
+struct Encoder {
+    scratch: [3 * Count + Side]u8,
+    png: [4 * Count]u8,
+}
+
+func (e: &mut Encoder) Write(frame: &Surface) -> bool uses /io/stdout:wo {
+    let n = preview.EncodePreviewPNG(frame.pixels[..], Side, Side, e.scratch[..], e.png[..])
+    if n == 0 {
+        return false
+    }
+    print("{}", e.png[..n].as_str())
+    return true
+}
+
+// Approximate the two strip lights and the polished setting in sample_pass.
+// The preview uses the UV split to shade the inset stone separately.
+func light(p: &mut softview.Point, x: f64, y: f64, z: f64, stone: bool) {
+    let facing = math.max(0.0, math.min(1.0, z))
+    let rx = 2.0 * x * facing
+    let ry = 2.0 * y * facing
+    let upper = math.min(1.0, math.max(0.0, 2.0 * (ry + 0.29 * rx - 0.3)))
+    let strip = math.max(0.0, 1.0 - math.abs(rx + 0.58 - 0.25 * ry) * 4.6)
+    let lower = math.max(0.0, 1.0 - math.abs(ry + 0.39 + 0.36 * rx) * 7.0)
+    let rim = (1.0 - facing) * (1.0 - facing)
+    let key = math.max(0.0, -0.46 * x + 0.63 * y + 0.65 * z)
+    let shine = strip * strip * 218.0
+    if stone {
+        let jade = 96.0 * math.max(0.0, 0.75 * x - 0.82 * y + 0.61 * z)
+        p.red = 6.0 + 22.0 * upper + shine + 65.0 * rim
+        p.green = 39.0 + 127.0 * upper + shine + jade + 85.0 * rim
+        p.blue = 57.0 + 142.0 * upper + shine + 0.76 * jade + 109.0 * rim
+    } else {
+        p.red = 65.0 + shine + 172.0 * upper + 119.0 * key + 142.0 * lower
+        p.green = 28.0 + shine + 137.0 * upper + 84.0 * key + 42.0 * lower + 72.0 * rim
+        p.blue = 32.0 + shine + 115.0 * upper + 44.0 * key + 19.0 * lower + 138.0 * rim
+    }
+}
+
+// Mirror the eight work items in sample_pass.place and the vertex stage.
+// Each point stores reciprocal clip W for the shared softview depth test.
+func draw(f: &mut Surface, instance: usize, angle: f64, view: []f64, deferred: bool, dx: f64, dy: f64) -> bool {
+    let c = math.cos(angle)
+    let s = math.sin(angle)
+    let offset = view[30] * math.sin(2.0 * angle)
+    if deferred {
+        var pose = wire.NewByteWriter(f.poses[16 * instance..])
+        if !wire.WriteF32LE(&mut pose, (c * view[29]) as f32) || !wire.WriteF32LE(&mut pose, offset as f32) || !wire.WriteF32LE(&mut pose, (s * view[29]) as f32) || !wire.WriteF32LE(&mut pose, view[31] as f32) {
+            return false
+        }
+    }
+    var stream = wire.NewByteReader(f.stage.vertices[..f.stage.vertexBytes])
+    let n = f.stage.vertexBytes / 32
+    for i in 0..n {
+        let u = wire.ReadF32LE(&mut stream) as f64
+        let v = wire.ReadF32LE(&mut stream) as f64
+        let w = wire.ReadF32LE(&mut stream) as f64
+        let a = wire.ReadF32LE(&mut stream) as f64
+        let b = wire.ReadF32LE(&mut stream) as f64
+        let d = wire.ReadF32LE(&mut stream) as f64
+        let stone = wire.ReadF32LE(&mut stream) > 1.5f32
+        wire.ReadF32LE(&mut stream)
+        let x = (u * c - w * s) * view[31] + c * view[29]
+        let y = v * view[31] + offset
+        let z = (u * s + w * c) * view[31] + s * view[29]
+        let clip = x * view[3] + y * view[7] + z * view[11] + view[15]
+        if !(clip > 0.1) {
+            return false
+        }
+        let half = (Side as f64) * 0.5
+        let p = &mut f.points[i]
+        p.near = 1.0 / clip
+        p.x = half * (1.0 + (x * view[0] + y * view[4] + z * view[8] + view[12]) / clip) - dx
+        p.y = half * (1.0 - (x * view[1] + y * view[5] + z * view[9] + view[13]) / clip) - dy
+        if deferred {
+            continue
+        }
+        let nx = c * a - s * d
+        let nz = s * a + c * d
+        let vx = nx * view[16] + b * view[20] + nz * view[24]
+        let vy = nx * view[17] + b * view[21] + nz * view[25]
+        let vz = nx * view[18] + b * view[22] + nz * view[26]
+        light(p, vx, vy, vz, stone)
+    }
+    var ix = wire.NewByteReader(f.stage.indices[..f.stage.indexBytes])
+    for i in 0..(f.stage.indexBytes / 12) {
+        let a = wire.ReadU32LE(&mut ix) as usize
+        let b = wire.ReadU32LE(&mut ix) as usize
+        let c = wire.ReadU32LE(&mut ix) as usize
+        if a >= n || b >= n || c >= n {
+            return false
+        }
+        if deferred {
+            // A zero ID clears the target. Low 16 bits are a one-based
+            // triangle index. The upper 16 bits select the instance pose.
+            let id = ((instance as u32) << 16) | ((i + 1) as u32)
+            softview.Flat(&f.points[a], &f.points[b], &f.points[c], id, f.pixels[..], f.depths[..], Side as i32, Side as i32)
+        } else {
+            softview.Gouraud(&f.points[a], &f.points[b], &f.points[c], f.pixels[..], f.depths[..], Side as i32, Side as i32)
+        }
+    }
+    return true
+}
+
+func Render(f: &mut Surface, seconds: f64, deferred: bool) -> bool {
+    return RenderView(f, seconds, 0.0, 0.0, 1.0, deferred)
+}
+
+func RenderView(f: &mut Surface, seconds: f64, yaw: f64, pitch: f64, zoom: f64, deferred: bool) -> bool {
+    return Sample(f, seconds, yaw, pitch, zoom, deferred, 0.0, 0.0)
+}
+
+// Offsets are in pixels relative to the pixel center. Shift the projected
+// triangle in the opposite direction and keep softview's coverage rules.
+func Sample(f: &mut Surface, seconds: f64, yaw: f64, pitch: f64, zoom: f64, deferred: bool, dx: f64, dy: f64) -> bool {
+    if !(math.abs(dx) <= 0.5 && math.abs(dy) <= 0.5) {
+        return false
+    }
+    if f.stage.vertexBytes == 0 || f.stage.vertexBytes % 32 != 0 || f.stage.vertexBytes > f.stage.vertices.len || f.stage.vertexBytes / 32 > f.points.len {
+        return false
+    }
+    if f.stage.indexBytes == 0 || f.stage.indexBytes % 12 != 0 || f.stage.indexBytes > f.stage.indices.len {
+        return false
+    }
+    var span = wire.NewByteReader(f.stage.span[..])
+    if wire.ReadU32LE(&mut span) != 0 || (wire.ReadU32LE(&mut span) as usize) != f.stage.indexBytes / 4 {
+        return false
+    }
+    if !rosette.Animate(seconds, yaw, pitch, zoom, f.stage.view[..]) {
+        return false
+    }
+    var view: [32]f64
+    var bytes = wire.NewByteReader(f.stage.view[..])
+    for i in 0..view.len {
+        view[i] = wire.ReadF32LE(&mut bytes) as f64
+    }
+    let clear = if deferred {
+        0u32
+    } else {
+        Background
+    }
+    preview.ClearFrame(clear, f.pixels[..], f.depths[..])
+    for i in 0..8 {
+        if !draw(f, i, view[28] + 0.7853981634 * (i as f64), view[..], deferred, dx, dy) {
+            return false
+        }
+    }
+    return true
+}

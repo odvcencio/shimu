@@ -1,0 +1,152 @@
+// Window state for a Selena graph. The application owns all /gpu and
+// /window operations. Poll even while submissions are waiting for a slot.
+pkg shimu.desktop.presenter
+
+import (
+    std.math as numeric
+    std.selena
+    shimu.desktop
+)
+
+const Slots: usize = 3
+
+enum Step {
+    Wait,
+    Draw,
+    Resize,
+    Close,
+}
+
+struct Player {
+    host: desktop.LifecycleTracker,
+    width: usize,
+    height: usize,
+    yaw: f64,
+    pitch: f64,
+    zoom: f64,
+    seconds: f64,
+    paused: bool,
+    dirty: bool,
+    lastNs: u64,
+    tickets: [Slots]usize,
+    head: usize,
+    pending: usize,
+    completed: u64,
+}
+
+func Start(width: usize, height: usize, nowNs: u64) -> Player {
+    let ms = nowNs / 1000000
+    var p = Player.{ host: desktop.NewLifecycleTracker(ms), width: width, height: height, zoom: 1.0, dirty: true }
+    p.host.Apply(desktop.HostEvent.BootComplete, ms)
+    return p
+}
+
+// Input uses the units and clamps of std.selena's browser player.
+// A reset restores the camera and time but preserves the material and pause.
+func controls(p: &mut Player, w: &selena.DisplayWindow) {
+    if w.spacePressed {
+        p.paused = !p.paused
+        p.dirty = true
+    }
+    if w.homePressed || w.rPressed || w.doubleClicked {
+        p.yaw = 0.0
+        p.pitch = 0.0
+        p.zoom = 1.0
+        p.seconds = 0.0
+        p.dirty = true
+        return
+    }
+    if w.dragX != 0 || w.dragY != 0 || w.arrowX != 0 || w.arrowY != 0 {
+        p.yaw += (w.dragX as f64) * 5.0 / (w.width as f64) + (w.arrowX as f64) * 0.12
+        let dy = (w.dragY as f64) / (w.height as f64) + (w.arrowY as f64) * 0.06
+        p.pitch = math.min(0.6, math.max(-0.6, p.pitch - dy))
+        p.dirty = true
+    }
+    if w.scrollY != 0 || w.plusMinus != 0 {
+        let factor = if w.plusMinus > 0 {
+            numeric.LogF64(1.1)
+        } else {
+            -numeric.LogF64(0.9)
+        }
+        let change = factor * (w.plusMinus as f64) - 0.001 * (w.scrollY as f64)
+        // Saturate before exponentiation. exp(±1) covers the entire zoom range.
+        let scale = numeric.ExpF64(math.min(1.0, math.max(-1.0, change)))
+        p.zoom = math.min(1.2, math.max(0.45, p.zoom * scale))
+        p.dirty = true
+    }
+}
+
+// Consume exactly one poll. Paused and hidden intervals do not elapse in
+// the animation. Drain before resizing or detaching the drawable.
+func (p: &mut Player) Observe(w: &selena.DisplayWindow, nowNs: u64) -> Step {
+    let ms = nowNs / 1000000
+    if w.closed && !p.host.close_requested {
+        p.host.Apply(desktop.HostEvent.RequestClose, ms)
+    }
+    if p.host.close_requested {
+        return if p.pending == 0 {
+            Step.Close
+        } else {
+            Step.Wait
+        }
+    }
+    if w.minimized || w.width == 0 || w.height == 0 {
+        if p.host.state == desktop.HostState.Ready {
+            p.host.Apply(desktop.HostEvent.EnterBackground, ms)
+        }
+        p.lastNs = 0
+        p.dirty = true
+        return Step.Wait
+    }
+    if p.host.state == desktop.HostState.Background {
+        p.host.Apply(desktop.HostEvent.Resume, ms)
+    }
+    if !p.paused && p.lastNs != 0 && nowNs > p.lastNs {
+        p.seconds += (nowNs - p.lastNs) as f64 / 1000000000.0
+    }
+    p.lastNs = nowNs
+    if w.focused {
+        controls(p, w)
+    }
+    if p.width != w.width || p.height != w.height {
+        p.dirty = true
+        return if p.pending == 0 {
+            Step.Resize
+        } else {
+            Step.Wait
+        }
+    }
+    if p.pending >= Slots || (p.paused && !p.dirty) {
+        return Step.Wait
+    }
+    return Step.Draw
+}
+
+// Only call after a successful submission. Busy retries keep the pending
+// redraw so a paused camera change cannot disappear.
+func (p: &mut Player) Submitted(ticket: usize) -> bool {
+    guard ticket != 0 && !p.host.close_requested && p.head < Slots && p.pending < Slots else {
+        return false
+    }
+    p.tickets[(p.head + p.pending) % Slots] = ticket
+    p.pending += 1
+    p.dirty = false
+    return true
+}
+
+func (p: &Player) Oldest() -> usize {
+    if p.pending == 0 || p.head >= Slots {
+        return 0
+    }
+    return p.tickets[p.head]
+}
+
+func (p: &mut Player) Collected(ticket: usize) -> bool {
+    guard ticket != 0 && ticket == p.Oldest() else {
+        return false
+    }
+    p.head = (p.head + 1) % Slots
+    p.pending -= 1
+    p.completed += 1
+    return true
+}
