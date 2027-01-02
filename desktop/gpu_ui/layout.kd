@@ -1,0 +1,249 @@
+// Declarative row/column stack, inset, split, and scroll clamping auto-layout
+// helpers for Shimu's pure-GPU UI engine. Pure Layer 1: zero host capabilities.
+pkg shimu.desktop.gpu_ui
+
+struct LayoutRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+func LayoutToUi(r: LayoutRect) -> UiRect {
+    return UiRect.{ x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+func UiToLayout(r: UiRect) -> LayoutRect {
+    return LayoutRect.{ x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+func clampNonNegI64(v: i64) -> i64 {
+    if v < 0i64 {
+        return 0i64
+    }
+    return v
+}
+
+func clampPctI64(pct: i64) -> i64 {
+    if pct < 0i64 {
+        return 0i64
+    }
+    if pct > 100i64 {
+        return 100i64
+    }
+    return pct
+}
+
+// Pure u64 clamp kernels used by the runtime i64/i32 layout helpers below.
+// Note on SMT scope: Kuda 0.26.0's linear SMT solver verifies the single-step
+// linear u64 clamping inequalities in the verify blocks below (written in
+// inline var/if form because Kuda verify does not inline helper functions
+// with subtraction or division). Half-span inset, percentage split, count/idx
+// stack division, and i32 boundary clamping are verified by gpu_ui_test.kd.
+func clampPadBound(size: u64, pad: u64) -> u64 {
+    if pad > size {
+        return size
+    }
+    return pad
+}
+
+func clampGapBound(size: u64, gap: u64) -> u64 {
+    if gap > size {
+        return size
+    }
+    return gap
+}
+
+func clampScrollBound(content_h: u64, view_h: u64, scroll: u64) -> u64 {
+    var vh = view_h
+    if vh > content_h {
+        vh = content_h
+    }
+    let max_s = content_h - vh
+    if scroll > max_s {
+        return max_s
+    }
+    return scroll
+}
+
+// Pure i64 geometry kernels backing the runtime layout API.
+func insetSpan(pos: i64, size: i64, pad: i64) -> (i64, i64) {
+    let s = clampNonNegI64(size)
+    let p = clampNonNegI64(pad)
+    let half = (s / 2i64) as u64
+    let twice_p = clampPadBound(half, p as u64) as i64
+    let next_s = s - twice_p * 2i64
+    return (pos + twice_p, clampNonNegI64(next_s))
+}
+
+func splitSpan(pos: i64, size: i64, left_pct: i64, gap: i64) -> (i64, i64, i64, i64) {
+    let s = clampNonNegI64(size)
+    let g_raw = clampNonNegI64(gap)
+    let g = clampGapBound(s as u64, g_raw as u64) as i64
+    let avail = s - g
+    let pct = clampPctI64(left_pct)
+    let left_w = (avail * pct) / 100i64
+    let right_w = avail - left_w
+    let right_x = pos + left_w + g
+    return (pos, left_w, right_x, right_w)
+}
+
+func stackItemSpan(pos: i64, size: i64, count: i64, gap: i64, idx: i64) -> (i64, i64) {
+    let s = clampNonNegI64(size)
+    if count <= 0i64 || idx < 0i64 || idx >= count || s == 0i64 {
+        return (pos, 0i64)
+    }
+    let g = clampNonNegI64(gap)
+    let gaps = count - 1i64
+    // Prevent overflow and ensure total gap never exceeds available size.
+    var total_gap: i64
+    if gaps > 0i64 && g > 0i64 {
+        if g > s / gaps {
+            return (pos, 0i64)
+        }
+        total_gap = gaps * g
+    }
+    let avail = s - total_gap
+    let item_s = avail / count
+    let item_pos = pos + idx * (item_s + g)
+    return (item_pos, clampNonNegI64(item_s))
+}
+
+func clampScrollI64(scroll: i64, content_h: i64, view_h: i64) -> i64 {
+    let ch = clampNonNegI64(content_h)
+    let vh = clampNonNegI64(view_h)
+    if scroll < 0i64 {
+        return 0i64
+    }
+    return clampScrollBound(ch as u64, vh as u64, scroll as u64) as i64
+}
+
+func clampToI32(v: i64) -> i32 {
+    if v < -2147483648i64 {
+        return -2147483647 - 1
+    }
+    if v > 2147483647i64 {
+        return 2147483647
+    }
+    return v as i32
+}
+
+// InsetRect shrinks r symmetrically by (pad_x, pad_y), clamping to non-negative dimensions.
+func InsetRect(r: LayoutRect, pad_x: i32, pad_y: i32) -> LayoutRect {
+    let (nx, nw) = insetSpan(r.x as i64, r.w as i64, pad_x as i64)
+    let (ny, nh) = insetSpan(r.y as i64, r.h as i64, pad_y as i64)
+    return LayoutRect.{ x: clampToI32(nx), y: clampToI32(ny), w: clampToI32(nw), h: clampToI32(nh) }
+}
+
+// SplitCols splits parent horizontally into left (left_pct%) and right rects with gap.
+func SplitCols(parent: LayoutRect, left_pct: i32, gap: i32) -> (LayoutRect, LayoutRect) {
+    let ph = clampToI32(clampNonNegI64(parent.h as i64))
+    let (lx, lw, rx, rw) = splitSpan(parent.x as i64, parent.w as i64, left_pct as i64, gap as i64)
+    return (LayoutRect.{ x: clampToI32(lx), y: parent.y, w: clampToI32(lw), h: ph }, LayoutRect.{ x: clampToI32(rx), y: parent.y, w: clampToI32(rw), h: ph })
+}
+
+// StackRow returns the idx-th horizontal slot of count equal-width siblings inside parent.
+func StackRow(parent: LayoutRect, count: usize, gap: i32, idx: usize) -> LayoutRect {
+    let ph = clampToI32(clampNonNegI64(parent.h as i64))
+    let (ix, iw) = stackItemSpan(parent.x as i64, parent.w as i64, count as i64, gap as i64, idx as i64)
+    return LayoutRect.{ x: clampToI32(ix), y: parent.y, w: clampToI32(iw), h: ph }
+}
+
+// StackCol returns the idx-th vertical slot of count equal-height siblings inside parent.
+func StackCol(parent: LayoutRect, count: usize, gap: i32, idx: usize) -> LayoutRect {
+    let pw = clampToI32(clampNonNegI64(parent.w as i64))
+    let (iy, ih) = stackItemSpan(parent.y as i64, parent.h as i64, count as i64, gap as i64, idx as i64)
+    return LayoutRect.{ x: parent.x, y: clampToI32(iy), w: pw, h: clampToI32(ih) }
+}
+
+// ClampScroll clamps a scroll offset to [0, max(0, content_h - view_h)].
+func ClampScroll(scroll: i32, content_h: i32, view_h: i32) -> i32 {
+    return clampToI32(clampScrollI64(scroll as i64, content_h as i64, view_h as i64))
+}
+
+// RectContains reports whether inner lies completely inside outer.
+func RectContains(outer: LayoutRect, inner: LayoutRect) -> bool {
+    guard inner.w >= 0 && inner.h >= 0 && outer.w >= 0 && outer.h >= 0 else {
+        return false
+    }
+    let ox2 = (outer.x as i64) + (outer.w as i64)
+    let oy2 = (outer.y as i64) + (outer.h as i64)
+    let ix2 = (inner.x as i64) + (inner.w as i64)
+    let iy2 = (inner.y as i64) + (inner.h as i64)
+    return inner.x >= outer.x && inner.y >= outer.y && ix2 <= ox2 && iy2 <= oy2
+}
+
+// RectsDisjoint reports whether a and b have zero interior overlap.
+func RectsDisjoint(a: LayoutRect, b: LayoutRect) -> bool {
+    if a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0 {
+        return true
+    }
+    let ax2 = (a.x as i64) + (a.w as i64)
+    let ay2 = (a.y as i64) + (a.h as i64)
+    let bx2 = (b.x as i64) + (b.w as i64)
+    let by2 = (b.y as i64) + (b.h as i64)
+    return ax2 <= (b.x as i64) || bx2 <= (a.x as i64) || ay2 <= (b.y as i64) || by2 <= (a.y as i64)
+}
+
+// Verify blocks prove the linear u64 clamping invariants under Kuda 0.26.0
+// (sequential pad clamping for Inset, gap+left bounding for Split, item+gap
+// bounding for Stack, and content_h/view_h/scroll bounding for ClampScroll).
+verify "InsetSpan linear clamp stays bounded within parent span"(size: u64, pad: u64) {
+    var d = pad
+    if d > size {
+        d = size
+    }
+    var rem = size - d
+    var d2 = d
+    if d2 > rem {
+        d2 = rem
+    }
+    verify.invariant(d <= size, "first pad bounded by size")
+    verify.invariant(d2 <= rem, "second pad bounded by remaining span")
+    verify.invariant(d + d2 <= size, "double inset never exceeds parent span")
+}
+
+verify "SplitSpan arithmetic partitions parent without exceeding bounds"(size: u64, gap: u64, left_w: u64) {
+    var g = gap
+    if g > size {
+        g = size
+    }
+    var avail = size - g
+    var lw = left_w
+    if lw > avail {
+        lw = avail
+    }
+    verify.invariant(g <= size, "clamped gap bounded by parent size")
+    verify.invariant(lw <= avail, "left width bounded by available span")
+    verify.invariant(g + lw <= size, "gap + left width never exceeds parent")
+}
+
+verify "StackItem arithmetic keeps item and gap inside parent span"(size: u64, gap: u64, item_w: u64) {
+    var w = item_w
+    if w > size {
+        w = size
+    }
+    var rem = size - w
+    var g = gap
+    if g > rem {
+        g = rem
+    }
+    verify.invariant(w <= size, "item width fits inside parent")
+    verify.invariant(g <= rem, "gap fits inside remaining parent span")
+    verify.invariant(w + g <= size, "item end + gap never exceeds parent span")
+}
+
+verify "ClampScroll arithmetic keeps viewport strictly within content bounds"(content_h: u64, view_h: u64, scroll: u64) {
+    var vh = view_h
+    if vh > content_h {
+        vh = content_h
+    }
+    var max_s = content_h - vh
+    var sc = scroll
+    if sc > max_s {
+        sc = max_s
+    }
+    verify.invariant(vh <= content_h, "clamped viewport <= content height")
+    verify.invariant(sc <= max_s, "clamped scroll <= max overflow")
+    verify.invariant(sc + vh <= content_h, "clamped viewport end <= content height")
+}

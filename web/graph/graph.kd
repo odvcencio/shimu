@@ -1284,6 +1284,19 @@ func (g: &Graph) saveNodeSnapshot(i: usize, mut snaps: []mut NodeValSnapshot) {
     }
 }
 
+func (mut g: &mut Graph) restorePreInvalidationValidity() {
+    for i in 0..g.node_count {
+        if i < MAX_NODES {
+            g.nodes[i].query_valid = g.was_valid[i]
+        }
+    }
+}
+
+func (mut g: &mut Graph) rollbackBroadcastOverflow(snaps: []NodeValSnapshot) {
+    g.restoreNodeSnapshots(snaps)
+    g.restorePreInvalidationValidity()
+}
+
 func (mut g: &mut Graph) restoreNodeSnapshots(snaps: []NodeValSnapshot) {
     for i in 0..g.node_count {
         if i >= MAX_NODES || i >= snaps.len {
@@ -1332,7 +1345,7 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64, mut snaps: []mut No
             }
             let stored = g.storeNodeValue(u, next_val)
             if stored.err != 0 {
-                g.restoreNodeSnapshots(snaps)
+                g.rollbackBroadcastOverflow(snaps)
                 g.last_overflow = true
                 g.last_recomputed = recomputed
                 g.last_short_circuited = short_circuited
@@ -1365,8 +1378,7 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64, mut snaps: []mut No
             }
             let stored = g.storeNodeValue(u, src_val)
             if stored.err != 0 {
-                g.restoreNodeSnapshots(snaps)
-                g.nodes[u].query_valid = false
+                g.rollbackBroadcastOverflow(snaps)
                 g.last_overflow = true
                 g.last_recomputed = recomputed
                 g.last_short_circuited = short_circuited
@@ -1398,7 +1410,7 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64, mut snaps: []mut No
             recomputed += 1
             let out_res = g.evalDerived(u, scratch[..])
             if out_res.err != 0 {
-                g.restoreNodeSnapshots(snaps)
+                g.rollbackBroadcastOverflow(snaps)
                 g.last_overflow = true
                 g.last_recomputed = recomputed
                 g.last_short_circuited = short_circuited
@@ -1408,7 +1420,7 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64, mut snaps: []mut No
             }
             let stored = g.storeNodeValue(u, scratch[0..out_res.val])
             if stored.err != 0 {
-                g.restoreNodeSnapshots(snaps)
+                g.rollbackBroadcastOverflow(snaps)
                 g.last_overflow = true
                 g.last_recomputed = recomputed
                 g.last_short_circuited = short_circuited
@@ -1438,7 +1450,7 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64, mut snaps: []mut No
             }
             let stored = g.storeNodeValue(u, pval)
             if stored.err != 0 {
-                g.restoreNodeSnapshots(snaps)
+                g.rollbackBroadcastOverflow(snaps)
                 g.last_overflow = true
                 g.last_recomputed = recomputed
                 g.last_short_circuited = short_circuited
@@ -1466,17 +1478,21 @@ func recompute(mut g: &mut Graph, m: &Mutation, now_ms: u64, mut snaps: []mut No
     return dirty_sinks
 }
 
-func broadcastKdbWithOps(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64, batch_ops: []Mutation) -> PropagateResult uses /net:rw {
-    let _ = g.transitionTo(PropState.Patching)
-    let next_rev = NextRevision(g.revision)
-    let rev32 = (next_rev & 0xffffffffu64) as u32
-    let src_key = g.last_mut_key[0..g.last_mut_key_len as usize]
-    // 1. Coalesce ALL dirty ViewSink diffs into one fused multi-op KDB1 frame.
+func sinkMatchesSub(g: &Graph, hub: &ScopedHub, s: usize, u: usize, src_key: []u8, batch_ops: []Mutation) -> bool {
+    let sname = g.nodes[u].name[0..g.nodes[u].name_len as usize]
+    let starget = g.nodes[u].target[0..g.nodes[u].target_len as usize]
+    if batch_ops.len > 0 {
+        return hub.MatchesSinkKeys(s, sname, starget, g.node_op_mask[u], batch_ops)
+    }
+    return hub.MatchesSink(s, sname, starget, src_key)
+}
+
+func encodeGlobalFrame(mut g: &mut Graph, rev32: u32) -> (usize, u16, bool) {
     var w: kdb.Writer
     var frame_len: usize
     var ops: u16
-    var global_encode_ok = w.Init(g.last_frame[..]) && w.SetRevision(rev32)
-    if global_encode_ok {
+    var ok = w.Init(g.last_frame[..]) && w.SetRevision(rev32)
+    if ok {
         for ti in 0..g.topo_count {
             let u = g.topo_order[ti]
             if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
@@ -1487,125 +1503,173 @@ func broadcastKdbWithOps(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64
                 if writeSinkOp(&mut w, &g.nodes[u], val) {
                     ops += 1u16
                 } else {
-                    global_encode_ok = false
+                    ok = false
                     break
                 }
             }
         }
-        if global_encode_ok && ops > 0u16 {
+        if ok && ops > 0u16 {
             frame_len = w.Finish()
         }
     }
+    return (frame_len, ops, ok)
+}
+
+func handleResyncSub(g: &Graph, mut hub: &mut ScopedHub, s: usize, next_rev: u64, src_key: []u8, batch_ops: []Mutation) {
+    var missed = false
+    for ti in 0..g.topo_count {
+        let u = g.topo_order[ti]
+        if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
+            let st = g.nodes[u].tenant[0..g.nodes[u].tenant_len as usize]
+            let sr = g.nodes[u].role[0..g.nodes[u].role_len as usize]
+            if hub.AllowsSink(s, st, sr) && sinkMatchesSub(g, hub, s, u, src_key, batch_ops) {
+                missed = true
+                break
+            }
+        }
+    }
+    if missed {
+        hub.RecordDroppedRev(s, next_rev)
+    }
+}
+
+func stageSubscriberFrame(g: &Graph, mut hub: &mut ScopedHub, s: usize, rev32: u32, src_key: []u8, batch_ops: []Mutation) -> (usize, u16, bool) {
+    var sw: kdb.Writer
+    var s_ops: u16
+    var ok = sw.Init(hub.subs[s].last_frame[..]) && sw.SetRevision(rev32)
+    if ok {
+        for ti in 0..g.topo_count {
+            let u = g.topo_order[ti]
+            if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
+                if !CanAppendBatchOp(s_ops as u64, MAX_BATCH_OPS as u64) {
+                    break
+                }
+                let st = g.nodes[u].tenant[0..g.nodes[u].tenant_len as usize]
+                let sr = g.nodes[u].role[0..g.nodes[u].role_len as usize]
+                if hub.AllowsSink(s, st, sr) && sinkMatchesSub(g, hub, s, u, src_key, batch_ops) {
+                    if writeSinkOp(&mut sw, &g.nodes[u], g.NodeValue(u)) {
+                        s_ops += 1u16
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if ok && s_ops > 0u16 {
+        let sn = sw.Finish()
+        return (sn, s_ops, sn > 0)
+    }
+    return (0, 0u16, false)
+}
+
+func recordSubDelivered(mut hub: &mut ScopedHub, s: usize, sn: usize, s_ops: u16, rev32: u32) {
+    hub.subs[s].last_frame_len = sn
+    hub.subs[s].last_op_count = s_ops
+    hub.subs[s].last_rev = rev32
+    let lslot = hub.subs[s].live_slot
+    if lslot < live.MAX_SUBSCRIPTIONS {
+        let _ = hub.hub.MarkStreaming(lslot)
+    }
+}
+
+func clearSubFrame(mut hub: &mut ScopedHub, s: usize) {
+    hub.subs[s].last_frame_len = 0
+    hub.subs[s].last_op_count = 0u16
+}
+
+func broadcastOverflowResult(mut g: &mut Graph) -> PropagateResult {
+    g.last_frame_len = 0
+    g.last_op_count = 0u16
+    g.last_overflow = true
+    let _ = g.transitionTo(PropState.Idle)
+    return PropagateResult.{ revision: g.revision, invalidated: g.last_invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: g.last_dirty_sinks, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: true }
+}
+
+func broadcastKdbLocalWithOps(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64, batch_ops: []Mutation) -> PropagateResult {
+    let _ = now_ms
+    let _ = g.transitionTo(PropState.Patching)
+    let next_rev = NextRevision(g.revision)
+    let rev32 = (next_rev & 0xffffffffu64) as u32
+    let src_key = g.last_mut_key[0..g.last_mut_key_len as usize]
+    let (frame_len, ops, global_encode_ok) = encodeGlobalFrame(g, rev32)
     if !global_encode_ok || frame_len == 0 {
-        g.last_frame_len = 0
-        g.last_op_count = 0u16
-        g.last_overflow = true
-        let _ = g.transitionTo(PropState.Idle)
-        return PropagateResult.{ revision: g.revision, invalidated: g.last_invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: g.last_dirty_sinks, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: true }
+        return broadcastOverflowResult(g)
     }
     g.last_frame_len = frame_len
     g.last_op_count = ops
-    // 2. Dispatch strictly tenant/role-filtered fused KDB1 frames per subscriber.
+    var sent_subs: usize
+    var total_bytes: usize
+    g.revision = next_rev
+    for s in 0..MAX_SCOPED_SUBS {
+        if !hub.subs[s].active {
+            continue
+        }
+        if hub.subs[s].needs_resync {
+            handleResyncSub(g, hub, s, next_rev, src_key, batch_ops)
+            continue
+        }
+        let (sn, s_ops, ok_s) = stageSubscriberFrame(g, hub, s, rev32, src_key, batch_ops)
+        if ok_s {
+            recordSubDelivered(hub, s, sn, s_ops, rev32)
+            sent_subs += 1
+            total_bytes += sn
+        } else {
+            clearSubFrame(hub, s)
+        }
+    }
+    g.total_broadcast_bytes += total_bytes
+    let _ = g.transitionTo(PropState.Idle)
+    return PropagateResult.{ revision: g.revision, invalidated: g.last_invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: g.last_dirty_sinks, ops_encoded: ops, frame_bytes: frame_len, subscribers_sent: sent_subs, total_bytes_sent: total_bytes, overflow: g.last_overflow }
+}
+
+func broadcastKdbWithOps(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64, batch_ops: []Mutation) -> PropagateResult uses /net:rw {
+    let _ = now_ms
+    let _ = g.transitionTo(PropState.Patching)
+    let next_rev = NextRevision(g.revision)
+    let rev32 = (next_rev & 0xffffffffu64) as u32
+    let src_key = g.last_mut_key[0..g.last_mut_key_len as usize]
+    let (frame_len, ops, global_encode_ok) = encodeGlobalFrame(g, rev32)
+    if !global_encode_ok || frame_len == 0 {
+        return broadcastOverflowResult(g)
+    }
+    g.last_frame_len = frame_len
+    g.last_op_count = ops
     var sent_subs: usize
     var total_bytes: usize
     var ws_buf: [1296]u8
-    if frame_len > 0 {
-        g.revision = next_rev
-        for s in 0..MAX_SCOPED_SUBS {
-            if !hub.subs[s].active {
-                continue
-            }
-            if hub.subs[s].needs_resync {
-                var missed = false
-                for ti in 0..g.topo_count {
-                    let u = g.topo_order[ti]
-                    if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
-                        let st = g.nodes[u].tenant[0..g.nodes[u].tenant_len as usize]
-                        let sr = g.nodes[u].role[0..g.nodes[u].role_len as usize]
-                        let sname = g.nodes[u].name[0..g.nodes[u].name_len as usize]
-                        let starget = g.nodes[u].target[0..g.nodes[u].target_len as usize]
-                        let matched = if batch_ops.len > 0 {
-                            hub.MatchesSinkKeys(s, sname, starget, g.node_op_mask[u], batch_ops)
-                        } else {
-                            hub.MatchesSink(s, sname, starget, src_key)
-                        }
-                        if hub.AllowsSink(s, st, sr) && matched {
-                            missed = true
-                            break
-                        }
-                    }
-                }
-                if missed {
-                    hub.RecordDroppedRev(s, next_rev)
-                }
-                continue
-            }
-            var sw: kdb.Writer
-            var s_ops: u16
-            var sub_encode_ok = sw.Init(hub.subs[s].last_frame[..]) && sw.SetRevision(rev32)
-            if sub_encode_ok {
-                for ti in 0..g.topo_count {
-                    let u = g.topo_order[ti]
-                    if g.dirty[u] && g.nodes[u].kind == NodeKind.ViewSink {
-                        if !CanAppendBatchOp(s_ops as u64, MAX_BATCH_OPS as u64) {
-                            break
-                        }
-                        let st = g.nodes[u].tenant[0..g.nodes[u].tenant_len as usize]
-                        let sr = g.nodes[u].role[0..g.nodes[u].role_len as usize]
-                        let sname = g.nodes[u].name[0..g.nodes[u].name_len as usize]
-                        let starget = g.nodes[u].target[0..g.nodes[u].target_len as usize]
-                        let matched = if batch_ops.len > 0 {
-                            hub.MatchesSinkKeys(s, sname, starget, g.node_op_mask[u], batch_ops)
-                        } else {
-                            hub.MatchesSink(s, sname, starget, src_key)
-                        }
-                        if hub.AllowsSink(s, st, sr) && matched {
-                            if writeSinkOp(&mut sw, &g.nodes[u], g.NodeValue(u)) {
-                                s_ops += 1u16
-                            } else {
-                                sub_encode_ok = false
-                                break
-                            }
-                        }
-                    }
-                }
-            }
-            if sub_encode_ok && s_ops > 0u16 {
-                let sn = sw.Finish()
-                if sn > 0 {
-                    var delivered = true
-                    if hub.subs[s].fd >= 0 {
-                        let wn = live.EncodeWSPatch(ws_buf[..], hub.subs[s].last_frame[0..sn])
-                        if wn == text.Bad() {
-                            delivered = false
-                        } else {
-                            if !ws.Send(hub.subs[s].fd, ws_buf[0..wn]) {
-                                delivered = false
-                            }
-                        }
-                    }
-                    if delivered {
-                        hub.subs[s].last_frame_len = sn
-                        hub.subs[s].last_op_count = s_ops
-                        hub.subs[s].last_rev = rev32
-                        sent_subs += 1
-                        total_bytes += sn
-                        let lslot = hub.subs[s].live_slot
-                        if lslot < live.MAX_SUBSCRIPTIONS {
-                            let _ = hub.hub.MarkStreaming(lslot)
-                        }
-                    } else {
-                        hub.subs[s].last_frame_len = 0
-                        hub.subs[s].last_op_count = 0u16
-                    }
+    g.revision = next_rev
+    for s in 0..MAX_SCOPED_SUBS {
+        if !hub.subs[s].active {
+            continue
+        }
+        if hub.subs[s].needs_resync {
+            handleResyncSub(g, hub, s, next_rev, src_key, batch_ops)
+            continue
+        }
+        let (sn, s_ops, ok_s) = stageSubscriberFrame(g, hub, s, rev32, src_key, batch_ops)
+        if ok_s {
+            var delivered = true
+            if hub.subs[s].fd >= 0 {
+                let wn = live.EncodeWSPatch(ws_buf[..], hub.subs[s].last_frame[0..sn])
+                if wn == text.Bad() {
+                    delivered = false
                 } else {
-                    hub.subs[s].last_frame_len = 0
-                    hub.subs[s].last_op_count = 0u16
+                    if !ws.Send(hub.subs[s].fd, ws_buf[0..wn]) {
+                        delivered = false
+                    }
                 }
-            } else {
-                hub.subs[s].last_frame_len = 0
-                hub.subs[s].last_op_count = 0u16
             }
+            if delivered {
+                recordSubDelivered(hub, s, sn, s_ops, rev32)
+                sent_subs += 1
+                total_bytes += sn
+            } else {
+                clearSubFrame(hub, s)
+            }
+        } else {
+            clearSubFrame(hub, s)
         }
     }
     g.total_broadcast_bytes += total_bytes
@@ -1616,6 +1680,32 @@ func broadcastKdbWithOps(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64
 func broadcastKdb(mut g: &mut Graph, mut hub: &mut ScopedHub, now_ms: u64) -> PropagateResult uses /net:rw {
     var empty: [0]Mutation
     return broadcastKdbWithOps(g, hub, now_ms, empty[..])
+}
+
+// PropagateCommittedLocal runs invalidation, topological recompute, and local
+// KDB1 frame staging without invoking ws.Send (zero host capabilities).
+// Subscribers with fd >= 0 still receive staged frames in last_frame only.
+func PropagateCommittedLocal(mut g: &mut Graph, mut hub: &mut ScopedHub, m: &Mutation, now_ms: u64) -> PropagateResult {
+    g.last_overflow = false
+    guard g.compiled && !g.has_cycle else {
+        return PropagateResult.{ revision: g.revision, invalidated: 0, recomputed: 0, short_circuited: 0, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: false }
+    }
+    let _ = g.transitionTo(PropState.Persisting)
+    let invalidated = invalidate(g, m)
+    var snaps: [32]NodeValSnapshot
+    for i in 0..MAX_NODES {
+        snaps[i].saved = false
+    }
+    let dirty_sinks = recompute(g, m, now_ms, snaps)
+    if dirty_sinks == 0 {
+        return PropagateResult.{ revision: g.revision, invalidated: invalidated, recomputed: g.last_recomputed, short_circuited: g.last_short_circuited, dirty_sinks: 0, ops_encoded: 0u16, frame_bytes: 0, subscribers_sent: 0, total_bytes_sent: 0, overflow: g.last_overflow }
+    }
+    var empty: [0]Mutation
+    let res = broadcastKdbLocalWithOps(g, hub, now_ms, empty[..])
+    if res.overflow {
+        g.rollbackBroadcastOverflow(snaps[..])
+    }
+    return res
 }
 
 // PropagateCommitted runs invalidation, topological recompute, and KDB1 dispatch
@@ -1639,7 +1729,7 @@ func PropagateCommitted(mut g: &mut Graph, mut hub: &mut ScopedHub, m: &Mutation
     }
     let res = broadcastKdb(g, hub, now_ms)
     if res.overflow {
-        g.restoreNodeSnapshots(snaps[..])
+        g.rollbackBroadcastOverflow(snaps[..])
     }
     return res
 }
@@ -1662,7 +1752,7 @@ func CommitAndPropagate(cfg: &deltadb.Config, mut g: &mut Graph, mut hub: &mut S
     }
     let res = broadcastKdb(g, hub, now_ms)
     if res.overflow {
-        g.restoreNodeSnapshots(snaps[..])
+        g.rollbackBroadcastOverflow(snaps[..])
     }
     return res
 }
