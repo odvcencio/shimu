@@ -1,10 +1,10 @@
 # Compiler gaps
 
-Status verified against **Kuda `v0.25.0`** (`bf16be6e`, including Waves A–E `#702`–`#706`) and **DeltaDB `v0.9.0`** (`5934d02`) on Linux amd64.
+Status verified against **Kuda `v0.25.0`** (`bf16be6e`, including Waves A–E `#702`–`#706`) and **DeltaDB `v0.10.0`** (`ee25baa`) on Linux amd64.
 
-**0 legacy compiler gaps remain open on Kuda `v0.25.0`.**
+**0 legacy compiler gaps remain open on Kuda `v0.25.0`.** (Note: Kuda `main` `e524e41` / `#719` enforces transitive `KD4201` `uses /net:rw` on 7 existing `web/graph/` functions — tracked as a follow-up when bumping past `kuda 0.25.0`.)
 
-Recent resolutions in **Kuda `v0.25.0`** (on top of `v0.24.0`–`v0.24.2` and **DeltaDB `v0.9.0`**):
+Recent resolutions in **Kuda `v0.25.0`** (on top of `v0.24.0`–`v0.24.2` and **DeltaDB `v0.9.0`–`v0.10.0`**):
 - **Parallel MIR codegen & per-function cache (`kuda#669`, `kuda#675`):** `--jobs=<N>` / `-j <N>` / `KUDA_JOBS=<N>` and `KDFN1` / `.kfc` content-addressed relocatable function cache.
 - **MIR-lowered `@grad` autodiff & portable `@kernel` (`kuda#668`, `kuda#670`):** compile-time reverse-mode SSA AD (`@grad_of`, `@value_and_grad`) and cross-GPU `--target=ptx|wgsl|metal|spirv`.
 - **Browser OpenPBR & 4 MiB module cap (`kuda#690`, `kuda#696`):** expanded browser module limit without enlarging native IR buffers, plus 1440p WebGPU terrain/OpenPBR upgrades.
@@ -15,6 +15,7 @@ Recent resolutions in **Kuda `v0.25.0`** (on top of `v0.24.0`–`v0.24.2` and **
 - **Native builtins (`kuda#552`):** `net.local_addr`, descriptor-relative no-follow `fs.remove_all`, and `os.arg`.
 - **`kuda verify` signed integer params & guarded arithmetic (`kuda#552`, `kuda#554`, `kuda#555`):** `i8`..`i64`/`isize`, sound subgraph isolation, `vb_new`/`vb_same` guarded-interning soundness (matching `guarded` state while keeping literal constants unguarded), and `vb_finite` compound bounds fix.
 - **`PKG_CAP_GPU_RW` & `scan_package` queue `2048` (`kuda#548`):** unblocked explicit `[capabilities]` with `/gpu:rw` in `web/cgi/gpuworker/kuda.toml` and eliminated `KD5012` on large packages.
+- **DeltaDB `v0.10.0` (`deltadb#39`/`#40`):** independent embedded contexts, `extraSeq`/`extraCommitted` checkpoint mutation tracking, atomic CRC-32C table init, overflow revision bumps, and `SearchOpen` segment cleanup on error.
 - **DeltaDB `v0.9.0` (`deltadb#37`):** broke `SearchFlush` ↔ `SearchCompact` recursion, added fail-closed capacity-checked indexing with rollback and `IndexDocChecked`, isolated `cmd/deltadbd/kuda.toml`, and enabled `EMBEDDED_MAX_DOC_LEN = 32768` in `web/store/embedded`.
 
 The [documentation site](site/README.md), `examples/kdm_app`, `examples/markup`, `examples/shimu-app`, and Shimu's Cycle 1–4 packages all build, verify, and test cleanly with native Kuda.

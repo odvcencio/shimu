@@ -25,7 +25,12 @@ The same language also reaches the browser as WebAssembly, so games, 3D scenes a
 
 ### Platform highlights
 
-Built and verified on **Kuda `v0.25.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.9.0`**.
+Built and verified on **Kuda `v0.25.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.10.0`** (`ee25baa`). Layer 3 (`game/`, `animation/`, `audio/`, `input/`) stays in Shimu.
+
+- **Zero-WebView pure-GPU reactive UI ([`desktop/gpu_ui`](desktop/gpu_ui), [`examples/native_gpu_app`](examples/native_gpu_app)):** Declarative Layer-1 UI (`UiScene`, `UiCard`, `UiButton`, `UiBadge`, `UiText`, `UiViewport3D`) driven by `shimu.web.graph.Graph` DAG and rendered in a single 28,208 B SPIR-V 1.3 compute pass (raymarched 3D orb + horizon grid + bitmap glyph atlas). Builds to `196K` `--direct-display` (`kuda 0.25.0`) and `224K` `--wayland-display` (Kuda `main`, zero `libxcb.so.1`).
+- **Pure-GPU Vulkan desktop host ([`desktop/native`](desktop/native), `#162`):** Replaces the CPU X11 host with pure-GPU Vulkan presentation for Wayland (`--wayland-display` on Kuda `main`) and direct/headless surfaces (`--direct-display` on `kuda 0.25.0`).
+- **Playwright-class zero-Chrome Mèo E2E DSL ([`web/browsertest/meo_dsl.kd`](web/browsertest/meo_dsl.kd), `#165`):** Drives evolved Mèo `--mcp 127.0.0.1:0` and `--renderer software --shot` with caller-owned `MeoScratch` (30–123 KiB fiber stacks), logical joined A11y & sliding-window text streaming, atomic sibling-staged PNG writes, pure-Kuda RGB8/RGBA8 `imagepipe` + `imgdiff` diffing, and zero `/rand:ro` or `/fs:rw` capabilities.
+- **Owned DeltaDB store, watch & strict sealed releases (`#163`, `#164`):** `web/store/owned`, `web/graph/watch`, `@store embedded watch` pinned to `deltadb@v0.10.0` (zero `KUDA_REPLACE`), `shimu release --seal=strict --embed-assets` (`linux/amd64`, [`docs/RELEASE.md`](docs/RELEASE.md)), shared `scene3d/rosette` + `desktop/presenter` + `examples/native_stage`, and glTF quantized attrs & morph/sparse support.
 
 - **WebGPU CGI viewport chrome ([`web/cgi`](web/cgi/README.md), [`examples/cgi_studio`](examples/cgi_studio/README.md), `--template cgi`):** Thin web delivery layer over Kuda `std.render` serving `/`, `/cgi_viewport.js`, `/api/render/frame` (RGBA8 AOVs, ACES 2.0 / AgX / PBR Neutral, EV), `/api/render/exr` (6-part OpenEXR 2.0+), `/api/gpu/descriptor`, `/api/gpu/wgsl`, binary `std430` buffers (`/api/gpu/buf/{meta,bvh,tri,mat,light,env}`), and pose-aware `std.stage` provenance picks (`/api/pick`).
 - **Zero-glue reactive `.kdm` ([`web/split`](web/split/README.md), [`examples/reactive_kdm`](examples/reactive_kdm/README.md), `--template reactive`):** `shimu split` compiles single-file `.kdm` components (`@query`, `@derive`, `@action`, `@live`, `@optimistic`) into 7 capability-gated artifacts (`static_gen.kd`, `server_gen.kd`, `browser/island_gen.kd`, `wasm_gen.kd`, `stage_manifest_gen.kd`, `split_manifest.json`, `graph_gen.kd`) with SMT-proved capability-escape, symbol-leak, and reactive-binding guards.
@@ -197,7 +202,7 @@ Everything a template does comes from ordinary Kuda packages, and you can use ea
 
 ```toml
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.12.0"
+shimu = "github.com/odvcencio/shimu@v0.13.0"
 
 [replace]
 "github.com/odvcencio/shimu" = "../shimu"
