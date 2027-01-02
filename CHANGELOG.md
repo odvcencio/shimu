@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.13.0 (2027-01-01)
+
+Built and verified on **Kuda `v0.25.0`** (`bf16be6e`; `--wayland-display` opt-in also verified on Kuda `main` `e524e41` / `#722`) and **DeltaDB `v0.10.0`** (`ee25baa`, PR `#39`/`#40`). Stays on `0.x` until Kuda reaches `v1.0.0`.
+
+**Decision locked:** Layer 3 (`game/`, `animation/`, `audio/`, `input/`) stays in Shimu.
+
+### Added
+- **Zero-WebView pure-GPU reactive UI (`#166`, `ab2a3f1`):** added Layer-1 `desktop/gpu_ui` (packed 8×8 ASCII glyph atlas, SDF rounded cards/buttons/badges, `HitTest` / hover / focus-loss cancellation, `shimu.web.graph.Graph` DAG with zero-TTL in-memory queries and batched `PropagateBatchCommitted` dirty sinks, 28,208 B SPIR-V 1.3 grid-stride compute shader with raymarched 3D orb + occluded satellite + horizon grid) and `examples/native_gpu_app` ("Shimu Native GPU Cockpit", `196K` `--direct-display` / `224K` `--wayland-display`, live WSLg verified).
+- **Pure-GPU Vulkan Wayland/Direct presentation (`#162`, `209ae641` & `Kuda #722`, `c84912a3`):** replaced CPU X11 host in `desktop/native/` with pure-GPU Vulkan presentation (`--direct-display` default on `kuda 0.25.0`; `--wayland-display` opt-in on Kuda `main`, linking only `libvulkan.so.1` + `libwayland-client.so.0` with zero `libxcb.so.1`).
+- **Playwright-class zero-Chrome Mèo E2E DSL (`#165`, `704d228`):** added `web/browsertest/meo_dsl.kd` and `meo_dsl_test.kd` over Mèo's `--mcp 127.0.0.1:0` HTTP server and software renderer (`MeoSession`, caller-owned `MeoScratch` keeping fiber stacks at 30–123 KiB, logical joined A11y & sliding-window text streaming, atomic sibling-staged PNG writes, pure-Kuda RGB8/RGBA8 `imagepipe` + `imgdiff` diffing up to 1280×800, zero `/rand:ro`, zero `/fs:rw`).
+- **Owned DeltaDB store & reactive graph watch (`#164`, `b97c635`):** added `web/store/owned` and `web/graph/watch` plus `@store embedded watch` codegen in `web/split/`, detaching live WebSocket `fd`s until `CheckpointAt` succeeds, rejecting `db_poisoned` search reads (`503 store_poisoned`), verifying `watch.protocol` and generated `handler.protocol.spec`, and pinning all 11 `kuda.toml` manifests to `deltadb@v0.10.0` (zero `KUDA_REPLACE`).
+- **Strict sealed releases & shared Rosette stage (`#163`, `1f48e78`):** added `shimu release --seal=strict --embed-assets` (`linux/amd64`, resolved `out`/`sbom` safety checks, native `verify-receipt` cross-check, `docs/RELEASE.md`), shared `scene3d/rosette` + `desktop/presenter` + `examples/native_stage`, and glTF quantized attribute, morph, and sparse support (`scene3d/gltf`, `web/client/browser/gltf_bridge.kd`).
+
+### Changed
+- **DeltaDB `v0.10.0` upgrade (`ee25baa`, `deltadb#39`/`#40`):** independent embedded contexts, `extraSeq`/`extraCommitted` checkpoint mutation tracking, atomic CRC-32C table init, overflow revision bumps, and `SearchOpen` segment cleanup on error. Bumped remaining `deltadb@v0.9.0` template/doc/test references to `v0.10.0` and all Shimu manifests to `0.13.0`.
+
+### Known notes
+- Kuda `main` (`e524e41`, `#719`) enforces transitive `KD4201` (`uses /net:rw`) on 7 existing `web/graph/` functions (follow-up when bumping past `kuda 0.25.0`).
+- Pre-existing GitHub Actions Chrome 156 fallback flake in `examples/html_in_3d/html_in_3d_test.kd:700` (W3C mode passes on GH and both modes pass locally).
+
 ## v0.12.0 (2027-01-01)
 
 Built and verified on **Kuda `v0.25.0`** (`bf16be6e`, hardening Waves A–E `#702`–`#706`) and **DeltaDB `v0.9.0`** (`5934d02`). Stays on `0.x` until Kuda reaches `v1.0.0`.

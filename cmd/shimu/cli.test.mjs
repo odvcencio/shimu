@@ -802,7 +802,7 @@ test("embedded template scaffolds, tests, builds, serves BM25 search, and passes
   assert.ok(existsSync(join(dir, "main.kd")))
   assert.ok(existsSync(join(dir, "embedded_test.kd")))
   assert.ok(existsSync(join(dir, "pages/app.kdm")))
-  assert.match(readFileSync(join(dir, "kuda.toml"), "utf8"), /deltadb = "github\.com\/odvcencio\/deltadb@v0\.9\.0"/)
+  assert.match(readFileSync(join(dir, "kuda.toml"), "utf8"), /deltadb = "github\.com\/odvcencio\/deltadb@v0\.10\.0"/)
   assert.match(readFileSync(join(dir, "kuda.toml"), "utf8"), /"\/fs:rw"/)
 
   run(dir, "check")
