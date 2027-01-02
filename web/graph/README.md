@@ -23,7 +23,7 @@ Use `watch` for an app that needs two independent stores or a feed of
 committed changes. Existing `@store embedded` apps can keep using DeltaDB
 v0.9.0. The opt-in packages `web/store/owned` and `web/graph/watch` need
 the newer DeltaDB APIs `TryOpenMemory`, `SubscribeCommitted`,
-`ReadCommitted` and `CheckpointSince`.
+`ReadCommitted`, `ReadChanges`, and `CheckpointAt`.
 Until those APIs ship, configure the local checkout for both the splitter
 and the generated server. Run this from the Shimu checkout.
 
@@ -125,13 +125,14 @@ A change from open to closed can update `active` without reevaluating
 `total`. Each read copies the same committed snapshot even if newer
 writes are pending. Oversized values on watched keys return
 `ERR_RESYNC` without advancing any binding. Unrelated writes cannot
-evict the snapshot. These projections coalesce across checkpoints. Use
-the ordered change feed when every intermediate mutation matters.
+evict the snapshot. These projections coalesce across checkpoints. Use the ordered change feed
+when individual write events matter (within a single `PropagateBatchCommitted`
+call, repeated writes to the same source coalesce in the graph).
 Keep the set, graph and hub together for one store and serialize access.
 The generated page still uses the ordered feed.
 
 For an emitted server in `.split_out`, run
-`kuda verify --protocol web/graph/watch/handler.protocol .split_out`.
+`kuda verify --protocol web/graph/watch/handler.protocol.spec .split_out`.
 This checks session lookup, workspace selection, snapshot and replay
 calls, and the CSRF and role checks before an action. The separate
 `watch.protocol` checks validation, staging, checkpoint, publication and

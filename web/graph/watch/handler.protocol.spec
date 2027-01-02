@@ -9,6 +9,7 @@ args main.RequestOwner req,now
 args watch.CanRoute ownerasu64,gMountedasu64
 args main.EncodeSseReplay state,since_rev,sse_buf[..]
 args main.BuildSnapshotKdbFrame state,snap_kdb[..]
+args main.SearchEmbeddedDocs state,qbuf[0..ql],sresp[..]
 0 return 0
 0 call.main.RequestOwner 9
 9 let.owner=RequestOwner(req,now) 12
@@ -18,6 +19,7 @@ args main.BuildSnapshotKdbFrame state,snap_kdb[..]
 11 return 11
 11 call.main.EncodeSseReplay 11
 11 call.main.BuildSnapshotKdbFrame 11
+11 call.main.SearchEmbeddedDocs 11
 11 call.main.GraphNodeValue 11
 11 call.main.RenderSnapshotJSON 11
 11 guard.auth.Guard 1

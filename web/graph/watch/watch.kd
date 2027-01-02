@@ -5,9 +5,11 @@ pkg shimu.web.graph.watch
 import (
     std.text
     "github.com/odvcencio/deltadb/embed" as dbe
+    shimu.net.ws
     shimu.web.store.embedded
     shimu.web.store.owned
     shimu.web.graph
+    shimu.web.live
 )
 
 const ERR_RESYNC: i32 = 116
@@ -117,15 +119,23 @@ func checkpoint(store: &owned.EmbeddedStore, sub: &Subscription, end: u64) -> !v
 }
 
 // Stage propagation, including the per-recipient KDB1 frames, in private
-// buffers. No observer sees partial graph or hub state on overflow.
+// buffers with live socket descriptors detached so no observer receives an
+// uncommitted WebSocket frame before checkpoint succeeds.
 struct Staged {
     g: graph.Graph,
     hub: graph.ScopedHub,
+    fds: [16]i32,
+    prev_rev: [16]u32,
 }
 
 func stage(g: &graph.Graph, hub: &graph.ScopedHub, batch: &Batch, now: u64, next: &mut Staged) -> !graph.PropagateResult {
     next.g = *g
     next.hub = *hub
+    for s in 0..graph.MAX_SCOPED_SUBS {
+        next.fds[s] = next.hub.subs[s].fd
+        next.prev_rev[s] = next.hub.subs[s].last_rev
+        next.hub.subs[s].fd = -1
+    }
     let result = graph.PropagateBatchCommitted(&mut next.g, &mut next.hub, batch.ops[0..batch.count], now)
     if result.overflow {
         fail embedded.ERR_EMB_FULL
@@ -136,6 +146,18 @@ func stage(g: &graph.Graph, hub: &graph.ScopedHub, batch: &Batch, now: u64, next
 func publish(g: &mut graph.Graph, hub: &mut graph.ScopedHub, next: &Staged) {
     *g = next.g
     * hub = next.hub
+    var ws_buf: [1296]u8
+    for s in 0..graph.MAX_SCOPED_SUBS {
+        let fd = next.fds[s]
+        hub.subs[s].fd = fd
+        if hub.subs[s].active && !hub.subs[s].needs_resync && fd >= 0 && hub.subs[s].last_frame_len > 0 && hub.subs[s].last_rev != next.prev_rev[s] {
+            let wn = live.EncodeWSPatch(ws_buf[..], hub.subs[s].last_frame[0..hub.subs[s].last_frame_len])
+            if wn == text.Bad() || !ws.Send(fd, ws_buf[0..wn]) {
+                hub.subs[s].last_frame_len = 0
+                hub.subs[s].last_op_count = 0u16
+            }
+        }
+    }
 }
 
 // Call at a write boundary. A caller managing its own writes can pass an
