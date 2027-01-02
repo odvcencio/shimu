@@ -51,7 +51,7 @@ To rebuild either WebGPU demo alone, choose a fresh output name and use the corr
 ```sh
 mkdir -p dist
 kuda run scene/selena -- dist/selena-assets
-kuda build --target=webgpu --assets dist/selena-assets --motion scene/selena/motion.kd -o dist/rosette.html ../scene3d/shaders/sample_graph.sel
+kuda build --target=webgpu --assets dist/selena-assets --motion ../scene3d/rosette/motion.kd -o dist/rosette.html ../scene3d/shaders/sample_graph.sel
 kuda run scene/flight -- dist/flight-assets
 kuda build --target=webgpu --assets dist/flight-assets --motion scene/flight/motion.kd -o dist/flight.html scene/flight/graph.sel
 ```

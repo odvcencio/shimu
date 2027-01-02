@@ -320,11 +320,15 @@ kd_loadQueue=kd_result.catch(((kd_ignored)=>{
 return kd_result;
 }
 );
-const kd_evalSkin=((kd_slot,kd_clipA,kd_timeA,kd_loopA,kd_givenClipB,kd_givenTimeB,kd_givenLoopB,kd_givenBlend)=>{
+const kd_evalSkin=((kd_slot,kd_clipA,kd_timeA,kd_loopA,kd_givenClipB,kd_givenTimeB,kd_givenLoopB,kd_givenBlend,kd_givenSkin)=>{
 const kd_clipB=((kd_givenClipB===(void 0))?0:kd_givenClipB);
 const kd_timeB=((kd_givenTimeB===(void 0))?0:kd_givenTimeB);
 const kd_loopB=((kd_givenLoopB===(void 0))?0:kd_givenLoopB);
 const kd_blend=((kd_givenBlend===(void 0))?0:kd_givenBlend);
+const kd_skin=((kd_givenSkin===(void 0))?0:kd_givenSkin);
+if(((!kd_env.Number.isInteger(kd_skin))||(kd_skin<0))){
+((e)=>{throw e})(new (kd_env.RangeError)("skin index must be a non-negative integer"));
+}
 if(kd_disposed){
 return 0;
 }
@@ -334,7 +338,10 @@ return 0;
 }
 const kd_palPtr=(kd_palettesPtr+(kd_slot*kd_JOINT_PALETTE_BYTES));
 if((kd_native&&((typeof kd_wasmExports.EvalSkinBlended)==="function"))){
-return kd_env.Number(kd_wasmExports.EvalSkinBlended(kd_entry.glbPtr,kd_entry.glbLength,kd_entry.assetPtr,kd_env.BigInt(0),(kd_clipA>>>0),kd_timeA,(kd_loopA?1:0),(kd_clipB>>>0),kd_timeB,(kd_loopB?1:0),kd_blend,kd_palPtr,(kd_MAX_JOINTS*16)));
+return kd_env.Number(kd_wasmExports.EvalSkinBlended(kd_entry.glbPtr,kd_entry.glbLength,kd_entry.assetPtr,kd_env.BigInt(kd_skin),(kd_clipA>>>0),kd_timeA,(kd_loopA?1:0),(kd_clipB>>>0),kd_timeB,(kd_loopB?1:0),kd_blend,kd_palPtr,(kd_MAX_JOINTS*16)));
+}
+if((kd_skin!==0)){
+((e)=>{throw e})(new (kd_env.RangeError)("legacy gltf_eval_skin supports only skin index 0"));
 }
 if(((typeof kd_wasmExports.gltf_eval_skin)!=="function")){
 return 0;

@@ -139,8 +139,11 @@ func strictCollect(dir: []u8, depth: usize, cfg: &mut release.ReleaseConfig) -> 
     return true
 }
 
-// Unused --embed inputs are omitted by Kuda. Map each public file only
-// during the byte check. The compiler's 16 MiB limit also bounds this view.
+// Unused --embed inputs are omitted by Kuda. Kuda 0.25.0 does not expose an
+// embedded-resource manifest in verify-receipt, so Shimu maps each public
+// file and verifies its exact bytes appear in the executable (within the
+// compiler's 16 MiB input limit). Tiny files whose bytes already appear in
+// code, literals or proof JSON may match without a dedicated embed section.
 func strictIncluded(image: []u8, path: []u8, size: u64) -> bool uses /fs:ro {
     guard size > 0 && size <= 16777216 else {
         return false
@@ -212,6 +215,54 @@ func strictContainsAsset(rec: &release.ReleaseReceipt, path: []u8) -> bool {
     return false
 }
 
+func strictSealMatchesNative(sealDoc: []u8, nativeDoc: []u8) -> bool {
+    guard strictDocument(sealDoc) && strictDocument(nativeDoc) else {
+        return false
+    }
+    let keys: [5][]u8 = [b"format", b"platform", b"mode", b"file_writes", b"facts_sha256"]
+    for key in keys {
+        let a = strictField(sealDoc, key)
+        let b = strictField(nativeDoc, key)
+        guard a.len > 0 && text.Equal(a, b) else {
+            return false
+        }
+    }
+    let usesA = strictField(sealDoc, b"main_uses")
+    let usesB = strictField(nativeDoc, b"main_uses")
+    guard usesA.len > 0 && text.Equal(usesA, usesB) else {
+        return false
+    }
+    let capA = strictField(sealDoc, b"capabilities")
+    let capB = strictField(nativeDoc, b"capabilities")
+    guard capA.len > 0 && text.Equal(capA, capB) else {
+        return false
+    }
+    let verA = strictField(sealDoc, b"verification")
+    let verB = strictField(nativeDoc, b"verification")
+    guard verA.len > 0 && text.Equal(verA, verB) else {
+        return false
+    }
+    return true
+}
+
+func strictFactsDigestMatchesNative(factsPath: []u8, nativeDoc: []u8) -> bool uses /fs:ro {
+    var expected: [32]u8
+    var actual: [32]u8
+    var hexBuf: [64]u8
+    var hexLen: usize
+    var factsSize: u64
+    guard releaseCmdReadStrField(nativeDoc, b"facts_sha256", hexBuf[..], &mut hexLen) && hexLen == 64 else {
+        return false
+    }
+    guard releaseCmdDecodeHex32(hexBuf[0..hexLen], expected[..]) else {
+        return false
+    }
+    guard release.HashFileSHA256(factsPath, actual[..], &mut factsSize) else {
+        return false
+    }
+    return text.Equal(actual[..], expected[..])
+}
+
 func strictCheck(opts: &ReleaseCmdOpts, rec: &release.ReleaseReceipt, compiler: []u8) -> bool uses /fs:ro, /env:ro, /proc:exec {
     let bin = rec.binary_path[0..rec.binary_path_len]
     guard rec.sealed && rec.seal_requested && rec.seal_supported && bin.len + 12 <= release.MAX_PATH_LEN && !bin.as_str().starts_with("-") else {
@@ -220,6 +271,15 @@ func strictCheck(opts: &ReleaseCmdOpts, rec: &release.ReleaseReceipt, compiler: 
     guard strictRequireNative(opts, compiler, bin, rec.platform[0..rec.platform_len]) else {
         return false
     }
+    // strictRequireNative leaves the verified JSON in gReleaseCmdProcBuf; copy
+    // it out before subsequent checks can touch any scratch buffer.
+    let parsedNative = json.ReadValue(gReleaseCmdProcBuf[..], 0)
+    guard parsedNative.err == 0 && parsedNative.val.end > 0 && parsedNative.val.end <= 16384 else {
+        return false
+    }
+    var nativeCopy: [16384]u8
+    let nativeLen = text.Put(nativeCopy[..], 0, gReleaseCmdProcBuf[0..parsedNative.val.end])
+    let nativeDoc = nativeCopy[0..nativeLen]
     var facts: [192]u8
     var proofs: [192]u8
     var seal: [192]u8
@@ -227,6 +287,13 @@ func strictCheck(opts: &ReleaseCmdOpts, rec: &release.ReleaseReceipt, compiler: 
     let b = strictPath(bin, b".proofs.json", proofs[..])
     let c = strictPath(bin, b".seal.json", seal[..])
     guard strictContainsAsset(rec, facts[0..a]) && strictContainsAsset(rec, proofs[0..b]) && strictContainsAsset(rec, seal[0..c]) else {
+        return false
+    }
+    guard strictFactsDigestMatchesNative(facts[0..a], nativeDoc) else {
+        return false
+    }
+    let rdSeal = releaseCmdReadAll(seal[0..c], strictProof[..])
+    guard rdSeal.err == 0 && strictSealMatchesNative(strictProof[0..rdSeal.val], nativeDoc) else {
         return false
     }
     let rd = releaseCmdReadAll(facts[0..a], gReleaseCmdFactsBuf[..])
@@ -278,9 +345,27 @@ func strictCheck(opts: &ReleaseCmdOpts, rec: &release.ReleaseReceipt, compiler: 
 
 func strictProject(opts: &ReleaseCmdOpts, bin: []u8, cwd: []u8) -> bool uses /fs:ro {
     // A strict run owns a new bundle directory and never overwrites an
-    // earlier release. Keep the signing key outside the entire source tree.
+    // earlier release. Resolve both the raw and normalized output path so
+    // `newparent/../existing` or symlinked parents cannot alias an existing dir.
+    // Keep the signing key outside the entire source tree.
     let out = opts.outDir[0..opts.outDirLen]
     guard out.len > 0 && out[0] != 45 && !releaseCmdEntryExists(out) else {
+        return false
+    }
+    var outNorm: [4096]u8
+    var hit = false
+    let outTrim = if out.len > 1 && out[out.len - 1] == 47u8 {
+        out[0..out.len - 1]
+    } else {
+        out
+    }
+    let outN = releaseCmdRealpath(outTrim, cwd, true, b"", &mut hit, outNorm[..])
+    guard outN > 0 && !releaseCmdEntryExists(outNorm[0..outN]) else {
+        return false
+    }
+    var outLex: [4096]u8
+    let outLexN = releaseCmdNormalizePath(out, outLex[..])
+    guard outLexN > 0 && !releaseCmdEntryExists(outLex[0..outLexN]) else {
         return false
     }
     if opts.hasSbom {
@@ -298,12 +383,26 @@ func strictProject(opts: &ReleaseCmdOpts, bin: []u8, cwd: []u8) -> bool uses /fs
         guard !releaseCmdEntryExists(sbom) && !releaseCmdPathMatchesAny(sbom, reserved[..], reserved.len, cwd) else {
             return false
         }
+        // Reject SBOM paths inside `public/` so release generation never
+        // introduces an unembedded asset that invalidates strict verification.
+        var sbomNorm: [4096]u8
+        var pubNorm: [4096]u8
+        var sbomHit = false
+        var pubHit = false
+        let sbomN = releaseCmdRealpath(sbom, cwd, true, b"", &mut sbomHit, sbomNorm[..])
+        let pubN = releaseCmdRealpath(b"public", cwd, true, b"", &mut pubHit, pubNorm[..])
+        guard sbomN > 0 && pubN > 0 else {
+            return false
+        }
+        guard !text.Equal(sbomNorm[0..sbomN], pubNorm[0..pubN]) && !releaseCmdIsStrictDirPrefix(pubNorm[0..pubN], sbomNorm[0..sbomN]) else {
+            return false
+        }
     }
     if opts.sealKeyLen > 0 {
         let key = opts.sealKey[0..opts.sealKeyLen]
-        var hit = false
+        var keyHit = false
         var norm: [4096]u8
-        let n = releaseCmdRealpath(key, cwd, true, b"", &mut hit, norm[..])
+        let n = releaseCmdRealpath(key, cwd, true, b"", &mut keyHit, norm[..])
         guard n > 0 && !releaseCmdIsStrictDirPrefix(cwd, norm[0..n]) && fs.readlink(key.as_str(), gReleaseCmdLinkBuf[..]).err == 22 else {
             return false
         }

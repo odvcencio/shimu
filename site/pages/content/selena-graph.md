@@ -18,7 +18,7 @@ cd site
 mkdir -p dist
 kuda test scene/selena
 kuda run scene/selena -- dist/selena-assets
-kuda build --target=webgpu --assets dist/selena-assets --motion scene/selena/motion.kd -o dist/rosette.html ../scene3d/shaders/sample_graph.sel
+kuda build --target=webgpu --assets dist/selena-assets --motion ../scene3d/rosette/motion.kd -o dist/rosette.html ../scene3d/shaders/sample_graph.sel
 ```
 
 Open `dist/rosette.html` in a WebGPU browser. Drag to orbit and scroll to zoom. To serve it from localhost, use the [site build](/docs/testing-ci#build-this-site) and visit `/selena.html`.
@@ -41,7 +41,7 @@ To build the refraction view alone, add `refract` after the asset directory when
 
 ```sh
 kuda run scene/selena -- dist/selena-assets refract
-kuda build --target=webgpu --assets dist/selena-assets --motion scene/selena/motion.kd -o dist/refract.html ../scene3d/shaders/sample_graph.sel
+kuda build --target=webgpu --assets dist/selena-assets --motion ../scene3d/rosette/motion.kd -o dist/refract.html ../scene3d/shaders/sample_graph.sel
 ```
 
 ## Follow the buffers
@@ -70,7 +70,7 @@ pass arrange = compute sample_pass.place(frame: view, ranges: span,
 
 ## Change one detail
 
-In `site/scene/selena/motion.kd`, find this line inside `Animate`.
+In `scene3d/rosette/motion.kd`, find this line inside `Animate`.
 
 ```kuda
 putFloat(view, 120, 0.09)

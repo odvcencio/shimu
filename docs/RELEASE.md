@@ -2,8 +2,8 @@
 
 Use `shimu release --seal=strict` to check a native application, bundle
 its verification report and require a matching Kuda receipt. The profile
-supports Linux amd64 and arm64. Use `--seal` for the existing general
-release flow.
+currently supports Linux amd64 (`linux/arm64` sealing is not yet enabled
+in `desktopBuildLayout`). Use `--seal` for the existing general release flow.
 
 ## Try a stdout-only app
 
@@ -21,7 +21,7 @@ version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.11.0"
+shimu = "github.com/odvcencio/shimu@v0.12.0"
 
 [targets]
 enabled = ["bin"]
@@ -93,15 +93,19 @@ kuda verify-receipt --require-facts --require-ct --require-rt --json dist/app.Ap
   `--embed shimu.proofs=<placeholder-file>` to Kuda along with the asset
   bindings.
 - If `public/` exists, specify `--embed-assets`. Every nonempty regular
-  file must appear in the executable. Reference each file by its public
-  path with `@embed_str` or `@embed_bytes`. Keep credentials outside
-  `public/`. Hidden entries, symbolic links and unsupported file types
-  fail the build. The limits are 29 public files, four nested directory
-  levels, and 16 MiB of combined Kuda inputs including the proof report.
+  file must appear in the executable. Reference each file by its public path with `@embed_str` or `@embed_bytes`.
+  Kuda 0.25.0 does not emit an embedded-resource manifest in
+  `verify-receipt`, so Shimu checks that each file's exact bytes appear in the
+  executable (tiny files whose bytes already appear in code, literals or proof
+  JSON can match by substring). Keep credentials outside `public/`. Hidden
+  entries, symbolic links and unsupported file types fail the build. The
+  limits are 29 public files, four nested directory levels, and 16 MiB of
+  combined Kuda inputs including the proof report. Do not place `--sbom`
+  inside `public/`.
 - The build uses `--seal=strict --facts`. Shimu checks the strict
   receipt, target platform, denied or scoped file writes, verified
-  constant-time and realtime functions, the facts digest and an explicit
-  allocation-free fact for the entry point. Use
+  constant-time and realtime functions, the facts digest, matching `.seal.json`
+  sidecar fields and an explicit allocation-free fact for the entry point. Use
   `@assert_fact(allocates == none)` to enforce that condition at compile
   time too. Reports are limited to 64 KiB for proofs and 1 MiB for facts.
 - Keep the original directory layout for offline Shimu verification.
