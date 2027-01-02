@@ -1855,3 +1855,116 @@ test "identical SourceKey write keeps previously-invalid sibling query and deriv
     assert(!g.dirty[d_sa_bad])
     assert(g.node_op_mask[d_sa_bad] == 0u64)
 }
+
+func pureLocalBatchHelper(mut g: &mut Graph, mut hub: &mut ScopedHub, ops: []Mutation, now_ms: u64) -> PropagateResult {
+    return PropagateBatchCommittedLocal(g, hub, ops, now_ms)
+}
+
+test "PropagateBatchCommittedLocal matches PropagateBatchCommitted and stages fd>=0 without ws.Send" {
+    var ga: Graph
+    var ha: ScopedHub
+    ga.Init()
+    ha.Init()
+    let sa1 = ga.AddSourceKey(b"src_a", b"bl:a", false).val
+    let sa2 = ga.AddSourceKey(b"src_b", b"bl:b", false).val
+    let qa1 = ga.AddQueryNode(b"qa", sa1, b"GET bl:a", 0u64).val
+    let qa2 = ga.AddQueryNode(b"qb", sa2, b"GET bl:b", 0u64).val
+    let da = ga.AddDerivedNode(b"dsum", DERIVE_SUM_I64).val
+    let ska = ga.AddViewSink(b"sink_sum", b"el-sum", kdb.KDB_TEXT, b"", b"t1", b"r1").val
+    assert(ga.AddEdge(qa1, da) && ga.AddEdge(qa2, da) && ga.AddEdge(da, ska) && ga.Compile())
+    let sub_a = ha.Subscribe(b"bl:", b"el-sum", live.MATCH_PREFIX, b"t1", b"r1", -1).val
+    var gb: Graph
+    var hb: ScopedHub
+    gb.Init()
+    hb.Init()
+    let sb1 = gb.AddSourceKey(b"src_a", b"bl:a", false).val
+    let sb2 = gb.AddSourceKey(b"src_b", b"bl:b", false).val
+    let qb1 = gb.AddQueryNode(b"qa", sb1, b"GET bl:a", 0u64).val
+    let qb2 = gb.AddQueryNode(b"qb", sb2, b"GET bl:b", 0u64).val
+    let db = gb.AddDerivedNode(b"dsum", DERIVE_SUM_I64).val
+    let skb = gb.AddViewSink(b"sink_sum", b"el-sum", kdb.KDB_TEXT, b"", b"t1", b"r1").val
+    assert(gb.AddEdge(qb1, db) && gb.AddEdge(qb2, db) && gb.AddEdge(db, skb) && gb.Compile())
+    let sub_b = hb.Subscribe(b"bl:", b"el-sum", live.MATCH_PREFIX, b"t1", b"r1", -1).val
+    let sub_fd = hb.Subscribe(b"bl:", b"el-sum", live.MATCH_PREFIX, b"t1", b"r1", 9999).val
+    var ops: [3]Mutation
+    ops[0] = NewKvSet(b"bl:a", b"10")
+    ops[1] = NewKvSet(b"bl:b", b"25")
+    ops[2] = NewKvSet(b"bl:a", b"17")
+    let ra = PropagateBatchCommitted(&mut ga, &mut ha, ops[..], 100u64)
+    let rb = pureLocalBatchHelper(&mut gb, &mut hb, ops[..], 100u64)
+    assert(ra.revision == rb.revision && ra.revision == 1u64)
+    assert(ra.invalidated == rb.invalidated)
+    assert(ra.recomputed == rb.recomputed)
+    assert(ra.short_circuited == rb.short_circuited)
+    assert(ra.dirty_sinks == rb.dirty_sinks)
+    assert(ra.ops_encoded == rb.ops_encoded)
+    assert(ra.frame_bytes == rb.frame_bytes)
+    assert(!rb.overflow && rb.subscribers_sent == 2)
+    assert(rb.total_bytes_sent == ra.total_bytes_sent * 2)
+    assert(text.Equal(ha.LastFrame(sub_a), hb.LastFrame(sub_b)))
+    assert(text.Equal(ha.LastFrame(sub_a), hb.LastFrame(sub_fd)))
+    assert(text.Equal(gb.NodeValue(db), b"42"))
+    assert(gb.state == PropState.Idle)
+}
+
+test "PropagateBatchCommittedLocal broadcast overflow preserves pre-invalidation query_valid" {
+    var g: Graph
+    var h: ScopedHub
+    g.Init()
+    h.Init()
+    let sk = g.AddSourceKey(b"sk", b"bov:k", false).val
+    let q = g.AddQueryNode(b"q", sk, b"GET bov:k", 0u64).val
+    var i: usize
+    while i < 9 {
+        var name: [16]u8
+        var target: [16]u8
+        let nl = copyBytes(name[..], b"bs")
+        let nlen = nl + formatUsize(i, name[nl..name.len])
+        let tl = copyBytes(target[..], b"bt")
+        let tlen = tl + formatUsize(i, target[tl..target.len])
+        let s = g.AddViewSink(name[0..nlen], target[0..tlen], kdb.KDB_TEXT, b"", b"", b"").val
+        assert(g.AddEdge(q, s))
+        i += 1
+    }
+    assert(g.Compile())
+    assert(h.Subscribe(b"bov:", b"bt0", live.MATCH_PREFIX, b"", b"", -1).is_some())
+    assert(g.SeedValue(q, b"seedvalue", 1u64))
+    assert(g.IsQueryValid(q, 1u64))
+    var big: [120]u8
+    for bi in 0..120 {
+        big[bi] = 90u8
+    }
+    var ops: [1]Mutation
+    ops[0] = NewKvSet(b"bov:k", big[..])
+    let r = PropagateBatchCommittedLocal(&mut g, &mut h, ops[..], 10u64)
+    assert(r.overflow)
+    assert(g.IsQueryValid(q, 10u64))
+    assert(text.Equal(g.NodeValue(q), b"seedvalue"))
+    assert(g.state == PropState.Idle)
+}
+
+test "PropagateBatchCommittedLocal derived overflow preserves pre-invalidation query_valid" {
+    var g: Graph
+    var h: ScopedHub
+    g.Init()
+    h.Init()
+    let sa = g.AddSourceKey(b"sa", b"bdov:a", false).val
+    let sb = g.AddSourceKey(b"sb", b"bdov:b", false).val
+    let q = g.AddQueryNode(b"q", sa, b"GET bdov:a", 0u64).val
+    let j = g.AddDerivedNode(b"join", DERIVE_CONCAT_PIPE).val
+    let sk = g.AddViewSink(b"sk", b"el", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(q, j) && g.AddEdge(sb, j) && g.AddEdge(j, sk) && g.Compile())
+    var fill100: [100]u8
+    for i in 0..100 {
+        fill100[i] = 66u8
+    }
+    assert(g.SeedValue(sb, fill100[..], 1u64))
+    assert(g.SeedValue(q, b"okbatch", 1u64))
+    assert(g.IsQueryValid(q, 1u64))
+    var ops: [1]Mutation
+    ops[0] = NewKvSet(b"bdov:a", fill100[0..90])
+    let r = PropagateBatchCommittedLocal(&mut g, &mut h, ops[..], 10u64)
+    assert(r.overflow)
+    assert(g.IsQueryValid(q, 10u64))
+    assert(text.Equal(g.NodeValue(q), b"okbatch"))
+}

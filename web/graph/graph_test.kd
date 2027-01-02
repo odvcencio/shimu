@@ -270,3 +270,112 @@ test "derived value overflow fails explicitly without truncating or broadcasting
     assert(g.NodeValue(join).len == 0)
     assert(g.state == PropState.Idle)
 }
+
+func pureLocalPropagateHelper(mut g: &mut Graph, mut hub: &mut ScopedHub, m: &Mutation, now_ms: u64) -> PropagateResult {
+    return PropagateCommittedLocal(g, hub, m, now_ms)
+}
+
+test "PropagateCommittedLocal matches PropagateCommitted and stages fd>=0 without ws.Send" {
+    // Graph A: networked path with fd = -1
+    var ga: Graph
+    var ha: ScopedHub
+    ga.Init()
+    ha.Init()
+    let sa_k = ga.AddSourceKey(b"sk", b"loc:a", false).val
+    let qa = ga.AddQueryNode(b"q", sa_k, b"GET loc:a", 0u64).val
+    let da = ga.AddDerivedNode(b"d", DERIVE_UPPER).val
+    let sink_a = ga.AddViewSink(b"sink", b"el-loc", kdb.KDB_TEXT, b"", b"t1", b"r1").val
+    assert(ga.AddEdge(qa, da) && ga.AddEdge(da, sink_a) && ga.Compile())
+    let sub_a = ha.Subscribe(b"loc:", b"el-loc", live.MATCH_PREFIX, b"t1", b"r1", -1).val
+    // Graph B: pure local path with fd = -1 AND a subscriber with invalid fd = 9999
+    var gb: Graph
+    var hb: ScopedHub
+    gb.Init()
+    hb.Init()
+    let sb_k = gb.AddSourceKey(b"sk", b"loc:a", false).val
+    let qb = gb.AddQueryNode(b"q", sb_k, b"GET loc:a", 0u64).val
+    let db = gb.AddDerivedNode(b"d", DERIVE_UPPER).val
+    let sink_b = gb.AddViewSink(b"sink", b"el-loc", kdb.KDB_TEXT, b"", b"t1", b"r1").val
+    assert(gb.AddEdge(qb, db) && gb.AddEdge(db, sink_b) && gb.Compile())
+    let sub_b = hb.Subscribe(b"loc:", b"el-loc", live.MATCH_PREFIX, b"t1", b"r1", -1).val
+    let sub_fd = hb.Subscribe(b"loc:", b"el-loc", live.MATCH_PREFIX, b"t1", b"r1", 9999).val
+    let m = NewKvSet(b"loc:a", b"hello")
+    let ra = PropagateCommitted(&mut ga, &mut ha, &m, 100u64)
+    let rb = pureLocalPropagateHelper(&mut gb, &mut hb, &m, 100u64)
+    assert(ra.revision == rb.revision)
+    assert(ra.invalidated == rb.invalidated)
+    assert(ra.recomputed == rb.recomputed)
+    assert(ra.short_circuited == rb.short_circuited)
+    assert(ra.dirty_sinks == rb.dirty_sinks)
+    assert(ra.ops_encoded == rb.ops_encoded)
+    assert(ra.frame_bytes == rb.frame_bytes)
+    assert(ra.overflow == rb.overflow && !rb.overflow)
+    assert(rb.subscribers_sent == 2)
+    assert(rb.total_bytes_sent == ra.total_bytes_sent * 2)
+    assert(text.Equal(ha.LastFrame(sub_a), hb.LastFrame(sub_b)))
+    assert(text.Equal(ha.LastFrame(sub_a), hb.LastFrame(sub_fd)))
+    assert(gb.state == PropState.Idle)
+}
+
+test "PropagateCommittedLocal broadcast overflow preserves pre-invalidation query_valid" {
+    var g: Graph
+    var h: ScopedHub
+    g.Init()
+    h.Init()
+    let sk = g.AddSourceKey(b"sk", b"ov:k", false).val
+    let q = g.AddQueryNode(b"q", sk, b"GET ov:k", 0u64).val
+    // Attach 9 sinks with 120-byte values (> MAX_FRAME_LEN 1024) to trigger broadcast encoding overflow.
+    var i: usize
+    while i < 9 {
+        var name: [16]u8
+        var target: [16]u8
+        let nl = copyBytes(name[..], b"s")
+        let nlen = nl + formatUsize(i, name[nl..name.len])
+        let tl = copyBytes(target[..], b"t")
+        let tlen = tl + formatUsize(i, target[tl..target.len])
+        let s = g.AddViewSink(name[0..nlen], target[0..tlen], kdb.KDB_TEXT, b"", b"", b"").val
+        assert(g.AddEdge(q, s))
+        i += 1
+    }
+    assert(g.Compile())
+    assert(h.Subscribe(b"ov:", b"t0", live.MATCH_PREFIX, b"", b"", -1).is_some())
+    // Seed populated, valid query with old 10-byte value.
+    assert(g.SeedValue(q, b"initialval", 1u64))
+    assert(g.IsQueryValid(q, 1u64))
+    var big: [120]u8
+    for bi in 0..120 {
+        big[bi] = 88u8
+    }
+    let m = NewKvSet(b"ov:k", big[..])
+    let r = PropagateCommittedLocal(&mut g, &mut h, &m, 10u64)
+    assert(r.overflow)
+    assert(g.IsQueryValid(q, 10u64))
+    assert(text.Equal(g.NodeValue(q), b"initialval"))
+    assert(g.state == PropState.Idle)
+}
+
+test "PropagateCommittedLocal derived overflow preserves pre-invalidation query_valid" {
+    var g: Graph
+    var h: ScopedHub
+    g.Init()
+    h.Init()
+    let sa = g.AddSourceKey(b"sa", b"dov:a", false).val
+    let sb = g.AddSourceKey(b"sb", b"dov:b", false).val
+    let q = g.AddQueryNode(b"q", sa, b"GET dov:a", 0u64).val
+    let j = g.AddDerivedNode(b"join", DERIVE_CONCAT_PIPE).val
+    let sk = g.AddViewSink(b"sk", b"el", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(q, j) && g.AddEdge(sb, j) && g.AddEdge(j, sk) && g.Compile())
+    var fill100: [100]u8
+    for i in 0..100 {
+        fill100[i] = 65u8
+    }
+    assert(g.SeedValue(sb, fill100[..], 1u64))
+    assert(g.SeedValue(q, b"okval", 1u64))
+    assert(g.IsQueryValid(q, 1u64))
+    // 90 + 1 + 100 = 191 > MAX_VAL_LEN (128) -> evalDerived overflow!
+    let m = NewKvSet(b"dov:a", fill100[0..90])
+    let r = PropagateCommittedLocal(&mut g, &mut h, &m, 10u64)
+    assert(r.overflow)
+    assert(g.IsQueryValid(q, 10u64))
+    assert(text.Equal(g.NodeValue(q), b"okval"))
+}
