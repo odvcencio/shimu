@@ -6,6 +6,21 @@ func readU32LE(src: []u8, off: usize) -> u32 {
     return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
 }
 
+func rectsOverlap(a: UiRect, b: UiRect) -> bool {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+func assertNoButtonOverlaps(s: &UiScene, w: i32, h: i32) {
+    for i in 0..s.button_count {
+        let a = s.buttons[i].rect
+        assert(a.x >= 0 && a.y >= 0 && a.w > 0 && a.h > 0)
+        assert(a.x + a.w <= w && a.y + a.h <= h)
+        for j in (i + 1)..s.button_count {
+            assert(!rectsOverlap(a, s.buttons[j].rect))
+        }
+    }
+}
+
 test "glyph atlas packs printable ASCII with crisp recognizable bitmaps" {
     assert(GLYPH_COUNT == 95)
     assert(GLYPH_ATLAS_WORDS == 190)
@@ -54,12 +69,22 @@ test "HitTest, hover/active states, focus-loss cancellation, and keyboard focus 
     assert(s.buttons[0].active && s.focus_idx == 0 && s.buttons[0].focused)
     assert(UpdatePointer(&mut s, 50, 60, 0) == 0)
     assert(!s.buttons[0].active)
-    // Focus loss cancels pending press so subsequent release at same coords never clicks.
+    // Focus loss cancels pending press, clears pointer coords (no frozen reticle),
+    // and suppresses held-through-refocus presses until an up state is observed.
     assert(UpdatePointer(&mut s, 50, 60, 1) == -1)
     assert(s.pressed_btn == 0 && s.buttons[0].active)
     CancelPointerPress(&mut s)
-    assert(s.pressed_btn == -1 && !s.buttons[0].active && !s.buttons[0].hover)
+    assert(s.pressed_btn == -1 && s.ptr_x == -1 && s.ptr_y == -1 && s.suppress_until_up)
+    assert(!s.buttons[0].active && !s.buttons[0].hover)
+    // Refocus while primary button is STILL held must NOT latch or click on release.
+    assert(UpdatePointer(&mut s, 50, 60, 1) == -1)
+    assert(s.pressed_btn == -1 && !s.buttons[0].active && s.suppress_until_up)
     assert(UpdatePointer(&mut s, 50, 60, 0) == -1)
+    assert(!s.suppress_until_up)
+    // Next fresh press+release activates cleanly.
+    assert(UpdatePointer(&mut s, 50, 60, 1) == -1)
+    assert(s.pressed_btn == 0 && s.buttons[0].active)
+    assert(UpdatePointer(&mut s, 50, 60, 0) == 0)
     // Pressing on button 0 and releasing on button 1 must NOT activate either.
     assert(UpdatePointer(&mut s, 50, 60, 1) == -1)
     assert(UpdatePointer(&mut s, 180, 60, 0) == -1)
@@ -105,20 +130,21 @@ test "CockpitState wires shimu.web.graph.Graph reactive DAG with zero TTL and ba
     assert(readU32LE(hdr[..], 4) == 600u32)
     assert(readU32LE(hdr[..], 28) == 0u32)
     assert(readU32LE(hdr[..], 56) == 12u32)
-    // Even long after 60s (now_ms = 120000), zero-TTL queries stay valid so Total Ops updates!
-    assert(CockpitClickButton(&mut c, 0, 120000u64)) // +1 Signal
-    assert(c.signals == 13i64 && c.mutations == 4i64 && c.scene.dirty)
+    // Even long after 60s (now_ms = 120000), toggling Alert WITHOUT refreshing
+    // Signals must still include q_signals (12) in derived Total Ops (12 + 4 = 16)!
+    let br = c.scene.buttons[1].rect
+    assert(!CockpitClick(&mut c, 1, 1, 120000u64))
+    assert(CockpitClick(&mut c, br.x + br.w / 2, br.y + br.h / 2, 120000u64))
+    assert(c.alert_mode && c.signals == 12i64 && c.mutations == 4i64 && c.scene.dirty)
     assert(c.graph.revision == 2u64)
     assert(c.last_dirty_sinks == 3 && c.scene.dirty_sinks_total == 7u32)
-    assert(text.Equal(c.graph.NodeValue(c.d_total), b"17"))
-    // Toggle Alert via direct (x, y) CockpitClick hit-test; miss returns false.
-    let br = c.scene.buttons[1].rect
-    assert(!CockpitClick(&mut c, 1, 1, 120010u64))
-    assert(CockpitClick(&mut c, br.x + br.w / 2, br.y + br.h / 2, 120010u64))
-    assert(c.alert_mode && c.mutations == 5i64 && c.scene.dirty)
+    assert(text.Equal(c.graph.NodeValue(c.d_alert_label), b"ALERT"))
+    assert(text.Equal(c.graph.NodeValue(c.d_total), b"16"))
+    // Increment Signals next; Total Ops becomes 13 + 5 = 18.
+    assert(CockpitClickButton(&mut c, 0, 120010u64)) // +1 Signal
+    assert(c.signals == 13i64 && c.mutations == 5i64 && c.scene.dirty)
     assert(c.graph.revision == 3u64)
     assert(c.last_dirty_sinks == 3 && c.scene.dirty_sinks_total == 10u32)
-    assert(text.Equal(c.graph.NodeValue(c.d_alert_label), b"ALERT"))
     assert(text.Equal(c.graph.NodeValue(c.d_total), b"18"))
     let (ok2, hb2, cb2, ab2) = CockpitPack(&mut c, hdr[..], cmds[..], atlas[..])
     assert(ok2 && hb2 == UI_HEADER_BYTES && cb2 > 0 && ab2 > GLYPH_ATLAS_BYTES)
@@ -141,33 +167,40 @@ test "CockpitResize handles compact 320x240, tiny surfaces, and widescreen safel
     var hdr: [UI_HEADER_BYTES]u8
     var cmds: [UI_CMDS_MAX_BYTES]u8
     var atlas: [UI_ATLAS_TEXT_BYTES]u8
-    // Compact 320x240 layout: all cards, buttons, and viewport have positive sizes.
-    CockpitResize(&mut c, 320, 240)
-    assert(c.scene.width == 320 && c.scene.height == 240)
-    assert(c.scene.button_count == 3 && c.scene.viewport.enabled)
-    for i in 0..c.scene.card_count {
-        let r = c.scene.cards[i].rect
-        assert(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0)
+    // Compact/full boundary extents: verify non-negative bounds and zero sibling overlaps.
+    let dims: [7][2]usize = [[1, 1], [4, 4], [200, 120], [319, 239], [320, 240], [819, 519], [820, 520]]
+    for di in 0..7 {
+        let tw = dims[di][0]
+        let th = dims[di][1]
+        CockpitResize(&mut c, tw, th)
+        assert(c.scene.width == tw && c.scene.height == th)
+        for i in 0..c.scene.card_count {
+            let r = c.scene.cards[i].rect
+            assert(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0)
+            assert(r.x + r.w <= (tw as i32) && r.y + r.h <= (th as i32))
+        }
+        assertNoButtonOverlaps(&c.scene, tw as i32, th as i32)
+        if c.scene.viewport.enabled {
+            let vr = c.scene.viewport.rect
+            assert(vr.x >= 0 && vr.y >= 0 && vr.w > 0 && vr.h > 0)
+            assert(vr.x + vr.w <= (tw as i32) && vr.y + vr.h <= (th as i32))
+            for i in 0..c.scene.button_count {
+                assert(!rectsOverlap(vr, c.scene.buttons[i].rect))
+            }
+        }
+        let (ok_d, _, _, _) = CockpitPack(&mut c, hdr[..], cmds[..], atlas[..])
+        assert(ok_d && readU32LE(hdr[..], 0) == (tw as u32) && readU32LE(hdr[..], 4) == (th as u32))
     }
+    // Check 320x240 compact button minimums and 1280x720 full layout.
+    CockpitResize(&mut c, 320, 240)
+    assert(c.scene.button_count == 3 && c.scene.viewport.enabled)
     for i in 0..c.scene.button_count {
         let r = c.scene.buttons[i].rect
-        assert(r.x >= 0 && r.y >= 0 && r.w >= 48 && r.h >= 24)
-        assert(r.x + r.w <= 320 && r.y + r.h <= 240)
+        assert(r.w >= 48 && r.h >= 24)
     }
-    let (ok_c, _, _, _) = CockpitPack(&mut c, hdr[..], cmds[..], atlas[..])
-    assert(ok_c && readU32LE(hdr[..], 0) == 320u32 && readU32LE(hdr[..], 4) == 240u32)
-    // Tiny surfaces (< 320x240) sync header dimensions cleanly without negative geometry.
-    CockpitResize(&mut c, 200, 120)
-    assert(c.scene.width == 200 && c.scene.height == 120 && c.scene.viewport.enabled)
-    assert(c.scene.viewport.rect.w > 0 && c.scene.viewport.rect.h > 0)
-    let (ok_t, _, _, _) = CockpitPack(&mut c, hdr[..], cmds[..], atlas[..])
-    assert(ok_t && readU32LE(hdr[..], 0) == 200u32 && readU32LE(hdr[..], 4) == 120u32)
-    CockpitResize(&mut c, 4, 4)
-    let (ok_tiny, _, _, _) = CockpitPack(&mut c, hdr[..], cmds[..], atlas[..])
-    assert(ok_tiny && readU32LE(hdr[..], 0) == 4u32 && readU32LE(hdr[..], 4) == 4u32)
-    // Widescreen 1280x720 restores full layout.
     CockpitResize(&mut c, 1280, 720)
     assert(c.scene.width == 1280 && c.scene.height == 720 && c.scene.button_count == 3)
+    assertNoButtonOverlaps(&c.scene, 1280, 720)
     let (ok_w, _, _, _) = CockpitPack(&mut c, hdr[..], cmds[..], atlas[..])
     assert(ok_w && readU32LE(hdr[..], 0) == 1280u32 && readU32LE(hdr[..], 4) == 720u32)
 }
