@@ -1,0 +1,450 @@
+// Pure-Kuda SPIR-V 1.3 compute shader builder for Shimu's native GPU host.
+// Zero external shader compiler required; validated with spirv-val.
+//
+// Kuda gpu.present_spirv / gpu.present_capture_spirv ABI:
+//   - DescriptorSet 0, Binding 0 (NonWritable StorageBuffer): params []u32
+//       [0] = width
+//       [1] = height
+//       [2] = frame
+//       [3] = ptr_x (u32; >= width disables crosshair)
+//       [4] = ptr_y (u32; >= height disables crosshair)
+//       [5] = buttons (bitmask; non-zero tints crosshair amber)
+//       [6] = focused (1 = focused accent, 0 = muted slate)
+//       [7] = flags (reserved)
+//   - DescriptorSet 0, Binding 1 (NonReadable StorageBuffer): pixels []u32
+//       top-down XRGB8888 (0x00RRGGBB), sized by Kuda from window dimensions.
+//   - LocalSize = 64 x 1 x 1
+pkg main
+
+const (
+    SHADER_MAX_BYTES: usize = 16384
+    SHADER_LOCAL_SIZE: usize = 64
+    SHADER_PARAM_WORDS: usize = 8
+    SHADER_PARAM_BYTES: usize = 32
+    SPIRV_MAGIC: u32 = 0x07230203u32
+    SPIRV_VERSION_1_3: u32 = 0x00010300u32
+)
+
+// Fixed SPIR-V IDs reserved before emitting the function body.
+const (
+    SPV_TY_VOID: u32 = 1u32
+    SPV_TY_BOOL: u32 = 2u32
+    SPV_TY_U32: u32 = 3u32
+    SPV_TY_UVEC3: u32 = 4u32
+    SPV_TY_PTR_INPUT_UVEC3: u32 = 5u32
+    SPV_TY_RTA_U32: u32 = 6u32
+    SPV_TY_BLOCK: u32 = 7u32
+    SPV_TY_PTR_SSBO_BLOCK: u32 = 8u32
+    SPV_TY_PTR_SSBO_U32: u32 = 9u32
+    SPV_VAR_GID: u32 = 10u32
+    SPV_VAR_PARAMS: u32 = 11u32
+    SPV_VAR_OUT: u32 = 12u32
+    SPV_FN_MAIN: u32 = 13u32
+    SPV_TY_FN_VOID: u32 = 14u32
+)
+
+struct ShaderModule {
+    code: [SHADER_MAX_BYTES]u8,
+    size: usize,
+    next: u32,
+    overflow: bool,
+}
+
+func putU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func spvWord(m: &mut ShaderModule, v: u32) {
+    if m.size + 4 > m.code.len {
+        m.overflow = true
+        return
+    }
+    putU32LE(m.code[..], m.size, v)
+    m.size += 4
+}
+
+func spvFresh(m: &mut ShaderModule) -> u32 {
+    m.next += 1u32
+    return m.next
+}
+
+func spvOp(m: &mut ShaderModule, opcode: u32, args: []u32) {
+    let wc = (args.len + 1) as u32
+    spvWord(m, (wc << 16u32) | opcode)
+    for a in args {
+        spvWord(m, a)
+    }
+}
+
+func spvOp1(m: &mut ShaderModule, opcode: u32, a: u32) {
+    let args: [1]u32 = [a]
+    spvOp(m, opcode, args[..])
+}
+
+func spvOp2(m: &mut ShaderModule, opcode: u32, a: u32, b: u32) {
+    let args: [2]u32 = [a, b]
+    spvOp(m, opcode, args[..])
+}
+
+func spvOp3(m: &mut ShaderModule, opcode: u32, a: u32, b: u32, c: u32) {
+    let args: [3]u32 = [a, b, c]
+    spvOp(m, opcode, args[..])
+}
+
+func spvOp4(m: &mut ShaderModule, opcode: u32, a: u32, b: u32, c: u32, d: u32) {
+    let args: [4]u32 = [a, b, c, d]
+    spvOp(m, opcode, args[..])
+}
+
+func spvOp5(m: &mut ShaderModule, opcode: u32, a: u32, b: u32, c: u32, d: u32, e: u32) {
+    let args: [5]u32 = [a, b, c, d, e]
+    spvOp(m, opcode, args[..])
+}
+
+func spvConst(m: &mut ShaderModule, val: u32) -> u32 {
+    let id = spvFresh(m)
+    spvOp3(m, 43u32, SPV_TY_U32, id, val)
+    return id
+}
+
+func spvBin(m: &mut ShaderModule, opcode: u32, ty: u32, a: u32, b: u32) -> u32 {
+    let id = spvFresh(m)
+    spvOp4(m, opcode, ty, id, a, b)
+    return id
+}
+
+func spvAdd(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 128u32, SPV_TY_U32, a, b)
+}
+
+func spvSub(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 130u32, SPV_TY_U32, a, b)
+}
+
+func spvMul(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 132u32, SPV_TY_U32, a, b)
+}
+
+func spvUDiv(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 134u32, SPV_TY_U32, a, b)
+}
+
+func spvAnd(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 199u32, SPV_TY_U32, a, b)
+}
+
+func spvOr(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 197u32, SPV_TY_U32, a, b)
+}
+
+func spvShl(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 196u32, SPV_TY_U32, a, b)
+}
+
+func spvShr(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 194u32, SPV_TY_U32, a, b)
+}
+
+func spvULt(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 176u32, SPV_TY_BOOL, a, b)
+}
+
+func spvEq(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 170u32, SPV_TY_BOOL, a, b)
+}
+
+func spvNeq(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 171u32, SPV_TY_BOOL, a, b)
+}
+
+func spvLogAnd(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 167u32, SPV_TY_BOOL, a, b)
+}
+
+func spvLogOr(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvBin(m, 166u32, SPV_TY_BOOL, a, b)
+}
+
+func spvSel(m: &mut ShaderModule, cond: u32, tVal: u32, fVal: u32) -> u32 {
+    let id = spvFresh(m)
+    spvOp5(m, 169u32, SPV_TY_U32, id, cond, tVal, fVal)
+    return id
+}
+
+func spvAbsDiff(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    let lt = spvULt(m, a, b)
+    return spvSel(m, lt, spvSub(m, b, a), spvSub(m, a, b))
+}
+
+func spvMin(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvSel(m, spvULt(m, a, b), a, b)
+}
+
+func spvMax(m: &mut ShaderModule, a: u32, b: u32) -> u32 {
+    return spvSel(m, spvULt(m, a, b), b, a)
+}
+
+func spvLoadBuf(m: &mut ShaderModule, bufVar: u32, c0: u32, index: u32) -> u32 {
+    let ptr = spvFresh(m)
+    spvOp5(m, 65u32, SPV_TY_PTR_SSBO_U32, ptr, bufVar, c0, index)
+    let val = spvFresh(m)
+    spvOp3(m, 61u32, SPV_TY_U32, val, ptr)
+    return val
+}
+
+func spvStoreBuf(m: &mut ShaderModule, bufVar: u32, c0: u32, index: u32, value: u32) {
+    let ptr = spvFresh(m)
+    spvOp5(m, 65u32, SPV_TY_PTR_SSBO_U32, ptr, bufVar, c0, index)
+    spvOp2(m, 62u32, ptr, value)
+}
+
+// Parabolic sine approximation returning (sign_is_neg, magnitude 0..256)
+// for phase in 0..63 (full period = 64).
+func spvOrbitCoord(m: &mut ShaderModule, center: u32, radius: u32, phase: u32, c31: u32, c32: u32, c256: u32, c0: u32) -> u32 {
+    let u = spvAnd(m, phase, c31)
+    let arch = spvMul(m, u, spvSub(m, c32, u))
+    let off = spvUDiv(m, spvMul(m, arch, radius), c256)
+    let neg = spvNeq(m, spvAnd(m, phase, c32), c0)
+    let plus = spvAdd(m, center, off)
+    let minus = spvSel(m, spvULt(m, center, off), c0, spvSub(m, center, off))
+    return spvSel(m, neg, minus, plus)
+}
+
+// BuildShimuShader emits a self-contained SPIR-V 1.3 compute shader rendering
+// an animated dark-slate Shimu GPU frame with gradient backdrop, dual grid,
+// accent header/scan bar, glowing concentric rings, orbiting orb, and reactive
+// pointer crosshair.
+func BuildShimuShader(m: &mut ShaderModule) -> bool {
+    m.size = 0
+    m.next = SPV_TY_FN_VOID
+    m.overflow = false
+    // 5-word SPIR-V header (bound patched at end).
+    spvWord(m, SPIRV_MAGIC)
+    spvWord(m, SPIRV_VERSION_1_3)
+    spvWord(m, 0u32)
+    spvWord(m, 0u32)
+    spvWord(m, 0u32)
+    // OpCapability Shader
+    spvOp1(m, 17u32, 1u32)
+    // OpMemoryModel Logical GLSL450
+    spvOp2(m, 14u32, 0u32, 1u32)
+    // OpEntryPoint GLCompute %main "main" %gid
+    let entry: [4]u32 = [5u32, SPV_FN_MAIN, 0x6e69616du32, 0u32]
+    let entryFull: [5]u32 = [entry[0], entry[1], entry[2], entry[3], SPV_VAR_GID]
+    spvOp(m, 15u32, entryFull[..])
+    // OpExecutionMode %main LocalSize 64 1 1
+    let local: [5]u32 = [SPV_FN_MAIN, 17u32, SHADER_LOCAL_SIZE as u32, 1u32, 1u32]
+    spvOp(m, 16u32, local[..])
+    // Decorations
+    spvOp3(m, 71u32, SPV_VAR_GID, 11u32, 28u32) // BuiltIn GlobalInvocationId
+    spvOp3(m, 71u32, SPV_TY_RTA_U32, 6u32, 4u32) // ArrayStride 4
+    spvOp4(m, 72u32, SPV_TY_BLOCK, 0u32, 35u32, 0u32) // MemberDecorate Offset 0
+    spvOp2(m, 71u32, SPV_TY_BLOCK, 2u32) // Block (canonical SPIR-V 1.3 SSBO)
+    // Binding 0: readonly params
+    spvOp3(m, 71u32, SPV_VAR_PARAMS, 34u32, 0u32)
+    spvOp3(m, 71u32, SPV_VAR_PARAMS, 33u32, 0u32)
+    spvOp2(m, 71u32, SPV_VAR_PARAMS, 24u32) // NonWritable
+    // Binding 1: writeonly output pixels
+    spvOp3(m, 71u32, SPV_VAR_OUT, 34u32, 0u32)
+    spvOp3(m, 71u32, SPV_VAR_OUT, 33u32, 1u32)
+    spvOp2(m, 71u32, SPV_VAR_OUT, 25u32) // NonReadable
+    // Types and global variables
+    spvWord(m, 0x00020013u32) // OpTypeVoid
+    spvWord(m, SPV_TY_VOID)
+    spvWord(m, 0x00020014u32) // OpTypeBool
+    spvWord(m, SPV_TY_BOOL)
+    spvOp3(m, 21u32, SPV_TY_U32, 32u32, 0u32) // OpTypeInt 32 0
+    spvOp3(m, 23u32, SPV_TY_UVEC3, SPV_TY_U32, 3u32) // OpTypeVector u32 3
+    spvOp3(m, 32u32, SPV_TY_PTR_INPUT_UVEC3, 1u32, SPV_TY_UVEC3)
+    spvOp2(m, 29u32, SPV_TY_RTA_U32, SPV_TY_U32) // OpTypeRuntimeArray u32
+    spvOp2(m, 30u32, SPV_TY_BLOCK, SPV_TY_RTA_U32) // OpTypeStruct { []u32 }
+    spvOp3(m, 32u32, SPV_TY_PTR_SSBO_BLOCK, 12u32, SPV_TY_BLOCK) // StorageBuffer ptr
+    spvOp3(m, 32u32, SPV_TY_PTR_SSBO_U32, 12u32, SPV_TY_U32)
+    spvOp2(m, 33u32, SPV_TY_FN_VOID, SPV_TY_VOID) // OpTypeFunction void()
+    spvOp3(m, 59u32, SPV_TY_PTR_INPUT_UVEC3, SPV_VAR_GID, 1u32)
+    spvOp3(m, 59u32, SPV_TY_PTR_SSBO_BLOCK, SPV_VAR_PARAMS, 12u32)
+    spvOp3(m, 59u32, SPV_TY_PTR_SSBO_BLOCK, SPV_VAR_OUT, 12u32)
+    // Constants (all emitted before OpFunction per SPIR-V layout rules)
+    let c0 = spvConst(m, 0u32)
+    let c1 = spvConst(m, 1u32)
+    let c2 = spvConst(m, 2u32)
+    let c3 = spvConst(m, 3u32)
+    let c4 = spvConst(m, 4u32)
+    let c5 = spvConst(m, 5u32)
+    let c6 = spvConst(m, 6u32)
+    let c8 = spvConst(m, 8u32)
+    let c9 = spvConst(m, 9u32)
+    let c10 = spvConst(m, 10u32)
+    let c12 = spvConst(m, 12u32)
+    let c14 = spvConst(m, 14u32)
+    let c16 = spvConst(m, 16u32)
+    let c18 = spvConst(m, 18u32)
+    let c20 = spvConst(m, 20u32)
+    let c24 = spvConst(m, 24u32)
+    let c28 = spvConst(m, 28u32)
+    let c31 = spvConst(m, 31u32)
+    let c32 = spvConst(m, 32u32)
+    let c36 = spvConst(m, 36u32)
+    let c48 = spvConst(m, 48u32)
+    let c50 = spvConst(m, 50u32)
+    let c56 = spvConst(m, 56u32)
+    let c64 = spvConst(m, 64u32)
+    let c65 = spvConst(m, 65u32)
+    let c90 = spvConst(m, 90u32)
+    let c96 = spvConst(m, 96u32)
+    let c100 = spvConst(m, 100u32)
+    let c120 = spvConst(m, 120u32)
+    let c127 = spvConst(m, 127u32)
+    let c129 = spvConst(m, 129u32)
+    let c185 = spvConst(m, 185u32)
+    let c189 = spvConst(m, 189u32)
+    let c191 = spvConst(m, 191u32)
+    let c196 = spvConst(m, 196u32)
+    let c224 = spvConst(m, 224u32)
+    let c242 = spvConst(m, 242u32)
+    let c248 = spvConst(m, 248u32)
+    let c251 = spvConst(m, 251u32)
+    let c254 = spvConst(m, 254u32)
+    let c255 = spvConst(m, 255u32)
+    let c256 = spvConst(m, 256u32)
+    let c1024 = spvConst(m, 1024u32)
+    // OpFunction void %main None %fnType
+    spvOp4(m, 54u32, SPV_TY_VOID, SPV_FN_MAIN, 0u32, SPV_TY_FN_VOID)
+    let lblEntry = spvFresh(m)
+    let lblBody = spvFresh(m)
+    let lblExit = spvFresh(m)
+    spvOp1(m, 248u32, lblEntry)
+    let gid = spvFresh(m)
+    spvOp3(m, 61u32, SPV_TY_UVEC3, gid, SPV_VAR_GID)
+    let pixel = spvFresh(m)
+    spvOp4(m, 81u32, SPV_TY_U32, pixel, gid, 0u32) // CompositeExtract .x
+    let width = spvLoadBuf(m, SPV_VAR_PARAMS, c0, c0)
+    let height = spvLoadBuf(m, SPV_VAR_PARAMS, c0, c1)
+    let total = spvMul(m, width, height)
+    let inBounds = spvLogAnd(m, spvULt(m, pixel, total), spvLogAnd(m, spvNeq(m, width, c0), spvNeq(m, height, c0)))
+    spvOp2(m, 247u32, lblExit, 0u32) // OpSelectionMerge %lblExit None
+    spvOp3(m, 250u32, inBounds, lblBody, lblExit) // OpBranchConditional
+    // lblBody
+    spvWord(m, 0x000200f8u32)
+    spvWord(m, lblBody)
+    let frame = spvLoadBuf(m, SPV_VAR_PARAMS, c0, c2)
+    let ptrX = spvLoadBuf(m, SPV_VAR_PARAMS, c0, c3)
+    let ptrY = spvLoadBuf(m, SPV_VAR_PARAMS, c0, c4)
+    let buttons = spvLoadBuf(m, SPV_VAR_PARAMS, c0, c5)
+    let focused = spvLoadBuf(m, SPV_VAR_PARAMS, c0, c6)
+    let x = spvBin(m, 137u32, SPV_TY_U32, pixel, width) // UMod
+    let y = spvUDiv(m, pixel, width)
+    // 1. Dark-slate diagonal gradient backdrop
+    let yNorm = spvUDiv(m, spvMul(m, y, c255), height)
+    let xNorm = spvUDiv(m, spvMul(m, x, c255), width)
+    var r = spvAdd(m, c9, spvAdd(m, spvUDiv(m, spvMul(m, yNorm, c10), c255), spvUDiv(m, spvMul(m, xNorm, c6), c255)))
+    var g = spvAdd(m, c16, spvAdd(m, spvUDiv(m, spvMul(m, yNorm, c20), c255), spvUDiv(m, spvMul(m, xNorm, c10), c255)))
+    var b = spvAdd(m, c32, spvAdd(m, spvUDiv(m, spvMul(m, yNorm, c36), c255), spvUDiv(m, spvMul(m, xNorm, c18), c255)))
+    // 2. Subtle architectural dual grid (32px minor, 128px major)
+    let minorGrid = spvLogOr(m, spvEq(m, spvAnd(m, x, c31), c0), spvEq(m, spvAnd(m, y, c31), c0))
+    let majorGrid = spvLogOr(m, spvEq(m, spvAnd(m, x, c127), c0), spvEq(m, spvAnd(m, y, c127), c0))
+    r = spvAdd(m, r, spvSel(m, minorGrid, c5, c0))
+    g = spvAdd(m, g, spvSel(m, minorGrid, c10, c0))
+    b = spvAdd(m, b, spvSel(m, minorGrid, c16, c0))
+    r = spvAdd(m, r, spvSel(m, majorGrid, c8, c0))
+    g = spvAdd(m, g, spvSel(m, majorGrid, c16, c0))
+    b = spvAdd(m, b, spvSel(m, majorGrid, c24, c0))
+    // 3. Center breathing accent ring + radial glow halo
+    let cx = spvShr(m, width, c1)
+    let cy = spvShr(m, height, c1)
+    let minDim = spvMin(m, width, height)
+    let bPhase = spvAnd(m, spvMul(m, frame, c3), c31)
+    let bTri = spvSel(m, spvULt(m, bPhase, c16), bPhase, spvSub(m, c31, bPhase))
+    let baseR = spvAdd(m, spvMax(m, c24, spvUDiv(m, spvMul(m, minDim, c28), c100)), bTri)
+    let dx = spvAbsDiff(m, x, cx)
+    let dy = spvAbsDiff(m, y, cy)
+    let d2 = spvAdd(m, spvMul(m, dx, dx), spvMul(m, dy, dy))
+    let r2 = spvMul(m, baseR, baseR)
+    let ringDist = spvAbsDiff(m, d2, r2)
+    let denom = spvMax(m, c1, spvShr(m, baseR, c1))
+    let scaled = spvUDiv(m, ringDist, denom)
+    let glowW = spvSel(m, spvULt(m, scaled, c120), spvSub(m, c120, scaled), c0)
+    r = spvAdd(m, r, spvUDiv(m, spvMul(m, glowW, c3), c10))
+    g = spvAdd(m, g, spvUDiv(m, spvMul(m, glowW, c14), c10))
+    b = spvAdd(m, b, spvUDiv(m, spvMul(m, glowW, c20), c10))
+    let ringCore = spvULt(m, scaled, c14)
+    r = spvAdd(m, r, spvSel(m, ringCore, c24, c0))
+    g = spvAdd(m, g, spvSel(m, ringCore, c50, c0))
+    b = spvAdd(m, b, spvSel(m, ringCore, c64, c0))
+    // Inner subtle emerald ring at 65% radius
+    let innerR = spvMax(m, c12, spvUDiv(m, spvMul(m, baseR, c65), c100))
+    let innerDist = spvAbsDiff(m, d2, spvMul(m, innerR, innerR))
+    let innerScaled = spvUDiv(m, innerDist, spvMax(m, c1, spvShr(m, innerR, c1)))
+    let innerGlow = spvSel(m, spvULt(m, innerScaled, c64), spvSub(m, c64, innerScaled), c0)
+    r = spvAdd(m, r, spvUDiv(m, innerGlow, c8))
+    g = spvAdd(m, g, spvUDiv(m, spvMul(m, innerGlow, c5), c4))
+    b = spvAdd(m, b, spvUDiv(m, spvMul(m, innerGlow, c3), c4))
+    // 4. Orbiting glowing emerald/teal orb along the outer ring
+    let oPhaseX = spvMul(m, frame, c6)
+    let oPhaseY = spvAdd(m, oPhaseX, c16)
+    let orbX = spvOrbitCoord(m, cx, baseR, oPhaseX, c31, c32, c256, c0)
+    let orbY = spvOrbitCoord(m, cy, baseR, oPhaseY, c31, c32, c256, c0)
+    let odx = spvAbsDiff(m, x, orbX)
+    let ody = spvAbsDiff(m, y, orbY)
+    let od2 = spvAdd(m, spvMul(m, odx, odx), spvMul(m, ody, ody))
+    let orbGlow = spvSel(m, spvULt(m, od2, c1024), spvSub(m, c1024, od2), c0)
+    r = spvAdd(m, r, spvUDiv(m, orbGlow, c16))
+    g = spvAdd(m, g, spvUDiv(m, orbGlow, c8))
+    b = spvAdd(m, b, spvUDiv(m, spvMul(m, orbGlow, c3), c32))
+    let orbCore = spvULt(m, od2, c64)
+    r = spvSel(m, orbCore, c224, r)
+    g = spvSel(m, orbCore, c255, g)
+    b = spvSel(m, orbCore, c242, b)
+    // 5. Top accent strip + animated emerald scan bar
+    let isHeader = spvULt(m, y, c6)
+    let isFocused = spvNeq(m, focused, c0)
+    let hdrR = spvSel(m, isFocused, c56, c50)
+    let hdrG = spvSel(m, isFocused, c189, c65)
+    let hdrB = spvSel(m, isFocused, c248, c90)
+    r = spvSel(m, isHeader, hdrR, r)
+    g = spvSel(m, isHeader, hdrG, g)
+    b = spvSel(m, isHeader, hdrB, b)
+    let isScanBand = spvLogAnd(m, spvULt(m, y, c10), spvULt(m, c5, y))
+    let scanStart = spvBin(m, 137u32, SPV_TY_U32, spvMul(m, frame, c18), width)
+    let scanRel = spvBin(m, 137u32, SPV_TY_U32, spvSub(m, spvAdd(m, x, width), scanStart), width)
+    let inScan = spvLogAnd(m, isScanBand, spvULt(m, scanRel, c96))
+    r = spvSel(m, inScan, c16, r)
+    g = spvSel(m, inScan, c185, g)
+    b = spvSel(m, inScan, c129, b)
+    // 6. Reactive pointer crosshair & reticle
+    let ptrValid = spvLogAnd(m, spvULt(m, ptrX, width), spvULt(m, ptrY, height))
+    let pdx = spvAbsDiff(m, x, ptrX)
+    let pdy = spvAbsDiff(m, y, ptrY)
+    let pd2 = spvAdd(m, spvMul(m, pdx, pdx), spvMul(m, pdy, pdy))
+    let onArmV = spvLogAnd(m, spvULt(m, pdx, c1), spvULt(m, pdy, c28))
+    let onArmH = spvLogAnd(m, spvULt(m, pdy, c1), spvULt(m, pdx, c28))
+    let onReticle = spvULt(m, spvAbsDiff(m, pd2, c196), c48)
+    let onDot = spvULt(m, pd2, c9)
+    let drawPtr = spvLogAnd(m, ptrValid, spvLogOr(m, spvLogOr(m, onArmV, onArmH), spvLogOr(m, onReticle, onDot)))
+    let btnDown = spvNeq(m, buttons, c0)
+    let ptrR = spvSel(m, btnDown, c251, c224)
+    let ptrG = spvSel(m, btnDown, c191, c242)
+    let ptrB = spvSel(m, btnDown, c36, c254)
+    r = spvSel(m, drawPtr, ptrR, r)
+    g = spvSel(m, drawPtr, ptrG, g)
+    b = spvSel(m, drawPtr, ptrB, b)
+    // Clamp channels to 0..255 and pack top-down XRGB8888 (0x00RRGGBB).
+    let rc = spvMin(m, r, c255)
+    let gc = spvMin(m, g, c255)
+    let bc = spvMin(m, b, c255)
+    let argb = spvOr(m, spvOr(m, spvShl(m, rc, c16), spvShl(m, gc, c8)), bc)
+    spvStoreBuf(m, SPV_VAR_OUT, c0, pixel, argb)
+    spvWord(m, 0x000200f9u32) // OpBranch %lblExit
+    spvWord(m, lblExit)
+    // lblExit
+    spvWord(m, 0x000200f8u32)
+    spvWord(m, lblExit)
+    spvWord(m, 0x000100fdu32) // OpReturn
+    spvWord(m, 0x00010038u32) // OpFunctionEnd
+    // Patch bound field (header word 3).
+    putU32LE(m.code[..], 12, m.next + 1u32)
+    return !m.overflow && m.size >= 20 && (m.size % 4) == 0 && m.size <= m.code.len
+}
