@@ -19,7 +19,8 @@ const (
     HOST_DEFAULT_WIDTH: usize = 800
     HOST_DEFAULT_HEIGHT: usize = 600
     HOST_MAX_DIM: usize = 4096
-    HOST_MAX_PIXELS: usize = 2073600 // 1920 * 1080
+    HOST_MAX_CAPTURE_PIXELS: usize = 2073600 // 1920 * 1080 headless GPU readback + PNG cap
+    HOST_MAX_LIVE_PIXELS: usize = 16777216 // 4096 * 4096 matches Kuda std.window/Vulkan limit
     HOST_MAX_CAPTURE_BYTES: usize = 8294400 // 1920 * 1080 * 4 BGRA8
     HOST_MAX_PNG_BYTES: usize = 6553600 // raw RGB8 scanlines + zlib/chunk overhead
     HOST_MAX_TITLE_LEN: usize = 160
@@ -32,6 +33,7 @@ const (
     HOST_X11_SCREEN_H_IDX: usize = 277
     HOST_X11_CTRL_IDX: usize = 278
     HOST_X11_ACCEPT_RESIZE: i32 = 1
+    HOST_KEY_ESC_SCANCODE: usize = 9 // direct-display Escape reports via keys[9]
     HOST_KEY_ESC: i32 = 27
     HOST_KEY_CTRL_Q: i32 = 17
     HOST_KEY_LOWER_Q: i32 = 113
@@ -105,7 +107,7 @@ struct HostState {
 
 func DefaultHostConfig() -> HostConfig {
     var cfg: HostConfig
-    cfg.mode = HostMode.Wayland
+    cfg.mode = HostMode.Direct
     cfg.title_len = text.Put(cfg.title_buf[..], 0, b"Shimu Desktop")
     cfg.shot_len = 0
     cfg.width = HOST_DEFAULT_WIDTH
@@ -162,16 +164,26 @@ func parseFrameCount(raw: []u8) -> (bool, usize) {
     return (true, parsed as usize)
 }
 
+func setHostMode(cfg: &mut HostConfig, mode_set: &mut bool, next: HostMode) -> bool {
+    if *mode_set && cfg.mode != next {
+        return false
+    }
+    cfg.mode = next
+    * mode_set = true
+    return true
+}
+
 // ParseHostArgs parses CLI flags after argv[0]:
 //   --mode wayland|direct|headless
-//   --wayland | --direct | --headless
+//   --wayland | --direct | --headless (mutually exclusive)
 //   --title <text>
 //   --width <1..4096>
 //   --height <1..4096>
-//   --smoke-frames <N>
-//   --shot <out.png> (valid in headless mode)
+//   --smoke-frames <N> (defaults to 1 when --headless --shot omits it)
+//   --shot <out.png> (valid in headless mode; capped at 1920x1080)
 func ParseHostArgs(args: []str, cfg: &mut HostConfig) -> bool {
     *cfg = DefaultHostConfig()
+    var mode_set = false
     var i: usize
     while i < args.len {
         let a = str.as_bytes(args[i])
@@ -182,16 +194,21 @@ func ParseHostArgs(args: []str, cfg: &mut HostConfig) -> bool {
             }
             let m = parseMode(str.as_bytes(args[i]))
             i += 1
-            guard m.is_some() else {
+            guard m.is_some() && setHostMode(cfg, &mut mode_set, m.val) else {
                 return false
             }
-            cfg.mode = m.val
         } else if text.Equal(a, b"--wayland") {
-            cfg.mode = HostMode.Wayland
+            guard setHostMode(cfg, &mut mode_set, HostMode.Wayland) else {
+                return false
+            }
         } else if text.Equal(a, b"--direct") {
-            cfg.mode = HostMode.Direct
+            guard setHostMode(cfg, &mut mode_set, HostMode.Direct) else {
+                return false
+            }
         } else if text.Equal(a, b"--headless") || text.Equal(a, b"--hidden") {
-            cfg.mode = HostMode.Headless
+            guard setHostMode(cfg, &mut mode_set, HostMode.Headless) else {
+                return false
+            }
         } else if text.Equal(a, b"--title") {
             guard i < args.len else {
                 return false
@@ -246,10 +263,16 @@ func ParseHostArgs(args: []str, cfg: &mut HostConfig) -> bool {
             return false
         }
     }
-    if cfg.shot_len > 0 && cfg.mode != HostMode.Headless {
-        return false
+    if cfg.shot_len > 0 {
+        guard cfg.mode == HostMode.Headless && cfg.width * cfg.height <= HOST_MAX_CAPTURE_PIXELS else {
+            return false
+        }
+        // Prevent headless --shot without --smoke-frames from polling forever.
+        if cfg.smoke_frames == 0 {
+            cfg.smoke_frames = 1
+        }
     }
-    return cfg.width * cfg.height <= HOST_MAX_PIXELS
+    return cfg.width * cfg.height <= HOST_MAX_LIVE_PIXELS
 }
 
 func NewHostState(width: usize, height: usize) -> HostState {
@@ -308,7 +331,7 @@ func ApplyResize(st: &mut HostState, new_w: usize, new_h: usize) -> bool {
     guard new_w >= 1 && new_h >= 1 && new_w <= HOST_MAX_DIM && new_h <= HOST_MAX_DIM else {
         return false
     }
-    guard new_w * new_h <= HOST_MAX_PIXELS else {
+    guard new_w * new_h <= HOST_MAX_LIVE_PIXELS else {
         return false
     }
     if new_w != st.width || new_h != st.height {
@@ -331,7 +354,7 @@ func ApplyEvent(st: &mut HostState, ev: &win.WindowEvent) {
     if ev.key_char != 0 {
         st.last_key = ev.key_char
     }
-    if ev.key_char == HOST_KEY_ESC || ev.key_char == HOST_KEY_CTRL_Q || ev.key_char == HOST_KEY_LOWER_Q || ev.key_char == HOST_KEY_UPPER_Q {
+    if ev.keys[HOST_KEY_ESC_SCANCODE] || ev.key_char == HOST_KEY_ESC || ev.key_char == HOST_KEY_CTRL_Q || ev.key_char == HOST_KEY_LOWER_Q || ev.key_char == HOST_KEY_UPPER_Q {
         st.quit_requested = true
     }
 }
@@ -420,7 +443,7 @@ func EncodeBgraToPngRgb8(bgra: []u8, width: usize, height: usize, mut out: []mut
         return 0
     }
     let pixel_count = width * height
-    guard pixel_count <= HOST_MAX_PIXELS && bgra.len >= pixel_count * 4 else {
+    guard pixel_count <= HOST_MAX_CAPTURE_PIXELS && bgra.len >= pixel_count * 4 else {
         return 0
     }
     let row_bytes = 1 + width * 3
@@ -525,8 +548,19 @@ func EncodeBgraToPngRgb8(bgra: []u8, width: usize, height: usize, mut out: []mut
     return pos
 }
 
+// Note: Kuda selects the Linux display backend at compile time
+// (--wayland-display for --wayland, --direct-display for --direct/--headless).
+// RunHost therefore distinguishes live visible windows from hidden headless
+// windows, and uses gpu.present_capture_spirv only when --shot is requested.
 func RunHost(cfg: &HostConfig) -> i32 uses /gpu:rw, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo, /fs:rw {
-    guard cfg.width >= 1 && cfg.height >= 1 && cfg.width * cfg.height <= HOST_MAX_PIXELS else {
+    let headless = cfg.mode == HostMode.Headless
+    let capture_shot = headless && cfg.shot_len > 0
+    let max_pixels = if capture_shot {
+        HOST_MAX_CAPTURE_PIXELS
+    } else {
+        HOST_MAX_LIVE_PIXELS
+    }
+    guard cfg.width >= 1 && cfg.height >= 1 && cfg.width <= HOST_MAX_DIM && cfg.height <= HOST_MAX_DIM && cfg.width * cfg.height <= max_pixels else {
         eprintln("desktop/native: invalid window dimensions {}x{}", cfg.width, cfg.height)
         return 2
     }
@@ -534,12 +568,11 @@ func RunHost(cfg: &HostConfig) -> i32 uses /gpu:rw, /window:rw, /clock:ro, /io/s
         eprintln("desktop/native: failed to build SPIR-V shader")
         return 1
     }
-    let headless = cfg.mode == HostMode.Headless
     let visible = !headless
     let title = cfg.Title().as_str()
     let opened = win.Open(title, cfg.width, cfg.height, visible)
     if opened.err != 0 {
-        eprintln("desktop/native: failed to open {} std.window (err={})", HostModeName(cfg.mode), opened.err)
+        eprintln("desktop/native: failed to open {} std.window (err={}; build with --wayland-display for --wayland or --direct-display for --direct/--headless)", HostModeName(cfg.mode), opened.err)
         return 1
     }
     var w = opened.val
@@ -561,14 +594,14 @@ func RunHost(cfg: &HostConfig) -> i32 uses /gpu:rw, /window:rw, /clock:ro, /io/s
         let total = st.width * st.height
         let groups = (total + SHADER_LOCAL_SIZE - 1) / SHADER_LOCAL_SIZE
         var rc: i32
-        if headless {
+        if capture_shot {
             let cap_bytes = total * 4
             rc = gpu.present_capture_spirv(spv, "main", inputs[..], strides[..], groups, SHADER_LOCAL_SIZE, st.width, gCaptureBuf[0..cap_bytes])
         } else {
             rc = gpu.present_spirv(spv, "main", inputs[..], strides[..], groups, SHADER_LOCAL_SIZE)
         }
         if rc != 0 {
-            eprintln("desktop/native: GPU present failed (mode={} frame={} rc={})", HostModeName(cfg.mode), st.frames, rc)
+            eprintln("desktop/native: GPU present failed (mode={} frame={} rc={}; verify matching --wayland-display or --direct-display build)", HostModeName(cfg.mode), st.frames, rc)
             return 1
         }
         st.frames += 1

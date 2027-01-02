@@ -663,7 +663,7 @@ func desktopBinaryForPlatform(mut out: []mut u8, name: []u8, windows: bool) -> u
 func desktopRunDefaultOpts(opts: &mut DesktopRunOpts) {
     opts.headless = false
     opts.native_window = false
-    opts.native_mode = DESKTOP_NATIVE_MODE_WAYLAND
+    opts.native_mode = DESKTOP_NATIVE_MODE_DIRECT
     opts.native_mode_explicit = false
     opts.shot_path_len = 0
     opts.smoke_frames = 0
@@ -827,6 +827,19 @@ func desktopRunParseArgs(args: []str, opts: &mut DesktopRunOpts) -> bool {
     }
     if opts.shot_path_len > 0 && opts.native_mode != DESKTOP_NATIVE_MODE_HEADLESS {
         return false
+    }
+    if opts.native_window {
+        guard opts.width <= 4096i32 && opts.height <= 4096i32 else {
+            return false
+        }
+        if opts.native_mode == DESKTOP_NATIVE_MODE_HEADLESS && opts.shot_path_len > 0 {
+            guard (opts.width as usize) * (opts.height as usize) <= 2073600 else {
+                return false
+            }
+            if !opts.smoke_frames_explicit {
+                opts.smoke_frames = 1
+            }
+        }
     }
     return true
 }
@@ -1201,7 +1214,43 @@ func desktopBuildNativeRunArgs(opts: &DesktopRunOpts, wStr: str, hStr: str, sStr
     return argc
 }
 
-func desktopRunNativeHost(opts: &DesktopRunOpts) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /proc:exec {
+func desktopBuildNativeTempDir(base: []u8, pid: u64, salt: u64, mut out: []mut u8) -> usize {
+    let dir_base = if base.len > 0 {
+        base
+    } else {
+        b"/tmp"
+    }
+    guard text.Find(dir_base, b"..").is_none() else {
+        return 0
+    }
+    var pDigits: [24]u8
+    let ps = text.FormatU64(pid, pDigits[..]) ?? b"0"
+    var sDigits: [24]u8
+    let ss = text.FormatU64(salt, sDigits[..]) ?? b"0"
+    var nameBuf: [64]u8
+    var nn = text.Put(nameBuf[..], 0, b"shimu-native-")
+    nn = text.Put(nameBuf[..], nn, ps)
+    nn = text.Byte(nameBuf[..], nn, 45u8)
+    nn = text.Put(nameBuf[..], nn, ss)
+    let n = join(out, dir_base, nameBuf[0..nn])
+    if n > out.len || !validPath(out[0..n]) {
+        return 0
+    }
+    return n
+}
+
+func desktopCleanupNativeTemp(binPath: []u8, dirPath: []u8) uses /fs:rw, /io/stdout:wo {
+    fs.unlink(binPath.as_str())
+    if exists(binPath) {
+        println("warning: failed to remove temp binary {}", binPath.as_str())
+    }
+    fs.rmdir(dirPath.as_str())
+    if exists(dirPath) {
+        println("warning: failed to remove temp dir {}", dirPath.as_str())
+    }
+}
+
+func desktopRunNativeHost(opts: &DesktopRunOpts) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdout:wo, /proc:exec {
     var kudaBuf: [4096]u8
     let klen = binary(kudaBuf[..], b"kuda")
     guard klen > 0 && klen <= kudaBuf.len else {
@@ -1225,19 +1274,35 @@ func desktopRunNativeHost(opts: &DesktopRunOpts) -> i32 uses /env:ro, /fs:rw, /i
         println("Native window host package not found: desktop/native/kuda.toml")
         return 1
     }
-    var binBuf: [256]u8
-    var bn = text.Put(binBuf[..], 0, b"/tmp/shimu-desktop-native-")
-    var pidDigits: [24]u8
-    let pds = text.FormatU64(os.pid() as u64, pidDigits[..]) ?? b"0"
-    bn = text.Put(binBuf[..], bn, pds)
-    guard bn <= binBuf.len else {
+    let tmpBase = str.as_bytes(os.env("TMPDIR") ?? "/tmp")
+    let pid = os.pid() as u64
+    var dirBuf: [256]u8
+    var dn: usize
+    var attempt: u64
+    while attempt < 8u64 {
+        let salt = clock.mono_ns() ^ (attempt * 0x9e3779b97f4a7c15u64)
+        let candLen = desktopBuildNativeTempDir(tmpBase, pid, salt, dirBuf[..])
+        if candLen > 0 && !exists(dirBuf[0..candLen]) && fs.mkdir_all(dirBuf[0..candLen].as_str()).err == 0 {
+            dn = candLen
+            break
+        }
+        attempt += 1u64
+    }
+    guard dn > 0 else {
+        println("Failed to create unique temp directory for native GPU host build.")
         return 1
     }
-    let outBin = binBuf[0..bn].as_str()
-    fs.unlink(outBin)
-    defer fs.unlink(outBin)
+    let tmpDir = dirBuf[0..dn]
+    var binBuf: [320]u8
+    let bn = join(binBuf[..], tmpDir, b"shimu-desktop-native")
+    guard bn <= binBuf.len else {
+        fs.rmdir(tmpDir.as_str())
+        return 1
+    }
+    let outBin = binBuf[0..bn]
+    defer desktopCleanupNativeTemp(outBin, tmpDir)
     var buildArgv: [6]str
-    let buildArgc = desktopBuildNativeCompileArgs(opts, pkgBuf[0..plen].as_str(), outBin, buildArgv[..])
+    let buildArgc = desktopBuildNativeCompileArgs(opts, pkgBuf[0..plen].as_str(), outBin.as_str(), buildArgv[..])
     guard buildArgc <= buildArgv.len else {
         return 1
     }
@@ -1258,7 +1323,7 @@ func desktopRunNativeHost(opts: &DesktopRunOpts) -> i32 uses /env:ro, /fs:rw, /i
         return 1
     }
     println("DESKTOP_NATIVE_READY mode={} width={} height={} smoke_frames={}", desktopNativeModeArg(opts.native_mode), opts.width, opts.height, opts.smoke_frames)
-    let res = proc.spawn(outBin, argv[0..argc])
+    let res = proc.spawn(outBin.as_str(), argv[0..argc])
     if res.err != 0 {
         return 1
     }
@@ -1268,7 +1333,7 @@ func desktopRunNativeHost(opts: &DesktopRunOpts) -> i32 uses /env:ro, /fs:rw, /i
 func desktopRunCmd(args: []str) -> i32 uses /clock:ro, /env:ro, /fs:rw, /io/stdout:wo, /net:rw, /proc:exec {
     var opts: DesktopRunOpts
     guard desktopRunParseArgs(args, &mut opts) else {
-        println("usage: shimu desktop run [--headless|--native [--wayland|--direct|--headless] [--smoke-frames N] [--shot <png>]] [--platform=<os/arch>] [--app <bin>] [--app-id <id>] [--state-dir <dir>] [--health <path>] [--width N] [--height N]")
+        println("usage: shimu desktop run [--headless|--native [--direct|--headless|--wayland] [--smoke-frames N] [--shot <png>]] [--platform=<os/arch>] [--app <bin>] [--app-id <id>] [--state-dir <dir>] [--health <path>] [--width N] [--height N]")
         return 2
     }
     if opts.native_window {
