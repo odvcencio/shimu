@@ -9,7 +9,9 @@
 // MCP JSON-RPC 2.0 endpoints exercised (matching meo/agent/mcp.kd & cmd/meo/serve.kd):
 //   POST /         {"jsonrpc":"2.0","id":N,"method":"tools/call","params":{"name":"..."}}
 //   POST /shutdown {}
-//   Tools: navigate, list_tabs, get_a11y_tree, get_page_text, click, type_text, get_screenshot
+//   Tools: navigate, list_tabs, new_tab, switch_tab, replay_tab, compare_tabs,
+//          get_a11y_tree, get_page_text, find_elements, get_form, list_options,
+//          select_option, press_key, click, type_text, get_screenshot
 //
 // Concurrency & stack safety:
 // - All large MCP / PNG buffers live in caller-owned `MeoScratch` (zero stack
@@ -46,6 +48,14 @@ const (
     MEO_DSL_MAX_ROUTES: usize = 4
     MEO_DSL_PREFER_CLICK: u8 = 0u8
     MEO_DSL_PREFER_FILL: u8 = 1u8
+    MEO_DSL_PREFER_SELECT: u8 = 2u8
+    MEO_DSL_PREFER_FORM: u8 = 3u8
+    MEO_DSL_MAX_DOM_REF: u32 = 16384u32
+    MEO_DSL_MAX_OFFSET: u32 = 999999999u32
+    MEO_DSL_MAX_ROLE_BYTES: usize = 64
+    MEO_DSL_MAX_NAME_BYTES: usize = 256
+    MEO_DSL_MAX_SELECT_BYTES: usize = 2047
+    MEO_DSL_MAX_TAB_ID: u32 = 999999999u32
     MEO_DSL_MCP_READY_PREFIX: []u8 = b"MEO_MCP_READY 127.0.0.1:"
 )
 
@@ -55,6 +65,8 @@ const (
 // fiber owns a distinct MeoScratch in BSS).
 struct MeoScratch {
     flate_reader: flate.Reader,
+    args_buf: [12800]u8,
+    rpc_req_buf: [13056]u8,
     mcp_resp: [MEO_DSL_MAX_MCP_RESP]u8,
     mcp_body: [MEO_DSL_MAX_MCP_RESP]u8,
     png_a: [MEO_DSL_MAX_PNG]u8,
@@ -337,12 +349,12 @@ func meoIsRefToken(raw: []u8) -> bool {
         guard c >= 48u8 && c <= 57u8 else {
             return false
         }
-        if v > 999999u32 {
+        if v > MEO_DSL_MAX_DOM_REF {
             return false
         }
         v = v * 10u32 + ((c - 48u8) as u32)
     }
-    return v > 0u32
+    return v > 0u32 && v <= MEO_DSL_MAX_DOM_REF
 }
 
 func meoEqAsciiCI(a: []u8, b: []u8) -> bool {
@@ -690,7 +702,76 @@ func meoReadJsonNextOffset(obj: []u8) -> (bool, u32) {
     return (true, n)
 }
 
+// meoReadJsonStrFieldStrict distinguishes an absent field (ok=true, found=false)
+// from a non-string, malformed, or oversized string field (ok=false, found=true).
+func meoReadJsonStrFieldStrict(obj: []u8, key: []u8, mut out: []mut u8) -> (bool, bool, usize) {
+    let field = json.FindFieldValue(obj, key)
+    if field.is_none() {
+        return (true, false, 0)
+    }
+    guard field.val.start < field.val.end && obj[field.val.start] == 34u8 else {
+        return (false, true, 0)
+    }
+    let dec = json.UnescapeString(obj[field.val.start..field.val.end], out)
+    guard dec.err == 0 else {
+        return (false, true, 0)
+    }
+    return (true, true, dec.val.len)
+}
+
+func meoReadJsonNextOffsetPresent(obj: []u8) -> (bool, bool, u32) {
+    // Returns (ok, present, value). Distinguishes absent next_offset (true, false, 0)
+    // from an explicit next_offset:0 or malformed token.
+    let field = json.FindFieldValue(obj, b"next_offset")
+    if field.is_none() {
+        return (true, false, 0u32)
+    }
+    let tok = obj[field.val.start..field.val.end]
+    guard tok.len > 0 && tok.len <= 9 else {
+        return (false, true, 0u32)
+    }
+    var n: u32
+    for i in 0..tok.len {
+        let c = tok[i]
+        guard c >= 48u8 && c <= 57u8 else {
+            return (false, true, 0u32)
+        }
+        n = n * 10u32 + ((c - 48u8) as u32)
+    }
+    return (true, true, n)
+}
+
 func meoNodePriority(role: []u8, focusable: bool, prefer_kind: u8) -> i32 {
+    if prefer_kind == MEO_DSL_PREFER_FORM {
+        if text.Equal(role, b"form") {
+            return 4
+        }
+        if text.Equal(role, b"textbox") || text.Equal(role, b"searchbox") || text.Equal(role, b"textarea") {
+            return 3
+        }
+        if text.Equal(role, b"combobox") || text.Equal(role, b"listbox") {
+            return 2
+        }
+        if text.Equal(role, b"button") || text.Equal(role, b"checkbox") || text.Equal(role, b"radio") {
+            return 1
+        }
+        if focusable {
+            return 0
+        }
+        return -1
+    }
+    if prefer_kind == MEO_DSL_PREFER_SELECT {
+        if text.Equal(role, b"listbox") || text.Equal(role, b"combobox") {
+            return 3
+        }
+        if text.Equal(role, b"button") || text.Equal(role, b"link") || text.Equal(role, b"tab") || text.Equal(role, b"checkbox") || text.Equal(role, b"radio") || text.Equal(role, b"menuitem") || text.Equal(role, b"textbox") || text.Equal(role, b"searchbox") || text.Equal(role, b"textarea") {
+            return -1
+        }
+        if focusable {
+            return 1
+        }
+        return -1
+    }
     if prefer_kind == MEO_DSL_PREFER_FILL {
         if text.Equal(role, b"textbox") || text.Equal(role, b"searchbox") || text.Equal(role, b"textarea") {
             return 3
@@ -855,6 +936,367 @@ func meoExtractStructured(rpc_resp: []u8) -> ?[]u8 {
     return some(resObj[scField.val.start..scField.val.end])
 }
 
+func meoExtractRawArrayField(obj: []u8, key: []u8) -> ?[]u8 {
+    let f = json.FindFieldValue(obj, key)
+    guard f.is_some() && f.val.start < f.val.end else {
+        return none
+    }
+    let s = text.TrimAscii(obj[f.val.start..f.val.end])
+    guard s.len >= 2 && s[0] == 91u8 && s[s.len - 1] == 93u8 else {
+        return none
+    }
+    return some(s)
+}
+
+func meoReadJsonU32Field(obj: []u8, key: []u8) -> (bool, u32) {
+    let field = json.FindFieldValue(obj, key)
+    guard field.is_some() else {
+        return (false, 0u32)
+    }
+    let tok = obj[field.val.start..field.val.end]
+    guard tok.len > 0 && tok.len <= 9 else {
+        return (false, 0u32)
+    }
+    var n: u32
+    for i in 0..tok.len {
+        let c = tok[i]
+        guard c >= 48u8 && c <= 57u8 else {
+            return (false, 0u32)
+        }
+        n = n * 10u32 + ((c - 48u8) as u32)
+    }
+    return (true, n)
+}
+
+func meoIsValidKey(key: []u8) -> bool {
+    return text.Equal(key, b"Enter") || text.Equal(key, b"Tab") || text.Equal(key, b"Backspace")
+}
+
+func meoEncodeFindElementsArgs(role: []u8, name: []u8, offset: u32, mut out: []mut u8) -> usize {
+    guard role.len <= MEO_DSL_MAX_ROLE_BYTES && name.len <= MEO_DSL_MAX_NAME_BYTES && offset <= MEO_DSL_MAX_OFFSET else {
+        return 0
+    }
+    var digits: [16]u8
+    var p = text.Put(out, 0, b"{")
+    var needComma = false
+    if role.len > 0 {
+        p = text.Put(out, p, b"\"role\":\"")
+        p = meoJsonPutEscaped(out, p, role)
+        p = text.Put(out, p, b"\"")
+        needComma = true
+    }
+    if name.len > 0 {
+        if needComma {
+            p = text.Byte(out, p, 44u8)
+        }
+        p = text.Put(out, p, b"\"name\":\"")
+        p = meoJsonPutEscaped(out, p, name)
+        p = text.Put(out, p, b"\"")
+        needComma = true
+    }
+    if offset > 0u32 {
+        if needComma {
+            p = text.Byte(out, p, 44u8)
+        }
+        p = text.Put(out, p, b"\"offset\":")
+        p = text.Put(out, p, text.FormatU64(offset as u64, digits[..]) ?? b"0")
+    }
+    p = text.Put(out, p, b"}")
+    guard p <= out.len else {
+        return 0
+    }
+    return p
+}
+
+func meoEncodeGetFormArgs(ref_tok: []u8, offset: u32, mut out: []mut u8) -> usize {
+    guard meoIsRefToken(ref_tok) && offset <= MEO_DSL_MAX_OFFSET else {
+        return 0
+    }
+    var digits: [16]u8
+    var p = text.Put(out, 0, b"{\"ref\":\"")
+    p = meoJsonPutEscaped(out, p, ref_tok)
+    p = text.Put(out, p, b"\"")
+    if offset > 0u32 {
+        p = text.Put(out, p, b",\"offset\":")
+        p = text.Put(out, p, text.FormatU64(offset as u64, digits[..]) ?? b"0")
+    }
+    p = text.Put(out, p, b"}")
+    guard p <= out.len else {
+        return 0
+    }
+    return p
+}
+
+func meoEncodeListOptionsArgs(ref_tok: []u8, name: []u8, offset: u32, mut out: []mut u8) -> usize {
+    guard meoIsRefToken(ref_tok) && name.len <= MEO_DSL_MAX_NAME_BYTES && offset <= MEO_DSL_MAX_OFFSET else {
+        return 0
+    }
+    var digits: [16]u8
+    var p = text.Put(out, 0, b"{\"ref\":\"")
+    p = meoJsonPutEscaped(out, p, ref_tok)
+    p = text.Put(out, p, b"\"")
+    if name.len > 0 {
+        p = text.Put(out, p, b",\"name\":\"")
+        p = meoJsonPutEscaped(out, p, name)
+        p = text.Put(out, p, b"\"")
+    }
+    if offset > 0u32 {
+        p = text.Put(out, p, b",\"offset\":")
+        p = text.Put(out, p, text.FormatU64(offset as u64, digits[..]) ?? b"0")
+    }
+    p = text.Put(out, p, b"}")
+    guard p <= out.len else {
+        return 0
+    }
+    return p
+}
+
+func meoEncodeSelectOptionArgs(ref_tok: []u8, by_value: bool, choice: []u8, selected: ?bool, mut out: []mut u8) -> usize {
+    guard meoIsRefToken(ref_tok) && choice.len <= MEO_DSL_MAX_SELECT_BYTES else {
+        return 0
+    }
+    var p = text.Put(out, 0, b"{\"ref\":\"")
+    p = meoJsonPutEscaped(out, p, ref_tok)
+    p = text.Put(out, p, if by_value {
+        b"\",\"value\":\""
+    } else {
+        b"\",\"label\":\""
+    })
+    p = meoJsonPutEscaped(out, p, choice)
+    p = text.Put(out, p, b"\"")
+    if selected.is_some() {
+        p = text.Put(out, p, if selected.val {
+            b",\"selected\":true"
+        } else {
+            b",\"selected\":false"
+        })
+    }
+    p = text.Put(out, p, b"}")
+    guard p <= out.len else {
+        return 0
+    }
+    return p
+}
+
+func meoEncodePressKeyArgs(key: []u8, mut out: []mut u8) -> usize {
+    guard meoIsValidKey(key) else {
+        return 0
+    }
+    var p = text.Put(out, 0, b"{\"key\":\"")
+    p = text.Put(out, p, key)
+    p = text.Put(out, p, b"\"}")
+    guard p <= out.len else {
+        return 0
+    }
+    return p
+}
+
+func meoEncodeTabIdArgs(tab_id: u32, mut out: []mut u8) -> usize {
+    guard tab_id <= MEO_DSL_MAX_TAB_ID else {
+        return 0
+    }
+    var digits: [16]u8
+    var p = text.Put(out, 0, b"{\"id\":")
+    p = text.Put(out, p, text.FormatU64(tab_id as u64, digits[..]) ?? b"0")
+    p = text.Put(out, p, b"}")
+    guard p <= out.len else {
+        return 0
+    }
+    return p
+}
+
+// meoToolsListHasStrict distinguishes malformed tools/list JSON (false, false)
+// from a valid response missing tool_name (true, false) or containing it (true, true).
+func meoToolsListHasStrict(rpc_resp: []u8, tool_name: []u8) -> (bool, bool) {
+    guard tool_name.len > 0 else {
+        return (false, false)
+    }
+    let trimmed = text.TrimAscii(rpc_resp)
+    guard trimmed.len >= 2 && trimmed[0] == 123u8 else {
+        return (false, false)
+    }
+    let root = json.ReadValue(trimmed, 0)
+    guard root.err == 0 && json.SkipWs(trimmed, root.val.end) == trimmed.len else {
+        return (false, false)
+    }
+    let resField = json.FindFieldValue(trimmed, b"result")
+    guard resField.is_some() && trimmed[resField.val.start] == 123u8 else {
+        return (false, false)
+    }
+    let resObj = trimmed[resField.val.start..resField.val.end]
+    let toolsField = json.FindFieldValue(resObj, b"tools")
+    guard toolsField.is_some() && resObj[toolsField.val.start] == 91u8 else {
+        return (false, false)
+    }
+    let arr = resObj[toolsField.val.start..toolsField.val.end]
+    var pos = json.SkipWs(arr, 1)
+    var nameBuf: [96]u8
+    var found = false
+    while pos < arr.len {
+        pos = json.SkipWs(arr, pos)
+        if pos >= arr.len || arr[pos] == 93u8 {
+            break
+        }
+        let itemRes = json.ReadValue(arr, pos)
+        guard itemRes.err == 0 else {
+            return (false, false)
+        }
+        let obj = arr[itemRes.val.start..itemRes.val.end]
+        guard obj.len >= 2 && obj[0] == 123u8 else {
+            return (false, false)
+        }
+        pos = json.SkipWs(arr, itemRes.val.end)
+        if pos < arr.len && arr[pos] == 44u8 {
+            pos += 1
+        }
+        let (nOk, nFound, nLen) = meoReadJsonStrFieldStrict(obj, b"name", nameBuf[..])
+        guard nOk && nFound else {
+            return (false, false)
+        }
+        if nLen == tool_name.len && text.Equal(nameBuf[0..nLen], tool_name) {
+            found = true
+        }
+    }
+    return (true, found)
+}
+
+func meoToolsListHas(rpc_resp: []u8, tool_name: []u8) -> bool {
+    let (ok, found) = meoToolsListHasStrict(rpc_resp, tool_name)
+    return ok && found
+}
+
+// meoFormJsonValidity inspects a `get_form` JSON object and returns
+// (parsed_ok, is_valid, invalid_control_count). Rejects non-string or oversized error fields.
+func meoFormJsonValidity(form_obj: []u8) -> (bool, bool, usize) {
+    let trimmed = text.TrimAscii(form_obj)
+    guard trimmed.len >= 2 && trimmed[0] == 123u8 else {
+        return (false, false, 0)
+    }
+    let controlsField = json.FindFieldValue(trimmed, b"controls")
+    guard controlsField.is_some() && trimmed[controlsField.val.start] == 91u8 else {
+        return (false, false, 0)
+    }
+    let arr = trimmed[controlsField.val.start..controlsField.val.end]
+    var pos = json.SkipWs(arr, 1)
+    var invalidCount: usize
+    var errBuf: [128]u8
+    while pos < arr.len {
+        pos = json.SkipWs(arr, pos)
+        if pos >= arr.len || arr[pos] == 93u8 {
+            break
+        }
+        let itemRes = json.ReadValue(arr, pos)
+        guard itemRes.err == 0 else {
+            return (false, false, 0)
+        }
+        let obj = arr[itemRes.val.start..itemRes.val.end]
+        guard obj.len >= 2 && obj[0] == 123u8 else {
+            return (false, false, 0)
+        }
+        pos = json.SkipWs(arr, itemRes.val.end)
+        if pos < arr.len && arr[pos] == 44u8 {
+            pos += 1
+        }
+        let (eOk, eFound, eLen) = meoReadJsonStrFieldStrict(obj, b"error", errBuf[..])
+        guard eOk else {
+            return (false, false, 0)
+        }
+        if eFound && eLen > 0 {
+            invalidCount += 1
+        }
+    }
+    return (true, invalidCount == 0, invalidCount)
+}
+
+// meoFormHasError checks whether a `get_form` JSON object contains a control
+// matching expected_error (or any non-empty error when expected_error is empty).
+// Rejects non-string or oversized error fields.
+func meoFormHasError(form_obj: []u8, expected_error: []u8) -> (bool, bool) {
+    let trimmed = text.TrimAscii(form_obj)
+    guard trimmed.len >= 2 && trimmed[0] == 123u8 else {
+        return (false, false)
+    }
+    let controlsField = json.FindFieldValue(trimmed, b"controls")
+    guard controlsField.is_some() && trimmed[controlsField.val.start] == 91u8 else {
+        return (false, false)
+    }
+    let arr = trimmed[controlsField.val.start..controlsField.val.end]
+    var pos = json.SkipWs(arr, 1)
+    var errBuf: [128]u8
+    var found = false
+    while pos < arr.len {
+        pos = json.SkipWs(arr, pos)
+        if pos >= arr.len || arr[pos] == 93u8 {
+            break
+        }
+        let itemRes = json.ReadValue(arr, pos)
+        guard itemRes.err == 0 else {
+            return (false, false)
+        }
+        let obj = arr[itemRes.val.start..itemRes.val.end]
+        guard obj.len >= 2 && obj[0] == 123u8 else {
+            return (false, false)
+        }
+        pos = json.SkipWs(arr, itemRes.val.end)
+        if pos < arr.len && arr[pos] == 44u8 {
+            pos += 1
+        }
+        let (eOk, eFound, eLen) = meoReadJsonStrFieldStrict(obj, b"error", errBuf[..])
+        guard eOk else {
+            return (false, false)
+        }
+        if eFound && eLen > 0 {
+            if expected_error.len == 0 || text.Equal(errBuf[0..eLen], expected_error) {
+                found = true
+            }
+        }
+    }
+    return (true, found)
+}
+
+// meoParseCompareStatus parses `compare_tabs` structuredContent and returns
+// (ok, identical, different).
+func meoParseCompareStatus(compare_sc: []u8) -> (bool, bool, bool) {
+    guard meoReadJsonBoolField(compare_sc, b"ok") else {
+        return (false, false, false)
+    }
+    var statusBuf: [32]u8
+    let sn = meoReadJsonStrField(compare_sc, b"status", statusBuf[..])
+    guard sn > 0 else {
+        return (false, false, false)
+    }
+    let st = statusBuf[0..sn]
+    return (true, text.Equal(st, b"identical"), text.Equal(st, b"different"))
+}
+
+func meoExtractActiveTabId(list_tabs_sc: []u8) -> (bool, u32) {
+    let tabsField = json.FindFieldValue(list_tabs_sc, b"tabs")
+    guard tabsField.is_some() && list_tabs_sc[tabsField.val.start] == 91u8 else {
+        return (false, 0u32)
+    }
+    let arr = list_tabs_sc[tabsField.val.start..tabsField.val.end]
+    var pos = json.SkipWs(arr, 1)
+    while pos < arr.len {
+        pos = json.SkipWs(arr, pos)
+        if pos >= arr.len || arr[pos] == 93u8 {
+            break
+        }
+        let itemRes = json.ReadValue(arr, pos)
+        guard itemRes.err == 0 else {
+            break
+        }
+        let obj = arr[itemRes.val.start..itemRes.val.end]
+        pos = json.SkipWs(arr, itemRes.val.end)
+        if pos < arr.len && arr[pos] == 44u8 {
+            pos += 1
+        }
+        if meoReadJsonBoolField(obj, b"active") {
+            return meoReadJsonU32Field(obj, b"id")
+        }
+    }
+    return (false, 0u32)
+}
+
 func meoExtractImageBase64(rpc_resp: []u8) -> ?[]u8 {
     let resField = json.FindFieldValue(rpc_resp, b"result")
     guard resField.is_some() else {
@@ -1012,36 +1454,71 @@ func meoHttpPostWithLoopback(port: u16, path: []u8, body: []u8, opts: &MeoOption
     return (true, status, copied)
 }
 
-func (s: &mut MeoSession) callTool(tool_name: []u8, args_json: []u8, mut resp_buf: []mut u8, mut body_out: []mut u8) -> usize uses /clock:ro, /net:rw {
+// HasToolWithScratch checks tools/list on the live Mèo session for tool_name.
+// Returns (query_ok, found) so callers distinguish transport/parse failures from confirmed absence.
+func (s: &mut MeoSession) HasToolWithScratch(tool_name: []u8, sc: &mut MeoScratch) -> (bool, bool) uses /clock:ro, /net:rw {
     guard s.open && s.mcp_port > 0u16 else {
         meoSessSetErr(s, b"meo session is not open")
-        return 0
+        return (false, false)
     }
-    var reqBuf: [8192]u8
+    guard tool_name.len > 0 else {
+        meoSessSetErr(s, b"empty tool name")
+        return (false, false)
+    }
+    var reqBuf: [128]u8
     var digits: [20]u8
     let reqId = s.next_id
     s.next_id += 1u64
     var p = text.Put(reqBuf[..], 0, b"{\"jsonrpc\":\"2.0\",\"id\":")
     p = text.Put(reqBuf[..], p, text.FormatU64(reqId, digits[..]) ?? b"1")
-    p = text.Put(reqBuf[..], p, b",\"method\":\"tools/call\",\"params\":{\"name\":\"")
-    p = meoJsonPutEscaped(reqBuf[..], p, tool_name)
-    if args_json.len > 0 {
-        p = text.Put(reqBuf[..], p, b"\",\"arguments\":")
-        p = text.Put(reqBuf[..], p, args_json)
-        p = text.Put(reqBuf[..], p, b"}}")
-    } else {
-        p = text.Put(reqBuf[..], p, b"\"}}")
+    p = text.Put(reqBuf[..], p, b",\"method\":\"tools/list\"}")
+    let (ok, status, n) = meoHttpPostWithLoopback(s.mcp_port, b"/", reqBuf[0..p], &s.opts, sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard ok && status == 200u16 && n > 0 else {
+        meoSessSetErr(s, b"tools/list HTTP call failed")
+        return (false, false)
     }
-    guard p <= reqBuf.len else {
+    let (listOk, found) = meoToolsListHasStrict(sc.mcp_body[0..n], tool_name)
+    if !listOk {
+        meoSessSetErr(s, b"tools/list returned invalid response")
+        return (false, false)
+    }
+    return (true, found)
+}
+
+func (s: &mut MeoSession) callToolReq(tool_name: []u8, args_json: []u8, mut req_buf: []mut u8, mut resp_buf: []mut u8, mut body_out: []mut u8) -> usize uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return 0
+    }
+    var digits: [20]u8
+    let reqId = s.next_id
+    s.next_id += 1u64
+    var p = text.Put(req_buf, 0, b"{\"jsonrpc\":\"2.0\",\"id\":")
+    p = text.Put(req_buf, p, text.FormatU64(reqId, digits[..]) ?? b"1")
+    p = text.Put(req_buf, p, b",\"method\":\"tools/call\",\"params\":{\"name\":\"")
+    p = meoJsonPutEscaped(req_buf, p, tool_name)
+    if args_json.len > 0 {
+        p = text.Put(req_buf, p, b"\",\"arguments\":")
+        p = text.Put(req_buf, p, args_json)
+        p = text.Put(req_buf, p, b"}}")
+    } else {
+        p = text.Put(req_buf, p, b"\"}}")
+    }
+    guard p <= req_buf.len else {
         meoSessSetErr(s, b"mcp request exceeded buffer")
         return 0
     }
-    let (ok, status, n) = meoHttpPostWithLoopback(s.mcp_port, b"/", reqBuf[0..p], &s.opts, resp_buf, body_out)
+    let (ok, status, n) = meoHttpPostWithLoopback(s.mcp_port, b"/", req_buf[0..p], &s.opts, resp_buf, body_out)
     guard ok && status == 200u16 && n > 0 else {
         meoSessSetErr(s, b"mcp HTTP call failed")
         return 0
     }
     return n
+}
+
+func (s: &mut MeoSession) callTool(tool_name: []u8, args_json: []u8, mut resp_buf: []mut u8, mut body_out: []mut u8) -> usize uses /clock:ro, /net:rw {
+    var reqBuf: [8192]u8
+    return s.callToolReq(tool_name, args_json, reqBuf[..], resp_buf, body_out)
 }
 
 func (s: &mut MeoSession) refreshCurrentURL(sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
@@ -1594,6 +2071,375 @@ func (s: &mut MeoSession) Fill(ref_or_label: []u8, value: []u8) -> bool uses /cl
     return s.FillWithScratch(ref_or_label, value, &mut meoDslSharedScratch)
 }
 
+func (s: &mut MeoSession) resolveFormRef(ref_or_label: []u8, sc: &mut MeoScratch, mut ref_out: []mut u8) -> usize uses /clock:ro, /net:rw {
+    return s.resolveRef(ref_or_label, MEO_DSL_PREFER_FORM, sc, ref_out)
+}
+
+// FindElementsWithScratch calls Mèo's `find_elements` tool (optional role, name, offset)
+// and copies the resulting `matches` JSON array into `out`.
+func (s: &mut MeoSession) FindElementsWithScratch(role: []u8, name: []u8, offset: u32, mut out: []mut u8, sc: &mut MeoScratch) -> usize uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return 0
+    }
+    let an = meoEncodeFindElementsArgs(role, name, offset, sc.args_buf[..])
+    guard an > 0 else {
+        meoSessSetErr(s, b"find_elements arguments invalid or exceeded buffer")
+        return 0
+    }
+    let n = s.callToolReq(b"find_elements", sc.args_buf[0..an], sc.rpc_req_buf[..], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return 0
+    }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"find_elements tool returned error")
+        return 0
+    }
+    let arr = meoExtractRawArrayField(parsed.val, b"matches")
+    guard arr.is_some() && arr.val.len <= out.len else {
+        meoSessSetErr(s, b"find_elements missing matches array or buffer too small")
+        return 0
+    }
+    return copyBytes(out, arr.val)
+}
+
+// FindElements calls `find_elements` using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) FindElements(role: []u8, name: []u8, offset: u32, mut out: []mut u8) -> usize uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return 0
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.FindElementsWithScratch(role, name, offset, out, &mut meoDslSharedScratch)
+}
+
+func (s: &mut MeoSession) fetchFormPage(ref_tok: []u8, offset: u32, sc: &mut MeoScratch) -> (bool, usize, usize, bool, u32) uses /clock:ro, /net:rw {
+    // Returns (ok, start, end, has_next, next_offset) indexing sc.mcp_body for structuredContent.form.
+    var argsBuf: [128]u8
+    let an = meoEncodeGetFormArgs(ref_tok, offset, argsBuf[..])
+    guard an > 0 else {
+        meoSessSetErr(s, b"invalid form element reference")
+        return (false, 0, 0, false, 0u32)
+    }
+    let n = s.callTool(b"get_form", argsBuf[0..an], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return (false, 0, 0, false, 0u32)
+    }
+    let body = sc.mcp_body[0..n]
+    let resField = json.FindFieldValue(body, b"result")
+    guard resField.is_some() else {
+        meoSessSetErr(s, b"get_form missing result")
+        return (false, 0, 0, false, 0u32)
+    }
+    let resObj = body[resField.val.start..resField.val.end]
+    let scField = json.FindFieldValue(resObj, b"structuredContent")
+    guard scField.is_some() else {
+        meoSessSetErr(s, b"get_form missing structuredContent")
+        return (false, 0, 0, false, 0u32)
+    }
+    let scStart = resField.val.start + scField.val.start
+    let scEnd = resField.val.start + scField.val.end
+    let scObj = body[scStart..scEnd]
+    guard meoReadJsonBoolField(scObj, b"ok") else {
+        meoSessSetErr(s, b"get_form tool returned error")
+        return (false, 0, 0, false, 0u32)
+    }
+    let formField = json.FindFieldValue(scObj, b"form")
+    guard formField.is_some() && formField.val.end - formField.val.start >= 2 && scObj[formField.val.start] == 123u8 else {
+        meoSessSetErr(s, b"get_form missing form object")
+        return (false, 0, 0, false, 0u32)
+    }
+    let formStart = scStart + formField.val.start
+    let formEnd = scStart + formField.val.end
+    let (offOk, hasNext, nextOff) = meoReadJsonNextOffsetPresent(body[formStart..formEnd])
+    guard offOk else {
+        meoSessSetErr(s, b"get_form returned malformed next_offset")
+        return (false, 0, 0, false, 0u32)
+    }
+    if hasNext && nextOff <= offset {
+        meoSessSetErr(s, b"get_form returned non-advancing next_offset")
+        return (false, 0, 0, false, 0u32)
+    }
+    return (true, formStart, formEnd, hasNext, nextOff)
+}
+
+// GetFormWithScratch calls Mèo's `get_form` tool for a form or control ref/label
+// and copies the resulting `form` JSON object into `out`.
+// Note: in Mèo 8e99561, `get_form` requires an HTTPS origin (`protocol.corsOrigin`).
+func (s: &mut MeoSession) GetFormWithScratch(ref_or_label: []u8, offset: u32, mut out: []mut u8, sc: &mut MeoScratch) -> usize uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return 0
+    }
+    var refBuf: [32]u8
+    let rn = s.resolveFormRef(ref_or_label, sc, refBuf[..])
+    guard rn > 0 else {
+        return 0
+    }
+    let (ok, fStart, fEnd, _, _) = s.fetchFormPage(refBuf[0..rn], offset, sc)
+    guard ok else {
+        return 0
+    }
+    let formSlice = sc.mcp_body[fStart..fEnd]
+    guard formSlice.len <= out.len else {
+        meoSessSetErr(s, b"get_form buffer too small")
+        return 0
+    }
+    return copyBytes(out, formSlice)
+}
+
+// GetForm calls `get_form` using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) GetForm(ref_or_label: []u8, offset: u32, mut out: []mut u8) -> usize uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return 0
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.GetFormWithScratch(ref_or_label, offset, out, &mut meoDslSharedScratch)
+}
+
+// ListOptionsWithScratch calls Mèo's `list_options` tool for a `<select>` ref or label
+// and copies the resulting `options` JSON array into `out`.
+func (s: &mut MeoSession) ListOptionsWithScratch(ref_or_label: []u8, name: []u8, offset: u32, mut out: []mut u8, sc: &mut MeoScratch) -> usize uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return 0
+    }
+    var refBuf: [32]u8
+    let rn = s.resolveRef(ref_or_label, MEO_DSL_PREFER_SELECT, sc, refBuf[..])
+    guard rn > 0 else {
+        return 0
+    }
+    let an = meoEncodeListOptionsArgs(refBuf[0..rn], name, offset, sc.args_buf[..])
+    guard an > 0 else {
+        meoSessSetErr(s, b"list_options arguments invalid or exceeded buffer")
+        return 0
+    }
+    let n = s.callToolReq(b"list_options", sc.args_buf[0..an], sc.rpc_req_buf[..], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return 0
+    }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"list_options tool returned error")
+        return 0
+    }
+    let arr = meoExtractRawArrayField(parsed.val, b"options")
+    guard arr.is_some() && arr.val.len <= out.len else {
+        meoSessSetErr(s, b"list_options missing options array or buffer too small")
+        return 0
+    }
+    return copyBytes(out, arr.val)
+}
+
+// ListOptions calls `list_options` using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) ListOptions(ref_or_label: []u8, name: []u8, offset: u32, mut out: []mut u8) -> usize uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return 0
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.ListOptionsWithScratch(ref_or_label, name, offset, out, &mut meoDslSharedScratch)
+}
+
+// SelectOptionWithScratch calls Mèo's `select_option` tool matching by exact value
+// (by_value=true) or label (by_value=false), with optional `selected` for multi-select.
+func (s: &mut MeoSession) SelectOptionWithScratch(ref_or_label: []u8, by_value: bool, choice: []u8, selected: ?bool, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return false
+    }
+    var refBuf: [32]u8
+    let rn = s.resolveRef(ref_or_label, MEO_DSL_PREFER_SELECT, sc, refBuf[..])
+    guard rn > 0 else {
+        return false
+    }
+    let an = meoEncodeSelectOptionArgs(refBuf[0..rn], by_value, choice, selected, sc.args_buf[..])
+    guard an > 0 else {
+        meoSessSetErr(s, b"select_option arguments invalid or exceeded buffer")
+        return false
+    }
+    let n = s.callToolReq(b"select_option", sc.args_buf[0..an], sc.rpc_req_buf[..], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return false
+    }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"select_option tool returned error")
+        return false
+    }
+    return true
+}
+
+// SelectOption calls `select_option` using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) SelectOption(ref_or_label: []u8, by_value: bool, choice: []u8, selected: ?bool) -> bool uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return false
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.SelectOptionWithScratch(ref_or_label, by_value, choice, selected, &mut meoDslSharedScratch)
+}
+
+// PressKeyWithScratch calls Mèo's `press_key` tool for "Enter", "Tab", or "Backspace".
+// Refreshes CurrentURL() after "Enter" because it may submit a form or activate a link.
+func (s: &mut MeoSession) PressKeyWithScratch(key: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return false
+    }
+    var argsBuf: [64]u8
+    let an = meoEncodePressKeyArgs(key, argsBuf[..])
+    guard an > 0 else {
+        meoSessSetErr(s, b"press_key expects Enter, Tab, or Backspace")
+        return false
+    }
+    let n = s.callTool(b"press_key", argsBuf[0..an], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return false
+    }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"press_key tool returned error")
+        return false
+    }
+    if text.Equal(key, b"Enter") {
+        return s.refreshCurrentURL(sc)
+    }
+    return true
+}
+
+// PressKey calls `press_key` using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) PressKey(key: []u8) -> bool uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return false
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.PressKeyWithScratch(key, &mut meoDslSharedScratch)
+}
+
+func (s: &mut MeoSession) updateActiveTabFromList(sc_obj: []u8) -> (bool, u32) {
+    let (idOk, activeId) = meoExtractActiveTabId(sc_obj)
+    guard idOk else {
+        meoSessSetErr(s, b"tab response missing active tab id")
+        return (false, 0u32)
+    }
+    var urlBuf: [MEO_DSL_MAX_URL]u8
+    let un = meoExtractActiveTabUrl(sc_obj, urlBuf[..])
+    if un > 0 {
+        s.current_url_len = copyBytes(s.current_url[..], urlBuf[0..un])
+    }
+    return (true, activeId)
+}
+
+// NewTabWithScratch opens and selects a fresh isolated tab at about:meo.
+func (s: &mut MeoSession) NewTabWithScratch(sc: &mut MeoScratch) -> (bool, u32) uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return (false, 0u32)
+    }
+    let n = s.callTool(b"new_tab", b"", sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return (false, 0u32)
+    }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"new_tab tool returned error")
+        return (false, 0u32)
+    }
+    return s.updateActiveTabFromList(parsed.val)
+}
+
+// SwitchTabWithScratch selects an existing tab by its stable ID.
+func (s: &mut MeoSession) SwitchTabWithScratch(tab_id: u32, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return false
+    }
+    var argsBuf: [64]u8
+    let an = meoEncodeTabIdArgs(tab_id, argsBuf[..])
+    guard an > 0 else {
+        meoSessSetErr(s, b"invalid tab id")
+        return false
+    }
+    let n = s.callTool(b"switch_tab", argsBuf[0..an], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return false
+    }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"switch_tab tool returned error")
+        return false
+    }
+    let (ok, _) = s.updateActiveTabFromList(parsed.val)
+    return ok
+}
+
+// ReplayTabWithScratch opens a disposable offline replay of the active tab's initial load.
+// Requires the active tab to report `replayable=true` (about:* or recorded public HTTPS pages).
+func (s: &mut MeoSession) ReplayTabWithScratch(sc: &mut MeoScratch) -> (bool, u32) uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return (false, 0u32)
+    }
+    let n = s.callTool(b"replay_tab", b"", sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return (false, 0u32)
+    }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"replay_tab tool returned error")
+        return (false, 0u32)
+    }
+    return s.updateActiveTabFromList(parsed.val)
+}
+
+// CompareTabsWithScratch compares readable text of `other_tab_id` (before) with the active tab (after)
+// and copies the resulting structuredContent JSON object into `out`.
+func (s: &mut MeoSession) CompareTabsWithScratch(other_tab_id: u32, mut out: []mut u8, sc: &mut MeoScratch) -> usize uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return 0
+    }
+    var argsBuf: [64]u8
+    let an = meoEncodeTabIdArgs(other_tab_id, argsBuf[..])
+    guard an > 0 else {
+        meoSessSetErr(s, b"invalid tab id")
+        return 0
+    }
+    let n = s.callTool(b"compare_tabs", argsBuf[0..an], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return 0
+    }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"compare_tabs tool returned error")
+        return 0
+    }
+    guard parsed.val.len <= out.len else {
+        meoSessSetErr(s, b"compare_tabs buffer too small")
+        return 0
+    }
+    return copyBytes(out, parsed.val)
+}
+
 func meoA11yStreamAppendChunk(mut win: []mut u8, tail_len: usize, chunk: []u8, needle: []u8) -> (bool, bool, usize) {
     // Returns (ok, matched, next_tail_len). Keeps a sliding overlap of needle.len - 1 bytes.
     guard tail_len + chunk.len <= win.len else {
@@ -1820,6 +2666,111 @@ func (s: &mut MeoSession) ExpectTextContains(needle: []u8) -> bool uses /clock:r
         meoDslSharedBusy = false
     }
     return s.ExpectTextContainsWithScratch(needle, &mut meoDslSharedScratch)
+}
+
+// ExpectFormContainsWithScratch paginates `get_form` for ref_or_label and checks that needle
+// appears in at least one page of the form metadata JSON.
+// Always validates session state before empty-needle short-circuiting.
+func (s: &mut MeoSession) ExpectFormContainsWithScratch(ref_or_label: []u8, needle: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return false
+    }
+    guard needle.len > 0 else {
+        return true
+    }
+    var refBuf: [32]u8
+    let rn = s.resolveFormRef(ref_or_label, sc, refBuf[..])
+    guard rn > 0 else {
+        return false
+    }
+    var offset: u32
+    while true {
+        let (ok, fStart, fEnd, hasNext, nextOff) = s.fetchFormPage(refBuf[0..rn], offset, sc)
+        guard ok else {
+            return false
+        }
+        if text.Find(sc.mcp_body[fStart..fEnd], needle).is_some() {
+            return true
+        }
+        if !hasNext {
+            break
+        }
+        offset = nextOff
+    }
+    meoSessSetErr(s, b"form metadata did not contain expected text")
+    return false
+}
+
+// ExpectFormValidWithScratch paginates `get_form` for ref_or_label and asserts no control
+// reports a validation error.
+func (s: &mut MeoSession) ExpectFormValidWithScratch(ref_or_label: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return false
+    }
+    var refBuf: [32]u8
+    let rn = s.resolveFormRef(ref_or_label, sc, refBuf[..])
+    guard rn > 0 else {
+        return false
+    }
+    var offset: u32
+    while true {
+        let (ok, fStart, fEnd, hasNext, nextOff) = s.fetchFormPage(refBuf[0..rn], offset, sc)
+        guard ok else {
+            return false
+        }
+        let (parsedOk, isValid, _) = meoFormJsonValidity(sc.mcp_body[fStart..fEnd])
+        guard parsedOk else {
+            meoSessSetErr(s, b"get_form returned malformed controls array")
+            return false
+        }
+        if !isValid {
+            meoSessSetErr(s, b"form has invalid controls")
+            return false
+        }
+        if !hasNext {
+            break
+        }
+        offset = nextOff
+    }
+    return true
+}
+
+// ExpectFormInvalidWithScratch paginates `get_form` for ref_or_label and asserts at least one
+// control reports expected_error (or any non-empty error when expected_error is empty).
+// Always validates session state and queries the live form.
+func (s: &mut MeoSession) ExpectFormInvalidWithScratch(ref_or_label: []u8, expected_error: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    guard s.open && s.mcp_port > 0u16 else {
+        meoSessSetErr(s, b"meo session is not open")
+        return false
+    }
+    var refBuf: [32]u8
+    let rn = s.resolveFormRef(ref_or_label, sc, refBuf[..])
+    guard rn > 0 else {
+        return false
+    }
+    var offset: u32
+    while true {
+        let (ok, fStart, fEnd, hasNext, nextOff) = s.fetchFormPage(refBuf[0..rn], offset, sc)
+        guard ok else {
+            return false
+        }
+        let (parsedOk, hasErr) = meoFormHasError(sc.mcp_body[fStart..fEnd], expected_error)
+        guard parsedOk else {
+            meoSessSetErr(s, b"get_form returned malformed controls array")
+            return false
+        }
+        if hasErr {
+            return true
+        }
+        if !hasNext {
+            break
+        }
+        offset = nextOff
+    }
+    meoSessSetErr(s, b"form did not report expected validation error")
+    return false
 }
 
 func meoWritePngAtomic(out_path: []u8, png: []u8) -> bool uses /proc:exec {
