@@ -11,6 +11,7 @@ export {kd_PRIM_FLAG_EMBEDDED_MR_TEX as PRIM_FLAG_EMBEDDED_MR_TEX};
 export {kd_PRIM_FLAG_EMBEDDED_NORMAL_TEX as PRIM_FLAG_EMBEDDED_NORMAL_TEX};
 export {kd_PRIM_FLAG_EMBEDDED_EMISSIVE_TEX as PRIM_FLAG_EMBEDDED_EMISSIVE_TEX};
 export {kd_PRIM_FLAG_U8_INDICES as PRIM_FLAG_U8_INDICES};
+export {kd_PRIM_DECODE_FIRST as PRIM_DECODE_FIRST};
 export {kd_DecodePrimDesc as decodePrimDesc};
 export {kd_CreateGltfBridge as createGltfBridge};
 const kd_PRIM_DESC_BYTES=128;
@@ -25,6 +26,8 @@ const kd_PRIM_FLAG_EMBEDDED_MR_TEX=32;
 const kd_PRIM_FLAG_EMBEDDED_NORMAL_TEX=64;
 const kd_PRIM_FLAG_EMBEDDED_EMISSIVE_TEX=128;
 const kd_PRIM_FLAG_U8_INDICES=256;
+const kd_PRIM_DECODE_FIRST=512;
+const kd_decodeBytes=16384;
 function kd_alignUp(kd_n,kd_givenAlign){
 const kd_align=((kd_givenAlign===(void 0))?16:kd_givenAlign);
 const kd_rem=(kd_n%kd_align);
@@ -109,7 +112,8 @@ const kd_base=kd_alignUp(kd_memory.buffer.byteLength,16);
 const kd_assetsPtr=kd_base;
 const kd_descPtr=kd_alignUp((kd_assetsPtr+(kd_slotCount*kd_assetBytes)),16);
 const kd_descBytes=(kd_maxPrims*kd_PRIM_DESC_BYTES);
-const kd_palettesPtr=kd_alignUp((kd_descPtr+kd_descBytes),16);
+const kd_decodePtr=kd_alignUp((kd_descPtr+kd_descBytes),16);
+const kd_palettesPtr=(kd_decodePtr+kd_decodeBytes);
 const kd_palettesBytes=(kd_slotCount*kd_JOINT_PALETTE_BYTES);
 const kd_scratchPtr=kd_alignUp((kd_palettesPtr+kd_palettesBytes),16);
 const kd_slotBytes=kd_alignUp(kd_maxGlbBytes,16);
@@ -156,14 +160,50 @@ kd_textureCache.set(kd_key,kd_bmp);
 return kd_bmp;
 }
 );
-const kd_extractPrimGeometry=((kd_desc)=>{
+const kd_extractPrimGeometry=((kd_desc,kd_primIndex,kd_glbPtr,kd_glbLength,kd_assetPtr)=>{
 const kd_buf=kd_memory.buffer;
-const kd_attribute=((kd_ptr,kd_width,kd_lanes,kd_stride,kd_givenInteger)=>{
+const kd_expanded=((kd_field,kd_lanes,kd_Type)=>{
+if(((((typeof kd_wasmExports.ReadPrimAttribute)!=="function")||(!kd_desc.vertCount))||(kd_desc.vertCount>kd_glbLength))){
+((e)=>{throw e})(new (kd_env.RangeError)("invalid encoded glTF attribute"));
+}
+const kd_out=new (kd_Type)((kd_desc.vertCount*kd_lanes));
+const kd_max=kd_env.Math.floor((kd_decodeBytes/((kd_lanes*kd_Type.BYTES_PER_ELEMENT))));
+let kd_first=0;
+while((kd_first<kd_desc.vertCount)){
+const kd_n=kd_wasmExports.ReadPrimAttribute(kd_glbPtr,kd_glbLength,kd_assetPtr,kd_env.BigInt(kd_primIndex),kd_env.BigInt(kd_field),kd_env.BigInt(kd_first),kd_decodePtr,kd_decodeBytes);
+if(((((!kd_env.Number.isInteger(kd_n))||(kd_n<=0))||(kd_n>kd_max))||((kd_first+kd_n)>kd_desc.vertCount))){
+((e)=>{throw e})(new (kd_env.RangeError)("glTF attribute decode failed"));
+}
+kd_out.set(new (kd_Type)(kd_buf,kd_decodePtr,(kd_n*kd_lanes)),(kd_first*kd_lanes));
+kd_first+=kd_n;
+}
+if(((kd_field===1)||(kd_field===5))){
+{const $start=0,$end=kd_desc.vertCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_i=$start;kd_i<$end;kd_i++){
+const kd_j=(kd_i*kd_lanes);
+const kd_len=kd_env.Math.hypot(kd_out[kd_j],kd_out[(kd_j+1)],kd_out[(kd_j+2)]);
+if((kd_len>0)){
+{const $start=0,$end=3;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
+for(let kd_k=$start;kd_k<$end;kd_k++){
+kd_out[(kd_j+kd_k)]/=kd_len;
+}
+}
+}
+}
+}
+}
+return kd_out;
+}
+);
+const kd_attribute=((kd_field,kd_ptr,kd_width,kd_lanes,kd_stride,kd_givenInteger)=>{
 const kd_integer=((kd_givenInteger===(void 0))?false:kd_givenInteger);
+const kd_Type=((kd_width===1)?kd_env.Uint8Array:((kd_width===2)?kd_env.Uint16Array:kd_env.Float32Array));
+if((((kd_desc.flags&((kd_PRIM_DECODE_FIRST<<kd_field))))!==0)){
+return kd_expanded(kd_field,kd_lanes,(kd_integer?kd_Type:kd_env.Float32Array));
+}
 if(((!kd_ptr)||(!kd_desc.vertCount))){
 return null;
 }
-const kd_Type=((kd_width===1)?kd_env.Uint8Array:((kd_width===2)?kd_env.Uint16Array:kd_env.Float32Array));
 const kd_size=kd_Type.BYTES_PER_ELEMENT;
 const kd_step=((kd_stride!==0)?kd_stride:(kd_size*kd_lanes));
 if((((kd_step<(kd_size*kd_lanes))||(kd_step%kd_size))||(((kd_ptr+(((kd_desc.vertCount-1))*kd_step))+(kd_lanes*kd_size))>kd_buf.byteLength))){
@@ -188,12 +228,12 @@ return kd_out;
 }
 );
 const kd_stride=kd_desc.strides;
-const kd_positions=kd_attribute(kd_desc.posPtr,0,3,kd_stride[0]);
-const kd_normals=kd_attribute(kd_desc.normPtr,0,3,kd_stride[1]);
-const kd_uvs=kd_attribute(kd_desc.uvPtr,kd_desc.uvWidth,2,kd_stride[2]);
-const kd_tangents=kd_attribute(kd_desc.tangentPtr,0,4,kd_stride[5]);
-const kd_joints=kd_attribute(kd_desc.jointsPtr,(kd_desc.u8Joints?1:2),4,kd_stride[3],true);
-const kd_weights=kd_attribute(kd_desc.weightsPtr,kd_desc.weightWidth,4,kd_stride[4]);
+const kd_positions=kd_attribute(0,kd_desc.posPtr,0,3,kd_stride[0]);
+const kd_normals=kd_attribute(1,kd_desc.normPtr,0,3,kd_stride[1]);
+const kd_uvs=kd_attribute(2,kd_desc.uvPtr,kd_desc.uvWidth,2,kd_stride[2]);
+const kd_tangents=kd_attribute(5,kd_desc.tangentPtr,0,4,kd_stride[5]);
+const kd_joints=kd_attribute(3,kd_desc.jointsPtr,(kd_desc.u8Joints?1:2),4,kd_stride[3],true);
+const kd_weights=kd_attribute(4,kd_desc.weightsPtr,kd_desc.weightWidth,4,kd_stride[4]);
 const kd_Index=(kd_desc.u32Indices?kd_env.Uint32Array:(kd_desc.u8Indices?kd_env.Uint8Array:kd_env.Uint16Array));
 const kd_src=((kd_desc.idxPtr&&kd_desc.indexCount)?new (kd_Index)(kd_buf,kd_desc.idxPtr,kd_desc.indexCount):null);
 const kd_indices=((kd_desc.u8Indices&&kd_src)?kd_env.Uint16Array.from(kd_src):((kd_src?.["slice"]?.())??null));
@@ -223,6 +263,7 @@ if((kd_ab.byteLength>kd_maxGlbBytes)){
 if(kd_disposed){
 ((e)=>{throw e})(new (kd_env.Error)("gltf bridge has been disposed"));
 }
+kd_slots.delete(kd_slot);
 const kd_glbPtr=(kd_scratchPtr+(kd_slot*kd_slotBytes));
 const kd_glbBytes=new (kd_env.Uint8Array)(kd_ab);
 new (kd_env.Uint8Array)(kd_memory.buffer,kd_glbPtr,kd_glbBytes.byteLength).set(kd_glbBytes);
@@ -230,6 +271,9 @@ const kd_assetPtr=(kd_assetsPtr+(kd_slot*kd_assetBytes));
 const kd_primCount=kd_env.Number((kd_native?kd_wasmExports.LoadAndPackPrimDescs(kd_glbPtr,kd_glbBytes.byteLength,kd_glbPtr,(kd_id>>>0),kd_assetPtr,kd_descPtr,kd_descBytes):kd_wasmExports.gltf_load_and_pack(kd_glbPtr,kd_glbBytes.byteLength,kd_assetPtr,(kd_id>>>0),kd_descPtr,kd_descBytes)));
 if(((!kd_env.Number.isInteger(kd_primCount))||(kd_primCount>kd_maxPrims))){
 ((e)=>{throw e})(new (kd_env.RangeError)("invalid glTF descriptor count"));
+}
+if((kd_primCount===(-16))){
+((e)=>{throw e})(new (kd_env.RangeError)(("GLB primitive count exceeds maxPrims="+kd_env.String(kd_maxPrims))));
 }
 if((kd_primCount<0)){
 ((e)=>{throw e})(new (kd_env.Error)((((("gltf_load_and_pack failed for "+kd_env.String(kd_url))+" (err=")+kd_env.String(kd_primCount))+")")));
@@ -241,7 +285,7 @@ const kd_rimGain=(kd_loadOpts.rimGain??0);
 {const $start=0,$end=kd_primCount;if(!Number.isSafeInteger($start)||!Number.isSafeInteger($end))throw new RangeError('Invalid range bounds');
 for(let kd_i=$start;kd_i<$end;kd_i++){
 const kd_desc=kd_DecodePrimDesc(new (kd_env.Uint8Array)(kd_memory.buffer),(kd_descPtr+(kd_i*kd_PRIM_DESC_BYTES)));
-const kd_geom=kd_extractPrimGeometry(kd_desc);
+const kd_geom=kd_extractPrimGeometry(kd_desc,kd_i,kd_glbPtr,kd_glbBytes.byteLength,kd_assetPtr);
 const kd_baseTexture=((((kd_desc.flags&kd_PRIM_FLAG_EMBEDDED_BASE_TEX))!==0)?(await kd_decodeEmbeddedTexture(kd_desc.baseTexPtr,kd_desc.baseTexLen)):null);
 const kd_mrTexture=((((kd_desc.flags&kd_PRIM_FLAG_EMBEDDED_MR_TEX))!==0)?(await kd_decodeEmbeddedTexture(kd_desc.mrTexPtr,kd_desc.mrTexLen)):null);
 const kd_normalTexture=((((kd_desc.flags&kd_PRIM_FLAG_EMBEDDED_NORMAL_TEX))!==0)?(await kd_decodeEmbeddedTexture(kd_desc.normTexPtr,kd_desc.normTexLen)):null);
@@ -260,7 +304,7 @@ if(kd_disposed){
 if((kd_prims.length&&((typeof (kd_renderer?.["registerMesh"]))==="function"))){
 kd_renderer.registerMesh(kd_prims[0].id,((kd_prims.length===1)?kd_prims[0]:({submeshes:kd_prims,})));
 }
-const kd_entry=({slot:kd_slot,id:(kd_id>>>0),url:kd_url,assetPtr:kd_assetPtr,primCount:kd_primCount,prims:kd_prims,});
+const kd_entry=({slot:kd_slot,id:(kd_id>>>0),url:kd_url,glbPtr:kd_glbPtr,glbLength:kd_glbBytes.byteLength,assetPtr:kd_assetPtr,primCount:kd_primCount,prims:kd_prims,});
 kd_slots.set(kd_slot,kd_entry);
 return kd_entry;
 }
@@ -285,15 +329,21 @@ if(kd_disposed){
 return 0;
 }
 const kd_entry=kd_slots.get(kd_slot);
-if(((!kd_entry)||((typeof kd_wasmExports.gltf_eval_skin)!=="function"))){
+if((!kd_entry)){
 return 0;
 }
 const kd_palPtr=(kd_palettesPtr+(kd_slot*kd_JOINT_PALETTE_BYTES));
+if((kd_native&&((typeof kd_wasmExports.EvalSkinBlended)==="function"))){
+return kd_env.Number(kd_wasmExports.EvalSkinBlended(kd_entry.glbPtr,kd_entry.glbLength,kd_entry.assetPtr,kd_env.BigInt(0),(kd_clipA>>>0),kd_timeA,(kd_loopA?1:0),(kd_clipB>>>0),kd_timeB,(kd_loopB?1:0),kd_blend,kd_palPtr,(kd_MAX_JOINTS*16)));
+}
+if(((typeof kd_wasmExports.gltf_eval_skin)!=="function")){
+return 0;
+}
 return kd_env.Number(kd_wasmExports.gltf_eval_skin(kd_entry.assetPtr,(kd_clipA>>>0),kd_timeA,(kd_loopA?1:0),(kd_clipB>>>0),kd_timeB,(kd_loopB?1:0),kd_blend,kd_palPtr,kd_JOINT_PALETTE_BYTES));
 }
 );
 const kd_getPalette=((kd_idx)=>{
-if(((kd_idx<0)||(kd_idx>=kd_slotCount))){
+if((((!kd_env.Number.isInteger(kd_idx))||(kd_idx<0))||(kd_idx>=kd_slotCount))){
 ((e)=>{throw e})(new (kd_env.RangeError)((((("palette index "+kd_env.String(kd_idx))+" out of range [0, ")+kd_env.String(kd_slotCount))+")")));
 }
 const kd_palPtr=(kd_palettesPtr+(kd_idx*kd_JOINT_PALETTE_BYTES));

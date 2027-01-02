@@ -1,0 +1,417 @@
+// A strict release binds a concrete verifier report and each public asset to
+// the native program. Kuda owns the Linux sandbox and all receipt signatures.
+// Shimu forwards only a key file name, never the private key or its seed.
+pkg main
+
+import (
+    std.json
+    std.text
+    shimu.web.release
+)
+
+const STRICT_PUBLIC_MAX: usize = 29
+
+var strictBindings: [29][386]u8
+
+var strictProof: [65536]u8
+
+var strictPublicHex: [3904]u8
+
+func strictField(doc: []u8, key: []u8) -> []u8 {
+    let v = json.Field(doc, key)
+    if v.err != 0 {
+        return b""
+    }
+    return doc[v.val.start..v.val.end]
+}
+
+func strictDocument(doc: []u8) -> bool {
+    let v = json.ReadValue(doc, 0)
+    return v.err == 0 && json.SkipWs(doc, v.val.end) == doc.len
+}
+
+// The 0.24.2 verifier reports each block. Newer compilers also emit an
+// inventory count. An empty report, partial proof or count mismatch fails.
+func strictProofPassed(doc: []u8) -> bool {
+    guard strictDocument(doc) && strictField(doc, b"ok") == b"true" && strictField(doc, b"overflow") == b"false" else {
+        return false
+    }
+    guard (json.ReadU64(strictField(doc, b"np_checked")) ?? 0) > 0 else {
+        return false
+    }
+    let items = json.NewArrIter(strictField(doc, b"verify_blocks"))
+    guard items.err == 0 else {
+        return false
+    }
+    var it = items.val
+    var count: u64
+    while true {
+        let block = it.Next()
+        guard block.err == 0 else {
+            return false
+        }
+        if block.val.len == 0 {
+            break
+        }
+        guard strictField(block.val, b"status") == b"\"PROVED\"" && (json.ReadU64(strictField(block.val, b"proved")) ?? 0) > 0 else {
+            return false
+        }
+        count += 1
+    }
+    let declared = strictField(doc, b"proof_count")
+    return count != 0 && (declared.len == 0 || (json.ReadU64(declared) ?? 0) == count)
+}
+
+func strictMainNoAlloc(doc: []u8) -> bool {
+    guard strictDocument(doc) && strictField(doc, b"format") == b"\"kuda-facts-1\"" else {
+        return false
+    }
+    let pkgName = strictField(doc, b"package")
+    guard pkgName.len > 2 && pkgName.len < 120 && pkgName[0] == 34 else {
+        return false
+    }
+    var entry: [128]u8
+    let n = text.Put(entry[..], text.Put(entry[..], 0, pkgName[0..pkgName.len - 1]), b".main\"")
+    let items = json.NewArrIter(strictField(doc, b"functions"))
+    guard items.err == 0 else {
+        return false
+    }
+    var it = items.val
+    var found = false
+    while true {
+        let fn = it.Next()
+        guard fn.err == 0 else {
+            return false
+        }
+        if fn.val.len == 0 {
+            break
+        }
+        if text.Equal(strictField(fn.val, b"name"), entry[0..n]) {
+            guard !found && strictField(fn.val, b"allocates") == b"false" else {
+                return false
+            }
+            found = true
+        }
+    }
+    return found
+}
+
+func strictCollect(dir: []u8, depth: usize, cfg: &mut release.ReleaseConfig) -> bool uses /fs:ro {
+    guard depth <= 4 && fs.readlink(dir.as_str(), gReleaseCmdLinkBuf[..]).err == 22 else {
+        return false
+    }
+    var list: [8192]u8
+    let scan = fs.list(dir.as_str(), list[..])
+    guard scan.err == 0 && scan.val < list.len - 280 else {
+        return false
+    }
+    var i: usize
+    while i < scan.val {
+        let ent = dirEntry(list[0..scan.val], i)
+        guard ent.err == 0 && ent.val.next > i else {
+            return false
+        }
+        i = ent.val.next
+        let name = list[ent.val.start..ent.val.end]
+        if name == b"." || name == b".." {
+            continue
+        }
+        guard name.len > 0 && name[0] != 46 && text.FindByte(name, 61).is_none() && text.ValidUTF8(name) else {
+            return false
+        }
+        var path: [192]u8
+        let n = releaseCmdJoin(path[..], dir, name)
+        guard n <= path.len && releaseCmdValidPath(path[0..n], path.len) else {
+            return false
+        }
+        let file = path[0..n]
+        let kind = ent.val.kind
+        if kind == 4 {
+            guard strictCollect(file, depth + 1, cfg) else {
+                return false
+            }
+        } else {
+            guard kind == 8 && cfg.asset_count < STRICT_PUBLIC_MAX && release.AddConfigAsset(cfg, file) else {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Unused --embed inputs are omitted by Kuda. Map each public file only
+// during the byte check. The compiler's 16 MiB limit also bounds this view.
+func strictIncluded(image: []u8, path: []u8, size: u64) -> bool uses /fs:ro {
+    guard size > 0 && size <= 16777216 else {
+        return false
+    }
+    let file = fs.mmap_ro(path.as_str())
+    guard file.err == 0 else {
+        return false
+    }
+    defer fs.munmap(file.val)
+    return (file.val.len as u64) == size && text.Find(image, file.val).is_some()
+}
+
+func strictPath(path: []u8, suffix: []u8, mut out: []mut u8) -> usize {
+    return text.Put(out, text.Put(out, 0, path), suffix)
+}
+
+func strictRequireNative(opts: &ReleaseCmdOpts, compiler: []u8, bin: []u8, platform: []u8) -> bool uses /fs:ro, /env:ro, /proc:exec {
+    var args: [10]str
+    args[0] = "verify-receipt"
+    args[1] = "--json"
+    args[2] = "--require-facts"
+    args[3] = "--require-ct"
+    args[4] = "--require-rt"
+    var n: usize = 5
+    if opts.sealPubLen > 0 {
+        guard releaseCmdResolveMldsaPubKey(opts.sealPub[0..opts.sealPubLen], gReleaseCmdMldsaPk[..]) else {
+            return false
+        }
+        guard releaseCmdEncodeHex(gReleaseCmdMldsaPk[..], strictPublicHex[..]) == strictPublicHex.len else {
+            return false
+        }
+        args[n] = "--require-signed"
+        args[n + 1] = "--pubkey"
+        args[n + 2] = strictPublicHex[..].as_str()
+        n += 3
+    }
+    args[n] = bin.as_str()
+    var written: usize
+    let rc = proc.run(compiler.as_str(), args[0..n + 1], b"", gReleaseCmdProcBuf[..], &mut written, 60000)
+    guard rc.err == 0 && rc.val == 0 else {
+        return false
+    }
+    let doc = gReleaseCmdProcBuf[0..written]
+    guard strictDocument(doc) && strictField(doc, b"valid") == b"true" && strictField(doc, b"mode") == b"\"strict\"" && strictField(doc, b"facts_verified") == b"true" else {
+        return false
+    }
+    let writes = strictField(doc, b"file_writes")
+    guard writes == b"\"denied\"" || writes == b"\"scoped\"" else {
+        return false
+    }
+    var target: [32]u8
+    var targetLen: usize
+    guard releaseCmdReadStrField(doc, b"platform", target[..], &mut targetLen) && text.Equal(target[0..targetLen], platform) else {
+        return false
+    }
+    if opts.sealPubLen > 0 {
+        return strictField(doc, b"signed") == b"true" && strictField(doc, b"sig_valid") == b"true"
+    }
+    return strictField(doc, b"signed") == b"false"
+}
+
+func strictContainsAsset(rec: &release.ReleaseReceipt, path: []u8) -> bool {
+    for i in 0..rec.asset_count {
+        let asset = &rec.assets[i]
+        if text.Equal(asset.path[0..asset.path_len], path) {
+            return true
+        }
+    }
+    return false
+}
+
+func strictCheck(opts: &ReleaseCmdOpts, rec: &release.ReleaseReceipt, compiler: []u8) -> bool uses /fs:ro, /env:ro, /proc:exec {
+    let bin = rec.binary_path[0..rec.binary_path_len]
+    guard rec.sealed && rec.seal_requested && rec.seal_supported && bin.len + 12 <= release.MAX_PATH_LEN && !bin.as_str().starts_with("-") else {
+        return false
+    }
+    guard strictRequireNative(opts, compiler, bin, rec.platform[0..rec.platform_len]) else {
+        return false
+    }
+    var facts: [192]u8
+    var proofs: [192]u8
+    var seal: [192]u8
+    let a = strictPath(bin, b".facts.json", facts[..])
+    let b = strictPath(bin, b".proofs.json", proofs[..])
+    let c = strictPath(bin, b".seal.json", seal[..])
+    guard strictContainsAsset(rec, facts[0..a]) && strictContainsAsset(rec, proofs[0..b]) && strictContainsAsset(rec, seal[0..c]) else {
+        return false
+    }
+    let rd = releaseCmdReadAll(facts[0..a], gReleaseCmdFactsBuf[..])
+    guard rd.err == 0 && strictMainNoAlloc(gReleaseCmdFactsBuf[0..rd.val]) else {
+        return false
+    }
+    let image = fs.mmap_ro(bin.as_str())
+    guard image.err == 0 else {
+        return false
+    }
+    defer fs.munmap(image.val)
+    guard (image.val.len as u64) == rec.binary_size else {
+        return false
+    }
+    let proof = releaseCmdReadAll(proofs[0..b], strictProof[..])
+    guard proof.err == 0 && strictProofPassed(strictProof[0..proof.val]) && text.Find(image.val, strictProof[0..proof.val]).is_some() else {
+        return false
+    }
+    var publicFiles: release.ReleaseConfig
+    if fs.readlink("public", gReleaseCmdLinkBuf[..]).err != 2 {
+        guard strictCollect(b"public", 0, &mut publicFiles) else {
+            return false
+        }
+    }
+    guard rec.asset_count == publicFiles.asset_count + 3 else {
+        return false
+    }
+    for i in 0..publicFiles.asset_count {
+        let asset = &publicFiles.assets[i]
+        guard strictContainsAsset(rec, asset.path[0..asset.path_len]) else {
+            return false
+        }
+    }
+    for i in 0..rec.asset_count {
+        let item = &rec.assets[i]
+        let path = item.path[0..item.path_len]
+        if text.Equal(path, facts[0..a]) || text.Equal(path, proofs[0..b]) || text.Equal(path, seal[0..c]) {
+            continue
+        }
+        guard path.as_str().starts_with("public/") && fs.readlink(path.as_str(), gReleaseCmdLinkBuf[..]).err == 22 else {
+            return false
+        }
+        guard strictIncluded(image.val, path, item.size) else {
+            return false
+        }
+    }
+    return true
+}
+
+func strictProject(opts: &ReleaseCmdOpts, bin: []u8, cwd: []u8) -> bool uses /fs:ro {
+    // A strict run owns a new bundle directory and never overwrites an
+    // earlier release. Keep the signing key outside the entire source tree.
+    let out = opts.outDir[0..opts.outDirLen]
+    guard out.len > 0 && out[0] != 45 && !releaseCmdEntryExists(out) else {
+        return false
+    }
+    if opts.hasSbom {
+        var facts: [192]u8
+        var proofs: [192]u8
+        var seal: [192]u8
+        let a = strictPath(bin, b".facts.json", facts[..])
+        let b = strictPath(bin, b".proofs.json", proofs[..])
+        let c = strictPath(bin, b".seal.json", seal[..])
+        guard a <= facts.len && b <= proofs.len && c <= seal.len else {
+            return false
+        }
+        let reserved: [3][]u8 = [facts[0..a], proofs[0..b], seal[0..c]]
+        let sbom = opts.sbomPath[0..opts.sbomPathLen]
+        guard !releaseCmdEntryExists(sbom) && !releaseCmdPathMatchesAny(sbom, reserved[..], reserved.len, cwd) else {
+            return false
+        }
+    }
+    if opts.sealKeyLen > 0 {
+        let key = opts.sealKey[0..opts.sealKeyLen]
+        var hit = false
+        var norm: [4096]u8
+        let n = releaseCmdRealpath(key, cwd, true, b"", &mut hit, norm[..])
+        guard n > 0 && !releaseCmdIsStrictDirPrefix(cwd, norm[0..n]) && fs.readlink(key.as_str(), gReleaseCmdLinkBuf[..]).err == 22 else {
+            return false
+        }
+    }
+    return true
+}
+
+func strictRunVerify(compiler: []u8, binds: []str, mut out: []mut u8) -> usize uses /proc:exec {
+    var args: [66]str
+    args[0] = "verify"
+    args[1] = "--json"
+    for i in 0..binds.len {
+        args[2 + i] = binds[i]
+    }
+    args[2 + binds.len] = "."
+    var n: usize
+    let check = proc.run(compiler.as_str(), args[0..3 + binds.len], b"", out, &mut n, 60000)
+    if check.err != 0 || check.val != 0 || !strictProofPassed(out[0..n]) {
+        return 0
+    }
+    return n
+}
+
+func strictBuild(opts: &ReleaseCmdOpts, compiler: []u8, spec: &DesktopBuildSpec, cfg: &mut release.ReleaseConfig) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let bin = spec.BinPath()
+    guard bin.len + 12 <= release.MAX_PATH_LEN else {
+        return false
+    }
+    var facts: [192]u8
+    var proofs: [192]u8
+    var seal: [192]u8
+    let a = strictPath(bin, b".facts.json", facts[..])
+    let b = strictPath(bin, b".proofs.json", proofs[..])
+    let c = strictPath(bin, b".seal.json", seal[..])
+    if fs.readlink("public", gReleaseCmdLinkBuf[..]).err != 2 {
+        guard opts.embedAssets && strictCollect(b"public", 0, cfg) else {
+            println("[FAIL] strict public assets require --embed-assets and up to 29 regular files")
+            return false
+        }
+    }
+    var bindings: [60]str
+    bindings[0] = "--embed"
+    bindings[1] = "shimu.proofs=main.kd"
+    var n: usize = 2
+    for i in 0..cfg.asset_count {
+        let file = &cfg.assets[i]
+        let path = file.path[0..file.path_len]
+        let buf = strictBindings[i][..]
+        let p = text.Put(buf, text.Put(buf, text.Put(buf, 0, path), b"="), path)
+        guard p <= buf.len else {
+            return false
+        }
+        bindings[n] = "--embed"
+        bindings[n + 1] = buf[0..p].as_str()
+        n += 2
+    }
+    // Resolve the proof resource during the first pass, then verify again
+    // with the report in place. Only a stable verifier result may ship.
+    let proofLen = strictRunVerify(compiler, bindings[0..n], strictProof[..])
+    guard proofLen > 0 else {
+        println("[FAIL] strict release needs a nonempty proved inventory and a checked @no_panic function")
+        return false
+    }
+    let (ok, clean) = releaseCmdWriteExclusive(proofs[0..b], strictProof[0..proofLen])
+    guard ok && clean else {
+        return false
+    }
+    var proofBinding: [224]u8
+    let size = strictPath(b"shimu.proofs=", proofs[0..b], proofBinding[..])
+    bindings[1] = proofBinding[0..size].as_str()
+    let checked = strictRunVerify(compiler, bindings[0..n], gReleaseCmdFactsBuf[..])
+    guard checked == proofLen && text.Equal(strictProof[0..proofLen], gReleaseCmdFactsBuf[0..checked]) else {
+        return false
+    }
+    var args: [76]str
+    let count = desktopBuildKudaArgs(spec, ".", true, opts.ioMode == RELEASE_CMD_IO_URING, false, true, args[..])
+    guard count >= 7 && count <= 12 && args[2] == "--seal" && args[count - 4] == "--facts" else {
+        return false
+    }
+    args[2] = "--seal=strict"
+    var p = count - 3
+    var keyArg: [272]u8
+    if opts.sealKeyLen > 0 {
+        let k = strictPath(b"--sign-key=", opts.sealKey[0..opts.sealKeyLen], keyArg[..])
+        args[p] = keyArg[0..k].as_str()
+        p += 1
+    }
+    for i in 0..n {
+        args[p + i] = bindings[i]
+    }
+    p += n
+    args[p] = "-o"
+    args[p + 1] = bin.as_str()
+    args[p + 2] = "."
+    let build = proc.spawn(compiler.as_str(), args[0..p + 3])
+    guard build.err == 0 && build.val == 0 && desktopBuildVerifyBinaryMagic(spec.target, bin) else {
+        return false
+    }
+    guard release.AddConfigAsset(cfg, facts[0..a]) && release.AddConfigAsset(cfg, seal[0..c]) && release.AddConfigAsset(cfg, proofs[0..b]) else {
+        return false
+    }
+    let rd = releaseCmdReadAll(facts[0..a], gReleaseCmdFactsBuf[..])
+    guard rd.err == 0 && strictMainNoAlloc(gReleaseCmdFactsBuf[0..rd.val]) else {
+        return false
+    }
+    cfg.verify_passed = true
+    cfg.facts_passed = true
+    cfg.zero_alloc_main = true
+    cfg.seal_requested = true
+    return true
+}

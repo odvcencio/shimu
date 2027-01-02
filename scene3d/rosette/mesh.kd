@@ -1,0 +1,150 @@
+pkg rosette
+
+import (
+    shimu.scene3d.primitives
+    std.wire
+)
+
+const (
+    major: u32 = 144
+    minor: u32 = 24
+    rings: u32 = 20
+    sectors: u32 = 40
+    // The same affine map defines both the surface and the optical path.
+    radiusX: f32 = 0.88f32
+    radiusY: f32 = 0.24f32
+    radiusZ: f32 = 0.29f32
+    slopeY: f32 = 0.10154f32
+    slopeZ: f32 = 0.17769f32
+)
+
+struct Mesh {
+    pos: [16384]f32,
+    normal: [16384]f32,
+    uv: [12288]f32,
+    index: [32768]u32,
+    vertices: usize,
+    indices: usize,
+}
+
+// Each instance carries an enamel loop and its inset stone. Shear the
+// torus into a petal and use the inverse transpose for the normals. The
+// varying height lets neighboring loops cross above and below one another.
+func sculpt(mesh: &mut Mesh) -> bool {
+    let nv = primitives.TorusVertexCount(major, minor)
+    let ni = primitives.TorusIndexCount(major, minor)
+    let total = nv + primitives.UVSphereVertexCount(rings, sectors)
+    let count = ni + primitives.UVSphereIndexCount(rings, sectors)
+    if !primitives.BuildTorus(1.0f32, 0.19f32, major, minor, mesh.pos[..], mesh.normal[..], mesh.uv[..], mesh.index[..]) {
+        return false
+    }
+    if !primitives.BuildUVSphere(1.0f32, rings, sectors, mesh.pos[3 * nv..], mesh.normal[3 * nv..], mesh.uv[2 * nv..], mesh.index[ni..]) {
+        return false
+    }
+    for i in ni..count {
+        mesh.index[i] += nv as u32
+    }
+    for i in 0..total {
+        let j = 3 * i
+        let x = mesh.pos[j]
+        let y = mesh.pos[j + 1]
+        let z = mesh.pos[j + 2]
+        var nx = mesh.normal[j]
+        var ny = mesh.normal[j + 1]
+        var nz = mesh.normal[j + 2]
+        if i < nv {
+            mesh.pos[j] = 1.04f32 * x
+            mesh.pos[j + 1] = y + (0.35f32 * x + 0.29f32) * z + 0.12f32 * x
+            mesh.pos[j + 2] = 0.53f32 * z + 0.21f32 * x
+            nz = (nz - ny * (0.35f32 * x + 0.29f32)) / 0.53f32
+            nx = (nx - ny * (0.35f32 * z + 0.12f32) - 0.21f32 * nz) / 1.04f32
+        } else {
+            // The axis follows the metal shank. Sink both ends just
+            // below its inner wall to hold the cabochon in the setting.
+            mesh.pos[j] = radiusX * x
+            mesh.pos[j + 1] = radiusY * y + slopeY * x
+            mesh.pos[j + 2] = radiusZ * z + slopeZ * x
+            ny /= radiusY
+            nz /= radiusZ
+            nx = (nx - slopeY * ny - slopeZ * nz) / radiusX
+            // Separate the stone and loop UVs without another draw.
+            mesh.uv[2 * i] += 2.0f32
+        }
+        let inv = 1.0f32 / math.sqrt(nx * nx + ny * ny + nz * nz)
+        mesh.normal[j] = nx * inv
+        mesh.normal[j + 1] = ny * inv
+        mesh.normal[j + 2] = nz * inv
+    }
+    mesh.vertices = total
+    mesh.indices = count
+    return true
+}
+
+func pack(mesh: &Mesh, mut vertices: []mut u8, mut indices: []mut u8, mut span: []mut u8) -> bool {
+    var v = wire.NewByteWriter(vertices)
+    var ix = wire.NewByteWriter(indices)
+    var range = wire.NewByteWriter(span)
+    for i in 0..mesh.vertices {
+        for j in 0..3 {
+            if !wire.WriteF32LE(&mut v, mesh.pos[3 * i + j]) {
+                return false
+            }
+        }
+        for j in 0..3 {
+            if !wire.WriteF32LE(&mut v, mesh.normal[3 * i + j]) {
+                return false
+            }
+        }
+        if !wire.WriteF32LE(&mut v, mesh.uv[2 * i]) || !wire.WriteF32LE(&mut v, mesh.uv[2 * i + 1]) {
+            return false
+        }
+    }
+    for index in mesh.index[..mesh.indices] {
+        if index as usize >= mesh.vertices || !wire.WriteU32LE(&mut ix, index) {
+            return false
+        }
+    }
+    return wire.WriteU32LE(&mut range, 0) && wire.WriteU32LE(&mut range, mesh.indices as u32)
+}
+
+// The inspection modes share the same material, camera and geometry.
+// In the 176-byte view, Animate owns [0,128) and the surface owns [128,176).
+func setMaterial(mode: str, mut view: []mut u8) -> bool {
+    guard view.len == viewBytes else {
+        return false
+    }
+    var stage = 0.0
+    if mode == "mesh" {
+        stage = 1.0
+    } else if mode == "refract" {
+        stage = 2.0
+    } else if mode != "composite" {
+        return false
+    }
+    let material = [radiusX as f64, radiusY as f64, radiusZ as f64, 0.0, slopeY as f64, slopeZ as f64, stage, 1.56, 1.0, 0.59, 0.30, 0.0]
+    for i in 0..material.len {
+        putFloat(view, 128 + i * 4, material[i])
+    }
+    return true
+}
+
+// The WebGPU asset writer and native presenter consume these exact streams.
+// Only view changes during animation. Keep this storage off small fiber stacks.
+struct Assets {
+    vertices: [196608]u8,
+    indices: [131072]u8,
+    vertexBytes: usize,
+    indexBytes: usize,
+    span: [8]u8,
+    view: [viewBytes]u8,
+}
+
+func Build(mode: str, out: &mut Assets) -> bool {
+    var mesh: Mesh
+    if !setMaterial(mode, out.view[..]) || !sculpt(&mut mesh) || !pack(&mesh, out.vertices[..], out.indices[..], out.span[..]) || !Animate(0.0, 0.0, 0.0, 1.0, out.view[..]) {
+        return false
+    }
+    out.vertexBytes = mesh.vertices * 32
+    out.indexBytes = mesh.indices * 4
+    return true
+}

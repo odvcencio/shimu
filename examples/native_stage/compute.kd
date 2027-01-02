@@ -1,0 +1,137 @@
+pkg main
+
+// A visible sample stores only its instance and triangle. Evaluate the
+// original vertex stage at all three corners, reconstruct perspective-
+// correct varyings at the pixel center, and compute UV derivatives with
+// the quotient rule. The wireframe needs both diagonals' gradients.
+const visibilityKernel = """
+    struct Packet {
+        view: Uniforms,
+        poses: array<vec4f, 8>,
+        offsets: array<vec2f, 4>,
+    }
+    @group(0) @binding(0) var<storage, read> packets: array<Packet>;
+    @group(0) @binding(1) var<storage, read> vertices: array<f32>;
+    @group(0) @binding(2) var<storage, read> indices: array<u32>;
+    @group(0) @binding(3) var<storage, read> ids: array<u32>;
+    @group(0) @binding(4) var<storage, read_write> hdr: array<vec2u>;
+
+    fn corner(index: u32, pose: vec4f) -> VertexOutput {
+        let k = 8u * index;
+        let p = vec3f(vertices[k], vertices[k+1u], vertices[k+2u]);
+        let n = vec3f(vertices[k+3u], vertices[k+4u], vertices[k+5u]);
+        let uv = vec2f(vertices[k+6u], vertices[k+7u]);
+        return vertexMain(index, VertexInput(p, n, uv, pose));
+    }
+
+    fn screen(p: vec4f) -> vec2f {
+        return vec2f(320.0) + vec2f(320.0, -320.0) * p.xy / p.w;
+    }
+
+    fn gradient(uv: vec2f, q: vec3f, delta: mat3x2f, scale: vec2f) -> vec3f {
+        let d = (delta * q - uv * dot(q, vec3f(1.0))) * scale;
+        return abs(vec3f(d, d.x + d.y));
+    }
+
+    fn radianceAt(i: u32, frame: u32, samples: u32, lane: u32) -> vec4f {
+        let id = ids[i + (frame * samples + lane) * 409600u];
+        if id == 0u || id >> 16u >= 8u { return vec4f(0.0); }
+        let first = ((id & 65535u) - 1u) * 3u;
+        if first >= arrayLength(&indices) || first + 2u >= arrayLength(&indices) { return vec4f(0.0); }
+        let ia = indices[first];
+        let ib = indices[first+1u];
+        let ic = indices[first+2u];
+        if max(ia, max(ib, ic)) >= arrayLength(&vertices) / 8u { return vec4f(0.0); }
+        let pose = packets[frame].poses[id >> 16u];
+        let a = corner(ia, pose);
+        let b = corner(ib, pose);
+        let c = corner(ic, pose);
+        let origin = screen(a.position);
+        let ab = screen(b.position) - origin;
+        let ac = screen(c.position) - origin;
+        let area = ab.x * ac.y - ab.y * ac.x;
+        if abs(area) < 0.0001 { return vec4f(0.0); }
+        let xy = vec2f(f32(i % 640u), f32(i / 640u)) + vec2f(0.5) + packets[frame].offsets[lane] - origin;
+        let invW = 1.0 / vec3f(a.position.w, b.position.w, c.position.w);
+        let dx = vec3f(ab.y - ac.y, ac.y, -ab.y) / area;
+        let dy = vec3f(ac.x - ab.x, -ac.x, ab.x) / area;
+        let q = (vec3f(1.0, 0.0, 0.0) + dx * xy.x + dy * xy.y) * invW;
+        let weight = dot(q, vec3f(1.0));
+        if weight <= 0.0 { return vec4f(0.0); }
+        let bary = q / weight;
+        var input = a;
+        input.normal = mat3x3f(a.normal, b.normal, c.normal) * bary;
+        input.eye = mat3x3f(a.eye, b.eye, c.eye) * bary;
+        let st = mat3x2f(a.texcoord, b.texcoord, c.texcoord);
+        input.texcoord = st * bary;
+        let scale = mix(vec2f(144.0,24.0), vec2f(40.0,20.0), step(1.5,input.texcoord.x)) / weight;
+        let width = gradient(input.texcoord, dx * invW, st, scale) + gradient(input.texcoord, dy * invW, st, scale);
+        return surface(input, width);
+    }
+
+    @compute @workgroup_size(64)
+    fn shade(@builtin(global_invocation_id) gid: vec3u) {
+        let i = gid.x;
+        let pixels = arrayLength(&hdr);
+        let frame = i / 409600u;
+        if i >= pixels || pixels != arrayLength(&packets) * 409600u { return; }
+        let count = arrayLength(&ids);
+        if count != pixels && count != pixels * 4u { return; }
+        let samples = count / pixels;
+        u = packets[frame].view;
+        var sum = vec4f(0.0);
+        for (var lane = 0u; lane < samples; lane++) {
+            sum += radianceAt(i % 409600u, frame, samples, lane);
+        }
+        let radiance = sum / f32(samples);
+        hdr[i] = vec2u(pack2x16float(radiance.rg), pack2x16float(radiance.ba));
+    }
+    """
+
+// Reproduce clamp-to-edge linear filtering for the two uploaded textures.
+// The second full-screen pass samples the first at exactly the same pixel,
+// so retain that intermediate in registers at the graph's half precision.
+const resolveBindings = """
+    const size = vec2u(640u);
+    var<private> frameBase: u32;
+    struct Screen { uv: vec2f, }
+    @group(0) @binding(0) var<storage, read> hdr: array<vec2u>;
+    @group(0) @binding(1) var<storage, read> label: array<u32>;
+    @group(0) @binding(2) var<storage, read_write> image: array<u32>;
+
+    fn fetch(p: vec2u) -> vec4f {
+        let q = hdr[frameBase + p.y * size.x + p.x];
+        return vec4f(unpack2x16float(q.x), unpack2x16float(q.y));
+    }
+    fn sampleHDR(uv: vec2f) -> vec4f {
+        let pos = clamp(uv * vec2f(size) - vec2f(0.5), vec2f(0.0), vec2f(size) - vec2f(1.0));
+        let a = vec2u(pos);
+        let b = min(a + vec2u(1u), size - vec2u(1u));
+        let t = fract(pos);
+        return mix(mix(fetch(a), fetch(vec2u(b.x,a.y)), t.x),
+                   mix(fetch(vec2u(a.x,b.y)), fetch(b), t.x), t.y);
+    }
+    fn sampleTitle(uv: vec2f) -> vec4f {
+        let pos = clamp(uv * vec2f(384.0,96.0) - vec2f(0.5), vec2f(0.0), vec2f(383.0,95.0));
+        let a = vec2u(pos);
+        let b = min(a + vec2u(1u), vec2u(383u,95u));
+        let t = fract(pos);
+        let top = mix(f32(label[a.y*384u+a.x] & 255u), f32(label[a.y*384u+b.x] & 255u), t.x);
+        let bottom = mix(f32(label[b.y*384u+a.x] & 255u), f32(label[b.y*384u+b.x] & 255u), t.x);
+        return vec4f(mix(top, bottom, t.y) / 255.0);
+    }
+    """
+
+const resolveKernel = """
+    @compute @workgroup_size(64)
+    fn resolve(@builtin(global_invocation_id) gid: vec3u) {
+        if gid.x >= arrayLength(&image) || arrayLength(&hdr) != arrayLength(&image) || arrayLength(&label) != 36864u { return; }
+        let i = gid.x % 409600u;
+        frameBase = gid.x - i;
+        let screen = Screen((vec2f(f32(i % size.x), f32(i / size.x)) + vec2f(0.5)) / vec2f(size));
+        let mapped = finish(screen);
+        let display = vec4f(unpack2x16float(pack2x16float(mapped.rg)), unpack2x16float(pack2x16float(mapped.ba)));
+        let rgb = clamp(overlay(screen, display).rgb, vec3f(0.0), vec3f(1.0)) * 255.0 + vec3f(0.5);
+        image[gid.x] = (u32(rgb.x) << 16u) | (u32(rgb.y) << 8u) | u32(rgb.z);
+    }
+    """
