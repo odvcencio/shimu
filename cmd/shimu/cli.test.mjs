@@ -954,3 +954,29 @@ test("app template scaffolds unified Next.js-style full-stack app, tests, builds
     }
   }
 })
+
+test("gpu-desktop template scaffolds, tests, and compiles for direct and wayland displays", () => {
+  const dir = join(tmp, "gpu-desktop-app")
+  run(root, "new", dir, "--template", "gpu-desktop", "--name", "cockpit")
+  assert.throws(() => run(root, "new", dir))
+  assert.ok(existsSync(join(dir, "main.kd")))
+  assert.ok(existsSync(join(dir, "gpu_desktop_test.kd")))
+  assert.ok(existsSync(join(dir, "kuda.toml")))
+  const manifest = readFileSync(join(dir, "kuda.toml"), "utf8")
+  assert.match(manifest, /"\/gpu:rw"/)
+  assert.match(manifest, /"\/window:rw"/)
+  assert.doesNotMatch(manifest, /deltadb/)
+
+  run(dir, "check")
+  const testOut = run(dir, "test")
+  assert.match(testOut, /PASS cockpit gpu_desktop parses flags and validates headless mode/)
+  assert.match(testOut, /PASS cockpit gpu_desktop initializes shader, cockpit DAG, and PNG encoder/)
+
+  const kuda = env.KUDA_BIN || "kuda"
+  const binDirect = join(tmp, "gpu-desktop-direct")
+  const binWayland = join(tmp, "gpu-desktop-wayland")
+  execFileSync(kuda, ["build", "--direct-display", "-o", binDirect, "."], { cwd: dir, env, stdio: "pipe", timeout: 60000 })
+  execFileSync(kuda, ["build", "--wayland-display", "-o", binWayland, "."], { cwd: dir, env, stdio: "pipe", timeout: 60000 })
+  assert.ok(existsSync(binDirect))
+  assert.ok(existsSync(binWayland))
+})

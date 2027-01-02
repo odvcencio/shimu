@@ -25,10 +25,10 @@ The same language also reaches the browser as WebAssembly, so games, 3D scenes a
 
 ### Platform highlights
 
-Built and verified on **Kuda `v0.25.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.10.0`** (`ee25baa`). Layer 3 (`game/`, `animation/`, `audio/`, `input/`) stays in Shimu.
+Built and verified on **Kuda `v0.26.0`** (`std.*` stdlib layout; `x.browser` remains the browser JS emitter import) and **DeltaDB `v0.10.0`** (`ee25baa`). Layer 3 (`game/`, `animation/`, `audio/`, `input/`) stays in Shimu.
 
-- **Zero-WebView pure-GPU reactive UI ([`desktop/gpu_ui`](desktop/gpu_ui), [`examples/native_gpu_app`](examples/native_gpu_app)):** Declarative Layer-1 UI (`UiScene`, `UiCard`, `UiButton`, `UiBadge`, `UiText`, `UiViewport3D`) driven by `shimu.web.graph.Graph` DAG and rendered in a single 28,208 B SPIR-V 1.3 compute pass (raymarched 3D orb + horizon grid + bitmap glyph atlas). Builds to `196K` `--direct-display` (`kuda 0.25.0`) and `224K` `--wayland-display` (Kuda `main`, zero `libxcb.so.1`).
-- **Pure-GPU Vulkan desktop host ([`desktop/native`](desktop/native), `#162`):** Replaces the CPU X11 host with pure-GPU Vulkan presentation for Wayland (`--wayland-display` on Kuda `main`) and direct/headless surfaces (`--direct-display` on `kuda 0.25.0`).
+- **Zero-WebView pure-GPU reactive UI ([`desktop/gpu_ui`](desktop/gpu_ui), [`examples/native_gpu_app`](examples/native_gpu_app)):** Declarative Layer-1 UI (`UiScene`, `UiCard`, `UiButton`, `UiBadge`, `UiText`, `UiViewport3D`) driven by `shimu.web.graph.Graph` DAG and rendered in a single 28,208 B SPIR-V 1.3 compute pass (raymarched 3D orb + horizon grid + bitmap glyph atlas). Builds with `--direct-display` and `--wayland-display` on `kuda 0.26.0` (zero `libxcb.so.1`).
+- **Pure-GPU Vulkan desktop host ([`desktop/native`](desktop/native), `#162`):** Replaces the CPU X11 host with pure-GPU Vulkan presentation for Wayland (`--wayland-display`, auto-selected by `shimu desktop run --native` when `WAYLAND_DISPLAY` is set on Linux) and direct/headless surfaces (`--direct-display`) on `kuda 0.26.0`.
 - **Playwright-class zero-Chrome Mèo E2E DSL ([`web/browsertest/meo_dsl.kd`](web/browsertest/meo_dsl.kd), `#165`):** Drives evolved Mèo `--mcp 127.0.0.1:0` and `--renderer software --shot` with caller-owned `MeoScratch` (30–123 KiB fiber stacks), logical joined A11y & sliding-window text streaming, atomic sibling-staged PNG writes, pure-Kuda RGB8/RGBA8 `imagepipe` + `imgdiff` diffing, and zero `/rand:ro` or `/fs:rw` capabilities.
 - **Owned DeltaDB store, watch & strict sealed releases (`#163`, `#164`):** `web/store/owned`, `web/graph/watch`, `@store embedded watch` pinned to `deltadb@v0.10.0` (zero `KUDA_REPLACE`), `shimu release --seal=strict --embed-assets` (`linux/amd64`, [`docs/RELEASE.md`](docs/RELEASE.md)), shared `scene3d/rosette` + `desktop/presenter` + `examples/native_stage`, and glTF quantized attrs & morph/sparse support.
 
@@ -38,14 +38,14 @@ Built and verified on **Kuda `v0.25.0`** (`std.*` stdlib layout; `x.browser` rem
 - **Cross-framework HTTP/1.1 loopback benchmark ([`bench/compete/cross`](bench/compete/cross/README.md)):** Equal-body Go load driver comparing native Shimu (`shimu.net.server` + `std.http`), Rust Axum (`axum 0.8` + `tokio`), Go `net/http`, and Node `node:http`. In the committed run (`linux/amd64` 20-CPU WSL2, `kuda 0.22.0`, `rustc 1.90.0`, `go1.25.1`, `node v26.12.1`; 32,128 ok / 0 fail / exact byte match): Shimu `50.4 KiB` binary, `384 µs` cold start p50, `147,021 req/s` `/` (p50 `51 µs`, p95 `95 µs`, p99 `152 µs`), and `148,358 req/s` `/api/json` (p50 `49 µs`, p95 `92 µs`, p99 `166 µs`); Rust Axum `1.37 MiB`, `1,816 µs` cold start, `107,189` / `115,088 req/s`; Go `net/http` `7.74 MiB`, `3,642 µs` cold start, `88,230` / `86,723 req/s`; Node `node:http` `2.6 KiB` (+`143.36 MiB` runtime), `47,024 µs` cold start, `59,326` / `74,003 req/s`. Cold-128 burst results vary across shared-host runs; see [`bench/compete/cross/README.md`](bench/compete/cross/README.md) for methodology and raw counters.
 - **Reactive DAG, verification & unified stage (Cycles 1–4):** `pages/graph_gen.kd` (`web/graph`, atomic PGWire v3 group-commit `6,133 mut/s` vs `312 mut/s` single-op), `shimu verify --app` with `--facts` zero-alloc enforcement, `shimu plan` placement analyzer, `shimu release` reproducible receipts + CycloneDX SBOM, `optimistic.js` (**2,501 / 2,560 B**), native TLS 1.3/mTLS + ALPN + HTTP/2 (`net/tls_server`), PQ mesh hub (`web/mesh_hub`), `SHRP` deterministic replay (`web/replay`, `shimu replay`), and W3C HTML-in-3D-Canvas (`web/canvas_html`, `canvas_html.js` **8,126 / 8,192 B**).
 
-## Day-1 Quick Start (Kuda `v0.25.0`)
+## Day-1 Quick Start (Kuda `v0.26.0`)
 
-You need Linux on x86-64, [Kuda `v0.25.0`](https://github.com/odvcencio/kuda) (via `KUDA_BIN` or `PATH`), and a checkout of this repository.
+You need Linux on x86-64, [Kuda `v0.26.0`](https://github.com/odvcencio/kuda) (via `KUDA_BIN` or `PATH`), and a checkout of this repository.
 
 1. Fetch the DeltaDB client dependency and build the `shimu` CLI.
 
    ```sh
-   export KUDA_BIN=/path/to/kuda   # Kuda v0.25.0
+   export KUDA_BIN=/path/to/kuda   # Kuda v0.26.0
    "$KUDA_BIN" get
    mkdir -p dist
    "$KUDA_BIN" build -o dist/shimu cmd/shimu
@@ -57,20 +57,21 @@ You need Linux on x86-64, [Kuda `v0.25.0`](https://github.com/odvcencio/kuda) (v
 
    ```text
    $ shimu doctor
-   Found kuda at /path/to/kuda (kuda 0.25.0 (pure-Kuda native compiler, linux/amd64))
+   Found kuda at /path/to/kuda (kuda 0.26.0 (pure-Kuda native compiler, linux/amd64))
    Shimu checkout at /path/to/shimu
    Missing deltadbd
    DeltaDB is optional for local development.
    ```
 
-3. Leave the Shimu repository checkout (`cd ..` or into your projects directory) and scaffold a project with any of the 7 templates (`api|fullstack|dashboard|game|slides|reactive|cgi`):
+3. Leave the Shimu repository checkout (`cd ..` or into your projects directory) and scaffold a project with any of the 10 templates (`api|fullstack|dashboard|game|slides|reactive|embedded|cgi|app|gpu-desktop`):
 
    ```sh
    cd /path/to/your/projects
    shimu new nightwatch --template dashboard --name nightwatch
-   # Or try the Kuda v0.25.0 zero-glue reactive or CGI viewport starters:
+   # Or try the Kuda v0.26.0 zero-glue reactive, CGI viewport, or pure-GPU desktop starters:
    shimu new taskboard --template reactive --name taskboard
    shimu new studio --template cgi --name studio
+   shimu new cockpit --template gpu-desktop --name cockpit
    ```
 
 4. Inside `nightwatch`, run its tests, then start the server:
@@ -136,7 +137,7 @@ For data, write `{{name}}` in the HTML and give `Data` in `pages/data.kd` a fiel
 
 ### Pick another template
 
-All `shimu new <dir> --template <name>` choices (`api|fullstack|dashboard|game|slides|reactive|cgi`):
+All `shimu new <dir> --template <name>` choices (`api|fullstack|dashboard|game|slides|reactive|embedded|cgi|app|gpu-desktop`):
 
 | Command | What you get |
 | --- | --- |
@@ -146,7 +147,10 @@ All `shimu new <dir> --template <name>` choices (`api|fullstack|dashboard|game|s
 | `shimu new airmail --template game` | A one-button browser game: the simulation is Kuda, tested natively and compiled to WebAssembly |
 | `shimu new deck --template slides` | A `.kdm`-first slide deck starter (`deck.md`, `app/layout.kdm`, `app/page.kdm`) |
 | `shimu new taskboard --template reactive` | A single-file zero-glue reactive `.kdm` app (`@query`, `@derive`, `@action`, `@live`, `@optimistic`) with `shimu split` workflow |
+| `shimu new notes --template embedded` | A self-contained reactive `.kdm` app with embedded DeltaDB (`@store embedded`) and BM25 search (`@search bm25`) |
 | `shimu new studio --template cgi` | A CGI viewport web app (`std.render` + `shimu.web.cgi`) serving `/`, `/cgi_viewport.js`, RGBA8 AOV frames, OpenEXR 2.0+, GPU `std430`/WGSL buffers, and pose-aware `/api/pick` |
+| `shimu new workspace --template app` | A unified Next.js-style full-stack app combining `app/` file routes, reactive `.kdm`, auth/CSRF RBAC, and embedded DeltaDB BM25 search |
+| `shimu new cockpit --template gpu-desktop` | A zero-WebView pure-GPU Vulkan desktop app built on `shimu.desktop.gpu_ui` (compile-time `--wayland-display` or `--direct-display`, plus `--headless`) |
 
 For `--with-3d`, `shimu build` compiles `scene/galaxy_client.kd` into `public/galaxy.wasm`. Projects that used a prebuilt galaxy can now rebuild the scene from source. Use a native Kuda compiler with `wasm32` package linking and `std.math` support.
 
