@@ -11,13 +11,13 @@
 //   POST /shutdown {}
 //   Tools: navigate, list_tabs, get_a11y_tree, get_page_text, click, type_text, get_screenshot
 //
-// Concurrency note:
-// - All control/text MCP calls (Visit, A11y, Text, Click, Fill, Expect*) use
-//   per-call local arenas and zero shared mutable state.
-// - Screenshot / ScreenshotDiff / ScreenshotDiffBytes provide caller-owned
-//   *WithScratch APIs taking `&mut MeoScratch` for concurrent sessions; the
-//   non-scratch convenience wrappers reuse package BSS storage and are
-//   non-reentrant / single-threaded only.
+// Concurrency & stack safety:
+// - All large MCP / PNG buffers live in caller-owned `MeoScratch` (zero stack
+//   arenas > 1 MiB, safe inside Kuda `par` parallel fibers).
+// - Every `*WithScratch` method takes an explicit `&mut MeoScratch` and uses
+//   zero shared mutable state.
+// - Non-scratch convenience wrappers reuse package BSS storage guarded by
+//   `meoDslSharedBusy` (single-threaded / non-reentrant only).
 pkg shimu.web.browsertest
 
 import (
@@ -49,9 +49,10 @@ const (
     MEO_DSL_MCP_READY_PREFIX: []u8 = b"MEO_MCP_READY 127.0.0.1:"
 )
 
-// Caller-owned reusable scratch storage for screenshot capture and PNG diffing.
+// Caller-owned reusable scratch storage for MCP calls, screenshot capture, and PNG diffing.
 // Sized for Mèo's full 1280x800 RGBA8 framebuffer (4,096,800 raw bytes incl. filters).
-// Zero heap allocation and zero stack bloat; declare in BSS per worker/test for concurrency.
+// Zero heap allocation and tiny call-stack frames (safe for Kuda `par` fibers when each
+// fiber owns a distinct MeoScratch in BSS).
 struct MeoScratch {
     flate_reader: flate.Reader,
     mcp_resp: [MEO_DSL_MAX_MCP_RESP]u8,
@@ -65,8 +66,7 @@ struct MeoScratch {
 }
 
 // Package BSS scratch for single-threaded convenience wrappers only.
-// Concurrent sessions MUST use ScreenshotWithScratch / ScreenshotDiffWithScratch /
-// ScreenshotDiffBytesWithScratch with distinct MeoScratch instances.
+// Concurrent sessions MUST use *WithScratch APIs with distinct MeoScratch instances.
 var meoDslSharedScratch: MeoScratch
 
 var meoDslSharedBusy: bool
@@ -233,6 +233,22 @@ func meoClampTimeout(rem_ms: i32, cap_ms: i32) -> i32 {
     return cap_ms
 }
 
+func meoWriteAllDeadline(fd: i32, data: []u8, deadline_ns: u64) -> bool uses /clock:ro, /net:rw {
+    var sent: usize
+    while sent < data.len {
+        let waitMs = meoClampTimeout(meoRemainingMs(deadline_ns), 2000i32)
+        guard waitMs > 0i32 else {
+            return false
+        }
+        let w = net.write_timeout(fd, data[sent..data.len], waitMs)
+        guard w.err == 0 && w.val > 0 else {
+            return false
+        }
+        sent += w.val
+    }
+    return true
+}
+
 func meoHasPrefix(buf: []u8, prefix: []u8) -> bool {
     return buf.len >= prefix.len && text.Equal(buf[0..prefix.len], prefix)
 }
@@ -366,7 +382,7 @@ func meoContainsAsciiCI(hay: []u8, needle: []u8) -> bool {
 }
 
 func meoParseContentLength(hdrs: []u8) -> (bool, bool, usize) {
-    // Returns (ok, found, length). Rejects malformed/overflowing Content-Length headers.
+    // Returns (ok, found, length). Rejects malformed/overflowing/conflicting Content-Length headers.
     var lineStart: usize
     var found = false
     var value: usize
@@ -503,6 +519,45 @@ func meoAppendHtmlEscaped(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
     return p
 }
 
+func meoSendLoopbackResponse(fd: i32, status: u16, content_type: []u8, body: []u8, deadline_ns: u64) -> bool uses /clock:ro, /net:rw {
+    let reason: []u8 = if status == 200u16 {
+        b"OK"
+    } else if status == 204u16 {
+        b"No Content"
+    } else if status == 404u16 {
+        b"Not Found"
+    } else if status == 500u16 {
+        b"Internal Server Error"
+    } else {
+        b"Status"
+    }
+    var hdrBuf: [512]u8
+    var digits: [16]u8
+    var p = text.Put(hdrBuf[..], 0, b"HTTP/1.1 ")
+    p = text.Put(hdrBuf[..], p, text.FormatU64(status as u64, digits[..]) ?? b"200")
+    p = text.Byte(hdrBuf[..], p, 32u8)
+    p = text.Put(hdrBuf[..], p, reason)
+    p = text.Put(hdrBuf[..], p, b"\r\nCache-Control: no-store\r\n")
+    if content_type.len > 0 {
+        p = text.Put(hdrBuf[..], p, b"Content-Type: ")
+        p = text.Put(hdrBuf[..], p, content_type)
+        p = text.Put(hdrBuf[..], p, b"\r\n")
+    }
+    p = text.Put(hdrBuf[..], p, b"Content-Length: ")
+    p = text.Put(hdrBuf[..], p, text.FormatU64(body.len as u64, digits[..]) ?? b"0")
+    p = text.Put(hdrBuf[..], p, b"\r\nConnection: close\r\n\r\n")
+    guard p <= hdrBuf.len else {
+        return false
+    }
+    guard meoWriteAllDeadline(fd, hdrBuf[0..p], deadline_ns) else {
+        return false
+    }
+    if body.len > 0 {
+        return meoWriteAllDeadline(fd, body, deadline_ns)
+    }
+    return true
+}
+
 func meoPumpLoopback(opts: &MeoOptions, wait_ms: i32, deadline_ns: u64) uses /clock:ro, /net:rw {
     let rem = meoRemainingMs(deadline_ns)
     guard rem > 0i32 else {
@@ -521,20 +576,23 @@ func meoPumpLoopback(opts: &MeoOptions, wait_ms: i32, deadline_ns: u64) uses /cl
     }
     let fd = cli.val
     defer net.close(fd)
-    let recvRem = meoRemainingMs(deadline_ns)
-    guard recvRem > 0i32 else {
+    let now = clock.mono_ns()
+    guard now < deadline_ns else {
         return
     }
-    let recvWait = meoClampTimeout(recvRem, 1000i32)
+    var reqDeadline = now + 1000000000u64
+    if deadline_ns < reqDeadline {
+        reqDeadline = deadline_ns
+    }
     var reqBuf: [8192]u8
-    let reqRes = http.ReceiveLimit(fd, reqBuf[..], recvWait, reqBuf.len)
+    let reqRes = http.ReceiveUntil(fd, reqBuf[..], http.Deadline.{ untilNs: reqDeadline })
     guard reqRes.err == 0 else {
         return
     }
     let target = reqRes.val.target
     let path = smokeStripQuery(target)
     if text.Equal(path, b"/favicon.ico") {
-        let _ = http.SendPlain(fd, 204, b"Cache-Control: no-store\r\n", b"")
+        let _ = meoSendLoopbackResponse(fd, 204u16, b"", b"", reqDeadline)
         return
     }
     for i in 0..opts.route_count {
@@ -551,17 +609,17 @@ func meoPumpLoopback(opts: &MeoOptions, wait_ms: i32, deadline_ns: u64) uses /cl
                 bp = meoAppendHtmlEscaped(bodyBuf[..], bp, valBuf[0..vn])
                 bp = text.Put(bodyBuf[..], bp, r.echo_suffix[0..r.echo_suffix_len])
                 guard bp <= bodyBuf.len else {
-                    let _ = http.SendPlain(fd, 500, b"Cache-Control: no-store\r\n", b"Overflow")
+                    let _ = meoSendLoopbackResponse(fd, 500u16, b"text/plain; charset=utf-8", b"Overflow", reqDeadline)
                     return
                 }
-                let _ = http.SendBytes(fd, r.status as usize, r.content_type[0..r.content_type_len], b"Cache-Control: no-store\r\n", bodyBuf[0..bp])
+                let _ = meoSendLoopbackResponse(fd, r.status, r.content_type[0..r.content_type_len], bodyBuf[0..bp], reqDeadline)
                 return
             }
-            let _ = http.SendBytes(fd, r.status as usize, r.content_type[0..r.content_type_len], b"Cache-Control: no-store\r\n", r.body[0..r.body_len])
+            let _ = meoSendLoopbackResponse(fd, r.status, r.content_type[0..r.content_type_len], r.body[0..r.body_len], reqDeadline)
             return
         }
     }
-    let _ = http.SendPlain(fd, 404, b"Cache-Control: no-store\r\n", b"Not found")
+    let _ = meoSendLoopbackResponse(fd, 404u16, b"text/plain; charset=utf-8", b"Not found", reqDeadline)
 }
 
 func meoJsonPutEscaped(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
@@ -610,24 +668,26 @@ func meoReadJsonBoolField(obj: []u8, key: []u8) -> bool {
     return text.Equal(obj[field.val.start..field.val.end], b"true")
 }
 
-func meoReadJsonU32Field(obj: []u8, key: []u8) -> u32 {
-    let field = json.FindFieldValue(obj, key)
-    guard field.is_some() else {
-        return 0u32
+// meoReadJsonNextOffset distinguishes an absent next_offset (ok=true, val=0)
+// from a malformed, negative, non-integer, or overflowing next_offset (ok=false).
+func meoReadJsonNextOffset(obj: []u8) -> (bool, u32) {
+    let field = json.FindFieldValue(obj, b"next_offset")
+    if field.is_none() {
+        return (true, 0u32)
     }
     let tok = obj[field.val.start..field.val.end]
     guard tok.len > 0 && tok.len <= 9 else {
-        return 0u32
+        return (false, 0u32)
     }
     var n: u32
     for i in 0..tok.len {
         let c = tok[i]
         guard c >= 48u8 && c <= 57u8 else {
-            return 0u32
+            return (false, 0u32)
         }
         n = n * 10u32 + ((c - 48u8) as u32)
     }
-    return n
+    return (true, n)
 }
 
 func meoNodePriority(role: []u8, focusable: bool, prefer_kind: u8) -> i32 {
@@ -655,21 +715,15 @@ func meoNodePriority(role: []u8, focusable: bool, prefer_kind: u8) -> i32 {
     return 0
 }
 
-// Resolve either an exact `eN` ref or visible label from Mèo's structured A11y JSON array.
-// Skips disabled nodes during label matching; exact label matches beat substring matches;
-// interactive controls matching prefer_kind win ties.
-func meoResolveRefFromA11yJson(a11y_json: []u8, target: []u8, prefer_kind: u8, mut ref_out: []mut u8) -> usize {
+func meoUpdateBestRefFromA11yJson(a11y_json: []u8, target: []u8, prefer_kind: u8, best_score: &mut i32, mut best_ref: []mut u8, best_ref_len: &mut usize, exact_ref_hit: &mut bool) {
     guard a11y_json.len >= 2 && target.len > 0 else {
-        return 0
+        return
     }
     var pos = json.SkipWs(a11y_json, 0)
     guard pos < a11y_json.len && a11y_json[pos] == 91u8 else {
-        return 0
+        return
     }
     pos += 1
-    var bestScore: i32 = -1
-    var bestRef: [32]u8
-    var bestRefLen: usize
     while pos < a11y_json.len {
         pos = json.SkipWs(a11y_json, pos)
         if pos >= a11y_json.len || a11y_json[pos] == 93u8 {
@@ -693,7 +747,10 @@ func meoResolveRefFromA11yJson(a11y_json: []u8, target: []u8, prefer_kind: u8, m
             continue
         }
         if text.Equal(refBuf[0..rLen], target) {
-            return copyBytes(ref_out, refBuf[0..rLen])
+            *best_ref_len = copyBytes(best_ref, refBuf[0..rLen])
+            * best_score = 1000i32
+            * exact_ref_hit = true
+            return
         }
         if meoReadJsonBoolField(obj, b"disabled") {
             continue
@@ -716,16 +773,26 @@ func meoResolveRefFromA11yJson(a11y_json: []u8, target: []u8, prefer_kind: u8, m
                 0i32
             }
             ) + rolePrio * 10i32
-            if score > bestScore {
-                bestScore = score
-                bestRefLen = copyBytes(bestRef[..], refBuf[0..rLen])
+            if score > *best_score {
+                *best_score = score
+                * best_ref_len = copyBytes(best_ref, refBuf[0..rLen])
             }
         }
     }
+}
+
+// Resolve either an exact `eN` ref or visible label from Mèo's structured A11y JSON array.
+// Skips disabled nodes during label matching; exact label matches beat substring matches;
+// interactive controls matching prefer_kind win ties.
+func meoResolveRefFromA11yJson(a11y_json: []u8, target: []u8, prefer_kind: u8, mut ref_out: []mut u8) -> usize {
+    var bestScore: i32 = -1
+    var bestRefLen: usize
+    var exactRefHit = false
+    meoUpdateBestRefFromA11yJson(a11y_json, target, prefer_kind, &mut bestScore, ref_out, &mut bestRefLen, &mut exactRefHit)
     guard bestScore >= 0 && bestRefLen <= ref_out.len else {
         return 0
     }
-    return copyBytes(ref_out, bestRef[0..bestRefLen])
+    return bestRefLen
 }
 
 func meoA11yJsonContains(a11y_json: []u8, needle: []u8) -> bool {
@@ -872,29 +939,8 @@ func meoHttpPostWithLoopback(port: u16, path: []u8, body: []u8, opts: &MeoOption
     guard hp <= hdrBuf.len else {
         return (false, 0u16, 0)
     }
-    var sent: usize
-    while sent < hp {
-        let wWait = meoClampTimeout(meoRemainingMs(deadline), 2000i32)
-        guard wWait > 0i32 else {
-            return (false, 0u16, 0)
-        }
-        let w = net.write_timeout(fd, hdrBuf[sent..hp], wWait)
-        guard w.err == 0 && w.val > 0 else {
-            return (false, 0u16, 0)
-        }
-        sent += w.val
-    }
-    sent = 0
-    while sent < body.len {
-        let wWait = meoClampTimeout(meoRemainingMs(deadline), 2000i32)
-        guard wWait > 0i32 else {
-            return (false, 0u16, 0)
-        }
-        let w = net.write_timeout(fd, body[sent..body.len], wWait)
-        guard w.err == 0 && w.val > 0 else {
-            return (false, 0u16, 0)
-        }
-        sent += w.val
+    guard meoWriteAllDeadline(fd, hdrBuf[0..hp], deadline) && meoWriteAllDeadline(fd, body, deadline) else {
+        return (false, 0u16, 0)
     }
     var have: usize
     var sawEof = false
@@ -953,10 +999,7 @@ func meoHttpPostWithLoopback(port: u16, path: []u8, body: []u8, opts: &MeoOption
     let bodyStart = hdrEndPos + 4
     let bodyAvail = raw.len - bodyStart
     if hasContentLen {
-        guard bodyAvail >= contentLen else {
-            return (false, status, 0)
-        }
-        guard contentLen <= body_out.len else {
+        guard bodyAvail >= contentLen && contentLen <= body_out.len else {
             return (false, status, 0)
         }
         let copied = copyBytes(body_out, raw[bodyStart..bodyStart + contentLen])
@@ -1001,24 +1044,28 @@ func (s: &mut MeoSession) callTool(tool_name: []u8, args_json: []u8, mut resp_bu
     return n
 }
 
-func (s: &mut MeoSession) refreshCurrentURL() uses /clock:ro, /net:rw {
-    arena scratch(1048576) {
-        let respBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let bodyBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let n = s.callTool(b"list_tabs", b"", respBuf, bodyBuf)
-        guard n > 0 else {
-            return
-        }
-        let sc = meoExtractStructured(bodyBuf[0..n])
-        guard sc.is_some() && meoReadJsonBoolField(sc.val, b"ok") else {
-            return
-        }
-        var urlBuf: [MEO_DSL_MAX_URL]u8
-        let un = meoExtractActiveTabUrl(sc.val, urlBuf[..])
-        if un > 0 {
-            s.current_url_len = copyBytes(s.current_url[..], urlBuf[0..un])
-        }
+func (s: &mut MeoSession) refreshCurrentURL(sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    let n = s.callTool(b"list_tabs", b"", sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        s.current_url_len = 0
+        meoSessSetErr(s, b"failed to refresh active tab URL")
+        return false
     }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        s.current_url_len = 0
+        meoSessSetErr(s, b"list_tabs returned invalid response")
+        return false
+    }
+    var urlBuf: [MEO_DSL_MAX_URL]u8
+    let un = meoExtractActiveTabUrl(parsed.val, urlBuf[..])
+    guard un > 0 else {
+        s.current_url_len = 0
+        meoSessSetErr(s, b"list_tabs missing active tab URL")
+        return false
+    }
+    s.current_url_len = copyBytes(s.current_url[..], urlBuf[0..un])
+    return true
 }
 
 func meoCleanupFileChecked(path: []u8) -> bool uses /proc:exec {
@@ -1032,16 +1079,20 @@ func meoCleanupFileChecked(path: []u8) -> bool uses /proc:exec {
     return r.err == 0 && r.val == 0
 }
 
-// Open launches Mèo with --mcp 127.0.0.1:0 against base_url (or skips cleanly if absent).
-func (s: &mut MeoSession) Open(base_url: []u8, opts: MeoOptions) -> bool uses /clock:ro, /env:ro, /fs:ro, /net:rw, /proc:exec {
-    s.Close()
+// OpenWithScratch launches Mèo with --mcp 127.0.0.1:0 against base_url using caller-owned
+// scratch buffers (tiny stack frame, safe inside Kuda `par` fibers).
+func (s: &mut MeoSession) OpenWithScratch(base_url: []u8, opts: MeoOptions, sc: &mut MeoScratch) -> bool uses /clock:ro, /env:ro, /fs:ro, /net:rw, /proc:exec {
+    if s.open || s.pid > 0 || s.log_path_len > 0 {
+        let closed = s.CloseChecked()
+        if !closed || s.pid > 0 {
+            return false
+        }
+    }
     s.skipped = false
-    s.close_failed = false
     s.open = false
-    s.pid = 0i32
     s.mcp_port = 0u16
     s.next_id = 1u64
-    s.error_msg_len = 0
+    s.current_url_len = 0
     s.opts = opts
     if s.opts.timeout_ms == 0u64 {
         s.opts.timeout_ms = MEO_DSL_DEFAULT_TIMEOUT_MS
@@ -1091,7 +1142,9 @@ func (s: &mut MeoSession) Open(base_url: []u8, opts: MeoOptions) -> bool uses /c
     let logStr = s.log_path[0..s.log_path_len].as_str()
     let sp = proc.start(s.bin_path[0..s.bin_path_len].as_str(), args[0..argc], env[..], "", "", logStr, logStr)
     guard sp.err == 0 && sp.val > 0 else {
-        let _ = meoCleanupFileChecked(s.log_path[0..s.log_path_len])
+        if !meoCleanupFileChecked(s.log_path[0..s.log_path_len]) {
+            s.close_failed = true
+        }
         s.log_path_len = 0
         meoSessSetErr(s, b"failed to spawn meo")
         return false
@@ -1108,14 +1161,19 @@ func (s: &mut MeoSession) Open(base_url: []u8, opts: MeoOptions) -> bool uses /c
             if port > 0u16 {
                 s.mcp_port = port
                 s.open = true
-                s.refreshCurrentURL()
+                if !s.refreshCurrentURL(sc) {
+                    let _ = s.CloseChecked()
+                    return false
+                }
                 return true
             }
         }
         let waited = proc.wait_nb(s.pid, &mut status)
         if waited.err == 0 && waited.val {
             s.pid = 0i32
-            let _ = meoCleanupFileChecked(s.log_path[0..s.log_path_len])
+            if !meoCleanupFileChecked(s.log_path[0..s.log_path_len]) {
+                s.close_failed = true
+            }
             s.log_path_len = 0
             meoSessSetErr(s, b"meo exited before reporting MEO_MCP_READY")
             return false
@@ -1126,8 +1184,22 @@ func (s: &mut MeoSession) Open(base_url: []u8, opts: MeoOptions) -> bool uses /c
     return false
 }
 
+// Open launches Mèo using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) Open(base_url: []u8, opts: MeoOptions) -> bool uses /clock:ro, /env:ro, /fs:ro, /net:rw, /proc:exec {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return false
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.OpenWithScratch(base_url, opts, &mut meoDslSharedScratch)
+}
+
 // CloseChecked shuts down the live Mèo MCP server, reaps the child, removes temp logs,
 // and returns false if child termination/reaping or log cleanup failed.
+// Keeps s.pid populated if force-reap fails so callers cannot silently reopen over an orphan.
 func (s: &mut MeoSession) CloseChecked() -> bool uses /clock:ro, /net:rw, /proc:exec {
     var clean = true
     if s.open && s.mcp_port > 0u16 && s.pid > 0 {
@@ -1142,24 +1214,32 @@ func (s: &mut MeoSession) CloseChecked() -> bool uses /clock:ro, /net:rw, /proc:
     if s.pid > 0 {
         var status: i32
         let (reaped, _) = meoReapChild(s.pid, MEO_DSL_SHUTDOWN_TIMEOUT_MS, &mut status)
-        if !reaped {
+        if reaped {
+            s.pid = 0i32
+        } else {
             let killRes = proc.kill(s.pid, MEO_SIGKILL)
             let (forceReaped, _) = meoReapChild(s.pid, MEO_REAP_DEADLINE_MS, &mut status)
-            if killRes.err != 0 || !forceReaped {
+            if forceReaped {
+                s.pid = 0i32
+            } else {
                 clean = false
                 s.close_failed = true
-                meoSessSetErr(s, b"failed to kill/reap meo child process")
+                meoSessSetErr(s, if killRes.err != 0 {
+                    b"failed to kill and reap meo child process"
+                } else {
+                    b"failed to reap meo child process"
+                })
             }
         }
-        s.pid = 0i32
     }
     if s.log_path_len > 0 {
-        if !meoCleanupFileChecked(s.log_path[0..s.log_path_len]) {
+        if meoCleanupFileChecked(s.log_path[0..s.log_path_len]) {
+            s.log_path_len = 0
+        } else {
             clean = false
             s.close_failed = true
             meoSessSetErr(s, b"failed to remove meo temp log file")
         }
-        s.log_path_len = 0
     }
     return clean
 }
@@ -1169,8 +1249,8 @@ func (s: &mut MeoSession) Close() uses /clock:ro, /net:rw, /proc:exec {
     let _ = s.CloseChecked()
 }
 
-// Visit navigates the live Mèo session to path (relative to base_url or absolute URL).
-func (s: &mut MeoSession) Visit(path: []u8) -> bool uses /clock:ro, /net:rw {
+// VisitWithScratch navigates the live Mèo session to path using caller-owned scratch buffers.
+func (s: &mut MeoSession) VisitWithScratch(path: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
     var target: [MEO_DSL_MAX_URL]u8
     let tn = meoResolveUrl(s.base_url[0..s.base_url_len], path, target[..])
     guard tn > 0 else {
@@ -1185,32 +1265,90 @@ func (s: &mut MeoSession) Visit(path: []u8) -> bool uses /clock:ro, /net:rw {
         meoSessSetErr(s, b"navigate URL exceeded buffer")
         return false
     }
-    arena scratch(1048576) {
-        let respBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let bodyBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let n = s.callTool(b"navigate", argsBuf[0..ap], respBuf, bodyBuf)
-        guard n > 0 else {
-            return false
-        }
-        let sc = meoExtractStructured(bodyBuf[0..n])
-        guard sc.is_some() && meoReadJsonBoolField(sc.val, b"ok") else {
-            meoSessSetErr(s, b"navigate tool returned error")
-            return false
-        }
-        var navUrl: [MEO_DSL_MAX_URL]u8
-        let navLen = meoReadJsonStrField(sc.val, b"url", navUrl[..])
-        if navLen > 0 {
-            s.current_url_len = copyBytes(s.current_url[..], navUrl[0..navLen])
-        } else {
-            s.current_url_len = copyBytes(s.current_url[..], target[0..tn])
-        }
-        return true
+    let n = s.callTool(b"navigate", argsBuf[0..ap], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return false
     }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"navigate tool returned error")
+        return false
+    }
+    var navUrl: [MEO_DSL_MAX_URL]u8
+    let navLen = meoReadJsonStrField(parsed.val, b"url", navUrl[..])
+    if navLen > 0 {
+        s.current_url_len = copyBytes(s.current_url[..], navUrl[0..navLen])
+    } else {
+        s.current_url_len = copyBytes(s.current_url[..], target[0..tn])
+    }
+    return true
 }
 
-// A11y reads the full live accessibility tree JSON array using bounded pagination.
+// Visit navigates the live Mèo session to path using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) Visit(path: []u8) -> bool uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return false
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.VisitWithScratch(path, &mut meoDslSharedScratch)
+}
+
+func (s: &mut MeoSession) fetchA11yPage(offset: u32, sc: &mut MeoScratch) -> (bool, usize, usize, u32) uses /clock:ro, /net:rw {
+    // Returns (ok, start, end, next_offset) indexing sc.mcp_body.
+    var argsBuf: [96]u8
+    var digits: [16]u8
+    var ap = text.Put(argsBuf[..], 0, b"{\"offset\":")
+    ap = text.Put(argsBuf[..], ap, text.FormatU64(offset as u64, digits[..]) ?? b"0")
+    ap = text.Put(argsBuf[..], ap, b",\"limit\":")
+    ap = text.Put(argsBuf[..], ap, text.FormatU64(MEO_DSL_A11Y_PAGE_LIMIT as u64, digits[..]) ?? b"16")
+    ap = text.Put(argsBuf[..], ap, b"}")
+    let n = s.callTool(b"get_a11y_tree", argsBuf[0..ap], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return (false, 0, 0, 0u32)
+    }
+    let body = sc.mcp_body[0..n]
+    let resField = json.FindFieldValue(body, b"result")
+    guard resField.is_some() else {
+        meoSessSetErr(s, b"get_a11y_tree missing result")
+        return (false, 0, 0, 0u32)
+    }
+    let resObj = body[resField.val.start..resField.val.end]
+    let scField = json.FindFieldValue(resObj, b"structuredContent")
+    guard scField.is_some() else {
+        meoSessSetErr(s, b"get_a11y_tree missing structuredContent")
+        return (false, 0, 0, 0u32)
+    }
+    let scStart = resField.val.start + scField.val.start
+    let scEnd = resField.val.start + scField.val.end
+    let scObj = body[scStart..scEnd]
+    guard meoReadJsonBoolField(scObj, b"ok") else {
+        meoSessSetErr(s, b"get_a11y_tree returned error")
+        return (false, 0, 0, 0u32)
+    }
+    let arrField = json.FindFieldValue(scObj, b"a11y")
+    guard arrField.is_some() && arrField.val.end - arrField.val.start >= 2 && scObj[arrField.val.start] == 91u8 && scObj[arrField.val.end - 1] == 93u8 else {
+        meoSessSetErr(s, b"get_a11y_tree missing a11y array")
+        return (false, 0, 0, 0u32)
+    }
+    let (offOk, nextOff) = meoReadJsonNextOffset(scObj)
+    guard offOk else {
+        meoSessSetErr(s, b"get_a11y_tree returned malformed next_offset")
+        return (false, 0, 0, 0u32)
+    }
+    if nextOff != 0u32 && nextOff <= offset {
+        meoSessSetErr(s, b"get_a11y_tree returned non-advancing next_offset")
+        return (false, 0, 0, 0u32)
+    }
+    return (true, scStart + arrField.val.start, scStart + arrField.val.end, nextOff)
+}
+
+// A11yWithScratch reads the full live accessibility tree JSON array using caller-owned scratch buffers.
 // Fails cleanly instead of returning truncated partial output if `out` is too small.
-func (s: &mut MeoSession) A11y(mut out: []mut u8) -> usize uses /clock:ro, /net:rw {
+func (s: &mut MeoSession) A11yWithScratch(mut out: []mut u8, sc: &mut MeoScratch) -> usize uses /clock:ro, /net:rw {
     guard out.len >= 2 else {
         meoSessSetErr(s, b"a11y buffer too small")
         return 0
@@ -1218,57 +1356,31 @@ func (s: &mut MeoSession) A11y(mut out: []mut u8) -> usize uses /clock:ro, /net:
     var p = text.Put(out, 0, b"[")
     var offset: u32
     var wroteAny = false
-    arena scratch(1048576) {
-        let respBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let bodyBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        while true {
-            var argsBuf: [96]u8
-            var digits: [16]u8
-            var ap = text.Put(argsBuf[..], 0, b"{\"offset\":")
-            ap = text.Put(argsBuf[..], ap, text.FormatU64(offset as u64, digits[..]) ?? b"0")
-            ap = text.Put(argsBuf[..], ap, b",\"limit\":")
-            ap = text.Put(argsBuf[..], ap, text.FormatU64(MEO_DSL_A11Y_PAGE_LIMIT as u64, digits[..]) ?? b"16")
-            ap = text.Put(argsBuf[..], ap, b"}")
-            let n = s.callTool(b"get_a11y_tree", argsBuf[0..ap], respBuf, bodyBuf)
-            guard n > 0 else {
-                return 0
-            }
-            let sc = meoExtractStructured(bodyBuf[0..n])
-            guard sc.is_some() && meoReadJsonBoolField(sc.val, b"ok") else {
-                meoSessSetErr(s, b"get_a11y_tree returned error")
-                return 0
-            }
-            let arrField = json.FindFieldValue(sc.val, b"a11y")
-            guard arrField.is_some() && arrField.val.end - arrField.val.start >= 2 && sc.val[arrField.val.start] == 91u8 && sc.val[arrField.val.end - 1] == 93u8 else {
-                meoSessSetErr(s, b"get_a11y_tree missing a11y array")
-                return 0
-            }
-            let inner = text.TrimAscii(sc.val[arrField.val.start + 1..arrField.val.end - 1])
-            if inner.len > 0 {
-                var commaLen: usize
-                if wroteAny {
-                    commaLen = 1
-                }
-                guard p + commaLen + inner.len + 1 <= out.len else {
-                    meoSessSetErr(s, b"a11y buffer too small")
-                    return 0
-                }
-                if wroteAny {
-                    p = text.Byte(out, p, 44u8)
-                }
-                p = text.Put(out, p, inner)
-                wroteAny = true
-            }
-            let nextOff = meoReadJsonU32Field(sc.val, b"next_offset")
-            if nextOff == 0u32 {
-                break
-            }
-            guard nextOff > offset else {
-                meoSessSetErr(s, b"get_a11y_tree returned non-advancing next_offset")
-                return 0
-            }
-            offset = nextOff
+    while true {
+        let (ok, arrStart, arrEnd, nextOff) = s.fetchA11yPage(offset, sc)
+        guard ok else {
+            return 0
         }
+        let inner = text.TrimAscii(sc.mcp_body[arrStart + 1..arrEnd - 1])
+        if inner.len > 0 {
+            var commaLen: usize
+            if wroteAny {
+                commaLen = 1
+            }
+            guard p + commaLen + inner.len + 1 <= out.len else {
+                meoSessSetErr(s, b"a11y buffer too small")
+                return 0
+            }
+            if wroteAny {
+                p = text.Byte(out, p, 44u8)
+            }
+            p = text.Put(out, p, inner)
+            wroteAny = true
+        }
+        if nextOff == 0u32 {
+            break
+        }
+        offset = nextOff
     }
     guard p + 1 <= out.len else {
         meoSessSetErr(s, b"a11y buffer too small")
@@ -1277,86 +1389,134 @@ func (s: &mut MeoSession) A11y(mut out: []mut u8) -> usize uses /clock:ro, /net:
     return text.Put(out, p, b"]")
 }
 
-// Text reads the live page Markdown text using bounded pagination and JSON unescaping.
+// A11y reads the full live accessibility tree JSON array using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) A11y(mut out: []mut u8) -> usize uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return 0
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.A11yWithScratch(out, &mut meoDslSharedScratch)
+}
+
+func (s: &mut MeoSession) fetchTextPageSlices(offset: u32, mut resp_buf: []mut u8, mut body_buf: []mut u8, mut out: []mut u8) -> (bool, usize, u32) uses /clock:ro, /net:rw {
+    var argsBuf: [96]u8
+    var digits: [16]u8
+    var ap = text.Put(argsBuf[..], 0, b"{\"offset\":")
+    ap = text.Put(argsBuf[..], ap, text.FormatU64(offset as u64, digits[..]) ?? b"0")
+    ap = text.Put(argsBuf[..], ap, b",\"limit\":")
+    ap = text.Put(argsBuf[..], ap, text.FormatU64(MEO_DSL_TEXT_PAGE_LIMIT as u64, digits[..]) ?? b"16384")
+    ap = text.Put(argsBuf[..], ap, b"}")
+    let n = s.callTool(b"get_page_text", argsBuf[0..ap], resp_buf, body_buf)
+    guard n > 0 else {
+        return (false, 0, 0u32)
+    }
+    let parsed = meoExtractStructured(body_buf[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"get_page_text returned error")
+        return (false, 0, 0u32)
+    }
+    let txtField = json.FindFieldValue(parsed.val, b"text")
+    guard txtField.is_some() && parsed.val[txtField.val.start] == 34u8 else {
+        meoSessSetErr(s, b"get_page_text missing text field")
+        return (false, 0, 0u32)
+    }
+    let dec = json.UnescapeString(parsed.val[txtField.val.start..txtField.val.end], out)
+    guard dec.err == 0 else {
+        meoSessSetErr(s, b"text buffer too small")
+        return (false, 0, 0u32)
+    }
+    let (offOk, nextOff) = meoReadJsonNextOffset(parsed.val)
+    guard offOk else {
+        meoSessSetErr(s, b"get_page_text returned malformed next_offset")
+        return (false, 0, 0u32)
+    }
+    if nextOff != 0u32 && nextOff <= offset {
+        meoSessSetErr(s, b"get_page_text returned non-advancing next_offset")
+        return (false, 0, 0u32)
+    }
+    return (true, dec.val.len, nextOff)
+}
+
+func (s: &mut MeoSession) fetchTextPage(offset: u32, mut out: []mut u8, sc: &mut MeoScratch) -> (bool, usize, u32) uses /clock:ro, /net:rw {
+    return s.fetchTextPageSlices(offset, sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP], out)
+}
+
+// TextWithScratch reads the live page Markdown text using caller-owned scratch buffers.
 // Fails cleanly instead of returning truncated partial output if `out` is too small.
-func (s: &mut MeoSession) Text(mut out: []mut u8) -> usize uses /clock:ro, /net:rw {
+func (s: &mut MeoSession) TextWithScratch(mut out: []mut u8, sc: &mut MeoScratch) -> usize uses /clock:ro, /net:rw {
     var written: usize
     var offset: u32
-    arena scratch(1048576) {
-        let respBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let bodyBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        while true {
-            var argsBuf: [96]u8
-            var digits: [16]u8
-            var ap = text.Put(argsBuf[..], 0, b"{\"offset\":")
-            ap = text.Put(argsBuf[..], ap, text.FormatU64(offset as u64, digits[..]) ?? b"0")
-            ap = text.Put(argsBuf[..], ap, b",\"limit\":")
-            ap = text.Put(argsBuf[..], ap, text.FormatU64(MEO_DSL_TEXT_PAGE_LIMIT as u64, digits[..]) ?? b"16384")
-            ap = text.Put(argsBuf[..], ap, b"}")
-            let n = s.callTool(b"get_page_text", argsBuf[0..ap], respBuf, bodyBuf)
-            guard n > 0 else {
-                return 0
-            }
-            let sc = meoExtractStructured(bodyBuf[0..n])
-            guard sc.is_some() && meoReadJsonBoolField(sc.val, b"ok") else {
-                meoSessSetErr(s, b"get_page_text returned error")
-                return 0
-            }
-            let txtField = json.FindFieldValue(sc.val, b"text")
-            guard txtField.is_some() && sc.val[txtField.val.start] == 34u8 else {
-                meoSessSetErr(s, b"get_page_text missing text field")
-                return 0
-            }
-            guard written < out.len else {
-                meoSessSetErr(s, b"text buffer too small")
-                return 0
-            }
-            let dec = json.UnescapeString(sc.val[txtField.val.start..txtField.val.end], out[written..out.len])
-            guard dec.err == 0 else {
-                meoSessSetErr(s, b"text buffer too small")
-                return 0
-            }
-            written += dec.val.len
-            let nextOff = meoReadJsonU32Field(sc.val, b"next_offset")
-            if nextOff == 0u32 {
-                break
-            }
-            guard nextOff > offset else {
-                meoSessSetErr(s, b"get_page_text returned non-advancing next_offset")
-                return 0
-            }
-            offset = nextOff
+    while true {
+        guard written < out.len else {
+            meoSessSetErr(s, b"text buffer too small")
+            return 0
         }
+        let (ok, nDec, nextOff) = s.fetchTextPage(offset, out[written..out.len], sc)
+        guard ok else {
+            return 0
+        }
+        written += nDec
+        if nextOff == 0u32 {
+            break
+        }
+        offset = nextOff
     }
     return written
 }
 
-func (s: &mut MeoSession) resolveRef(ref_or_label: []u8, prefer_kind: u8, mut ref_out: []mut u8) -> usize uses /clock:ro, /net:rw {
+// Text reads the live page Markdown text using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) Text(mut out: []mut u8) -> usize uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return 0
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.TextWithScratch(out, &mut meoDslSharedScratch)
+}
+
+// Streams get_a11y_tree page-by-page so arbitrarily large documents resolve cleanly without
+// accumulating the full accessibility tree into a fixed buffer.
+func (s: &mut MeoSession) resolveRef(ref_or_label: []u8, prefer_kind: u8, sc: &mut MeoScratch, mut ref_out: []mut u8) -> usize uses /clock:ro, /net:rw {
     if meoIsRefToken(ref_or_label) {
         guard ref_or_label.len <= ref_out.len else {
             return 0
         }
         return copyBytes(ref_out, ref_or_label)
     }
-    arena a11yArena(262144) {
-        let a11yBuf = a11yArena.alloc_zeroed(262144)
-        let n = s.A11y(a11yBuf)
-        guard n > 0 else {
+    var bestScore: i32 = -1
+    var bestRefLen: usize
+    var exactRefHit = false
+    var offset: u32
+    while true {
+        let (ok, arrStart, arrEnd, nextOff) = s.fetchA11yPage(offset, sc)
+        guard ok else {
             return 0
         }
-        let rn = meoResolveRefFromA11yJson(a11yBuf[0..n], ref_or_label, prefer_kind, ref_out)
-        if rn == 0 {
-            meoSessSetErr(s, b"element label not found in a11y tree")
+        meoUpdateBestRefFromA11yJson(sc.mcp_body[arrStart..arrEnd], ref_or_label, prefer_kind, &mut bestScore, ref_out, &mut bestRefLen, &mut exactRefHit)
+        if exactRefHit || nextOff == 0u32 {
+            break
         }
-        return rn
+        offset = nextOff
     }
+    guard bestScore >= 0 && bestRefLen <= ref_out.len else {
+        meoSessSetErr(s, b"element label not found in a11y tree")
+        return 0
+    }
+    return bestRefLen
 }
 
-// Click clicks either an `eN` ref or a matching visible label from the live A11y tree,
-// then refreshes CurrentURL() from list_tabs so link/form navigations stay accurate.
-func (s: &mut MeoSession) Click(ref_or_label: []u8) -> bool uses /clock:ro, /net:rw {
+// ClickWithScratch clicks either an `eN` ref or a matching visible label from the live A11y tree
+// (streamed page-by-page), then refreshes CurrentURL() from list_tabs.
+func (s: &mut MeoSession) ClickWithScratch(ref_or_label: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
     var refBuf: [32]u8
-    let rn = s.resolveRef(ref_or_label, MEO_DSL_PREFER_CLICK, refBuf[..])
+    let rn = s.resolveRef(ref_or_label, MEO_DSL_PREFER_CLICK, sc, refBuf[..])
     guard rn > 0 else {
         return false
     }
@@ -1364,31 +1524,36 @@ func (s: &mut MeoSession) Click(ref_or_label: []u8) -> bool uses /clock:ro, /net
     var ap = text.Put(argsBuf[..], 0, b"{\"ref\":\"")
     ap = meoJsonPutEscaped(argsBuf[..], ap, refBuf[0..rn])
     ap = text.Put(argsBuf[..], ap, b"\"}")
-    var ok = false
-    arena scratch(1048576) {
-        let respBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let bodyBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let n = s.callTool(b"click", argsBuf[0..ap], respBuf, bodyBuf)
-        guard n > 0 else {
-            return false
-        }
-        let sc = meoExtractStructured(bodyBuf[0..n])
-        guard sc.is_some() && meoReadJsonBoolField(sc.val, b"ok") else {
-            meoSessSetErr(s, b"click tool returned error")
-            return false
-        }
-        ok = true
+    let n = s.callTool(b"click", argsBuf[0..ap], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return false
     }
-    if ok {
-        s.refreshCurrentURL()
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"click tool returned error")
+        return false
     }
-    return ok
+    return s.refreshCurrentURL(sc)
 }
 
-// Fill types value into either an `eN` ref or a matching visible label from the live A11y tree.
-func (s: &mut MeoSession) Fill(ref_or_label: []u8, value: []u8) -> bool uses /clock:ro, /net:rw {
+// Click clicks using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) Click(ref_or_label: []u8) -> bool uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return false
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.ClickWithScratch(ref_or_label, &mut meoDslSharedScratch)
+}
+
+// FillWithScratch types value into either an `eN` ref or a matching visible label
+// from the live A11y tree (streamed page-by-page).
+func (s: &mut MeoSession) FillWithScratch(ref_or_label: []u8, value: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
     var refBuf: [32]u8
-    let rn = s.resolveRef(ref_or_label, MEO_DSL_PREFER_FILL, refBuf[..])
+    let rn = s.resolveRef(ref_or_label, MEO_DSL_PREFER_FILL, sc, refBuf[..])
     guard rn > 0 else {
         return false
     }
@@ -1402,66 +1567,165 @@ func (s: &mut MeoSession) Fill(ref_or_label: []u8, value: []u8) -> bool uses /cl
         meoSessSetErr(s, b"fill value exceeded buffer")
         return false
     }
-    arena scratch(1048576) {
-        let respBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let bodyBuf = scratch.alloc_zeroed(MEO_DSL_MAX_JSON_RESP)
-        let n = s.callTool(b"type_text", argsBuf[0..ap], respBuf, bodyBuf)
-        guard n > 0 else {
-            return false
-        }
-        let sc = meoExtractStructured(bodyBuf[0..n])
-        guard sc.is_some() && meoReadJsonBoolField(sc.val, b"ok") else {
-            meoSessSetErr(s, b"type_text tool returned error")
-            return false
-        }
-        return true
+    let n = s.callTool(b"type_text", argsBuf[0..ap], sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP])
+    guard n > 0 else {
+        return false
     }
+    let parsed = meoExtractStructured(sc.mcp_body[0..n])
+    guard parsed.is_some() && meoReadJsonBoolField(parsed.val, b"ok") else {
+        meoSessSetErr(s, b"type_text tool returned error")
+        return false
+    }
+    return true
 }
 
-// ExpectA11yContains asserts needle appears in the live A11y JSON or formatted `[eN] role "name"` entries.
+// Fill types value using the non-reentrant shared scratch buffer.
+func (s: &mut MeoSession) Fill(ref_or_label: []u8, value: []u8) -> bool uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return false
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.FillWithScratch(ref_or_label, value, &mut meoDslSharedScratch)
+}
+
+// ExpectA11yContainsWithScratch streams get_a11y_tree page-by-page checking raw JSON
+// and formatted `[eN] role "name"` entries without any fixed aggregate tree limit.
+func (s: &mut MeoSession) ExpectA11yContainsWithScratch(needle: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    var offset: u32
+    while true {
+        let (ok, arrStart, arrEnd, nextOff) = s.fetchA11yPage(offset, sc)
+        guard ok else {
+            return false
+        }
+        if meoA11yJsonContains(sc.mcp_body[arrStart..arrEnd], needle) {
+            return true
+        }
+        if nextOff == 0u32 {
+            break
+        }
+        offset = nextOff
+    }
+    meoSessSetErr(s, b"a11y tree did not contain expected text")
+    return false
+}
+
+// ExpectA11yContains asserts needle appears in the live A11y tree using shared scratch.
 func (s: &mut MeoSession) ExpectA11yContains(needle: []u8) -> bool uses /clock:ro, /net:rw {
-    arena scratch(262144) {
-        let buf = scratch.alloc_zeroed(262144)
-        let n = s.A11y(buf)
-        guard n > 0 else {
-            return false
-        }
-        if !meoA11yJsonContains(buf[0..n], needle) {
-            meoSessSetErr(s, b"a11y tree did not contain expected text")
-            return false
-        }
-        return true
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return false
     }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.ExpectA11yContainsWithScratch(needle, &mut meoDslSharedScratch)
 }
 
-// ExpectTextContains asserts needle appears in the live page Markdown text.
-func (s: &mut MeoSession) ExpectTextContains(needle: []u8) -> bool uses /clock:ro, /net:rw {
-    arena scratch(262144) {
-        let buf = scratch.alloc_zeroed(262144)
-        let n = s.Text(buf)
-        guard n > 0 else {
-            return false
-        }
-        if text.Find(buf[0..n], needle).is_none() {
-            meoSessSetErr(s, b"page text did not contain expected text")
-            return false
-        }
+// ExpectTextContainsWithScratch streams get_page_text page-by-page with a sliding overlap
+// window so matches spanning page boundaries work on arbitrarily large documents.
+func (s: &mut MeoSession) ExpectTextContainsWithScratch(needle: []u8, sc: &mut MeoScratch) -> bool uses /clock:ro, /net:rw {
+    guard needle.len > 0 else {
         return true
     }
+    guard needle.len < sc.png_a.len / 2 else {
+        meoSessSetErr(s, b"expected text needle exceeds search window")
+        return false
+    }
+    let overlap = needle.len - 1
+    var tailLen: usize
+    var offset: u32
+    while true {
+        let (ok, nDec, nextOff) = s.fetchTextPageSlices(offset, sc.mcp_resp[0..MEO_DSL_MAX_JSON_RESP], sc.mcp_body[0..MEO_DSL_MAX_JSON_RESP], sc.png_a[tailLen..sc.png_a.len])
+        guard ok else {
+            return false
+        }
+        let windowLen = tailLen + nDec
+        if text.Find(sc.png_a[0..windowLen], needle).is_some() {
+            return true
+        }
+        if nextOff == 0u32 {
+            break
+        }
+        if overlap > 0 {
+            let keep = if windowLen < overlap {
+                windowLen
+            } else {
+                overlap
+            }
+            let srcStart = windowLen - keep
+            for i in 0..keep {
+                sc.png_a[i] = sc.png_a[srcStart + i]
+            }
+            tailLen = keep
+        } else {
+            tailLen = 0
+        }
+        offset = nextOff
+    }
+    meoSessSetErr(s, b"page text did not contain expected text")
+    return false
+}
+
+// ExpectTextContains asserts needle appears in the live page text using shared scratch.
+func (s: &mut MeoSession) ExpectTextContains(needle: []u8) -> bool uses /clock:ro, /net:rw {
+    guard !meoDslSharedBusy else {
+        meoSessSetErr(s, b"shared meo scratch buffer busy")
+        return false
+    }
+    meoDslSharedBusy = true
+    defer {
+        meoDslSharedBusy = false
+    }
+    return s.ExpectTextContainsWithScratch(needle, &mut meoDslSharedScratch)
 }
 
 func meoWritePngAtomic(out_path: []u8, png: []u8) -> bool uses /proc:exec {
     guard out_path.len > 0 && IsPngMagic(png) else {
         return false
     }
-    // Stage alongside the destination on the same filesystem via mktemp (O_EXCL),
-    // reject directories/symlinks, and clean up the staging file on any error.
-    let script = "umask 077; dest=$1; [ ! -d \"$dest\" ] || exit 1; dir=$(dirname \"$dest\"); base=$(basename \"$dest\"); tmp=$(mktemp \"$dir/.${base}.tmp.XXXXXX\") || exit 1; trap 'rm -f \"$tmp\"' EXIT; cat > \"$tmp\" || exit 1; mv -f \"$tmp\" \"$dest\" || exit 1; trap - EXIT; [ -f \"$dest\" ] && [ ! -L \"$dest\" ]"
+    // Validate destination is neither a directory nor symlink before staging or moving.
+    let script = "umask 077; dest=$1; [ ! -d \"$dest\" ] && [ ! -L \"$dest\" ] || exit 1; dir=$(dirname \"$dest\"); base=$(basename \"$dest\"); tmp=$(mktemp \"$dir/.${base}.tmp.XXXXXX\") || exit 1; trap 'rm -f \"$tmp\"' EXIT; cat > \"$tmp\" || exit 1; [ ! -d \"$dest\" ] && [ ! -L \"$dest\" ] || exit 1; mv -f \"$tmp\" \"$dest\" || exit 1; trap - EXIT; [ -f \"$dest\" ] && [ ! -L \"$dest\" ]"
     var args: [4]str = ["-c", script, "_", out_path.as_str()]
     var sink: [256]u8
     var written: usize
     let wr = proc.run("/bin/sh", args[..], png, sink[..], &mut written, 10000)
     return wr.err == 0 && wr.val == 0
+}
+
+func meoMakeSiblingStage(out_path: []u8, mut stage_out: []mut u8) -> usize uses /proc:exec {
+    guard out_path.len > 0 else {
+        return 0
+    }
+    let script = "umask 077; dest=$1; [ ! -d \"$dest\" ] && [ ! -L \"$dest\" ] || exit 1; dir=$(dirname \"$dest\"); base=$(basename \"$dest\"); mktemp \"$dir/.${base}.shot.XXXXXX\""
+    var args: [4]str = ["-c", script, "_", out_path.as_str()]
+    var outBuf: [512]u8
+    var written: usize
+    let r = proc.run("/bin/sh", args[..], b"", outBuf[..], &mut written, 5000)
+    guard r.err == 0 && r.val == 0 && written > 0 else {
+        return 0
+    }
+    let trimmed = text.TrimAscii(outBuf[0..written])
+    guard trimmed.len > 0 && trimmed.len <= stage_out.len else {
+        return 0
+    }
+    return copyBytes(stage_out, trimmed)
+}
+
+func meoMovePngAtomic(stage_path: []u8, out_path: []u8) -> bool uses /proc:exec {
+    guard stage_path.len > 0 && out_path.len > 0 else {
+        return false
+    }
+    let script = "stage=$1; dest=$2; [ -f \"$stage\" ] && [ ! -L \"$stage\" ] || exit 1; [ ! -d \"$dest\" ] && [ ! -L \"$dest\" ] || exit 1; mv -f \"$stage\" \"$dest\" || exit 1; [ -f \"$dest\" ] && [ ! -L \"$dest\" ]"
+    var args: [5]str = ["-c", script, "_", stage_path.as_str(), out_path.as_str()]
+    var sink: [256]u8
+    var written: usize
+    let r = proc.run("/bin/sh", args[..], b"", sink[..], &mut written, 5000)
+    return r.err == 0 && r.val == 0
 }
 
 // ScreenshotWithScratch captures the live page viewport via Mèo's software renderer
@@ -1509,21 +1773,27 @@ func (s: &mut MeoSession) Screenshot(out_path: []u8) -> bool uses /clock:ro, /ne
 
 // ScreenshotURL captures url using Mèo's standalone CLI, respecting opts.allow_local,
 // opts.software_renderer, and opts.timeout_ms consistently with MeoSession.Open.
+// Stages output beside out_path, validates PNG magic before replacing destination,
+// and fails if child cleanup or temp removal fails.
 func ScreenshotURL(url: []u8, out_path: []u8, opts: &MeoOptions) -> bool uses /clock:ro, /env:ro, /fs:ro, /net:rw, /proc:exec {
     var binBuf: [512]u8
     let bn = FindMeo(binBuf[..])
     guard bn > 0 && url.len > 0 && out_path.len > 0 else {
         return false
     }
+    var stageBuf: [512]u8
+    let stageLen = meoMakeSiblingStage(out_path, stageBuf[..])
+    guard stageLen > 0 else {
+        return false
+    }
+    let stagePath = stageBuf[0..stageLen]
     var logBuf: [160]u8
     let logLen = meoBuildTempPath(b"/tmp/shimu-meo-shot-log-", b".log", 0u16, clock.mono_ns() & 0xffffu64, logBuf[..])
     guard logLen > 0 else {
+        let _ = meoCleanupFileChecked(stagePath)
         return false
     }
     let logPath = logBuf[0..logLen]
-    defer {
-        let _ = meoCleanupFileChecked(logPath)
-    }
     var args: [6]str
     var argc: usize
     if opts.allow_local {
@@ -1538,13 +1808,15 @@ func ScreenshotURL(url: []u8, out_path: []u8, opts: &MeoOptions) -> bool uses /c
     }
     args[argc] = "--shot"
     argc += 1
-    args[argc] = out_path.as_str()
+    args[argc] = stagePath.as_str()
     argc += 1
     args[argc] = url.as_str()
     argc += 1
     var env: [0]str
     let sp = proc.start(binBuf[0..bn].as_str(), args[0..argc], env[..], "", "", logPath.as_str(), logPath.as_str())
     guard sp.err == 0 && sp.val > 0 else {
+        let _ = meoCleanupFileChecked(stagePath)
+        let _ = meoCleanupFileChecked(logPath)
         return false
     }
     let timeoutMs = if opts.timeout_ms > 0u64 {
@@ -1554,23 +1826,36 @@ func ScreenshotURL(url: []u8, out_path: []u8, opts: &MeoOptions) -> bool uses /c
     }
     let deadline = clock.mono_ns() + timeoutMs * 1000000u64
     var status: i32
+    var shotOk = false
+    var reaped = false
     while clock.mono_ns() < deadline {
         meoPumpLoopback(opts, 20i32, deadline)
         let waited = proc.wait_nb(sp.val, &mut status)
         if waited.err == 0 && waited.val {
+            reaped = true
             var hdr: [16]u8
-            let (isPng, total) = meoReadShotHeader(out_path, hdr[..])
-            return status == 0 && isPng && total > 8
+            let (isPng, total) = meoReadShotHeader(stagePath, hdr[..])
+            if status == 0 && isPng && total > 8 {
+                shotOk = meoMovePngAtomic(stagePath, out_path)
+            }
+            break
         }
         if waited.err != 0 {
-            let _ = proc.kill(sp.val, MEO_SIGKILL)
-            let _ = meoReapChild(sp.val, MEO_REAP_DEADLINE_MS, &mut status)
-            return false
+            break
         }
     }
-    let _ = proc.kill(sp.val, MEO_SIGKILL)
-    let _ = meoReapChild(sp.val, MEO_REAP_DEADLINE_MS, &mut status)
-    return false
+    if !reaped {
+        let _ = proc.kill(sp.val, MEO_SIGKILL)
+        let (forceReaped, _) = meoReapChild(sp.val, MEO_REAP_DEADLINE_MS, &mut status)
+        reaped = forceReaped
+    }
+    let rmLogOk = meoCleanupFileChecked(logPath)
+    let rmStageOk = if shotOk {
+        true
+    } else {
+        meoCleanupFileChecked(stagePath)
+    }
+    return shotOk && reaped && rmLogOk && rmStageOk
 }
 
 func meoDiffPngSlices(png_a: []u8, png_b: []u8, max_diff_ratio: f64, z: &mut flate.Reader, mut idat_buf: []mut u8, mut raw_buf: []mut u8, mut rgba_a: []mut u8, mut rgba_b: []mut u8, report: &mut MeoDiffReport) -> bool {
