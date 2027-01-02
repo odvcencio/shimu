@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.14.0 (2027-01-01)
+
+Built and verified on **Kuda `v0.26.0`** and **DeltaDB `v0.10.0`** (`ee25baa`). Stays on `0.x` until Kuda reaches `v1.0.0`.
+
+### Added
+- **`.kdm` to pure-GPU Vulkan desktop compiler & universal app (`#172`, `cca11a35`):** added pure emitter `web/split/gpu_gen.kd` (`EmitGpuAppGen`, `idx == 7`, SMT-proved `CanEmitGpuApp`), `shimu split --gpu-ui` writing `gpu/gpu_app_gen.kd` isolated from `server_gen.kd`, and flagship `examples/universal_app` (one `pages/app.kdm` driving both web + offline pure-GPU Vulkan desktop sharing persistent `DeltaDB v0.10.0`, zero `/net:rw` & zero `/proc:exec` on `main()`, zero `libxcb.so.1`, live WSLg Wayland verified).
+- **Capability-free local graph propagation, GPU UI v2 widgets & interactive 3D orbit (`#171`, `eede9cd2`):** added zero-capability `shimu.web.graph.PropagateBatchCommittedLocal` (zero `/net:rw`), `desktop/gpu_ui` v2 (`layout.kd` + SMT proofs, `UiInput`/`UiProgress`/`UiToggle`/`UiSparkline`, 3D orbit/zoom SPIR-V 1.3 `29,876` B compute shader), and offline-proved `examples/native_gpu_app` (`0` `/net:rw`, `0` `/proc:exec`, `0` `libxcb.so.1`, live WSLg Wayland).
+- **Mèo forms, replay/diff DSL & zero-Chrome visual QA (`#170`, `8f9f84c2`):** added next-gen `Mèo` (`8e99561`) forms/options/key/tab-replay E2E DSL and `shimu visual --check --meo` zero-Chrome visual QA.
+
+### Changed
+- **Kuda `v0.26.0` CI upgrade, Wayland-default desktop & `gpu-desktop` template (`#169`, `5b8763be`):** upgraded GH Actions CI to official `Kuda v0.26.0`, centralized `SHIMU_VERSION` + `shimu doctor`, switched `shimu desktop run --native` to Wayland-first with `gpu_host.kd` first-frame sizing fix, added `shimu new --template gpu-desktop`, and added strict `--display=wayland|direct` release-seal plumbing. Bumped all Shimu manifests, `SHIMU_VERSION`, templates, tests, and docs to `0.14.0`.
+
+### Fixed
+- **Kuda `0.26.0` `/net:rw` allowlists, Chrome 156 fallback & DeltaDB comments (`#168`, `73fcae78`):** updated transitive `uses /net:rw` capability annotations for Kuda `0.26.0`, fixed the Chrome 156 fallback (`--disable-blink-features=CanvasDrawElement` + `forceWebGl2: true`), and updated `deltadb@v0.10.0` comments.
+
+### Known notes
+- Kuda `0.26.0` dynamic-ELF `--seal` returns `--seal: unexpected ELF header layout` on 7-PHDR Vulkan/Wayland binaries (static `shimu.desktop.gpu_ui` sealing is unaffected; see `docs/RELEASE.md`).
+- Pre-existing `KD3403` `system.fs_mmap_ro` in `kuda facts cmd/shimu`.
+- `meo` `8e99561` `https://`-only `get_form`/replayable behavior, plus 2 `uses /proc:exec` annotations needed on `meo` under Kuda `0.26.0`.
+
 ## v0.13.0 (2027-01-01)
 
 Built and verified on **Kuda `v0.25.0`** (`bf16be6e`; `--wayland-display` opt-in also verified on Kuda `main` `e524e41` / `#722`) and **DeltaDB `v0.10.0`** (`ee25baa`, PR `#39`/`#40`). Stays on `0.x` until Kuda reaches `v1.0.0`.

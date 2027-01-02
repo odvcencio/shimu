@@ -21,7 +21,7 @@ version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-shimu = "github.com/odvcencio/shimu@v0.13.0"
+shimu = "github.com/odvcencio/shimu@v0.14.0"
 
 [targets]
 enabled = ["bin"]
