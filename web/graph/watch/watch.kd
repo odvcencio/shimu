@@ -1,0 +1,206 @@
+// Bridge the embedded DeltaDB feed to the scoped KDB1 graph. Keeping
+// this adapter separate lets remote-only graphs omit the embedded engines.
+pkg shimu.web.graph.watch
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/embed" as dbe
+    shimu.net.ws
+    shimu.web.store.embedded
+    shimu.web.store.owned
+    shimu.web.graph
+    shimu.web.live
+)
+
+const ERR_RESYNC: i32 = 116
+
+const ERR_UNEXPECTED: i32 = 409
+
+struct Subscription {
+    cursor: dbe.Cursor,
+}
+
+struct Batch {
+    ops: [64]graph.Mutation,
+    count: usize,
+    end: u64,
+}
+
+func Subscribe(store: &owned.EmbeddedStore) -> !Subscription {
+    guard store.IsOpen() else {
+        fail embedded.ERR_EMB_NOT_OPEN
+    }
+    let r = store.db.SubscribeCommitted()
+    guard r.err == 0 else {
+        fail embedded.ERR_EMB_NOT_OPEN
+    }
+    return Subscription.{ cursor: r.val }
+}
+
+// Each cursor is independent. Cancelling this subscription does not close
+// the store, disconnect peers or rewind another consumer.
+func (sub: &mut Subscription) Cancel() {
+    var empty: dbe.Cursor
+    sub.cursor = empty
+}
+
+func CanDeliver(compiled: bool, cyclic: bool, expected: u64, actual: u64, cap: u64) -> bool {
+    return compiled && !cyclic && actual <= cap && (expected == 0u64 || expected == actual)
+}
+
+func pending(store: &owned.EmbeddedStore, sub: &Subscription, batch: &mut Batch) -> !void {
+    var events: [64]dbe.Change
+    let read = store.db.ReadChanges(&sub.cursor, events[..])
+    if read.err != 0 {
+        let code = match read {
+            dbe.EmbedErr.Lagged => ERR_RESYNC,
+            dbe.EmbedErr.NotOpen => embedded.ERR_EMB_NOT_OPEN,
+            _ => embedded.ERR_EMB_IO,
+        }
+        fail code
+    }
+    materialize(sub, events[0..read.val], batch)?
+}
+
+func materialize(sub: &Subscription, events: []dbe.Change, batch: &mut Batch) -> !void {
+    batch.count = events.len
+    batch.end = sub.cursor.seq
+    for i in 0..batch.count {
+        let change = &events[i]
+        guard !change.oversized else {
+            fail ERR_RESYNC
+        }
+        let key = change.source[0..change.sourceLen]
+        if change.kind == dbe.CHANGE_SET {
+            batch.ops[i] = graph.NewKvSet(key, change.value[0..change.valueLen])
+        } else if change.kind == dbe.CHANGE_DEL {
+            batch.ops[i] = graph.NewKvDel(key)
+        } else if change.kind == dbe.CHANGE_ROW || change.kind == dbe.CHANGE_INDEX {
+            // Invalidate table queries. A row delta is not a query result.
+            batch.ops[i] = graph.NewSqlExec(key, b"")
+        } else {
+            fail ERR_RESYNC
+        }
+        batch.end = change.seq
+    }
+}
+
+// Generated actions pass their exact dry-run mutation list. Reject extra
+// keys and mismatched values before the graph or subscriber hub sees them.
+func validate(g: &graph.Graph, batch: &Batch, expected: []graph.Mutation) -> !void {
+    guard CanDeliver(g.compiled, g.has_cycle, expected.len as u64, batch.count as u64, graph.MAX_GROUP_BATCH as u64) else {
+        fail ERR_UNEXPECTED
+    }
+    for i in 0..expected.len {
+        let op = &batch.ops[i]
+        let want = &expected[i]
+        guard op.kind == want.kind && op.key_len == want.key_len && op.val_len == want.val_len else {
+            fail ERR_UNEXPECTED
+        }
+        guard text.Equal(op.key[0..op.key_len as usize], want.key[0..want.key_len as usize]) else {
+            fail ERR_UNEXPECTED
+        }
+        guard text.Equal(op.val[0..op.val_len as usize], want.val[0..want.val_len as usize]) else {
+            fail ERR_UNEXPECTED
+        }
+    }
+}
+
+func checkpoint(store: &owned.EmbeddedStore, sub: &Subscription, end: u64) -> !void uses /fs:rw {
+    let saved = store.db.CheckpointAt(&sub.cursor, end)
+    if saved.err != 0 {
+        let code = match saved {
+            dbe.EmbedErr.Lagged => ERR_RESYNC,
+            dbe.EmbedErr.NotOpen => embedded.ERR_EMB_NOT_OPEN,
+            _ => embedded.ERR_EMB_IO,
+        }
+        fail code
+    }
+}
+
+// Stage propagation, including the per-recipient KDB1 frames, in private
+// buffers with live socket descriptors detached so no observer receives an
+// uncommitted WebSocket frame before checkpoint succeeds.
+struct Staged {
+    g: graph.Graph,
+    hub: graph.ScopedHub,
+    fds: [16]i32,
+    prev_rev: [16]u32,
+}
+
+func stage(g: &graph.Graph, hub: &graph.ScopedHub, batch: &Batch, now: u64, next: &mut Staged) -> !graph.PropagateResult {
+    next.g = *g
+    next.hub = *hub
+    for s in 0..graph.MAX_SCOPED_SUBS {
+        next.fds[s] = next.hub.subs[s].fd
+        next.prev_rev[s] = next.hub.subs[s].last_rev
+        next.hub.subs[s].fd = -1
+    }
+    let result = graph.PropagateBatchCommitted(&mut next.g, &mut next.hub, batch.ops[0..batch.count], now)
+    if result.overflow {
+        fail embedded.ERR_EMB_FULL
+    }
+    return result
+}
+
+func publish(g: &mut graph.Graph, hub: &mut graph.ScopedHub, next: &Staged) {
+    *g = next.g
+    * hub = next.hub
+    var ws_buf: [1296]u8
+    for s in 0..graph.MAX_SCOPED_SUBS {
+        let fd = next.fds[s]
+        hub.subs[s].fd = fd
+        if hub.subs[s].active && !hub.subs[s].needs_resync && fd >= 0 && hub.subs[s].last_frame_len > 0 && hub.subs[s].last_rev != next.prev_rev[s] {
+            let wn = live.EncodeWSPatch(ws_buf[..], hub.subs[s].last_frame[0..hub.subs[s].last_frame_len])
+            if wn == text.Bad() || !ws.Send(fd, ws_buf[0..wn]) {
+                hub.subs[s].last_frame_len = 0
+                hub.subs[s].last_op_count = 0u16
+            }
+        }
+    }
+}
+
+// Call at a write boundary. A caller managing its own writes can pass an
+// empty expected slice. The cursor advances only after a successful batch.
+func CommitAndPropagate(store: &owned.EmbeddedStore, sub: &mut Subscription, g: &mut graph.Graph, hub: &mut graph.ScopedHub, expected: []graph.Mutation, now: u64) -> !graph.PropagateResult uses /fs:rw {
+    var batch: Batch
+    pending(store, sub, &mut batch)?
+    validate(g, &batch, expected)?
+    var next: Staged
+    let result = stage(g, hub, &batch, now, &mut next)?
+    checkpoint(store, sub, batch.end)?
+    publish(g, hub, &next)
+    sub.cursor.seq = batch.end
+    return result
+}
+
+// Consume a checkpoint written by another handler. All data comes from
+// the owned ring. This path has no filesystem or network capability.
+func DeliverCommitted(store: &owned.EmbeddedStore, sub: &mut Subscription, g: &mut graph.Graph, hub: &mut graph.ScopedHub, now: u64) -> !graph.PropagateResult {
+    var events: [64]dbe.Change
+    let read = store.db.ReadCommitted(&sub.cursor, events[..])
+    if read.err != 0 {
+        let code = match read {
+            dbe.EmbedErr.NotOpen => embedded.ERR_EMB_NOT_OPEN,
+            _ => ERR_RESYNC,
+        }
+        fail code
+    }
+    var batch: Batch
+    materialize(sub, events[0..read.val], &mut batch)?
+    var any: [0]graph.Mutation
+    validate(g, &batch, any[..])?
+    var next: Staged
+    let result = stage(g, hub, &batch, now, &mut next)?
+    publish(g, hub, &next)
+    sub.cursor.seq = batch.end
+    return result
+}
+
+verify "delivery requires a compiled DAG and exact bounded action size"(compiled: bool, cyclic: bool, expected: u64, actual: u64, cap: u64) {
+    let ok = CanDeliver(compiled, cyclic, expected, actual, cap)
+    verify.invariant(!ok || (compiled && !cyclic), "uncompiled or cyclic graphs cannot publish")
+    verify.invariant(!ok || actual <= cap, "change batch fits")
+    verify.invariant(!ok || expected == 0u64 || expected == actual, "generated action covers the whole batch")
+    verify.invariant(CanDeliver(true, false, 1u64, 1u64, 64u64), "one committed action can publish")
+}

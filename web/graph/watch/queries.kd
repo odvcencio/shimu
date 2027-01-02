@@ -1,0 +1,199 @@
+// Bind committed DeltaDB query results to exact graph source keys. A set
+// belongs to one open store and feeds a single KDB1 graph. It coalesces to
+// the latest checkpoint, unlike the ordered raw event subscription.
+pkg shimu.web.graph.watch
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/embed" as dbe
+    shimu.web.store.embedded
+    shimu.web.store.owned
+    shimu.web.graph
+)
+
+struct Binding {
+    key: [96]u8,
+    len: usize,
+    revision: u64,
+}
+
+struct QuerySet {
+    handles: [32]dbe.QueryHandle,
+    bindings: [32]Binding,
+    count: usize,
+}
+
+func SameOwner(slot: u64, epoch: i64, boundSlot: u64, boundEpoch: i64) -> bool {
+    return epoch > 0 && epoch == boundEpoch && slot == boundSlot
+}
+
+func (set: &QuerySet) accepts(store: &owned.EmbeddedStore) -> bool {
+    if set.count == 0 {
+        return true
+    }
+    let h = &set.handles[0]
+    return SameOwner(store.db.slot as u64, store.db.epoch, h.slot as u64, h.epoch)
+}
+
+func (set: &QuerySet) available(store: &owned.EmbeddedStore, key: []u8) -> bool {
+    if key.len == 0 || key.len > graph.MAX_SOURCE_LEN || set.count >= set.handles.len || !set.accepts(store) {
+        return false
+    }
+    for i in 0..set.count {
+        let binding = &set.bindings[i]
+        if text.Equal(binding.key[0..binding.len], key) {
+            return false
+        }
+    }
+    return true
+}
+
+func (set: &mut QuerySet) bind(key: []u8, handle: dbe.QueryHandle) {
+    set.handles[set.count] = handle
+    let b = &mut set.bindings[set.count]
+    b.len = text.Put(b.key[..], 0, key)
+    b.revision = 0
+    set.count += 1
+}
+
+func (set: &mut QuerySet) Key(store: &owned.EmbeddedStore, key: []u8) -> !void {
+    guard set.available(store, key) else {
+        fail ERR_UNEXPECTED
+    }
+    let handle = store.db.WatchKey(key)
+    guard handle.err == 0 else {
+        let code = match handle {
+            dbe.EmbedErr.Busy => embedded.ERR_EMB_BUSY,
+            dbe.EmbedErr.Full => embedded.ERR_EMB_FULL,
+            dbe.EmbedErr.NotOpen => embedded.ERR_EMB_NOT_OPEN,
+            _ => embedded.ERR_EMB_BAD_QUERY,
+        }
+        fail code
+    }
+    set.bind(key, handle.val)
+}
+
+func (set: &mut QuerySet) Rows(store: &owned.EmbeddedStore, key: []u8, table: []u8) -> !void {
+    guard set.available(store, key) else {
+        fail ERR_UNEXPECTED
+    }
+    let handle = store.db.WatchRows(table)
+    guard handle.err == 0 else {
+        let code = match handle {
+            dbe.EmbedErr.Busy => embedded.ERR_EMB_BUSY,
+            dbe.EmbedErr.Full => embedded.ERR_EMB_FULL,
+            dbe.EmbedErr.NotOpen => embedded.ERR_EMB_NOT_OPEN,
+            _ => embedded.ERR_EMB_BAD_QUERY,
+        }
+        fail code
+    }
+    set.bind(key, handle.val)
+}
+
+func (set: &mut QuerySet) Index(store: &owned.EmbeddedStore, key: []u8, table: []u8, column: i32, equals: []u8) -> !void {
+    guard set.available(store, key) else {
+        fail ERR_UNEXPECTED
+    }
+    let handle = store.db.WatchIndex(table, column, equals)
+    guard handle.err == 0 else {
+        let code = match handle {
+            dbe.EmbedErr.Busy => embedded.ERR_EMB_BUSY,
+            dbe.EmbedErr.Full => embedded.ERR_EMB_FULL,
+            dbe.EmbedErr.NotOpen => embedded.ERR_EMB_NOT_OPEN,
+            _ => embedded.ERR_EMB_BAD_QUERY,
+        }
+        fail code
+    }
+    set.bind(key, handle.val)
+}
+
+func (set: &mut QuerySet) Cancel(store: &owned.EmbeddedStore) -> bool {
+    guard set.accepts(store) else {
+        return false
+    }
+    var ok = true
+    for i in 0..set.count {
+        if !store.db.Unwatch(&set.handles[i]) {
+            ok = false
+        }
+    }
+    set.count = 0
+    return ok
+}
+
+func hasExactKey(g: &graph.Graph, key: []u8) -> bool {
+    var exact = false
+    for i in 0..g.node_count {
+        let node = &g.nodes[i]
+        if node.kind != graph.NodeKind.SourceKey {
+            continue
+        }
+        let src = node.source[0..node.source_len as usize]
+        if node.is_prefix {
+            if key.len >= src.len && text.Equal(key[0..src.len], src) {
+                return false
+            }
+        } else if text.Equal(src, key) {
+            exact = true
+        }
+    }
+    return exact
+}
+
+func snapshot(store: &owned.EmbeddedStore, set: &QuerySet, g: &graph.Graph, mut values: []mut dbe.QueryValue, batch: &mut Batch) -> !void {
+    guard set.count > 0 && set.accepts(store) else {
+        fail embedded.ERR_EMB_NOT_OPEN
+    }
+    guard store.db.ReadQueries(set.handles[0..set.count], values).err == 0 else {
+        fail embedded.ERR_EMB_NOT_OPEN
+    }
+    for i in 0..set.count {
+        let src = &set.bindings[i]
+        let key = src.key[0..src.len]
+        guard hasExactKey(g, key) else {
+            fail ERR_UNEXPECTED
+        }
+        let q = &values[i]
+        guard !q.overflow else {
+            fail ERR_RESYNC
+        }
+        if q.revision == src.revision {
+            continue
+        }
+        if q.present {
+            batch.ops[batch.count] = graph.NewKvSet(key, q.data[0..q.len])
+        } else {
+            batch.ops[batch.count] = graph.NewKvDel(key)
+        }
+        batch.count += 1
+    }
+}
+
+func acknowledge(set: &mut QuerySet, values: []dbe.QueryValue) {
+    for i in 0..set.count {
+        set.bindings[i].revision = values[i].revision
+    }
+}
+
+// Publish only changed projections. The initial delivery supplies a complete
+// set, even for empty tables. A failed materialization leaves every cursor,
+// graph node and recipient frame at the previous delivered revision.
+func DeliverQueries(store: &owned.EmbeddedStore, set: &mut QuerySet, g: &mut graph.Graph, hub: &mut graph.ScopedHub, now: u64) -> !graph.PropagateResult {
+    var batch: Batch
+    var values: [32]dbe.QueryValue
+    snapshot(store, set, g, values[..], &mut batch)?
+    var any: [0]graph.Mutation
+    validate(g, &batch, any[..])?
+    var next: Staged
+    let result = stage(g, hub, &batch, now, &mut next)?
+    publish(g, hub, &next)
+    acknowledge(set, values[..])
+    return result
+}
+
+verify "only a live matching mount generation can deliver a query set"(slot: u64, epoch: i64, boundSlot: u64, boundEpoch: i64) {
+    let ok = SameOwner(slot, epoch, boundSlot, boundEpoch)
+    verify.invariant(!ok || slot == boundSlot, "another workspace cannot deliver")
+    verify.invariant(!ok || (epoch > 0 && epoch == boundEpoch), "a reused slot cannot deliver")
+    verify.invariant(SameOwner(0u64, 1, 0u64, 1), "live owner can deliver")
+}

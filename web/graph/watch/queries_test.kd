@@ -1,0 +1,142 @@
+pkg shimu.web.graph.watch
+
+import (
+    std.text
+    "github.com/odvcencio/deltadb/embed" as dbe
+    "github.com/odvcencio/deltadb/storage" as storage
+    shimu.web.store.owned
+    shimu.web.store.embedded
+    shimu.web.graph
+    shimu.web.kdb
+    shimu.web.live
+)
+
+func bindNode(g: &mut graph.Graph, key: []u8, name: []u8, target: []u8) -> usize {
+    let source = g.AddSourceKey(key, key, false).val
+    let query = g.AddQueryNode(name, source, key, 5000u64).val
+    let sink = g.AddViewSink(target, target, kdb.KDB_TEXT, b"", b"one", b"reader").val
+    assert(g.AddEdge(query, sink))
+    return query
+}
+
+test "exact key, row count and indexed equality deliver only changed scoped KDB1 operations" uses /fs:rw {
+    var a = owned.OpenMemory()?
+    defer a.Close()
+    var b = owned.OpenMemory()?
+    defer b.Close()
+    let tid = dbe.CreateTable(&mut a.db, b"orders")?
+    let status = dbe.AddCol(&mut a.db, tid, b"status", storage.COL_TEXT, false, false)?
+    let _ = dbe.CreateIndex(&mut a.db, b"status_idx", tid, status)?
+    a.Checkpoint()?
+    var set: QuerySet
+    set.Key(&a, b"note")?
+    set.Rows(&a, b"total", b"orders")?
+    set.Index(&a, b"active", b"orders", status, b"open")?
+    assert(set.Key(&b, b"wrong").err == ERR_UNEXPECTED)
+    assert(set.Key(&a, b"total").err == ERR_UNEXPECTED)
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    let note = bindNode(&mut g, b"note", b"noteQuery", b"noteView")
+    let count = bindNode(&mut g, b"total", b"countQuery", b"totalView")
+    let active = bindNode(&mut g, b"active", b"activeQuery", b"activeView")
+    assert(g.Compile())
+    let viewer = hub.Subscribe(b"active", b"activeView", live.MATCH_EXACT, b"one", b"reader", -1).val
+    let denied = hub.Subscribe(b"active", b"activeView", live.MATCH_EXACT, b"two", b"reader", -1).val
+    assert(DeliverQueries(&b, &mut set, &mut g, &mut hub, 1).err == embedded.ERR_EMB_NOT_OPEN)
+    let initial = DeliverQueries(&a, &mut set, &mut g, &mut hub, 1)?
+    assert(initial.invalidated == 3 && text.Equal(g.NodeValue(active), b"0"))
+    let row = dbe.InsertRow(&mut a.db, tid, 11)?
+    dbe.SetCell(&mut a.db, row, status, b"open")?
+    a.Put(b"note", b"first")?
+    let pending = DeliverQueries(&a, &mut set, &mut g, &mut hub, 2)?
+    assert(pending.invalidated == 0)
+    a.Checkpoint()?
+    dbe.SetCell(&mut a.db, row, status, b"closed")?
+    let first = DeliverQueries(&a, &mut set, &mut g, &mut hub, 3)?
+    assert(first.invalidated == 3 && first.ops_encoded == 3 && first.subscribers_sent == 1)
+    assert(text.Equal(g.NodeValue(active), b"1") && text.Equal(g.NodeValue(count), b"1"))
+    assert(text.Equal(g.NodeValue(note), b"first") && hub.LastFrame(denied).len == 0)
+    let frame = hub.LastFrame(viewer)
+    assert(frame.len > 4 && text.Equal(frame[0..4], b"KDB1") && text.Find(frame, b"first").is_none())
+    var big: [130]u8
+    for i in 0..big.len {
+        big[i] = 122
+    }
+    for i in 0..70 {
+        a.Put(b"other", big[..])?
+    }
+    a.Checkpoint()?
+    let one = DeliverQueries(&a, &mut set, &mut g, &mut hub, 4)?
+    assert(one.invalidated == 1 && one.ops_encoded == 1 && text.Equal(g.NodeValue(active), b"0"))
+    assert(text.Equal(g.NodeValue(count), b"1") && hub.LastFrame(denied).len == 0)
+    a.Put(b"note", big[..])?
+    dbe.DeleteRow(&mut a.db, row as usize)
+    a.Checkpoint()?
+    assert(DeliverQueries(&a, &mut set, &mut g, &mut hub, 5).err == ERR_RESYNC)
+    assert(text.Equal(g.NodeValue(count), b"1") && g.revision == one.revision)
+    assert(a.Del(b"note"))
+    a.Checkpoint()?
+    let recovered = DeliverQueries(&a, &mut set, &mut g, &mut hub, 6)?
+    assert(recovered.invalidated == 2 && text.Equal(g.NodeValue(count), b"0") && g.NodeValue(note).len == 0)
+    assert(!set.Cancel(&b) && set.Cancel(&a))
+    assert(DeliverQueries(&a, &mut set, &mut g, &mut hub, 7).err == embedded.ERR_EMB_NOT_OPEN)
+}
+
+test "frame overflow stages no partial checkpoint, values, revision or subscriber frames" uses /fs:rw {
+    var store = owned.OpenMemory()?
+    defer store.Close()
+    var sub = Subscribe(&store)?
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceKey(b"source", b"note", false).val
+    let q = g.AddQueryNode(b"q", src, b"GET note", 5000u64).val
+    assert(g.SeedValue(q, b"old", 0))
+    for i in 0..10 {
+        var key: [1]u8
+        key[0] = 97u8 + (i as u8)
+        let sink = g.AddViewSink(key[..], key[..], kdb.KDB_TEXT, b"", b"one", b"reader").val
+        assert(g.AddEdge(q, sink))
+    }
+    assert(g.Compile())
+    let viewer = hub.Subscribe(b"note", b"a", live.MATCH_EXACT, b"one", b"reader", -1).val
+    var big: [128]u8
+    for i in 0..big.len {
+        big[i] = 120
+    }
+    store.Put(b"note", big[..])?
+    var any: [0]graph.Mutation
+    assert(CommitAndPropagate(&store, &mut sub, &mut g, &mut hub, any[..], 1).err == embedded.ERR_EMB_FULL)
+    assert(sub.cursor.seq == 0 && g.revision == 0 && hub.LastFrame(viewer).len == 0)
+    assert(g.IsQueryValid(q, 2) && text.Equal(g.NodeValue(q), b"old"))
+    var unseen: [1]dbe.Change
+    assert(store.db.ReadCommitted(&sub.cursor, unseen[..])? == 0)
+    store.Put(b"note", b"old")?
+    let retried = CommitAndPropagate(&store, &mut sub, &mut g, &mut hub, any[..], 2)?
+    assert(!retried.overflow && sub.cursor.seq == 2)
+}
+
+test "DeliverQueries rejects exact key overlapping a prefix source" uses /fs:rw {
+    var store = owned.OpenMemory()?
+    defer store.Close()
+    store.Put(b"orders.total", b"42")?
+    store.Checkpoint()?
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    let exact = g.AddSourceKey(b"exact", b"orders.total", false).val
+    let pfx = g.AddSourceKey(b"prefix", b"orders.", true).val
+    let q1 = g.AddQueryNode(b"q1", exact, b"GET orders.total", 5000u64).val
+    let q2 = g.AddQueryNode(b"q2", pfx, b"SCAN orders.*", 5000u64).val
+    assert(g.SeedValue(q1, b"0", 0) && g.SeedValue(q2, b"0", 0) && g.Compile())
+    var set: QuerySet
+    defer set.Cancel(&store)
+    set.Key(&store, b"orders.total")?
+    assert(DeliverQueries(&store, &mut set, &mut g, &mut hub, 1).err == ERR_UNEXPECTED)
+    assert(set.bindings[0].revision == 0 && g.revision == 0)
+    assert(text.Equal(g.NodeValue(q1), b"0") && text.Equal(g.NodeValue(q2), b"0"))
+}

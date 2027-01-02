@@ -1,0 +1,256 @@
+pkg shimu.web.graph.watch
+
+import (
+    std.http
+    std.text
+    "github.com/odvcencio/deltadb/embed" as dbe
+    shimu.web.store.embedded
+    shimu.web.store.owned
+    shimu.web.graph
+    shimu.web.kdb
+    shimu.web.live
+)
+
+test "two tenants writing the same key only deliver the scoped owner's committed KDB1 frame" uses /fs:rw {
+    var a = owned.OpenMemory()?
+    defer a.Close()
+    var b = owned.OpenMemory()?
+    defer b.Close()
+    var sub = Subscribe(&a)?
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceKey(b"src", b"note", false).val
+    let q = g.AddQueryNode(b"body", src, b"GET note", 5000u64).val
+    let other = g.AddSourceKey(b"unrelated", b"count", false).val
+    let idle = g.AddQueryNode(b"count_q", other, b"GET count", 5000u64).val
+    assert(g.SeedValue(q, b"old", 0u64))
+    assert(g.SeedValue(idle, b"2", 0u64))
+    let sink = g.AddViewSink(b"view", b"title", kdb.KDB_TEXT, b"", b"one", b"reader").val
+    assert(g.AddEdge(q, sink))
+    assert(g.Compile())
+    let ok = hub.Subscribe(b"note", b"title", live.MATCH_EXACT, b"one", b"reader", -1).val
+    let wrongTenant = hub.Subscribe(b"note", b"title", live.MATCH_EXACT, b"two", b"reader", -1).val
+    let wrongRole = hub.Subscribe(b"note", b"title", live.MATCH_EXACT, b"one", b"writer", -1).val
+    let anon = hub.Subscribe(b"note", b"title", live.MATCH_EXACT, b"", b"", -1).val
+    a.Put(b"note", b"visible")?
+    b.Put(b"note", b"hidden")?
+    var expected: [1]graph.Mutation
+    expected[0] = graph.NewKvSet(b"note", b"hidden")
+    assert(CommitAndPropagate(&b, &mut sub, &mut g, &mut hub, expected[..], 1).err == embedded.ERR_EMB_NOT_OPEN)
+    assert(CommitAndPropagate(&a, &mut sub, &mut g, &mut hub, expected[..], 1).err == ERR_UNEXPECTED)
+    assert(g.revision == 0 && hub.LastFrame(ok).len == 0)
+    var unseen: [1]dbe.Change
+    assert(a.db.ReadCommitted(&sub.cursor, unseen[..])? == 0)
+    expected[0] = graph.NewKvSet(b"note", b"visible")
+    let res = CommitAndPropagate(&a, &mut sub, &mut g, &mut hub, expected[..], 2)?
+    assert(res.subscribers_sent == 1 && res.invalidated == 1 && res.ops_encoded == 1u16)
+    assert(g.IsQueryValid(idle, 2) && text.Equal(g.NodeValue(idle), b"2"))
+    let frame = hub.LastFrame(ok)
+    assert(frame.len > 4 && text.Equal(frame[0..4], b"KDB1"))
+    assert(text.Find(frame, b"visible").is_some() && text.Find(frame, b"hidden").is_none())
+    assert(hub.LastFrame(wrongTenant).len == 0 && hub.LastFrame(wrongRole).len == 0 && hub.LastFrame(anon).len == 0)
+    var any: [0]graph.Mutation
+    let idleResult = CommitAndPropagate(&a, &mut sub, &mut g, &mut hub, any[..], 3)?
+    assert(idleResult.frame_bytes == 0)
+    a.Put(b"note", b"v1")?
+    a.Put(b"note", b"v2")?
+    let next = CommitAndPropagate(&a, &mut sub, &mut g, &mut hub, any[..], 4)?
+    assert(next.ops_encoded == 1u16 && next.invalidated == 1 && text.Equal(g.NodeValue(q), b"v2"))
+    assert(a.Del(b"note"))
+    let deleted = CommitAndPropagate(&a, &mut sub, &mut g, &mut hub, any[..], 5)?
+    assert(deleted.invalidated == 1 && g.NodeValue(q).len == 0)
+}
+
+test "relational changes invalidate the affected table and oversized values require resync" uses /fs:rw {
+    var store = owned.OpenMemory()?
+    defer store.Close()
+    let tid = dbe.CreateTable(&mut store.db, b"orders")?
+    store.Checkpoint()?
+    var sub = Subscribe(&store)?
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceTable(b"orders_src", b"orders").val
+    let q = g.AddQueryNode(b"orders_q", src, b"SELECT id FROM orders", 5000u64).val
+    assert(g.SeedValue(q, b"old", 0u64))
+    assert(g.Compile())
+    let _ = dbe.InsertRow(&mut store.db, tid, 1)?
+    var any: [0]graph.Mutation
+    let result = CommitAndPropagate(&store, &mut sub, &mut g, &mut hub, any[..], 2)?
+    assert(result.invalidated == 1 && !g.IsQueryValid(q, 2) && result.frame_bytes == 0)
+    var large: [129]u8
+    for i in 0..large.len {
+        large[i] = 97u8
+    }
+    store.Put(b"large", large[..])?
+    let prev = sub.cursor.seq
+    assert(CommitAndPropagate(&store, &mut sub, &mut g, &mut hub, any[..], 3).err == ERR_RESYNC)
+    assert(sub.cursor.seq == prev)
+}
+
+test "failed checkpoint leaves the cursor, graph and scoped frames untouched" uses /fs:rw, /clock:ro {
+    var path: [96]u8
+    var digits: [24]u8
+    var n = text.Put(path[..], 0, b"watch-")
+    n = text.Put(path[..], n, text.FormatU64(clock.mono_ns() as u64, digits[..]) ?? b"")
+    let dir = path[0..n]
+    assert(!fs.exists(dir.as_str()))
+    defer fs.rmdir(dir.as_str())
+    var search: [96]u8
+    let root = text.Put(search[..], 0, dir)
+    let sn = text.Put(search[..], root, b"/search")
+    defer fs.rmdir(search[0..sn].as_str())
+    var manifest: [112]u8
+    let mn = text.Put(manifest[..], 0, search[0..sn])
+    let mf = text.Put(manifest[..], mn, b"/manifest.dsm")
+    defer fs.unlink(manifest[0..mf].as_str())
+    var tsnap: [112]u8
+    let tn = text.Put(tsnap[..], 0, dir)
+    let tf = text.Put(tsnap[..], tn, b"/tables.snap")
+    defer fs.unlink(tsnap[0..tf].as_str())
+    var vsnap: [112]u8
+    let vn = text.Put(vsnap[..], 0, dir)
+    let vf = text.Put(vsnap[..], vn, b"/vectors.snap")
+    defer fs.unlink(vsnap[0..vf].as_str())
+    var store = owned.Open(dir)?
+    defer store.Close()
+    assert(owned.Open(dir).err == embedded.ERR_EMB_BUSY)
+    var sub = Subscribe(&store)?
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceKey(b"src", b"name", false).val
+    let q = g.AddQueryNode(b"name_q", src, b"GET name", 5000u64).val
+    let sink = g.AddViewSink(b"sink", b"name_el", kdb.KDB_TEXT, b"", b"one", b"reader").val
+    assert(g.AddEdge(q, sink) && g.SeedValue(q, b"before", 0u64) && g.Compile())
+    let idx = hub.Subscribe(b"name", b"name_el", live.MATCH_EXACT, b"one", b"reader", -1).val
+    let blocked = text.Put(path[..], n, b"/tables.tmp")
+    fs.mkdir_all(path[0..blocked].as_str())?
+    defer fs.rmdir(path[0..blocked].as_str())
+    store.Put(b"name", b"pending")?
+    var any: [0]graph.Mutation
+    let result = CommitAndPropagate(&store, &mut sub, &mut g, &mut hub, any[..], 1)
+    assert(result.err == embedded.ERR_EMB_IO)
+    assert(sub.cursor.seq == 0 && g.revision == 0 && hub.LastFrame(idx).len == 0)
+    assert(text.Equal(g.NodeValue(q), b"before"))
+}
+
+test "one checkpoint fans out without rechecking persistence, cancellation and lag are local" uses /fs:rw {
+    var store = owned.OpenMemory()?
+    var writer = Subscribe(&store)?
+    var peer = Subscribe(&store)?
+    var slow = Subscribe(&store)?
+    var g: graph.Graph
+    var h: graph.Graph
+    var hub: graph.ScopedHub
+    var peers: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    peers.Init()
+    let src = g.AddSourceKey(b"source", b"note", false).val
+    let q = g.AddQueryNode(b"q", src, b"GET note", 5000u64).val
+    let sink = g.AddViewSink(b"view", b"title", kdb.KDB_TEXT, b"", b"one", b"editor").val
+    assert(g.AddEdge(q, sink) && g.Compile())
+    h = g
+    let ok = peers.Subscribe(b"note", b"title", live.MATCH_EXACT, b"one", b"editor", -1).val
+    let denied = peers.Subscribe(b"note", b"title", live.MATCH_EXACT, b"two", b"editor", -1).val
+    store.Put(b"note", b"first")?
+    let pending = DeliverCommitted(&store, &mut peer, &mut h, &mut peers, 1)?
+    assert(pending.frame_bytes == 0 && peer.cursor.seq == 0)
+    var any: [0]graph.Mutation
+    let sent = CommitAndPropagate(&store, &mut writer, &mut g, &mut hub, any[..], 1)?
+    assert(sent.frame_bytes > 0)
+    store.Put(b"note", b"later")?
+    let next = DeliverCommitted(&store, &mut peer, &mut h, &mut peers, 2)?
+    assert(next.subscribers_sent == 1 && text.Equal(h.NodeValue(q), b"first"))
+    assert(peers.LastFrame(ok).len > 0 && peers.LastFrame(denied).len == 0)
+    peer.Cancel()
+    peer.Cancel()
+    assert(DeliverCommitted(&store, &mut peer, &mut h, &mut peers, 3).err == embedded.ERR_EMB_NOT_OPEN)
+    assert(peers.Unsubscribe(ok))
+    for i in 0..63 {
+        store.Put(b"note", b"many")?
+    }
+    store.Checkpoint()?
+    assert(DeliverCommitted(&store, &mut slow, &mut h, &mut peers, 4).err == ERR_RESYNC)
+    assert(slow.cursor.seq == 0)
+    let fresh = DeliverCommitted(&store, &mut writer, &mut g, &mut hub, 4)?
+    assert(fresh.ops_encoded == 1 && text.Equal(g.NodeValue(q), b"many"))
+    slow = Subscribe(&store)?
+    store.Put(b"note", b"new")?
+    store.Checkpoint()?
+    let resumed = DeliverCommitted(&store, &mut slow, &mut h, &mut peers, 5)?
+    assert(resumed.subscribers_sent == 0 && text.Equal(h.NodeValue(q), b"new"))
+    store.Close()
+    var nextStore = owned.OpenMemory()?
+    defer nextStore.Close()
+    assert(DeliverCommitted(&nextStore, &mut slow, &mut h, &mut peers, 6).err == embedded.ERR_EMB_NOT_OPEN)
+}
+
+test "failed checkpoint sends zero bytes to live WebSocket subscriber; success sends KDB1 frame" uses /fs:rw, /net:rw, /clock:ro {
+    let ln = http.Bind("127.0.0.1:0")?
+    defer ln.Close()
+    var addr: [32]u8
+    var sb = text.NewStringBuilder(addr[..])
+    sb.Append("127.0.0.1:")
+    sb.AppendU64(ln.LocalPort()? as u64)
+    let cli = net.dial(sb.String())?
+    defer net.close(cli)
+    let srv = ln.AcceptClient(1000)?
+    defer net.close(srv)
+    var path: [96]u8
+    var digits: [24]u8
+    var n = text.Put(path[..], 0, b"watch-ws-")
+    n = text.Put(path[..], n, text.FormatU64(clock.mono_ns() as u64, digits[..]) ?? b"")
+    let dir = path[0..n]
+    assert(!fs.exists(dir.as_str()))
+    defer fs.rmdir(dir.as_str())
+    var search: [96]u8
+    let root = text.Put(search[..], 0, dir)
+    let sn = text.Put(search[..], root, b"/search")
+    defer fs.rmdir(search[0..sn].as_str())
+    var manifest: [112]u8
+    let mn = text.Put(manifest[..], 0, search[0..sn])
+    let mf = text.Put(manifest[..], mn, b"/manifest.dsm")
+    defer fs.unlink(manifest[0..mf].as_str())
+    var tsnap: [112]u8
+    let tn = text.Put(tsnap[..], 0, dir)
+    let tf = text.Put(tsnap[..], tn, b"/tables.snap")
+    defer fs.unlink(tsnap[0..tf].as_str())
+    var vsnap: [112]u8
+    let vn = text.Put(vsnap[..], 0, dir)
+    let vf = text.Put(vsnap[..], vn, b"/vectors.snap")
+    defer fs.unlink(vsnap[0..vf].as_str())
+    var store = owned.Open(dir)?
+    defer store.Close()
+    var sub = Subscribe(&store)?
+    var g: graph.Graph
+    var hub: graph.ScopedHub
+    g.Init()
+    hub.Init()
+    let src = g.AddSourceKey(b"src", b"name", false).val
+    let q = g.AddQueryNode(b"name_q", src, b"GET name", 5000u64).val
+    let sink = g.AddViewSink(b"sink", b"name_el", kdb.KDB_TEXT, b"", b"one", b"reader").val
+    assert(g.AddEdge(q, sink) && g.SeedValue(q, b"before", 0u64) && g.Compile())
+    let idx = hub.Subscribe(b"name", b"name_el", live.MATCH_EXACT, b"one", b"reader", srv).val
+    let blocked = text.Put(path[..], n, b"/tables.tmp")
+    fs.mkdir_all(path[0..blocked].as_str())?
+    defer fs.rmdir(path[0..blocked].as_str())
+    store.Put(b"name", b"pending")?
+    var any: [0]graph.Mutation
+    let failed = CommitAndPropagate(&store, &mut sub, &mut g, &mut hub, any[..], 1)
+    assert(failed.err == embedded.ERR_EMB_IO)
+    var rx: [512]u8
+    let early = net.read_timeout(cli, rx[..], 100)
+    assert(early.err != 0 || early.val == 0)
+    assert(sub.cursor.seq == 0 && g.revision == 0 && hub.LastFrame(idx).len == 0 && hub.subs[idx].fd == srv)
+    fs.rmdir(path[0..blocked].as_str())?
+    let committed = CommitAndPropagate(&store, &mut sub, &mut g, &mut hub, any[..], 2)?
+    assert(committed.subscribers_sent == 1 && hub.LastFrame(idx).len > 0 && hub.subs[idx].fd == srv)
+    let got = net.read_timeout(cli, rx[..], 1000)?
+    assert(got > 2 && rx[0] == 0x82u8 && text.Find(rx[0..got], b"KDB1").is_some())
+}
