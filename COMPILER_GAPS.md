@@ -2,7 +2,7 @@
 
 Status verified against **Kuda `v0.25.0`** (`bf16be6e`, including Waves A–E `#702`–`#706`) and **DeltaDB `v0.10.0`** (`ee25baa`) on Linux amd64.
 
-**0 legacy compiler gaps remain open on Kuda `v0.25.0`.** (Note: Kuda `main` `e524e41` / `#719` enforces transitive `KD4201` `uses /net:rw` on 7 existing `web/graph/` functions — tracked as a follow-up when bumping past `kuda 0.25.0`.)
+**0 legacy compiler gaps remain open on Kuda `v0.25.0` or `v0.26.0`.** (Transitive `KD4201` `uses /net:rw` annotations enforced since Kuda `#715` / `v0.26.0` are applied across `web/graph/`, `web/graph/watch/`, `web/split/`, `web/replay/`, `web/mesh_hub/`, and `bench/compete/`.)
 
 Recent resolutions in **Kuda `v0.25.0`** (on top of `v0.24.0`–`v0.24.2` and **DeltaDB `v0.9.0`–`v0.10.0`**):
 - **Parallel MIR codegen & per-function cache (`kuda#669`, `kuda#675`):** `--jobs=<N>` / `-j <N>` / `KUDA_JOBS=<N>` and `KDFN1` / `.kfc` content-addressed relocatable function cache.
